@@ -25,6 +25,7 @@
 #include <queue>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -58,18 +59,16 @@ struct ErrorChainNode {
     int64_t parent_idx = -1;
 };
 
-// Smallest probability represented rather than clamped away.
-//
-// A zero-probability error is a *declared* impossibility, not an absent one: the
-// producer emits it deliberately (a Pauli-envelope generator a heralded loss can
-// later raise) and its index is part of the decoding interface, so it has to
-// stay in the graph while remaining unreachable.
-//
-// This is the smallest bound that keeps `exp(likelihood_cost)` finite, so
-// `get_probability()` stays strictly positive and the cost arithmetic stays free
-// of inf/NaN -- `merge_weights` yields NaN when two infinite costs meet, which
-// happens as soon as two declared-impossible errors share a syndrome.
+// Smallest positive probability represented without overflowing cost arithmetic.
+// Exact zero remains an infinite-cost declared impossibility; the edge stays in
+// the graph so a shot-scoped reweight can activate its stable index later.
 inline constexpr double MIN_PROBABILITY = 1e-300;
+
+inline double probability_to_likelihood_cost(double probability) {
+    if (probability == 0.0) return std::numeric_limits<double>::infinity();
+    double p = std::clamp(probability, MIN_PROBABILITY, 1.0 - 1e-15);
+    return -std::log(p / (1.0 - p));
+}
 
 // Represents an error / weighted hyperedge (same as common::Error).
 struct Error {
@@ -80,10 +79,8 @@ struct Error {
 
     // Construct from a probability and sorted detector list.
     Error(double probability, std::vector<int> detectors)
-        : symptom{std::move(detectors)} {
-        double p = std::clamp(probability, MIN_PROBABILITY, 1.0 - 1e-15);
-        likelihood_cost = -std::log(p / (1.0 - p));
-    }
+                : likelihood_cost(probability_to_likelihood_cost(probability)),
+                    symptom{std::move(detectors)} {}
 
     double get_probability() const {
         return 1.0 / (1.0 + std::exp(likelihood_cost));
@@ -92,6 +89,8 @@ struct Error {
 
 // Merge weight formula (same as common::merge_weights).
 inline double merge_weights(double a, double b) {
+    if (std::isinf(a)) return std::signbit(a) ? -b : b;
+    if (std::isinf(b)) return std::signbit(b) ? -a : a;
     auto sgn = std::copysign(1.0, a) * std::copysign(1.0, b);
     auto signed_min = sgn * std::min(std::abs(a), std::abs(b));
     return signed_min + std::log(1 + std::exp(-std::abs(a + b)))
@@ -201,11 +200,7 @@ inline std::vector<std::vector<size_t>> build_det_orders_bfs(
                 do { start = dist_det(rng); } while (visited[start]);
             }
         }
-        std::vector<size_t> inv_perm(graph.size());
-        for (size_t i = 0; i < perm.size(); ++i) {
-            inv_perm[perm[i]] = i;
-        }
-        det_orders[det_order] = inv_perm;
+        det_orders[det_order] = std::move(perm);
     }
     return det_orders;
 }
@@ -266,6 +261,11 @@ public:
         TesseractConfig config_)
         : config(std::move(config_))
     {
+        original_error_costs.reserve(errors_.size());
+        for (const auto& error : errors_) {
+            original_error_costs.push_back(error.likelihood_cost);
+        }
+
         if (config.merge_errors) {
             auto [merged, emap] = common::merge_indistinguishable_errors(errors_);
             errors = std::move(merged);
@@ -276,25 +276,16 @@ public:
             std::iota(original_error_map.begin(), original_error_map.end(), 0);
         }
 
-        // Remove zero-probability errors
-        {
-            std::vector<common::Error> kept;
-            std::vector<size_t> remap(errors.size(), std::numeric_limits<size_t>::max());
-            size_t kept_idx = 0;
-            for (size_t i = 0; i < errors.size(); ++i) {
-                if (errors[i].get_probability() > 0) {
-                    remap[i] = kept_idx++;
-                    kept.push_back(std::move(errors[i]));
-                }
-            }
-            for (size_t& idx : original_error_map) {
-                if (idx != std::numeric_limits<size_t>::max()) idx = remap[idx];
-            }
-            errors = std::move(kept);
-        }
-
         num_detectors = num_detectors_;
         num_errors = errors.size();
+
+        original_error_representatives.assign(num_errors, original_error_map.size());
+        for (size_t oi = 0; oi < original_error_map.size(); ++oi) {
+            size_t mi = original_error_map[oi];
+            if (mi != std::numeric_limits<size_t>::max()) {
+                consider_original_error_representative(oi, mi);
+            }
+        }
 
         if (config.det_orders.empty()) {
             config.det_orders = tesseract_utils::build_det_orders_bfs(
@@ -307,21 +298,28 @@ public:
     /// Decode, returning predicted error indices in original (pre-merge) numbering.
     std::vector<size_t> decode(const std::vector<uint64_t>& detections) {
         decode_to_errors(detections);
+        if (low_confidence_flag) {
+            throw std::runtime_error(
+                "Tesseract search failed for all detector orderings (det_beam="
+                + std::to_string(config.det_beam) + ", pqlimit="
+                + std::to_string(config.pqlimit) + ")");
+        }
         return predicted_errors_buffer;
     }
 
     /// Replace every error cost in place from a fresh probability vector, indexed
     /// in the original (pre-merge) numbering used at construction.
     ///
-    /// Only the costs are recomputed. The merged grouping, the detector orders
-    /// and `eneighbors` all depend on the detector sets alone, which do not
-    /// change, so the two expensive parts of construction are skipped. This is
-    /// what lets one loaded decoder serve shots whose priors differ -- notably
+    /// Recomputes probability-dependent state: the merged costs and the
+    /// representative original edge for each merged group. The merged grouping,
+    /// detector orders, and `eneighbors` depend only on detector sets, which do
+    /// not change, so the expensive structural parts of construction are skipped.
+    /// This lets one loaded decoder serve shots whose priors differ -- notably
     /// heralded-loss reweighting, which moves a handful of edges per shot.
     ///
-    /// Reproduces construction exactly: costs are merged in original index order
-    /// with the same formula, and `d2e` is rebuilt in error order before being
-    /// re-sorted, so ties resolve as they would in a fresh instance.
+    /// Reproduces cost-dependent construction state: costs are merged in original
+    /// index order, representatives are selected from the current costs, and
+    /// `d2e` is rebuilt in error order before being re-sorted.
     ///
     /// The caller must pass a vector matching the hypergraph this decoder was
     /// built from; detector sets are assumed unchanged.
@@ -331,10 +329,16 @@ public:
         for (size_t oi = 0; oi < original_error_map.size(); ++oi) {
             size_t mi = original_error_map[oi];
             if (mi == std::numeric_limits<size_t>::max()) continue;
-            double p = std::clamp(probabilities[oi], common::MIN_PROBABILITY, 1.0 - 1e-15);
-            double cost = -std::log(p / (1.0 - p));
-            merged[mi] = merged_seen[mi] ? common::merge_weights(cost, merged[mi]) : cost;
-            merged_seen[mi] = 1;
+            double cost = common::probability_to_likelihood_cost(probabilities[oi]);
+            original_error_costs[oi] = cost;
+            if (merged_seen[mi]) {
+                consider_original_error_representative(oi, mi);
+                merged[mi] = common::merge_weights(cost, merged[mi]);
+            } else {
+                original_error_representatives[mi] = oi;
+                merged[mi] = cost;
+                merged_seen[mi] = 1;
+            }
         }
         for (size_t i = 0; i < num_errors; ++i) {
             errors[i].likelihood_cost = merged[i];
@@ -357,6 +361,8 @@ public:
 private:
     std::vector<common::Error> errors;
     std::vector<size_t> original_error_map;
+    std::vector<double> original_error_costs;
+    std::vector<size_t> original_error_representatives;
 
     size_t num_detectors = 0;
     size_t num_errors = 0;
@@ -369,6 +375,14 @@ private:
     bool low_confidence_flag = false;
     std::vector<size_t> predicted_errors_buffer;
     std::vector<common::ErrorChainNode> error_chain_arena;
+
+    void consider_original_error_representative(size_t oi, size_t mi) {
+        size_t& representative = original_error_representatives[mi];
+        if (representative == original_error_map.size() ||
+            original_error_costs[oi] < original_error_costs[representative]) {
+            representative = oi;
+        }
+    }
 
     // Same as TesseractDecoder::initialize_structures in tesseract.cc
     void initialize_structures() {
@@ -475,13 +489,25 @@ private:
                 if (!low_confidence_flag && c < best_cost) { best = predicted_errors_buffer; best_cost = c; }
             }
         }
+        if (best_cost == std::numeric_limits<double>::max()) {
+            const int recovery_beams = config.det_beam + (config.beam_climbing ? 1 : 0);
+            for (int beam = 0; beam < recovery_beams; ++beam) {
+                for (size_t order = 0; order < config.det_orders.size(); ++order) {
+                    decode_single(detections, order, beam);
+                    const double cost = cost_from_errors_internal(predicted_errors_buffer);
+                    if (!low_confidence_flag && cost < best_cost) {
+                        best = predicted_errors_buffer;
+                        best_cost = cost;
+                    }
+                }
+                if (best_cost != std::numeric_limits<double>::max()) break;
+            }
+        }
         // Map back to original indices
         std::vector<size_t> result;
         result.reserve(best.size());
         for (size_t ei : best) {
-            for (size_t orig = 0; orig < original_error_map.size(); ++orig) {
-                if (original_error_map[orig] == ei) { result.push_back(orig); break; }
-            }
+            result.push_back(original_error_representatives[ei]);
         }
         predicted_errors_buffer = std::move(result);
         low_confidence_flag = best_cost == std::numeric_limits<double>::max();
