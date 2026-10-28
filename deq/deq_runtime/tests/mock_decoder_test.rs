@@ -18,6 +18,7 @@ async fn test_mock_decoder_records_decode_calls() {
     let hypergraph = blackbox_decoder::DecodingHypergraph {
         vertex_num: 3,
         hyperedges: vec![blackbox_decoder::Hyperedge {
+            observable_flips: None,
             vertices: vec![0, 1],
             probability: 0.1,
         }],
@@ -44,6 +45,28 @@ async fn test_mock_decoder_records_decode_calls() {
     assert_eq!(state.decode_calls.len(), 1);
     assert_eq!(state.decode_calls[0].hypergraph.vertex_num, 3);
     assert_eq!(state.decode_calls[0].syndrome.data, vec![0b101]);
+}
+
+#[tokio::test]
+async fn seeded_decode_requires_backend_support() {
+    let decoder = MockDecoder::with_features(DecoderFeatures::empty());
+    let error = BlackBoxDecoder::decode(
+        &decoder,
+        Request::new(blackbox_decoder::DecodingProblem {
+            hypergraph: Some(blackbox_decoder::DecodingHypergraph {
+                vertex_num: 1,
+                hyperedges: vec![],
+            }),
+            syndrome: Some(BitVector { size: 1, data: vec![0] }),
+            decoder_seed: Some(7),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(error.message(), "unsupported decoder features: seed");
 }
 
 #[tokio::test]
@@ -163,6 +186,7 @@ async fn test_generated_remote_client_reports_capabilities_and_dispatches() {
         .load_hypergraph(Request::new(blackbox_decoder::DecodingHypergraph {
             vertex_num: 1,
             hyperedges: vec![blackbox_decoder::Hyperedge {
+                observable_flips: None,
                 vertices: vec![0],
                 probability: 0.1,
             }],
@@ -189,6 +213,7 @@ async fn test_generated_remote_client_reports_capabilities_and_dispatches() {
                     ..Default::default()
                 }],
             }),
+            decoder_seed: None,
         }))
         .await
         .unwrap();
@@ -212,6 +237,7 @@ async fn test_mock_decoder_accepts_reweights_and_loss_together() {
         Request::new(blackbox_decoder::DecodingHypergraph {
             vertex_num: 1,
             hyperedges: vec![blackbox_decoder::Hyperedge {
+                observable_flips: None,
                 vertices: vec![0],
                 probability: 0.1,
             }],
@@ -243,6 +269,7 @@ async fn test_mock_decoder_accepts_reweights_and_loss_together() {
                 probability: 0.3,
             }],
             loss: Some(loss.clone()),
+            decoder_seed: None,
         }),
     )
     .await
@@ -269,6 +296,7 @@ async fn test_client_rejects_unsupported_reweights_without_dispatch() {
                 probability: 0.3,
             }],
             loss: None,
+            decoder_seed: None,
         })
         .await;
 

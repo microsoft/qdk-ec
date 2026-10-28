@@ -79,6 +79,7 @@ impl ForcedGapGraph {
         self: &Arc<Self>,
         decoder: DynDecoder,
         syndrome: BitVector,
+        decoder_seed: Option<u64>,
         baseline: ParityFactor,
         reweights: Vec<EdgeReweight>,
         use_loaded_reweights: bool,
@@ -90,6 +91,7 @@ impl ForcedGapGraph {
             graph: Arc::clone(self),
             decoder,
             syndrome,
+            decoder_seed,
             baseline,
             baseline_is_valid,
             baseline_has_support,
@@ -107,6 +109,8 @@ pub(crate) struct ForcedGapProblem {
     decoder: DynDecoder,
     /// Syndrome constraints shared by the baseline and every forced correction.
     syndrome: BitVector,
+    /// Decoder seed forwarded to every forced solve for this problem.
+    decoder_seed: Option<u64>,
     /// Primary correction defining the reference cost and target values to oppose.
     baseline: ParityFactor,
     /// Cached check that the baseline satisfies the scoring graph's syndrome.
@@ -210,6 +214,7 @@ async fn forced_gap_probability(
         graph,
         decoder,
         syndrome,
+        decoder_seed,
         baseline,
         reweights,
         use_loaded_reweights,
@@ -236,6 +241,7 @@ async fn forced_gap_probability(
                 syndrome: Some(forced_syndrome.clone()),
                 reweights: reweights.clone(),
                 loss: None,
+                decoder_seed: *decoder_seed,
             })
             .await
     } else {
@@ -249,6 +255,7 @@ async fn forced_gap_probability(
                 hypergraph: Some(forced_graph),
                 syndrome: Some(forced_syndrome.clone()),
                 loss: None,
+                decoder_seed: *decoder_seed,
             })
             .await
     };
@@ -376,10 +383,12 @@ mod tests {
             vertex_num: 1,
             hyperedges: vec![
                 Hyperedge {
+                    observable_flips: None,
                     vertices: vec![0],
                     probability: 0.1,
                 },
                 Hyperedge {
+                    observable_flips: None,
                     vertices: vec![0],
                     probability: 0.01,
                 },
@@ -391,6 +400,7 @@ mod tests {
         DecodingHypergraph {
             vertex_num: 0,
             hyperedges: vec![Hyperedge {
+                observable_flips: None,
                 vertices: vec![],
                 probability: 0.1,
             }],
@@ -411,6 +421,7 @@ mod tests {
         .problem(
             DynDecoder::Mock(Arc::clone(mock)),
             syndrome,
+            None,
             ParityFactor::default(),
             vec![],
             true,
@@ -443,10 +454,12 @@ mod tests {
             vertex_num: 1,
             hyperedges: vec![
                 Hyperedge {
+                    observable_flips: None,
                     vertices: vec![0],
                     probability: 0.01,
                 },
                 Hyperedge {
+                    observable_flips: None,
                     vertices: vec![0],
                     probability: 0.2,
                 },
@@ -465,6 +478,7 @@ mod tests {
     fn candidate_probability_uses_requested_candidate() {
         let mut hypergraph = test_hypergraph();
         hypergraph.hyperedges.push(Hyperedge {
+            observable_flips: None,
             vertices: vec![0],
             probability: 0.2,
         });
@@ -502,6 +516,7 @@ mod tests {
     #[test]
     fn equal_priors_cancel_independently_of_edge_identity_and_order() {
         let hyperedge = Hyperedge {
+            observable_flips: None,
             vertices: vec![],
             probability: 0.000_300_631_896_544_833_8,
         };
@@ -619,6 +634,7 @@ mod tests {
                 let problem = graph.problem(
                     DynDecoder::Mock(Arc::clone(&mock)),
                     BitVector::default(),
+                    None,
                     ParityFactor::default(),
                     vec![],
                     true,
@@ -640,10 +656,12 @@ mod tests {
                 vertex_num: 0,
                 hyperedges: vec![
                     Hyperedge {
+                        observable_flips: None,
                         vertices: vec![],
                         probability: 0.1,
                     },
                     Hyperedge {
+                        observable_flips: None,
                         vertices: vec![],
                         probability: 0.2,
                     },
@@ -694,6 +712,7 @@ mod tests {
         let hypergraph = DecodingHypergraph {
             vertex_num: 1,
             hyperedges: vec![Hyperedge {
+                observable_flips: None,
                 vertices: vec![0],
                 probability: 0.1,
             }],
@@ -748,10 +767,12 @@ mod tests {
                         vertex_num: 3,
                         hyperedges: vec![
                             Hyperedge {
+                                observable_flips: None,
                                 vertices: vec![0, 1, 2],
                                 probability: 0.1,
                             },
                             Hyperedge {
+                                observable_flips: None,
                                 vertices: vec![0, 1, 2],
                                 probability: 0.1,
                             },
@@ -768,6 +789,7 @@ mod tests {
                 let problem = graph.problem(
                     decoder,
                     crate::misc::bit_vector::from_sparse_indices(3, &[]),
+                    None,
                     ParityFactor::default(),
                     vec![],
                     true,
@@ -792,16 +814,19 @@ mod tests {
 
         let mut hyperedges = vec![
             Hyperedge {
+                observable_flips: None,
                 vertices: vec![0],
                 probability: 0.1,
             },
             Hyperedge {
+                observable_flips: None,
                 vertices: vec![0],
                 probability: 0.1,
             },
         ];
         for vertices in [vec![1, 2, 3], vec![1, 2, 4], vec![1, 3, 4], vec![2, 3, 4]] {
             hyperedges.push(Hyperedge {
+                observable_flips: None,
                 vertices,
                 probability: 0.2,
             });
@@ -819,6 +844,7 @@ mod tests {
         let problem = graph.problem(
             decoder,
             crate::misc::bit_vector::from_sparse_indices(5, &[]),
+            None,
             ParityFactor::default(),
             vec![],
             true,

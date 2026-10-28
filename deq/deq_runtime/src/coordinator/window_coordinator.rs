@@ -42,6 +42,7 @@
 //! Free-hop gadgets (no physical measurements) contribute 0 to hop distance
 //! and are absorbed into the commit region when adjacent to it or to
 //! already-committed gadgets. With zero buffer radius, every gadget self-commits.
+//! Its decoder uses only its own error models, not uncommitted neighbors' errors.
 //!
 //! ### Five-step window exploration
 //!
@@ -165,6 +166,10 @@ pub struct WindowCoordinatorConfig {
     /// The caller decides whether to reject results based on these scores.
     #[serde(default)]
     pub forced_gap: bool,
+    /// Return output-observable scores without adding forced-gap targets.
+    /// Empty when any output is internal to a multi-gadget commit region.
+    #[serde(default)]
+    pub frame_probabilities: bool,
     /// With `forced_gap` enabled, compute commit-region readout and boundary scores
     /// eagerly, or only as requested. Buffer-only outputs are not scoring targets.
     #[serde(default)]
@@ -259,6 +264,8 @@ pub struct WindowCoordinator {
     /// Key: target gadget GID. Value: list of eids to register in referring_eids
     /// once the check model is created. Cleared on reset.
     pending_referring_by_gid: Mutex<HashMap<u64, Vec<u64>>>,
+    /// Incoming absolute-CID referrals waiting for check model creation. Cleared on reset.
+    pending_referring_by_cid: Mutex<HashMap<u64, Vec<u64>>>,
     /// Error models blocked on an unconnected output port.
     /// Key: (source_gid, output_port). Value: pending referrals to re-resolve
     /// when the port is connected. Cleared on reset.
@@ -326,6 +333,8 @@ pub struct Gadget {
     pub outcomes: watch::Sender<Option<BitVector>>,
     pub probability_modifiers: Vec<(u64, bin::ProbabilityModifier)>,
     pub loss_mask: Option<BitVector>,
+    /// Seed from this gadget's loaded `Outcomes`; meaningful only while outcomes are present.
+    pub decoder_seed: Option<u64>,
     /// the check model's cid that is binding to this gadget
     pub binding_cid: Option<u64>,
     /// the peer gadgets' gid connected to each output port
@@ -563,11 +572,13 @@ impl CommitRegionDecoder {
         Ok((syndrome, ParityFactor { subgraph }, reweights))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn problem(
         &self,
         decoder: DynDecoder,
         hypergraph: &DecodingHypergraph,
         syndrome: BitVector,
+        decoder_seed: Option<u64>,
         baseline: &ParityFactor,
         reweights: Vec<EdgeReweight>,
         use_loaded_reweights: bool,
@@ -575,7 +586,7 @@ impl CommitRegionDecoder {
         let (syndrome, baseline, reweights) = self.project(hypergraph, syndrome, baseline, reweights)?;
         Ok(self
             .graph
-            .problem(decoder, syndrome, baseline, reweights, use_loaded_reweights))
+            .problem(decoder, syndrome, decoder_seed, baseline, reweights, use_loaded_reweights))
     }
 }
 
@@ -607,6 +618,7 @@ impl CausalGapSnapshot {
                 }
             }
             self.hypergraph.hyperedges.push(Hyperedge {
+                observable_flips: None,
                 vertices: detectors,
                 probability: edge.probability,
             });
@@ -701,6 +713,22 @@ impl ForcedGapState {
             })
             .collect()
     }
+
+    fn output_scores(&self, gid: u64) -> Vec<Vec<ForcedGapScore>> {
+        let components = self.symbolic.output_components(gid);
+        if (0..components.len()).any(|index| !self.scores.contains_key(&CorrectionBasis::Residual { gid, index })) {
+            return vec![];
+        }
+        components
+            .into_iter()
+            .map(|components| {
+                components
+                    .into_iter()
+                    .filter_map(|target| self.scores.get(&target).cloned())
+                    .collect()
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -740,6 +768,10 @@ impl WindowCoordinator {
     #[must_use]
     pub fn with_gap_decoder(config: serde_json::Value, decoder: DynDecoder, gap_decoder: Option<DynDecoder>) -> Self {
         let config: WindowCoordinatorConfig = serde_json::from_value(config).unwrap();
+        assert!(
+            !config.frame_probabilities || config.forced_gap,
+            "frame_probabilities requires forced_gap"
+        );
         let use_loaded_reweights = config
             .decoder_reweighting
             .use_loaded(config.persistent_decoder, decoder.features())
@@ -771,6 +803,7 @@ impl WindowCoordinator {
             check_models: Default::default(),
             error_models: Default::default(),
             pending_referring_by_gid: Default::default(),
+            pending_referring_by_cid: Mutex::default(),
             pending_referring_by_port: Default::default(),
             next_gid: Mutex::new(1),
             next_cid: Mutex::new(1),
@@ -836,7 +869,13 @@ impl WindowCoordinator {
             (syndrome_count, gadget.correction_count, gadget.correction_weight)
         };
         let probabilities = if self.config.forced_gap {
-            self.wait_for_forced_gap_scores(gid, token).await?
+            self.wait_for_forced_gap_scores(gid, token.clone()).await?
+        } else {
+            vec![]
+        };
+        let frame_probabilities = if self.config.frame_probabilities {
+            let scores = self.forced_gap_state.as_ref().unwrap().read().await.output_scores(gid);
+            Self::resolve_forced_gap_scores(scores, token).await?
         } else {
             vec![]
         };
@@ -847,6 +886,7 @@ impl WindowCoordinator {
             syndrome_count,
             correction_count,
             correction_weight,
+            frame_probabilities,
         })
         .into())
     }
@@ -908,6 +948,13 @@ impl WindowCoordinator {
     async fn wait_for_forced_gap_scores(&self, gid: u64, token: CancellationToken) -> Result<Vec<f64>, Status> {
         let state = self.forced_gap_state.as_ref().unwrap();
         let readouts = state.read().await.readout_scores(gid);
+        Self::resolve_forced_gap_scores(readouts, token).await
+    }
+
+    async fn resolve_forced_gap_scores(
+        readouts: Vec<Vec<ForcedGapScore>>,
+        token: CancellationToken,
+    ) -> Result<Vec<f64>, Status> {
         let solve = try_join_all(readouts.into_iter().map(|scores| async move {
             let probabilities = try_join_all(scores.iter().map(ForcedGapScore::probability)).await?;
             Ok::<_, Status>(probabilities.into_iter().fold(0.0, f64::max))
@@ -1015,6 +1062,11 @@ impl WindowCoordinator {
             committing_cids: HashSet::new(),
             decoder_window: HashSet::new(),
         };
+
+        if buffer_radius == 0 {
+            explored.frontier.clear();
+            return Some(explored);
+        }
 
         while let Some(fgid) = explored.frontier.pop_front() {
             if token.is_cancelled() {
@@ -1812,28 +1864,31 @@ impl WindowCoordinator {
             // check models inside the window (error-only: check_model = None).
             let mut outside_gadget_eids: HashMap<u64, Vec<u64>> = HashMap::new();
             let mut processed_eids: HashSet<u64> = HashSet::new();
-            for &gid in gid_vec.iter() {
-                let gadget = gadgets.get(&gid).ok_or_else(missing("gadget", gid))?;
-                let Some(cid) = gadget.binding_cid else { continue };
-                let check_model = check_models.get(&cid).ok_or_else(missing("check model", cid))?;
-                for &referring_eid in check_model.referring_eids.iter() {
-                    if !processed_eids.insert(referring_eid) {
-                        continue;
+            // Isolation mode must not explain local syndrome with corrections it cannot commit.
+            if self.config.buffer_radius > 0 {
+                for &gid in gid_vec.iter() {
+                    let gadget = gadgets.get(&gid).ok_or_else(missing("gadget", gid))?;
+                    let Some(cid) = gadget.binding_cid else { continue };
+                    let check_model = check_models.get(&cid).ok_or_else(missing("check model", cid))?;
+                    for &referring_eid in check_model.referring_eids.iter() {
+                        if !processed_eids.insert(referring_eid) {
+                            continue;
+                        }
+                        let error_model = error_models
+                            .get(&referring_eid)
+                            .ok_or_else(missing("error model", referring_eid))?;
+                        let owner_cid = error_model.instance.cid;
+                        let owner_cm = check_models.get(&owner_cid).ok_or_else(missing("check model", owner_cid))?;
+                        let owner_gid = owner_cm.instance.gid;
+                        if window.contains(&owner_gid) {
+                            continue; // already in window as normal or check-only
+                        }
+                        let owner_gadget = gadgets.get(&owner_gid).ok_or_else(missing("gadget", owner_gid))?;
+                        if owner_gadget.state.borrow().committed {
+                            continue; // committed outside: errors already decoded
+                        }
+                        outside_gadget_eids.entry(owner_gid).or_default().push(referring_eid);
                     }
-                    let error_model = error_models
-                        .get(&referring_eid)
-                        .ok_or_else(missing("error model", referring_eid))?;
-                    let owner_cid = error_model.instance.cid;
-                    let owner_cm = check_models.get(&owner_cid).ok_or_else(missing("check model", owner_cid))?;
-                    let owner_gid = owner_cm.instance.gid;
-                    if window.contains(&owner_gid) {
-                        continue; // already in window as normal or check-only
-                    }
-                    let owner_gadget = gadgets.get(&owner_gid).ok_or_else(missing("gadget", owner_gid))?;
-                    if owner_gadget.state.borrow().committed {
-                        continue; // committed outside: errors already decoded
-                    }
-                    outside_gadget_eids.entry(owner_gid).or_default().push(referring_eid);
                 }
             }
             let mut outside_gids: Vec<_> = outside_gadget_eids.keys().cloned().collect();
@@ -2185,6 +2240,7 @@ impl WindowCoordinator {
         &self,
         hypergraph: DecodingHypergraph,
         syndrome: BitVector,
+        decoder_seed: Option<u64>,
         baseline: &ParityFactor,
         errors: &ProjectedErrors,
         committing_cids: &HashSet<u64>,
@@ -2275,6 +2331,7 @@ impl WindowCoordinator {
                         self.gap_decoder().clone(),
                         &snapshot.hypergraph,
                         snapshot.syndrome.clone(),
+                        decoder_seed,
                         &snapshot.baseline,
                         vec![],
                         false,
@@ -2306,6 +2363,16 @@ impl WindowCoordinator {
         ),
         Status,
     > {
+        let decoder_seed = {
+            let gadgets = self.gadgets.read().await;
+            crate::coordinator::common_decoder_seed(
+                window_gids
+                    .iter()
+                    .map(|gid| &gadgets[gid])
+                    .filter(|gadget| gadget.outcomes.borrow().is_some())
+                    .map(|gadget| gadget.decoder_seed),
+            )?
+        };
         let target_count = logical_targets.len();
         // calculate syndrome
         span.add_event(Event::new("calculate_syndrome"));
@@ -2378,6 +2445,7 @@ impl WindowCoordinator {
                     &self.decoder,
                     &loaded,
                     decode_syndrome.clone(),
+                    decoder_seed,
                     projected.reweights.clone(),
                     projected.loss,
                     self.use_loaded_reweights,
@@ -2400,6 +2468,7 @@ impl WindowCoordinator {
                         self.causal_gap_problem(
                             graph,
                             decode_syndrome,
+                            decoder_seed,
                             &baseline,
                             &scoring_errors,
                             committing_cids,
@@ -2475,6 +2544,7 @@ impl WindowCoordinator {
                     hypergraph: Some(hard_hypergraph),
                     syndrome: Some(syndrome.clone()),
                     loss,
+                    decoder_seed,
                 })
                 .await?;
             if self.config.assert_parity_factor {
@@ -2489,6 +2559,7 @@ impl WindowCoordinator {
                     self.causal_gap_problem(
                         graph,
                         syndrome,
+                        decoder_seed,
                         &baseline,
                         &scoring_errors,
                         committing_cids,
@@ -2527,6 +2598,7 @@ impl WindowCoordinator {
             &self.decoder,
             &loaded,
             decode_syndrome.clone(),
+            decoder_seed,
             projected.reweights.clone(),
             projected.loss,
             self.use_loaded_reweights,
@@ -2548,6 +2620,7 @@ impl WindowCoordinator {
                 self.causal_gap_problem(
                     graph,
                     decode_syndrome,
+                    decoder_seed,
                     &baseline,
                     &scoring_errors,
                     committing_cids,
@@ -2778,6 +2851,7 @@ impl WindowCoordinator {
                         error_index,
                     });
                     hyperedges.push(Hyperedge {
+                        observable_flips: None,
                         vertices,
                         probability: error.probability,
                     });
@@ -3198,6 +3272,7 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
                         is_free_hop,
                         state: watch::channel(GadgetState::default()).0,
                         loss_mask: None,
+                        decoder_seed: None,
                     },
                 );
                 // Drain pending referrals for newly connected output ports.
@@ -3245,7 +3320,9 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
                                         }
                                     } else if let Some(target_gadget) = gadgets.get(&target_gid) {
                                         if let Some(target_cid) = target_gadget.binding_cid {
-                                            if let Some(target_cm) = check_models.get_mut(&target_cid) {
+                                            if let Some(target_cm) = check_models.get_mut(&target_cid)
+                                                && !target_cm.referring_eids.contains(&referral.eid)
+                                            {
                                                 target_cm.referring_eids.push(referral.eid);
                                             }
                                         } else {
@@ -3352,12 +3429,16 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
                 debug_assert!(check_model_type.gtype == WILDCARD || check_model_type.gtype == gadget.instance.gtype);
                 debug_assert!(gadget.binding_cid.is_none());
                 gadget.binding_cid.replace(cid);
-                // Drain any deferred referring_eids that were waiting for this
-                // gadget to get a check model binding.
-                let deferred_referring_eids = {
+                let mut deferred_referring_eids = {
                     let mut pending_by_gid = self.pending_referring_by_gid.lock().await;
                     pending_by_gid.remove(&check_model.gid).unwrap_or_default()
                 };
+                {
+                    let mut pending_absolute_referrals = self.pending_referring_by_cid.lock().await;
+                    deferred_referring_eids.extend(pending_absolute_referrals.remove(&cid).unwrap_or_default());
+                }
+                let mut seen_eids = HashSet::new();
+                deferred_referring_eids.retain(|eid| seen_eids.insert(*eid));
                 let mut check_model = check_model;
                 check_model.cid = cid;
                 if let Some(terminal) = check_model.terminal_error_model.as_mut() {
@@ -3536,10 +3617,28 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
                 // Register referring_eids for resolved targets; defer unresolved ones.
                 {
                     let mut pending_by_gid = self.pending_referring_by_gid.lock().await;
+                    let mut pending_absolute_referrals = self.pending_referring_by_cid.lock().await;
                     let mut pending_by_port = self.pending_referring_by_port.lock().await;
                     for (ri, target_gid) in resolved_gids.iter().enumerate() {
+                        let Some(remote) = modified_remote[ri].as_ref() else {
+                            continue;
+                        };
+                        if let Some(target_cid) = remote.absolute_cid {
+                            if target_cid == error_model.cid || target_cid == crate::misc::index::FUTURE_CHECK_CID {
+                                continue;
+                            }
+                            let referrals = if let Some(target_cm) = check_models.get_mut(&target_cid) {
+                                &mut target_cm.referring_eids
+                            } else {
+                                pending_absolute_referrals.entry(target_cid).or_default()
+                            };
+                            if !referrals.contains(&eid) {
+                                referrals.push(eid);
+                            }
+                            continue;
+                        }
                         let Some(&target_gid) = target_gid.as_ref() else { continue };
-                        if target_gid == owner_gid || modified_remote[ri].is_none() {
+                        if target_gid == owner_gid {
                             continue;
                         }
                         if target_gid == u64::MAX {
@@ -3557,7 +3656,9 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
                         } else if let Some(target_gadget) = gadgets.get(&target_gid) {
                             if let Some(target_cid) = target_gadget.binding_cid {
                                 // Fully resolved — register immediately.
-                                if let Some(target_cm) = check_models.get_mut(&target_cid) {
+                                if let Some(target_cm) = check_models.get_mut(&target_cid)
+                                    && !target_cm.referring_eids.contains(&eid)
+                                {
                                     target_cm.referring_eids.push(eid);
                                 }
                             } else {
@@ -3635,6 +3736,7 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
             {
                 gadget.loss_mask = Some(loss_mask.clone());
             }
+            gadget.decoder_seed = outcomes.decoder_seed;
             gadget.outcomes.send_replace(Some(outcome_data));
             gadget.probability_modifiers = probability_modifiers;
             let mut readouts = Vec::with_capacity(gadget_type.readouts.len());
@@ -3882,6 +3984,7 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
         self.check_models.write().await.clear();
         self.error_models.write().await.clear();
         self.pending_referring_by_gid.lock().await.clear();
+        self.pending_referring_by_cid.lock().await.clear();
         self.pending_referring_by_port.lock().await.clear();
         *self.next_gid.lock().await = 1;
         *self.next_cid.lock().await = 1;
@@ -3944,6 +4047,54 @@ mod incoming_tests {
     use super::*;
 
     #[tokio::test]
+    async fn radius_zero_does_not_include_adjacent_free_hops() {
+        let coordinator = WindowCoordinator::new(
+            serde_json::json!({"buffer_radius": 0, "lookahead_radius": 0}),
+            DynDecoder::Mock(Arc::new(crate::decoder::MockDecoder::new())),
+        );
+        for gid in [1, 2] {
+            coordinator.gadgets.write().await.insert(
+                gid,
+                Gadget {
+                    instance: bin::Gadget {
+                        gid,
+                        connectors: if gid == 2 {
+                            vec![bin::gadget::Connector { gid: 1, port: 0 }]
+                        } else {
+                            vec![]
+                        },
+                        ..Default::default()
+                    },
+                    outcomes: watch::channel(None).0,
+                    probability_modifiers: vec![],
+                    loss_mask: None,
+                    decoder_seed: None,
+                    binding_cid: None,
+                    outputs: if gid == 1 {
+                        vec![watch::channel(Some(bin::gadget::Connector { gid: 2, port: 0 })).0]
+                    } else {
+                        vec![]
+                    },
+                    pauli_frame: watch::channel(None).0,
+                    is_free_hop: true,
+                    state: watch::channel(GadgetState {
+                        committed: false,
+                        reserved_by: None,
+                    })
+                    .0,
+                    correction_count: 0,
+                    correction_weight: 0.0,
+                },
+            );
+        }
+        for gid in [1, 2] {
+            let explored = coordinator.explore_mandatory_zone(gid).await.unwrap();
+            assert_eq!(explored.gadgets, HashSet::from([gid]));
+            assert!(explored.frontier.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn missing_window_state_is_internal_not_cancelled() {
         for (entity, id) in [
             ("gadget", 11),
@@ -3968,6 +4119,7 @@ mod incoming_tests {
                     outcomes: watch::channel(Some(BitVector::default())).0,
                     probability_modifiers: vec![],
                     loss_mask: None,
+                    decoder_seed: None,
                     binding_cid: Some(22),
                     outputs: vec![],
                     pauli_frame: watch::channel(None).0,

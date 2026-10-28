@@ -7,6 +7,91 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- deqagram now requires Python 3.10 or newer, matching deq.
+- deqagram's Python API is now `deqagram.parse(text)`, returning deq's model
+  dataclasses, which deqagram now owns and exports (`deqagram.Instruction`,
+  `deqagram.DeqFile`, ...). The PyO3 AST classes, `parse_attached`, and
+  Python-side spans are removed. deq no longer needs its `deqagram_shim`
+  translation layer.
+- `deq.circuit.model` is removed. The model classes are now imported from
+  `deqagram`.
+- deqagram now rejects out-of-domain values at parse time.
+
+### Fixed
+- Decorators on `CONDITIONAL` and `VIRTUAL` corrections are no longer silently
+  dropped; parsing now warns that they are ignored.
+
+## [0.5.16] - 2026-10-08
+
+### Added
+- Optional per-hyperedge `observable_flips` metadata and an `observables`
+  capability for black-box decoders, including Python and dynamic-library
+  plugins. In this version, only monolithic coordinator supports this capability.
+
+### Changed
+- Aligned the `deq-decoder-abi` and reference plugin package versions at `0.3.0`.
+- Observable-capable decoders now receive zero-syndrome requests, allowing
+  observable-only corrections instead of automatically returning an empty result.
+- Optimized JIT compilation with shared type-level maps, fewer waiter tasks,
+  and in-place check-set updates.
+
+### Fixed
+- Cached reweights can no longer reactivate logical edges deliberately disabled
+  for hard decoding when the cache omits its optional local hypergraph copy.
+
+## [0.5.15] - 2026-10-07
+
+### Added
+- `huf` now uses a compact active-cluster hypergraph union-find implementation.
+  The MWPF-backed union-find heuristic remains available through `mwpf` with
+  `cluster_node_limit: 0`.
+
+## [0.5.14] - 2026-10-05
+
+### Fixed
+- Radius-zero windows no longer borrow uncommitted neighboring error models.
+  Under fully parallel decoding, those models could explain the local syndrome
+  using corrections that the window would not commit, suppressing local
+  corrections and collapsing final-readout post-selection scores.
+
+## [0.5.13] - 2026-10-04
+
+### Fixed
+- Window decoding now retains boundary errors referenced by absolute check-model
+  IDs, including when the target check model is created later. Reverse referrals
+  are deduplicated across absolute and port-based references and cleared on reset.
+
+## [0.5.12] - 2026-10-02
+
+### Added
+- MWPM and MWPF decoder support.
+
+## [0.5.11] - 2026-10-01
+
+### Changed
+- Require `paulimer>=0.2.8` and use `FramePropagator.inject_outcome_flip` for measurement-result fault injection.
+
+## [0.5.10] - 2026-09-30
+
+### Fixed
+- Race condition in JIT controller when overlapping reset and batch executions
+
+## [0.5.9] - 2026-09-30
+
+### Changed
+- Require `paulimer>=0.2.7` for direct measurement-result fault injection.
+
+### Fixed
+- Noisy measurement results now propagate through record-controlled Pauli gates,
+  including their effects on later measurements and output frames. `deq annotate`
+  no longer omits these feedback-induced error effects.
+
+## [0.5.8] - 2026-09-29
+
+### Added
+- Forced-gap scoring for frame bits, independent of logical readouts
+
 ## [0.5.6] - 2026-09-24
 
 ### Added

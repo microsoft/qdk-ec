@@ -1724,6 +1724,115 @@ fn forced_gap_terminal_library() -> bin::Library {
     library
 }
 
+fn frame_history_library(reset_frame: bool) -> bin::Library {
+    let mut library = make_test_library();
+    library.port_types[0].observables = vec![bin::port_type::Observable::default()];
+    library.gadget_types.retain(|gadget| matches!(gadget.gtype, 1 | 4 | 5));
+    for gadget in &mut library.gadget_types {
+        let inputs = gadget.inputs.len() as u64;
+        let outputs = gadget.outputs.len() as u64;
+        let readouts = gadget.readouts.len() as u64;
+        gadget.correction_propagation = Some(BitMatrix {
+            rows: outputs,
+            cols: inputs + 1,
+            i: if gadget.gtype == 4 && !reset_frame { vec![0] } else { vec![] },
+            j: if gadget.gtype == 4 && !reset_frame { vec![0] } else { vec![] },
+        });
+        gadget.physical_correction = Some(BitMatrix {
+            rows: outputs,
+            cols: 1,
+            ..Default::default()
+        });
+        gadget.logical_correction = Some(BitMatrix {
+            rows: outputs,
+            cols: readouts,
+            ..Default::default()
+        });
+        gadget.readout_propagation = Some(BitMatrix {
+            rows: readouts,
+            cols: inputs + 1,
+            i: if gadget.gtype == 5 { vec![0] } else { vec![] },
+            j: if gadget.gtype == 5 { vec![0] } else { vec![] },
+        });
+    }
+    for model in &mut library.error_model_types {
+        if model.etype != 5 {
+            model.errors[0].checks.clear();
+            model.errors[0].residual = vec![0];
+            model.errors[0].probability = if model.etype == 1 { 0.2 } else { 0.1 };
+        }
+    }
+    library
+}
+
+async fn make_frame_history_coordinator(
+    strategy: &str,
+    persistent: bool,
+    parallelism: &str,
+    reset_frame: bool,
+) -> WindowCoordinator {
+    let mock = make_mock_decoder();
+    mock.set_response(vec![0x40], vec![0]).await;
+    let coordinator = WindowCoordinator::new(
+        serde_json::json!({"buffer_radius": 0, "persistent_decoder": persistent,
+            "merge_hyperedges": false, "forced_gap": true,
+            "window_parallelism": parallelism,
+            "forced_gap_strategy": strategy, "frame_probabilities": true}),
+        DynDecoder::Mock(mock),
+    );
+    Coordinator::load_library(&coordinator, Request::new(frame_history_library(reset_frame)))
+        .await
+        .unwrap();
+    coordinator
+}
+
+async fn assert_frame_history_shot(coordinator: &WindowCoordinator, expected_probabilities: [f64; 3]) {
+    for ((gid, gtype), expected) in [(1, 1), (2, 4), (3, 5)].into_iter().zip(expected_probabilities) {
+        let connectors = if gid == 1 { vec![] } else { vec![(gid - 1, 0)] };
+        exec_gadget(coordinator, make_gadget(gid, gtype, connectors)).await;
+        exec_check_model(coordinator, make_check_model(gid, gtype, gid)).await;
+        exec_error_model(coordinator, make_error_model(gid, gtype, gid)).await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), decode(coordinator, gid, 1))
+            .await
+            .expect("boundary decode must not require a future gadget");
+        if gtype == 5 {
+            assert!(result.frame_probabilities.is_empty());
+            assert_eq!(result.probabilities.len(), 1);
+            assert!((result.probabilities[0] - expected).abs() < 1e-12);
+        } else {
+            assert!(result.probabilities.is_empty());
+            assert_eq!(result.readouts.as_ref().unwrap().size, 0);
+            assert_eq!(result.frame_probabilities.len(), 1);
+            assert!((result.frame_probabilities[0] - expected).abs() < 1e-12);
+        }
+        let encoded = result.encode_to_vec();
+        let decoded = deq_runtime::coordinator::Readouts::decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded, result);
+    }
+}
+
+async fn set_frame_history_source_probability(coordinator: &WindowCoordinator, probability: f64) {
+    let mut models = coordinator.error_model_types.write().await;
+    Arc::make_mut(models.get_mut(&1).unwrap()).errors[0].probability = probability;
+}
+
+#[tokio::test]
+async fn frame_probabilities_propagate_history_without_extra_readouts_or_successors() {
+    for strategy in ["lazy", "eager"] {
+        for (persistent, parallelism) in [(false, "sliding"), (true, "fully_parallel")] {
+            for reset_frame in [false, true] {
+                let coordinator = make_frame_history_coordinator(strategy, persistent, parallelism, reset_frame).await;
+                let first_shot_probabilities = if reset_frame { [0.2, 0.1, 0.1] } else { [0.2; 3] };
+                for expected_probabilities in [first_shot_probabilities, [0.1; 3]] {
+                    assert_frame_history_shot(&coordinator, expected_probabilities).await;
+                    reset_shot(&coordinator).await;
+                    set_frame_history_source_probability(&coordinator, 0.1).await;
+                }
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_forced_gap_buffer_radius_zero_returns_terminal_probability() {
     let trace_file = NamedTempFile::new().unwrap();
@@ -1760,6 +1869,93 @@ async fn test_forced_gap_buffer_radius_zero_returns_terminal_probability() {
     let forced = state.decode_calls.iter().find(|call| call.syndrome.size == 2).unwrap();
     assert_eq!(forced.hypergraph.vertex_num, 2);
     assert_eq!(forced.hypergraph.hyperedges[0].vertices, vec![1]);
+}
+
+#[cfg(feature = "tesseract")]
+#[tokio::test]
+async fn radius_zero_parallel_decode_does_not_borrow_uncommitted_boundary_errors() {
+    use deq_runtime::decoder::TesseractDecoder;
+
+    for absolute in [false, true] {
+        for persistent in [false, true] {
+            for strategy in ["lazy", "eager"] {
+                let decoder =
+                    DynDecoder::BlackBoxTesseract(Arc::new(TesseractDecoder::new(serde_json::json!({"parallel": 1}))));
+                let coordinator = Arc::new(WindowCoordinator::new(
+                    serde_json::json!({
+                        "buffer_radius": 0,
+                        "window_parallelism": "fully_parallel",
+                        "persistent_decoder": persistent,
+                        "forced_gap": true,
+                        "forced_gap_strategy": strategy,
+                        "assert_parity_factor": true,
+                    }),
+                    decoder,
+                ));
+                let mut library = make_test_library();
+                let source = library.error_model_types.iter_mut().find(|model| model.etype == 1).unwrap();
+                source.remote_check_models = vec![bin::error_model_type::RemoteCheckModel {
+                    absolute_cid: absolute.then_some(2),
+                    port: (!absolute).then_some(bin::error_model_type::remote_check_model::Port::Output(0)),
+                    ..Default::default()
+                }];
+                source.errors[0].probability = 0.49;
+                source.errors[0].checks.push(bin::error_model_type::RemoteCheck {
+                    remote_check_model: Some(0),
+                    check_index: 0,
+                });
+                let terminal = library.error_model_types.iter_mut().find(|model| model.etype == 5).unwrap();
+                let mut alternative = terminal.errors[0].clone();
+                alternative.probability = 0.01;
+                terminal.errors[0].readout_flips = vec![0];
+                terminal.errors.push(alternative);
+                Coordinator::load_library(coordinator.as_ref(), Request::new(library))
+                    .await
+                    .unwrap();
+
+                for fired in [false, true] {
+                    exec_gadget(&coordinator, make_gadget(1, 1, vec![])).await;
+                    exec_check_model(&coordinator, make_check_model(1, 1, 1)).await;
+                    exec_error_model(&coordinator, make_error_model(1, 1, 1)).await;
+                    exec_gadget(&coordinator, make_gadget(2, 5, vec![(1, 0)])).await;
+                    exec_check_model(&coordinator, make_check_model(2, 5, 2)).await;
+                    exec_error_model(&coordinator, make_error_model(2, 5, 2)).await;
+                    let mut committed = coordinator.gadgets.read().await[&2].state.subscribe();
+                    let target = tokio::spawn({
+                        let coordinator = Arc::clone(&coordinator);
+                        async move {
+                            Coordinator::decode(
+                                coordinator.as_ref(),
+                                Request::new(deq_runtime::coordinator::Outcomes {
+                                    gid: 2,
+                                    outcomes: Some(BitVector {
+                                        size: 1,
+                                        data: vec![if fired { 0x80 } else { 0 }],
+                                    }),
+                                    ..Default::default()
+                                }),
+                            )
+                            .await
+                            .unwrap()
+                            .into_inner()
+                        }
+                    });
+                    tokio::time::timeout(DEADLOCK_WATCHDOG, committed.wait_for(|state| state.committed))
+                        .await
+                        .expect("radius zero must still commit without waiting for its predecessor")
+                        .unwrap();
+                    assert!(!coordinator.gadgets.read().await[&1].state.borrow().committed);
+                    decode(&coordinator, 1, 1).await;
+                    let result = tokio::time::timeout(DEADLOCK_WATCHDOG, target).await.unwrap().unwrap();
+                    assert_eq!(result.readouts, Some(BitVector { size: 1, data: vec![0] }));
+                    assert_eq!(result.correction_count, u64::from(fired));
+                    let expected = if fired { 1.0 / 12.0 } else { 1.0 / 892.0 };
+                    assert!((result.probabilities[0] - expected).abs() < 1e-12, "{result:?}");
+                    reset_shot(&coordinator).await;
+                }
+            }
+        }
+    }
 }
 
 fn forced_gap_commit_and_buffer_library() -> bin::Library {
@@ -2234,7 +2430,11 @@ async fn causal_gap_uses_the_same_modified_prior_as_hard_decoding() {
     }
 }
 
-async fn run_forced_gap_strategy(strategy: &str) -> (Vec<f64>, usize) {
+async fn run_forced_gap_strategy(
+    strategy: &str,
+    frame_probabilities: bool,
+    forced_correction: Vec<u64>,
+) -> (Vec<f64>, usize) {
     let trace_file = NamedTempFile::new().unwrap();
     let mock = make_mock_decoder();
     let coord = WindowCoordinator::new(
@@ -2245,6 +2445,7 @@ async fn run_forced_gap_strategy(strategy: &str) -> (Vec<f64>, usize) {
             "buffer_radius": 0,
             "forced_gap": true,
             "forced_gap_strategy": strategy,
+            "frame_probabilities": frame_probabilities,
         }),
         DynDecoder::Mock(mock.clone()),
     );
@@ -2311,7 +2512,7 @@ async fn run_forced_gap_strategy(strategy: &str) -> (Vec<f64>, usize) {
     exec_check_model(&coord, make_check_model(0, 1, source_gid)).await;
     exec_error_model(&coord, make_error_model(0, 1, 1)).await;
 
-    mock.set_response(vec![0b0100_0000], vec![0]).await;
+    mock.set_response(vec![0b0100_0000], forced_correction).await;
     let source = decode(&coord, source_gid, 1).await;
 
     let terminal_gid = exec_gadget(&coord, make_gadget(0, 5, vec![(source_gid, 0)])).await;
@@ -2321,6 +2522,7 @@ async fn run_forced_gap_strategy(strategy: &str) -> (Vec<f64>, usize) {
     let terminal = decode(&coord, terminal_gid, 1).await;
 
     assert!(source.probabilities.is_empty());
+    assert_eq!(source.frame_probabilities.len(), if frame_probabilities { 2 } else { 0 });
     let state = mock.state.read().await;
     let forced_decode_count = state
         .decode_loaded_calls
@@ -2333,7 +2535,7 @@ async fn run_forced_gap_strategy(strategy: &str) -> (Vec<f64>, usize) {
 
 #[tokio::test]
 async fn test_forced_gap_lazy_evaluates_only_relevant_output_observables() {
-    let (probabilities, forced_decode_count) = run_forced_gap_strategy("lazy").await;
+    let (probabilities, forced_decode_count) = run_forced_gap_strategy("lazy", false, vec![0]).await;
 
     assert!((probabilities[0] - 0.1).abs() < 1e-12);
     assert_eq!(forced_decode_count, 1);
@@ -2341,10 +2543,106 @@ async fn test_forced_gap_lazy_evaluates_only_relevant_output_observables() {
 
 #[tokio::test]
 async fn test_forced_gap_eager_evaluates_all_output_observables() {
-    let (probabilities, forced_decode_count) = run_forced_gap_strategy("eager").await;
+    let (probabilities, forced_decode_count) = run_forced_gap_strategy("eager", false, vec![0]).await;
 
     assert!((probabilities[0] - 0.1).abs() < 1e-12);
     assert_eq!(forced_decode_count, 2);
+}
+
+#[tokio::test]
+async fn frame_probabilities_reuse_the_eager_scoring_budget() {
+    let expected = run_forced_gap_strategy("eager", false, vec![0, 1]).await;
+    for strategy in ["lazy", "eager"] {
+        assert_eq!(run_forced_gap_strategy(strategy, true, vec![0, 1]).await, expected);
+    }
+}
+
+fn internal_commit_output_library() -> bin::Library {
+    let mut library = forced_gap_terminal_library();
+    library.port_types[0].observables = vec![bin::port_type::Observable::default()];
+    let source_type = library.gadget_types.iter_mut().find(|gadget| gadget.gtype == 1).unwrap();
+    source_type.correction_propagation = Some(BitMatrix {
+        rows: 1,
+        cols: 1,
+        ..Default::default()
+    });
+    source_type.logical_correction = Some(BitMatrix {
+        rows: 1,
+        cols: 0,
+        ..Default::default()
+    });
+    source_type.physical_correction = Some(BitMatrix {
+        rows: 1,
+        cols: 1,
+        ..Default::default()
+    });
+    let terminal_type = library.gadget_types.iter_mut().find(|gadget| gadget.gtype == 5).unwrap();
+    terminal_type.correction_propagation = Some(BitMatrix {
+        rows: 0,
+        cols: 2,
+        ..Default::default()
+    });
+    terminal_type.readout_propagation = Some(BitMatrix {
+        rows: 1,
+        cols: 2,
+        i: vec![0],
+        j: vec![0],
+    });
+    let source_error = &mut library
+        .error_model_types
+        .iter_mut()
+        .find(|model| model.etype == 1)
+        .unwrap()
+        .errors[0];
+    source_error.checks.clear();
+    source_error.residual = vec![0];
+    library
+}
+
+async fn run_internal_commit_output_scoring(frame_probabilities: bool) -> (Vec<f64>, usize) {
+    let mock = make_mock_decoder();
+    let coordinator = WindowCoordinator::new(
+        serde_json::json!({
+            "buffer_radius": 1,
+            "lookahead_radius": 0,
+            "forced_gap": true,
+            "forced_gap_strategy": "eager",
+            "frame_probabilities": frame_probabilities,
+            "persistent_decoder": false,
+        }),
+        DynDecoder::Mock(mock.clone()),
+    );
+    mock.set_response(vec![0x20], vec![0]).await;
+    Coordinator::load_library(&coordinator, Request::new(internal_commit_output_library()))
+        .await
+        .unwrap();
+    let source = exec_gadget(&coordinator, make_gadget(0, 1, vec![])).await;
+    exec_check_model(&coordinator, make_check_model(0, 1, source)).await;
+    exec_error_model(&coordinator, make_error_model(0, 1, 1)).await;
+    let terminal = exec_gadget(&coordinator, make_gadget(0, 5, vec![(source, 0)])).await;
+    exec_check_model(&coordinator, make_check_model(0, 5, terminal)).await;
+    exec_error_model(&coordinator, make_error_model(0, 5, 2)).await;
+    let (source_result, terminal_result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(decode(&coordinator, source, 1), decode(&coordinator, terminal, 1))
+    })
+    .await
+    .unwrap();
+    assert!(source_result.frame_probabilities.is_empty());
+    assert!(terminal_result.frame_probabilities.is_empty());
+    let state = mock.state.read().await;
+    (
+        terminal_result.probabilities,
+        state.decode_calls.len() + state.decode_loaded_calls.len(),
+    )
+}
+
+#[tokio::test]
+async fn frame_probabilities_do_not_score_internal_commit_outputs() {
+    let (baseline_probabilities, baseline_decode_count) = run_internal_commit_output_scoring(false).await;
+    let (probabilities, decode_count) = run_internal_commit_output_scoring(true).await;
+
+    assert_eq!(probabilities, baseline_probabilities);
+    assert_eq!(decode_count, baseline_decode_count);
 }
 
 /// Test 2: Transversal chain A → T → B (terminal)

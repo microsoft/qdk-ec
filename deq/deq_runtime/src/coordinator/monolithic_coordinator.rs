@@ -36,6 +36,7 @@ use crate::coordinator::{
 use crate::decoder::DynDecoder;
 use crate::decoder::blackbox_decoder::{self, DecodingHypergraph, Hyperedge};
 use crate::decoder::blackbox_util::assert_parity_factor;
+use crate::decoder::decoder_features::DecoderFeatures;
 use crate::jit::loss_compiler::{GadgetLoss, build_cross_gadget_loss_sites, build_cross_gadget_output_links};
 use crate::misc::bit_vector::{self, get_bit, set_bit};
 use crate::misc::index::{ErrorIndex, WILDCARD};
@@ -204,6 +205,8 @@ pub struct Gadget {
     pub outcomes: Option<BitVector>,
     pub probability_modifiers: Vec<(u64, bin::ProbabilityModifier)>,
     pub loss_mask: Option<BitVector>,
+    /// Seed from this gadget's loaded `Outcomes`; meaningful only while outcomes are present.
+    pub decoder_seed: Option<u64>,
     /// the check model's cid that is binding to this gadget
     pub binding_cid: watch::Sender<Option<u64>>,
     /// the peer gadgets' gid connected to each output port
@@ -264,7 +267,8 @@ impl MonolithicCoordinator {
         };
         let loss_handler = LossHandler::new(config.loss_strategy, config.loss_config.clone())
             .unwrap_or_else(|error| panic!("invalid loss configuration: {error}"));
-        let symbolic_propagator = config.forced_gap.then(|| Mutex::new(PauliFrameSymbolicPropagator::new()));
+        let symbolic_propagator = (config.forced_gap || decoder.features().contains(DecoderFeatures::OBSERVABLES))
+            .then(|| Mutex::new(PauliFrameSymbolicPropagator::new()));
         assert!(
             !config.forced_gap || !loss_handler.hands_off_to_decoder(),
             "forced_gap does not support loss_strategy \"handoff\"; use \"reweight\" or \"ignore\""
@@ -598,6 +602,7 @@ impl MonolithicCoordinator {
                 syndrome_count: syndrome_counts.get(&gid).copied().unwrap_or(0),
                 correction_count,
                 correction_weight,
+                frame_probabilities: vec![],
             }));
         }
     }
@@ -674,13 +679,19 @@ impl MonolithicCoordinator {
         ),
         Status,
     > {
-        let logical_targets: Vec<_> = if self.config.forced_gap {
-            self.symbolic_propagator
-                .as_ref()
-                .unwrap()
-                .lock()
-                .await
-                .readout_targets(mapping.global_gid_of.iter().copied())
+        let decoder_seed = crate::coordinator::common_decoder_seed(gadgets.values().map(|gadget| gadget.decoder_seed))?;
+        let logical_targets = if let Some(symbolic) = &self.symbolic_propagator {
+            let symbolic = symbolic.lock().await;
+            let targets = symbolic.readout_targets(mapping.global_gid_of.iter().copied());
+            if self.decoder.features().contains(DecoderFeatures::OBSERVABLES)
+                && !targets.is_empty()
+                && !symbolic.remote_dependencies_are_closed(&mapping.global_gid_of)
+            {
+                return Err(Status::failed_precondition(
+                    "observable effects require remote conditional corrections to remain within one monolithic decode subgraph",
+                ));
+            }
+            targets
         } else {
             vec![]
         };
@@ -701,7 +712,7 @@ impl MonolithicCoordinator {
         // do.
         let deduplicate = self.config.merge_hyperedges && !self.loss_handler.hands_off_to_decoder();
 
-        let logical_flips_are_cacheable = !has_forced_gap_targets
+        let logical_flips_are_cacheable = target_count == 0
             || mapping
                 .global_gid_of
                 .iter()
@@ -715,6 +726,8 @@ impl MonolithicCoordinator {
                 relative_program: relative_program.clone(),
                 error_model_fingerprints: build_modifier_fingerprints(mapping, error_models, &error_model_types),
                 committing_local_cids: Vec::new(),
+                // All readouts in relative gadget order: the loaded types and
+                // relative program already determine the target layout.
                 logical_flip_signature: vec![],
             })
         } else {
@@ -735,6 +748,7 @@ impl MonolithicCoordinator {
                     &self.decoder,
                     &loaded.decoder,
                     syndrome.clone(),
+                    decoder_seed,
                     projected.reweights.clone(),
                     projected.loss,
                     self.use_loaded_reweights,
@@ -752,6 +766,7 @@ impl MonolithicCoordinator {
                     graph.problem(
                         self.gap_decoder().clone(),
                         syndrome,
+                        decoder_seed,
                         parity_factor.clone(),
                         projected.reweights,
                         self.gap_use_loaded_reweights,
@@ -789,6 +804,7 @@ impl MonolithicCoordinator {
                     hypergraph: Some(hard_hypergraph),
                     syndrome: Some(syndrome.clone()),
                     loss,
+                    decoder_seed,
                 })
                 .await?;
             if self.config.assert_parity_factor {
@@ -796,14 +812,21 @@ impl MonolithicCoordinator {
             }
             let errors = errors.into();
             let weights = correction_weights(&decoding_hypergraph, &parity_factor);
-            let forced_gap_problem = (target_count != 0).then(|| {
+            let forced_gap_problem = has_forced_gap_targets.then(|| {
                 Arc::new(ForcedGapGraph::new(
                     Arc::new(decoding_hypergraph),
                     Arc::new(logical_flips),
                     target_count,
                     false,
                 ))
-                .problem(self.gap_decoder().clone(), syndrome, parity_factor.clone(), vec![], false)
+                .problem(
+                    self.gap_decoder().clone(),
+                    syndrome,
+                    decoder_seed,
+                    parity_factor.clone(),
+                    vec![],
+                    false,
+                )
             });
             return Ok((parity_factor, errors, weights, forced_gap_problem));
         };
@@ -814,7 +837,7 @@ impl MonolithicCoordinator {
             has_forced_gap_targets || !self.use_loaded_reweights || self.config.assert_parity_factor;
         let (projection, prepared) = prepare_decoder(decoding_hypergraph, errors, logical_flips, deduplicate, |_| 0);
         let decoder = load_projected_decoder(&self.decoder, projection, prepared, retain_decoding_hypergraph, false).await?;
-        let scoring = (target_count != 0).then(|| {
+        let scoring = has_forced_gap_targets.then(|| {
             Arc::new(ForcedGapGraph::new(
                 Arc::clone(decoder.decoding_hypergraph.as_ref().unwrap()),
                 Arc::clone(&decoder.logical_flips),
@@ -837,6 +860,7 @@ impl MonolithicCoordinator {
             &self.decoder,
             &loaded.decoder,
             syndrome.clone(),
+            decoder_seed,
             projected.reweights.clone(),
             projected.loss,
             self.use_loaded_reweights,
@@ -854,6 +878,7 @@ impl MonolithicCoordinator {
             graph.problem(
                 self.gap_decoder().clone(),
                 syndrome,
+                decoder_seed,
                 parity_factor.clone(),
                 projected.reweights,
                 self.gap_use_loaded_reweights,
@@ -1063,21 +1088,18 @@ impl MonolithicCoordinator {
         check_models: &HashMap<u64, CheckModel>,
         error_models: &HashMap<u64, ErrorModel>,
     ) -> (DecodingHypergraph, Arc<Vec<ErrorIndex>>, Vec<Vec<u64>>) {
-        // note that we will not compute the effect of an error (in terms of the readout flips)
-        // because the parity factor is usually sparse and it's more efficient to just propagate
-        // them once. Precomputing them takes O(N^2) time because an error must propagate along
-        // all the gadgets. Besides, a dynamic decoding system should indeed propagate the
-        // Pauli frame at runtime to minimize latency in the absence of a static program.
+        // Compute per-error readout effects only for scoring or decoders that
+        // request them. Runtime corrections still use the ordinary frame tracker.
         let error_model_types = self.error_model_types.read().await;
-        let logical_flip_cache = if self.config.forced_gap && !logical_targets.is_empty() {
+        let logical_flip_cache = if logical_targets.is_empty() {
+            None
+        } else {
             let symbolic = self.symbolic_propagator.as_ref().unwrap().lock().await;
             assert!(
                 symbolic.remote_dependencies_are_closed(&mapping.global_gid_of),
                 "forced_gap requires remote conditional corrections to remain within one monolithic decode subgraph"
             );
             Some(symbolic.logical_flip_cache(mapping.global_gid_of.iter().copied(), logical_targets))
-        } else {
-            None
         };
 
         let mut hyperedges: Vec<Hyperedge> = vec![];
@@ -1154,7 +1176,15 @@ impl MonolithicCoordinator {
                         eid: local_eid,
                         error_index,
                     });
-                    hyperedges.push(Hyperedge { vertices, probability });
+                    hyperedges.push(Hyperedge {
+                        observable_flips: self.decoder.features().contains(DecoderFeatures::OBSERVABLES).then(|| {
+                            blackbox_decoder::ObservableFlips {
+                                indices: logical_readout_flips.clone(),
+                            }
+                        }),
+                        vertices,
+                        probability,
+                    });
                     logical_flips.push(logical_readout_flips);
                 }
             }
@@ -1487,6 +1517,7 @@ impl coordinator::coordinator_server::Coordinator for MonolithicCoordinator {
                         outcomes: None,
                         probability_modifiers: vec![],
                         loss_mask: None,
+                        decoder_seed: None,
                         binding_cid: watch::channel(None).0,
                         // important: we should not use vec![;len] syntax because it will create clones
                         outputs: gadget_type.outputs.iter().map(|_| watch::channel(None).0).collect(),
@@ -1694,6 +1725,7 @@ impl coordinator::coordinator_server::Coordinator for MonolithicCoordinator {
         }
         gadget.outcomes.replace(outcome_data);
         gadget.probability_modifiers = probability_modifiers;
+        gadget.decoder_seed = outcomes.decoder_seed;
         let mut pending_subgraphs = self.pending_subgraphs.lock().await;
         let gid_to_union_index = self.gid_to_union_index.lock().await;
         let union_index = gid_to_union_index[&gid];

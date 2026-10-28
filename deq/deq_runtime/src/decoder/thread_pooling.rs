@@ -79,6 +79,8 @@ impl<T: DecoderInstance> std::fmt::Debug for Loaded<T> {
 
 pub struct DecodeRequest<'a> {
     pub syndrome: &'a BitVector,
+    /// Optional deterministic seed for decoder randomness. Zero is valid.
+    pub decoder_seed: Option<u64>,
     /// Shot-scoped prior assignments. Implementations must not let these values
     /// affect a later request served by the same pooled instance.
     pub reweights: &'a [(u64, f64)],
@@ -89,7 +91,7 @@ pub struct DecodeRequest<'a> {
 
 impl DecodeRequest<'_> {
     fn required_features(&self) -> DecoderFeatures {
-        DecoderFeatures::required(!self.reweights.is_empty(), self.loss.is_some())
+        DecoderFeatures::required(self.decoder_seed.is_some(), !self.reweights.is_empty(), self.loss.is_some())
     }
 
     fn require_supported(&self, supported: DecoderFeatures) -> Result<(), DecodeError> {
@@ -122,6 +124,15 @@ pub trait DecoderInstance {
     #[must_use]
     fn supported_features(_config: &serde_json::Value) -> DecoderFeatures {
         DecoderFeatures::empty()
+    }
+
+    /// Validates constraints imposed by a specific decoder backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the hypergraph cannot be represented by the backend.
+    fn validate_hypergraph(_hypergraph: &DecodingHypergraph, _config: &serde_json::Value) -> Result<(), String> {
+        Ok(())
     }
 
     fn new(hypergraph: &DecodingHypergraph, config: &serde_json::Value) -> Self;
@@ -210,20 +221,24 @@ impl<T: DecoderInstance + Send + 'static> black_box_decoder_server::BlackBoxDeco
         {
             let hypergraph = problem.hypergraph.as_ref().unwrap();
             validation::validate_hypergraph(hypergraph).map_err(Status::invalid_argument)?;
+            T::validate_hypergraph(hypergraph, &self.original_config).map_err(Status::invalid_argument)?;
             validation::validate_syndrome(syndrome, hypergraph.vertex_num).map_err(Status::invalid_argument)?;
             validation::validate_loss(problem.loss.as_ref(), hypergraph.hyperedges.len())
                 .map_err(Status::invalid_argument)?;
         }
         let request = DecodeRequest {
             syndrome,
+            decoder_seed: problem.decoder_seed,
             reweights: &[],
             loss: problem.loss.as_ref(),
         };
         request.require_supported(self.features).map_err(decode_error_status)?;
-        // A plain zero syndrome needs no correction. Side information can still
-        // change a loss-aware decoder's logical choice, so those requests must
-        // reach the backend.
-        if bit_vector::is_zero(syndrome) && problem.loss.is_none() {
+        // Observable metadata and optional request fields can affect a
+        // zero-syndrome correction.
+        if bit_vector::is_zero(syndrome)
+            && request.required_features().is_empty()
+            && !self.features.contains(DecoderFeatures::OBSERVABLES)
+        {
             return Ok(Response::new(ParityFactor { subgraph: vec![] }));
         }
         let (tx, rx) = oneshot::channel::<Result<ParityFactor, DecodeError>>();
@@ -244,6 +259,7 @@ impl<T: DecoderInstance + Send + 'static> black_box_decoder_server::BlackBoxDeco
                 instance
                     .decode(DecodeRequest {
                         syndrome: problem.syndrome.as_ref().unwrap(),
+                        decoder_seed: problem.decoder_seed,
                         reweights: &[],
                         loss: problem.loss.as_ref(),
                     })
@@ -280,6 +296,7 @@ impl<T: DecoderInstance + Send + 'static> black_box_decoder_server::BlackBoxDeco
     ) -> Result<Response<blackbox_decoder::LoadHypergraphResponse>, Status> {
         let hypergraph = Arc::new(request.into_inner());
         validation::validate_hypergraph(&hypergraph).map_err(Status::invalid_argument)?;
+        T::validate_hypergraph(&hypergraph, &self.original_config).map_err(Status::invalid_argument)?;
         let hid = self.next_hid.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel::<Result<(T, Arc<DecodingHypergraph>, DecodingGuard), Status>>();
         let original_config = self.original_config.clone();
@@ -322,6 +339,7 @@ impl<T: DecoderInstance + Send + 'static> black_box_decoder_server::BlackBoxDeco
             .collect();
         let request = DecodeRequest {
             syndrome,
+            decoder_seed: problem.decoder_seed,
             reweights: &reweights,
             loss: problem.loss.as_ref(),
         };
@@ -341,10 +359,12 @@ impl<T: DecoderInstance + Send + 'static> black_box_decoder_server::BlackBoxDeco
             validation::validate_syndrome(syndrome, loaded.hypergraph.vertex_num).map_err(Status::invalid_argument)?;
             validation::validate_reweights(&reweights, edge_count).map_err(Status::invalid_argument)?;
             validation::validate_loss(problem.loss.as_ref(), edge_count).map_err(Status::invalid_argument)?;
-            // Preserve the plain zero-syndrome fast path without discarding
-            // shot-scoped priors or structured loss. Validate the HID and any
-            // assignments first so malformed requests cannot bypass the API.
-            if bit_vector::is_zero(syndrome) && reweights.is_empty() && problem.loss.is_none() {
+            // Validate the handle and side information before applying the
+            // plain-request zero-syndrome shortcut.
+            if bit_vector::is_zero(syndrome)
+                && request.required_features().is_empty()
+                && !self.features.contains(DecoderFeatures::OBSERVABLES)
+            {
                 return Ok(Response::new(ParityFactor { subgraph: vec![] }));
             }
             let instance = loaded.instances.pop_back();
@@ -361,6 +381,7 @@ impl<T: DecoderInstance + Send + 'static> black_box_decoder_server::BlackBoxDeco
                 let decode_result = instance
                     .decode(DecodeRequest {
                         syndrome: problem.syndrome.as_ref().unwrap(),
+                        decoder_seed: problem.decoder_seed,
                         reweights: &reweights,
                         loss: problem.loss.as_ref(),
                     })
