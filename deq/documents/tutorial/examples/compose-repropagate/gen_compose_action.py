@@ -1,4 +1,4 @@
-"""Generate outputs for the @REPROPAGATE tutorial chapter.
+"""Generate outputs for the composite ACTION tutorial chapter.
 
 Runs the CLI commands referenced in ``compose-repropagate.md`` so that
 breaking changes are caught by ``make tutorial``:
@@ -20,24 +20,18 @@ this_dir = os.path.dirname(os.path.abspath(__file__))
 
 # ── Transpile both files (succeeds in both cases) ────────────────────
 
-for name in ("01_teleport_logical.deq", "02_teleport_repropagate.deq"):
+for name in ("01_teleport_logical.deq", "02_teleport_action.deq"):
     path = os.path.join(this_dir, name)
     out = os.path.join(this_dir, f"{name}.jit")
     run_cli(
         f"transpile {name}",
         ["transpile", path, "--out", out, "--program", "Simulation"],
-        allow_failure=True,  # stim export may complain on COMPOSE
     )
 
 
 # ── Annotate both files ──────────────────────────────────────────────
 #
-# Under the current architecture the annotator emits ``PROPAGATE`` rows
-# verbatim from the binary matrices for every COMPOSE-derived GADGET, so
-# annotation succeeds for both the plain-COMPOSE (01) and the
-# @REPROPAGATE-COMPOSE (02) file.  The semantic difference lies in how the
-# propagation rows are *derived* (matrix composition vs. flat-circuit
-# Heisenberg) and in the shape of the emitted ``PROPAGATE`` rows.
+# The checked variant retains ACTION and pins its verified propagation rows.
 
 annotated_01 = os.path.join(this_dir, "01_teleport_logical.annotated.deq")
 run_cli(
@@ -50,12 +44,12 @@ run_cli(
     ],
 )
 
-annotated_02 = os.path.join(this_dir, "02_teleport_repropagate.annotated.deq")
+annotated_02 = os.path.join(this_dir, "02_teleport_action.annotated.deq")
 run_cli(
-    "annotate 02_teleport_repropagate.deq",
+    "annotate 02_teleport_action.deq",
     [
         "annotate",
-        os.path.join(this_dir, "02_teleport_repropagate.deq"),
+        os.path.join(this_dir, "02_teleport_action.deq"),
         "--out",
         annotated_02,
     ],
@@ -79,11 +73,11 @@ write_snippet(
 )
 
 with open(
-    os.path.join(this_dir, "02_teleport_repropagate.deq"), encoding="utf-8"
+    os.path.join(this_dir, "02_teleport_action.deq"), encoding="utf-8"
 ) as f:
     src_02 = f.read()
 write_snippet(
-    os.path.join(this_dir, "snippet_teleport_compose_repropagate.deq"),
+    os.path.join(this_dir, "snippet_teleport_compose_action.deq"),
     extract_block(src_02, "COMPOSE", "Teleport"),
 )
 
