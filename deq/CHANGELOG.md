@@ -7,7 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
+## [0.6.0]
+
+This pre-1.0 release introduces a compatibility boundary for deq and deqagram.
+
+### Added
+- Optional `ACTION { ... }` after a gadget or composition declares its intended logical
+  Clifford channel. deq synthesizes frame propagation and readout signs, then
+  checks the corrected channel, output code, and readout correlations against
+  that declaration. Incompatible implementations raise an error.
+- Public examples declare `ACTION` by default; inference and manual-correction
+  lessons deliberately retain their original behavior. Annotation retains
+  contracts, and noise injection leaves the ideal action untouched.
+- `ACTION` verifies accepted branches of Clifford `PRESELECT` factories.
+  Input-free, unencoded non-Clifford preparations can also declare a matching
+  ideal circuit, verified without replacing rotations by dephasing.
+- `COMPOSE ACTION` preserves every child readout in order, including inherited
+  frame-dependent equations. Its contract must describe the full joint quantum
+  and classical channel; auxiliary measurements can model random and correlated
+  readouts. Child actions and nested compositions are supported.
+
+### Breaking changes
+- `@REPROPAGATE` is removed. Replace it with an explicit
+  [`COMPOSE ... ACTION { ... }` contract](documents/tutorial/chapters/compose-repropagate.md),
+  including all child readouts. Old uses report a migration error.
+- Stim is no longer a core Python dependency. Gate metadata, Clifford
+  decomposition, Pauli propagation, flow analysis, and destabilizer
+  construction use DEQ/paulimer/pauliverse implementations. Install
+  `deq[stim]` only to enable the optional `--simulator stim` backend.
+- `deq sample` now uses the cross-platform QDK Stim simulator by default and
+  accepts `--simulator qdk|stim`. QDK circuits are compiled once per command;
+  QDK 1.32 handles all gates in Stim main at commit `79ae4f1` natively except
+  `MPAD`, `HERALDED_ERASE`, and `HERALDED_PAULI_CHANNEL_1`, which DEQ lowers to
+  equivalent circuits without silently falling back to Stim. A backend
+  benchmark is available at
+  `benchmarks/sample_backends.py`.
 - deqagram now requires Python 3.10 or newer, matching deq.
 - deqagram's Python API is now `deqagram.parse(text)`, returning deq's model
   dataclasses, which deqagram now owns and exports (`deqagram.Instruction`,

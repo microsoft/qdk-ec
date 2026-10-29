@@ -36,7 +36,7 @@ Add it from crates.io:
 
 ```toml
 [dependencies]
-deqagram = "0.1"
+deqagram = "0.6"
 ```
 
 Within the `qdk-ec` workspace it is a path dependency

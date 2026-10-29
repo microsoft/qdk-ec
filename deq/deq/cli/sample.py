@@ -1,5 +1,6 @@
-# pylint: disable=no-member
+# pylint: disable=no-member,import-outside-toplevel,too-many-return-statements
 #   no-member: protobuf generated classes do not have members detected by pylint
+#   import-outside-toplevel: optional backends and compilation paths are loaded lazily
 """Unified sampling command.
 
 Samples measurement outcomes from ``.stim`` circuits or ``.deq`` source
@@ -8,8 +9,11 @@ the JIT transpiler and static compiler to produce a ``.stim`` circuit.
 
 Examples::
 
-    # Sample directly from a Stim circuit
+    # Sample directly with the portable QDK backend (default)
     deq sample circuit.stim --shots 10
+
+    # Use Stim's faster native sampler when available
+    deq sample circuit.stim --simulator stim --shots 10
 
     # Compile .deq, strip noise, sample, and interpret syndromes
     deq sample circuit.deq --program MyProg --noiseless --interpret --shots 5
@@ -30,17 +34,18 @@ from collections.abc import Sequence
 from contextlib import redirect_stdout
 
 import arguably
-import stim
 
 import deq.proto.deq_bin_pb2 as pb
 import deq.proto.deq_jit_pb2 as jit_pb
 from deq.noise import strip_noise as _strip_noise_text
 from deq.cli.interpret import interpret_measurements
 from deq.cli.jit import transpile, compile_, jit_compile_program_to_file
+from deq.cli.sample_backends import Simulator, compile_sampler
 from deq.cli.util import bits_to_hex
 from deq.circuit.body_validation import is_private
 from deqagram import GadgetDefinition
 from deq.defaults import DEFAULT_MAX_PRESELECT_ATTEMPTS
+from deq.transpiler.stim_constants import instruction_num_measurements
 
 _require_target_pattern = re.compile(r"(!?)rec\[-(\d+)\]")
 _repeat_pattern = re.compile(r"REPEAT\s+(\d+)\s*\{")
@@ -148,7 +153,10 @@ def _strip_preselect_directives(
             continue
         clean_lines.append(raw_line)
         if line and not line.startswith("#"):
-            measurement_count += stim.CircuitInstruction(line).num_measurements
+            try:
+                measurement_count += instruction_num_measurements(line)
+            except IndexError:
+                pass
 
     if in_select:
         raise ValueError("unclosed SELECT block")
@@ -166,15 +174,16 @@ def _require_is_satisfied(
     return parity % 2 == 0
 
 
-def _sample_stim_text(stim_text: str, shots: int, seed: int | None) -> list[str]:
+def _sample_stim_text(
+    stim_text: str,
+    shots: int,
+    seed: int | None,
+    simulator: Simulator | str = Simulator.qdk,
+) -> list[str]:
     """Sample from a Stim circuit string, returning hex measurement strings."""
     stim_text = _expand_repeat_blocks(stim_text)
     stim_text, requirements = _strip_preselect_directives(stim_text)
-    circuit = stim.Circuit(stim_text)
-    if seed is not None:
-        sampler = circuit.compile_sampler(seed=seed)
-    else:
-        sampler = circuit.compile_sampler()
+    sampler = compile_sampler(stim_text, seed, simulator)
 
     samples: list[Sequence[bool]] = []
     consecutive_failures = 0
@@ -291,6 +300,8 @@ def sample(
     program: str | None = None,
     shots: int = 1,
     seed: int | None = None,
+    #: circuit simulator backend
+    simulator: Simulator = Simulator.qdk,
     noiseless: bool = False,
     interpret: bool = False,
     verbose: bool = False,
@@ -323,7 +334,11 @@ def sample(
 
     **Flags:**
 
-    - ``--noiseless`` strips noise instructions before sampling.
+        - ``--simulator qdk`` (default) compiles once with ``qdk.stim`` and
+            samples the resulting QIR. ``MPAD`` and the two heralded channels
+            not fully supported by QDK 1.32 are lowered to equivalent circuits.
+        - ``--simulator stim`` uses Stim's compiled measurement sampler.
+        - ``--noiseless`` strips noise instructions before sampling.
     - ``--interpret`` interprets syndromes and readouts after sampling.
       Auto-available for ``.deq`` input (binary compiled internally).
       For ``.stim`` input, requires ``--bin`` or ``--jit`` to provide
@@ -356,7 +371,7 @@ def sample(
         if noiseless:
             stim_text = _strip_noise_text(stim_text)
 
-        hex_samples = _sample_stim_text(stim_text, shots, seed)
+        hex_samples = _sample_stim_text(stim_text, shots, seed, simulator)
 
         if interpret:
             library = _load_library_for_eval(bin_=bin_, jit=jit)
@@ -396,7 +411,7 @@ def sample(
         if noiseless:
             stim_text = _strip_noise_text(stim_text)
 
-        hex_samples = _sample_stim_text(stim_text, shots, seed)
+        hex_samples = _sample_stim_text(stim_text, shots, seed, simulator)
 
         if interpret:
             with open(bin_path, "rb") as f:

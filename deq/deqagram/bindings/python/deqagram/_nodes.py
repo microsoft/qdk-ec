@@ -707,13 +707,14 @@ GadgetStatement = (
 
 @dataclass
 class GadgetDefinition:
-    """A ``GADGET Name { ... }`` definition."""
+    """A ``GADGET Name { ... }`` with an optional logical ``ACTION { ... }``."""
 
     name: str
     body: list[GadgetStatement] = field(default_factory=list)
     decorators: list[Decorator] = field(default_factory=list)
     source_file: str | None = None
     source_line: int | None = None
+    action: list[GadgetStatement] | None = None
 
     @property
     def input_ports(self) -> list[InputPort]:
@@ -823,13 +824,14 @@ ProgramStatement = (
 
 @dataclass
 class ComposeDefinition:
-    """A ``COMPOSE Name { ... }`` definition."""
+    """A ``COMPOSE Name { ... }`` with an optional logical ``ACTION { ... }``."""
 
     name: str
     body: list[ComposeStatement] = field(default_factory=list)
     decorators: list[Decorator] = field(default_factory=list)
     source_file: str | None = None
     source_line: int | None = None
+    action: list[GadgetStatement] | None = None
 
     @property
     def input_ports(self) -> list[InputPort]:

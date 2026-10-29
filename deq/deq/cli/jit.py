@@ -301,9 +301,8 @@ def _annotate_stim_with_detectors(
     are deterministic logical observables, and takes responsibility for
     that determinism (which Stim then verifies).
     """
-    import stim
-
     from deq.spec.canonical import canonicalize
+    from deq.transpiler.stim_constants import circuit_num_measurements
 
     try:
         canonical = canonicalize(static_jit_compiler(jit_library))
@@ -318,11 +317,12 @@ def _annotate_stim_with_detectors(
     check_model_type = canonical.check_model_type
     num_measurements = len(gadget_type.measurements)
 
-    body = stim.Circuit.from_file(stim_path)
-    if body.num_measurements != num_measurements:
+    with open(stim_path, encoding="utf-8") as stim_file:
+        body_measurements = circuit_num_measurements(stim_file.read())
+    if body_measurements != num_measurements:
         raise ValueError(
             "measurement-count mismatch between the exported Stim body "
-            f"({body.num_measurements}) and the canonical check model "
+            f"({body_measurements}) and the canonical check model "
             f"({num_measurements}); the measurement orderings are not "
             "aligned, so detector record offsets would be wrong"
         )

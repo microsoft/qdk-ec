@@ -121,7 +121,7 @@ lines is highlighted by `deq-mako-python-mode', like Org source blocks."
   (or "CODE" "GADGET" "COMPOSE" "PROGRAM"))
 
 (defconst deq--control-keywords
-  '("IMPORT" "REPEAT")
+  '("IMPORT" "REPEAT" "ACTION")
   "Control-flow / file-level keywords.")
 
 (defconst deq--statement-keywords

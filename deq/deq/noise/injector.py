@@ -82,7 +82,13 @@ def inject_noise(text: str, emitter: NoiseEmitter) -> str:
 
     for line in lines:
         opens, closes = count_braces(line)
-        block_kind_match = BLOCK_OPEN_RE.match(strip_comment(line)) if opens else None
+        remaining = strip_comment(line).lstrip()
+        while remaining.startswith("}"):
+            if block_stack:
+                block_stack.pop()
+            closes -= 1
+            remaining = remaining[1:].lstrip()
+        block_kind_match = BLOCK_OPEN_RE.match(remaining) if opens else None
 
         if opens:
             if block_kind_match:

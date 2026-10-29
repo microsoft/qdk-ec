@@ -122,7 +122,7 @@ def fmt_prob(p: float) -> str:
 
 BLOCK_OPEN_RE = re.compile(
     r"^\s*(?:@\w+(?:\([^)]*\))?\s*)*"  # optional decorators
-    r"(?P<kind>GADGET|COMPOSE|PROGRAM|CODE|REPEAT)\b",
+    r"(?P<kind>GADGET|COMPOSE|PROGRAM|CODE|REPEAT|ACTION)\b",
 )
 
 

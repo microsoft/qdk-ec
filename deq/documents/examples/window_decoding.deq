@@ -1,0 +1,16 @@
+IMPORT "../tutorial/examples/intro/small_example.deq"
+
+GADGET TransversalCNOT {
+    INPUT RepetitionCode 0 1 2
+    INPUT RepetitionCode 3 4 5
+    CX 0 3 1 4 2 5
+    DEPOLARIZE2(0.01) 0 3 1 4 2 5
+    OUTPUT RepetitionCode 0 1 2
+    OUTPUT RepetitionCode 3 4 5
+} ACTION {
+    INPUT RepetitionCode 0
+    INPUT RepetitionCode 1
+    CX 0 1
+    OUTPUT RepetitionCode 0
+    OUTPUT RepetitionCode 1
+}

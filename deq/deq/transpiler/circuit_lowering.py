@@ -1,3 +1,4 @@
+# pylint: disable=invalid-name
 """Shared circuit preparation for decoder analyses.
 
 This module owns body views, Clifford lowering, and source-boundary mappings.
@@ -8,8 +9,6 @@ propagation. Physical simulation uses the unlowered simulation view.
 from collections.abc import Sequence
 from dataclasses import dataclass
 from math import remainder
-
-import stim
 
 from deqagram import (
     CheckStatement,
@@ -39,6 +38,10 @@ from deq.transpiler.stim_constants import (
     NOISE_INSTRUCTIONS_ALL,
     non_clifford_pauli_products,
     validate_non_clifford_instruction,
+)
+from deq.transpiler.stim_gate_registry import (
+    PrimitiveInstruction,
+    decompose_instruction,
 )
 
 _KNOWN_INSTRUCTION_DECORATORS = frozenset({"SIMULATE_ONLY", "DECODE_ONLY"})
@@ -165,7 +168,7 @@ def _u3_dephasing_axes(arguments: Sequence[float]) -> tuple[str, ...]:
 
 def non_clifford_dephasing_circuit(
     instruction: Instruction, auxiliary_qubit: int
-) -> stim.Circuit:
+) -> list[PrimitiveInstruction]:
     """Lower a non-Clifford gate to a conservative channel without record bits.
 
     Each Pauli rotation uses one fresh |+> auxiliary controlling the entire
@@ -180,32 +183,45 @@ def non_clifford_dephasing_circuit(
     shared by check, flow, and fault analysis, never physical simulation output.
     """
     validate_non_clifford_instruction(instruction)
-    circuit = stim.Circuit()
+    instructions: list[PrimitiveInstruction] = []
+
+    def append_gate(name: str, qubits: Sequence[int]) -> None:
+        instructions.extend(
+            decompose_instruction(
+                Instruction(
+                    name=name,
+                    targets=[QubitTarget(qubit) for qubit in qubits],
+                )
+            )
+        )
 
     def dephase(terms: Sequence[tuple[int, str]]) -> None:
-        circuit.append("RX", [auxiliary_qubit])
+        append_gate("RX", [auxiliary_qubit])
         for qubit, axis in terms:
-            circuit.append("C" + axis, [auxiliary_qubit, qubit])
-        circuit.append("R", [auxiliary_qubit])
+            append_gate("C" + axis, [auxiliary_qubit, qubit])
+        append_gate("R", [auxiliary_qubit])
 
     name = instruction.name.upper()
     if name in NON_CLIFFORD_PRODUCT_GATES:
         for product in non_clifford_pauli_products(instruction):
-            dephase([
-                (qubit, "IXYZ"[product[qubit]])
-                for qubit in range(len(product)) if product[qubit]
-            ])
-        return circuit
-    qubits = [target.index for target in instruction.targets if isinstance(target, QubitTarget)]
+            dephase([(qubit, product[qubit]) for qubit in product.support])
+        return instructions
+    qubits = [
+        target.index
+        for target in instruction.targets
+        if isinstance(target, QubitTarget)
+    ]
     if name in NON_CLIFFORD_AXES:
         for qubit in qubits:
             dephase([(qubit, NON_CLIFFORD_AXES[name])])
     elif name in NON_CLIFFORD_PAIR_AXES:
         for offset in range(0, len(qubits), 2):
-            dephase([
-                (qubit, NON_CLIFFORD_PAIR_AXES[name])
-                for qubit in qubits[offset:offset + 2]
-            ])
+            dephase(
+                [
+                    (qubit, NON_CLIFFORD_PAIR_AXES[name])
+                    for qubit in qubits[offset : offset + 2]
+                ]
+            )
     elif name in {"U", "U3"}:
         axes = _u3_dephasing_axes(instruction.arguments)
         for qubit in qubits:
@@ -213,25 +229,30 @@ def non_clifford_dephasing_circuit(
                 dephase([(qubit, axis)])
     elif name == "CH":
         for offset in range(0, len(qubits), 2):
-            control, target = qubits[offset:offset + 2]
+            control, target = qubits[offset : offset + 2]
             dephase([(target, "Y")])
-            circuit.append("CX", [control, target])
+            append_gate("CX", [control, target])
             dephase([(target, "Y")])
     elif name in {"CCX", "CCZ"}:
         for offset in range(0, len(qubits), 3):
-            first, second, target = qubits[offset:offset + 3]
+            first, second, target = qubits[offset : offset + 3]
             if name == "CCX":
-                circuit.append("H", [target])
+                append_gate("H", [target])
             for support in (
-                [first], [second], [target], [first, second],
-                [first, target], [second, target], [first, second, target],
+                [first],
+                [second],
+                [target],
+                [first, second],
+                [first, target],
+                [second, target],
+                [first, second, target],
             ):
                 dephase([(qubit, "Z") for qubit in support])
             if name == "CCX":
-                circuit.append("H", [target])
+                append_gate("H", [target])
     else:
         raise ValueError(f"No conservative lowering defined for {name}")
-    return circuit
+    return instructions
 
 
 @dataclass(frozen=True)
@@ -242,7 +263,7 @@ class DecomposedBody:
     analysis-only auxiliary qubit, even when no primitive touches a port qubit.
     """
 
-    instructions: tuple[stim.CircuitInstruction, ...]
+    instructions: tuple[PrimitiveInstruction, ...]
     measurement_start_at: tuple[int, ...]
     total_measurements: int
     body_start_at: tuple[int, ...]
@@ -263,7 +284,7 @@ def build_decomposed_body(
     not merge. Metadata and noise map to the next gate boundary. Call
     :func:`flatten_body` first to expand repeats and select the decode view.
     """
-    instructions: list[stim.CircuitInstruction] = []
+    instructions: list[PrimitiveInstruction] = []
     gate_body_indices: list[int] = []
     gate_starts: list[int] = []
     auxiliary_qubit = max_qubit_index(list(flat_body)) + 1
@@ -288,16 +309,16 @@ def build_decomposed_body(
         gate_starts.append(len(instructions))
         if name in NON_CLIFFORD_INSTRUCTIONS:
             qubit_count = auxiliary_qubit + 1
-            circuit = non_clifford_dephasing_circuit(statement, auxiliary_qubit)
+            lowered = non_clifford_dephasing_circuit(statement, auxiliary_qubit)
         else:
-            circuit = stim.Circuit(
-                str(Instruction(
+            lowered = decompose_instruction(
+                Instruction(
                     name=statement.name,
                     arguments=statement.arguments,
                     targets=statement.targets,
-                ))
+                )
             )
-        instructions.extend(circuit.decomposed())
+        instructions.extend(lowered)
 
     measurement_starts: list[int] = []
     measurement_count = 0

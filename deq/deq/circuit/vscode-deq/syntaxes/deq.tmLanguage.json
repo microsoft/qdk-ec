@@ -31,6 +31,9 @@
       "include": "#gadget-definition"
     },
     {
+      "include": "#action-block"
+    },
+    {
       "include": "#compose-definition"
     },
     {
@@ -209,6 +212,28 @@
         }
       },
       "end": "^\\s*(\\})",
+      "endCaptures": {
+        "1": {
+          "name": "punctuation.bracket.deq"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#gadget-body"
+        }
+      ]
+    },
+    "action-block": {
+      "begin": "\\b(ACTION)\\s*(\\{)",
+      "beginCaptures": {
+        "1": {
+          "name": "keyword.control.deq"
+        },
+        "2": {
+          "name": "punctuation.bracket.deq"
+        }
+      },
+      "end": "(\\})",
       "endCaptures": {
         "1": {
           "name": "punctuation.bracket.deq"
