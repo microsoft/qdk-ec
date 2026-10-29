@@ -63,6 +63,38 @@ fn code_without_distance() {
 }
 
 #[test]
+fn gadget_action_roundtrip() {
+    let source = "GADGET Merge { INPUT Code 0 1 OUTPUT Code 0 1 } ACTION {
+        INPUT Code 0 INPUT Code 1 MZZ 0 1 OUTPUT Code 0 OUTPUT Code 1
+    }";
+    assert_roundtrip(source);
+    let file: DeqFile = source.parse().unwrap();
+    let Definition::Gadget(gadget) = &file.definitions[0].node else {
+        panic!("expected GADGET");
+    };
+    assert_eq!(gadget.action.as_ref().unwrap().len(), 5);
+    assert_roundtrip("GADGET Empty {} ACTION {}");
+    assert_roundtrip("GADGET State { R 0 OUTPUT C 0 } ACTION { OUTPUT C }");
+    assert!("GADGET Empty {} ACTION {} ACTION {}".parse::<DeqFile>().is_err());
+}
+
+#[test]
+fn compose_action_roundtrip() {
+    let source = "COMPOSE Teleport { INPUT Code 0 Prepare 1 Move 0 1 OUTPUT Code 1 } ACTION {
+        INPUT Code 0 R 1 MX 1 OUTPUT Code 0
+    }";
+    assert_roundtrip(source);
+    let file: DeqFile = source.parse().unwrap();
+    let Definition::Compose(compose) = &file.definitions[0].node else {
+        panic!("expected COMPOSE");
+    };
+    assert_eq!(compose.action.as_ref().unwrap().len(), 4);
+    assert_roundtrip("COMPOSE Empty {} ACTION {}");
+    assert_roundtrip("COMPOSE State { Prepare 0 OUTPUT C 0 } ACTION { OUTPUT C }");
+    assert!("COMPOSE Empty {} ACTION {} ACTION {}".parse::<DeqFile>().is_err());
+}
+
+#[test]
 fn imports_are_collected() {
     let ast: DeqFile = "IMPORT \"code.deq\"\nGADGET G {\n    R 0\n}\n".parse().unwrap();
     assert_eq!(ast.imports, vec!["code.deq".to_string()]);
@@ -123,6 +155,7 @@ fn readout_and_observable_include_conflate() {
                 port: None,
             }))],
             flip: true,
+            auto: false,
         })
     );
 }
@@ -177,8 +210,28 @@ fn readout_with_destabilizer_target() {
                 sp(ReadoutTargetItem::Destabilizer { port: 1, stabilizer: 2 }),
             ],
             flip: false,
+            auto: false,
         })
     );
+}
+
+#[test]
+fn readout_auto_and_constant_roundtrip() {
+    assert_roundtrip("GADGET G { READOUT AUTO READOUT _ READOUT _ FLIP }");
+    let file: DeqFile = "GADGET G { READOUT AUTO }".parse().unwrap();
+    let Definition::Gadget(gadget) = &file.definitions[0].node else {
+        panic!("expected GADGET");
+    };
+    let GadgetStatement::Readout(readout) = &gadget.body[0].node else {
+        panic!("expected READOUT");
+    };
+    assert!(readout.auto);
+    assert!(readout.targets.is_empty());
+    assert!(!readout.flip);
+    assert!("GADGET G { READOUT }".parse::<DeqFile>().is_err());
+    for readout in ["READOUT AUTO FLIP", "READOUT AUTO M0", "READOUT _ M0"] {
+        assert!(format!("GADGET G {{ {readout} }}").parse::<DeqFile>().is_err());
+    }
 }
 
 #[test]

@@ -486,15 +486,17 @@ class OutputPort:
 
 @dataclass
 class ReadoutStatement:
-    """A ``READOUT targets... [FLIP]`` declaration (alias for OBSERVABLE_INCLUDE).
+    """A ``READOUT targets... [FLIP]`` or ``READOUT AUTO`` declaration.
 
-    ``flip=True`` marks the readout as naturally flipped: its
-    deterministic value is ``1`` in the absence of faults.
+    ``flip=True`` inverts the parity. Empty targets with ``auto=False``
+    spell ``READOUT _``, the constant-zero parity. ``auto=True`` requests
+    inference from ACTION and cannot be combined with targets or ``flip``.
     """
 
     targets: list[ReadoutTargetItem] = field(default_factory=list)
     flip: bool = False
     decorators: list[Decorator] = field(default_factory=list)
+    auto: bool = False
 
 
 @dataclass
@@ -643,9 +645,10 @@ class PropagateStatement:
     The optional ``FLIP`` token sets the affine constant column of
     ``correction_propagation``.
 
-    Output residual operators not covered by an explicit ``PROPAGATE``
-    fall back to the natural-Heisenberg derivation composed with any
-    ``VIRTUAL`` / ``CONDITIONAL`` shortcut contributions.
+    With ``ACTION``, explicit rows constrain synthesis and must jointly
+    satisfy the declared channel; unspecified rows are solved automatically.
+    Without ``ACTION``, unspecified rows use the natural-Heisenberg derivation
+    composed with any ``VIRTUAL`` / ``CONDITIONAL`` shortcut contributions.
     """
 
     target: LogicalPauliTarget

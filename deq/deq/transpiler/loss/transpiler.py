@@ -1,3 +1,4 @@
+# pylint: disable=no-member
 """Transpile ``LOSS_ERROR`` instructions into decoder loss metadata.
 
 This reuses the noise-error frame propagator: each loss-induced Pauli generator
@@ -13,16 +14,15 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Sequence
 
-import stim
+from paulimer import SparsePauli
 
 import deq.proto.deq_bin_pb2 as bin_pb
 import deq.proto.deq_jit_pb2 as jit_pb
 import deq.proto.util_pb2 as util_pb
-from deqagram import CodeDefinition, GadgetDefinition, OutputPort
+from deqagram import CodeDefinition, GadgetDefinition, InputPort, OutputPort
 from deq.transpiler.circuit_lowering import (
     build_decomposed_body,
     flatten_body,
-    max_qubit_index,
 )
 from deq.transpiler.fault_propagation import (
     build_error_projection_context,
@@ -33,7 +33,7 @@ from deq.transpiler.fault_propagation import (
 from deq.transpiler.loss.analysis import analyze_loss_events
 from deq.transpiler.loss.api import LossModel
 from deq.transpiler.loss.syntax import PhysicalPortLayout
-from deq.transpiler.stim_constants import single_pauli_to_stim
+from deq.transpiler.stim_constants import single_pauli_as_sparse
 
 
 @dataclass(frozen=True)
@@ -64,10 +64,10 @@ def transpile_inferred_loss_model(
     codes: dict[str, CodeDefinition],
     *,
     output_ports: list[OutputPort],
-    input_ports,
+    input_ports: list[InputPort],
     input_virtual_count: int,
-    finished_checks,
-    unfinished_checks,
+    finished_checks: Sequence[tuple[frozenset[int], bool]],
+    unfinished_checks: Sequence[tuple[frozenset[int], bool]],
     ov_start: int,
     readouts: Sequence[bin_pb.GadgetType.Readout],
     physical_correction: util_pb.BitMatrix,
@@ -101,8 +101,8 @@ def transpile_inferred_loss_model(
     fresh_position = {event.event_id: index for index, event in enumerate(fresh_events)}
 
     body_flat = flatten_body(list(gadget.body))
-    num_qubits = max(max_qubit_index(list(gadget.body)) + 1, 0)
     decomposed = build_decomposed_body(body_flat)
+    num_qubits = decomposed.qubit_count
     output_stabilizer_paulis, frame_column_paulis = build_port_paulis(
         output_ports, codes, num_qubits
     )
@@ -119,7 +119,7 @@ def transpile_inferred_loss_model(
 
     # Collect one projection mechanism per (event, kind, generator).
     specs: list[tuple[int, str, str]] = []
-    mechanisms: list[tuple[int, stim.PauliString]] = []
+    mechanisms: list[tuple[int, SparsePauli]] = []
     for event in table.events:
         for kind, insertions in (
             ("source", event.source_pauli_insertions),
@@ -131,7 +131,7 @@ def transpile_inferred_loss_model(
                     mechanisms.append(
                         (
                             insertion.boundary,
-                            single_pauli_to_stim(
+                            single_pauli_as_sparse(
                                 generator, insertion.qubit, num_qubits
                             ),
                         )

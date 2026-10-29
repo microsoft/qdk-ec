@@ -51,7 +51,11 @@ pauli_product = { PAULI_IDENTITY | PAULI_TERM ~ ("*" ~ PAULI_TERM)* }
 
 // ── GADGET definition ───────────────────────────────────────────
 
-gadget_definition = { "GADGET" ~ IDENT ~ "{" ~ gadget_body_item* ~ "}" }
+gadget_definition = { "GADGET" ~ IDENT ~ "{" ~ gadget_body_item* ~ ("}" ~ action_block | "}") }
+action_block = { "ACTION" ~ "{" ~ action_body_item* ~ "}" }
+action_body_item = _{ &KEYWORD_COMMON ~ (action_input_port | action_output_port) | gadget_body_item }
+action_input_port = { "INPUT" ~ IDENT ~ INT* }
+action_output_port = { "OUTPUT" ~ IDENT ~ INT* }
 
 // `instruction` is listed last so keyword-led statements win the ordered choice.
 gadget_body_item = _{
@@ -74,7 +78,7 @@ repeat_block_gadget = { "REPEAT" ~ INT ~ "{" ~ gadget_body_item* ~ "}" }
 
 // ── COMPOSE definition ──────────────────────────────────────────
 
-compose_definition = { "COMPOSE" ~ IDENT ~ "{" ~ compose_body_item* ~ "}" }
+compose_definition = { "COMPOSE" ~ IDENT ~ "{" ~ compose_body_item* ~ ("}" ~ action_block | "}") }
 
 compose_body_item = _{
     &KEYWORD_COMPOSE ~ ( repeat_block_compose
@@ -126,7 +130,10 @@ port_binding_out = { "OUT" ~ "(" ~ INT+ ~ ")" }
 
 // ── GADGET-only statements ──────────────────────────────────────
 
-readout_statement = { ("READOUT" | "OBSERVABLE_INCLUDE") ~ readout_target_item+ ~ flip_flag? }
+readout_statement = { ("READOUT" | "OBSERVABLE_INCLUDE") ~ (readout_auto | (readout_zero | readout_target_item+) ~ flip_flag?) ~ readout_end }
+readout_auto = @{ "AUTO" ~ BOUNDARY }
+readout_zero = { "_" }
+readout_end = _{ !(readout_target_item | flip_flag | readout_auto | readout_zero) }
 check_statement = { ("CHECK" | "DETECTOR") ~ target+ ~ flip_flag? }
 error_statement = { "ERROR" ~ "(" ~ NUMBER ~ ")" ~ error_target+ }
 conditional_statement = {
@@ -230,7 +237,7 @@ BOUNDARY = _{ !(ASCII_ALPHANUMERIC | "_") }
 
 /// Keywords shared by every body context.
 KEYWORD_COMMON = @{
-    ("CONDITIONAL" | "INPUT" | "OUTPUT" | "REPEAT") ~ BOUNDARY
+    ("ACTION" | "CONDITIONAL" | "INPUT" | "OUTPUT" | "REPEAT") ~ BOUNDARY
 }
 
 /// GADGET bodies additionally reserve the circuit-level statement keywords.

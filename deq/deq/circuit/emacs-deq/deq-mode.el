@@ -127,7 +127,7 @@ lines is highlighted by `deq-mako-python-mode', like Org source blocks."
 (defconst deq--statement-keywords
   '("INPUT" "OUTPUT"
     "LOGICAL" "STABILIZER"
-    "READOUT" "OBSERVABLE_INCLUDE"
+    "READOUT" "OBSERVABLE_INCLUDE" "AUTO"
     "CHECK" "DETECTOR"
     "ERROR" "LOSS"
     "CONDITIONAL" "PRESELECT"

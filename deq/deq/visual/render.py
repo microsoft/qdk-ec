@@ -125,6 +125,7 @@ async def _render_async(
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True,
+            channel="chromium",
             args=[
                 "--use-gl=angle",
                 "--use-angle=vulkan",

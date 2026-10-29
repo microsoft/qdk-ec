@@ -6,8 +6,6 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-import stim
-
 from deqagram import (
     CombinerTarget,
     GadgetDefinition,
@@ -16,6 +14,7 @@ from deqagram import (
     MeasurementRecordTarget,
     PauliTarget,
     QubitTarget,
+    Target,
 )
 from deq.transpiler.circuit_lowering import build_decomposed_body, flatten_body
 from deq.transpiler.loss.api import (
@@ -43,6 +42,11 @@ from deq.transpiler.stim_constants import (
     non_clifford_pauli_products,
     instruction_num_measurements,
     split_mpp_targets,
+)
+from deq.transpiler.stim_gate_registry import (
+    GateData,
+    decompose_instruction,
+    gate_data,
 )
 
 
@@ -135,12 +139,10 @@ class _MutableLossAnalysisState(LossAnalysisState):
         for branch in branches:
             self.pending[branch.qubit].append((event, branch))
 
-    def _link_prior_losses_to_new_source(self, qubit: int, successor_event_id: int) -> None:
-        """Share suffixes only between single-source events on this branch.
-
-        Successor links include the whole event, so linking joint sources can
-        introduce loss effects from another source qubit.
-        """
+    def _link_prior_losses_to_new_source(
+        self, qubit: int, successor_event_id: int
+    ) -> None:
+        """Share suffixes only between single-source events on this branch."""
 
         retained: list[tuple[_PendingLossEvent, _PendingLossBranch]] = []
         for event, branch in self.pending.get(qubit, ()):
@@ -328,7 +330,7 @@ class _LossSource:
 
 
 def _collect_loss_sources(body: Sequence[object]) -> list[_LossSource]:
-    sources = []
+    sources: list[_LossSource] = []
     chain = CorrelatedErrorChain()
     for body_index, statement in enumerate(body):
         remaining = chain.advance(statement)
@@ -337,22 +339,38 @@ def _collect_loss_sources(body: Sequence[object]) -> list[_LossSource]:
         name = statement.name.upper()
         if name in CORRELATED_ERROR_INSTRUCTIONS:
             probability = remaining * float(statement.arguments[0])
-            losses = [target for target in statement.targets if isinstance(target, LossTarget)]
+            losses = [
+                target for target in statement.targets if isinstance(target, LossTarget)
+            ]
             if not losses:
                 continue
-            if any(not isinstance(target, (LossTarget, PauliTarget)) for target in statement.targets):
+            if any(
+                not isinstance(target, (LossTarget, PauliTarget))
+                for target in statement.targets
+            ):
                 raise ValueError(f"{name} requires Pauli or loss targets")
             qubits = tuple(target.index for target in losses)
             if len(set(qubits)) != len(qubits):
                 raise ValueError(f"{name} contains a duplicate loss target")
             if probability:
-                sources.append(_LossSource(
-                    body_index, 0, probability, qubits,
-                    tuple(target for target in statement.targets if isinstance(target, PauliTarget)),
-                ))
+                sources.append(
+                    _LossSource(
+                        body_index,
+                        0,
+                        probability,
+                        qubits,
+                        tuple(
+                            target
+                            for target in statement.targets
+                            if isinstance(target, PauliTarget)
+                        ),
+                    )
+                )
             continue
         if any(isinstance(target, LossTarget) for target in statement.targets):
-            raise ValueError("L targets are only supported by correlated-error instructions")
+            raise ValueError(
+                "L targets are only supported by correlated-error instructions"
+            )
         if name != "LOSS_ERROR":
             continue
         if len(statement.arguments) != 1:
@@ -381,8 +399,8 @@ def _collect_loss_sources(body: Sequence[object]) -> list[_LossSource]:
                 f"LOSS_ERROR at flattened body index {body_index} requires at "
                 "least one qubit target"
             )
-        qubits = [target.index for _, target in targets]
-        if len(set(qubits)) != len(qubits):
+        target_qubits = [target.index for _, target in targets]
+        if len(set(target_qubits)) != len(target_qubits):
             raise ValueError(
                 f"LOSS_ERROR at flattened body index {body_index} contains a "
                 "duplicate qubit target"
@@ -392,12 +410,20 @@ def _collect_loss_sources(body: Sequence[object]) -> list[_LossSource]:
                 raise ValueError("LOSS_ERROR qubit targets cannot be inverted")
             if probability == 0.0:
                 continue
-            sources.append(_LossSource(body_index, target_index, probability, (target.index,)))
+            sources.append(
+                _LossSource(
+                    body_index,
+                    target_index,
+                    probability,
+                    (target.index,),
+                )
+            )
     return sources
 
 
 def _split_source_occurrences(statement: Instruction) -> list[Instruction]:
-    gate = stim.gate_data(statement.name.upper())
+    gate = gate_data(statement.name)
+    assert isinstance(gate, GateData)
     if gate.name == "MPAD":
         return [
             Instruction(
@@ -408,40 +434,40 @@ def _split_source_occurrences(statement: Instruction) -> list[Instruction]:
             for target in statement.targets
         ]
     if gate.takes_pauli_targets:
-        occurrences = []
-        for group in split_mpp_targets(list(statement.targets)):
-            targets = []
-            for index, target in enumerate(group):
+        occurrences: list[Instruction] = []
+        for pauli_group in split_mpp_targets(list(statement.targets)):
+            occurrence_targets: list[Target] = []
+            for index, target in enumerate(pauli_group):
                 if index:
-                    targets.append(CombinerTarget())
-                targets.append(target)
+                    occurrence_targets.append(CombinerTarget())
+                occurrence_targets.append(target)
             occurrences.append(
                 Instruction(
                     name=statement.name,
                     arguments=statement.arguments,
-                    targets=targets,
+                    targets=occurrence_targets,
                 )
             )
         return occurrences
 
-    targets = [
+    eligible_targets: list[Target] = [
         target
         for target in statement.targets
         if isinstance(target, (QubitTarget, PauliTarget, MeasurementRecordTarget))
     ]
-    if len(targets) != len(statement.targets):
+    if len(eligible_targets) != len(statement.targets):
         raise UnsupportedLossModelError(
             f"gate {statement.name} with non-qubit targets is not supported by "
             "loss-model analysis"
         )
     group_size = 2 if gate.is_two_qubit_gate else 1
-    if len(targets) % group_size != 0:
+    if len(eligible_targets) % group_size != 0:
         raise ValueError(
             f"{statement.name} requires target groups of size {group_size}"
         )
     occurrences = []
-    for index in range(0, len(targets), group_size):
-        group = targets[index : index + group_size]
+    for index in range(0, len(eligible_targets), group_size):
+        group = eligible_targets[index : index + group_size]
         record_targets = [
             target for target in group if isinstance(target, MeasurementRecordTarget)
         ]
@@ -455,8 +481,8 @@ def _split_source_occurrences(statement: Instruction) -> list[Instruction]:
             )
         occurrences.append(
             Instruction(
-            name=statement.name,
-            arguments=statement.arguments,
+                name=statement.name,
+                arguments=statement.arguments,
                 targets=group,
             )
         )
@@ -473,11 +499,12 @@ def _loss_gate_from_source_occurrence(
     boundary_after: int,
 ) -> LossGate:
     try:
-        gate = stim.gate_data(occurrence.name.upper())
+        gate = gate_data(occurrence.name)
     except IndexError:
         raise UnsupportedLossModelError(
-            f"unknown gate {occurrence.name} is not supported by Stim"
+            f"unknown gate {occurrence.name} is not supported"
         ) from None
+    assert isinstance(gate, GateData)
     control_measurement_indices = [
         prior_measurement_count - target.offset
         for target in occurrence.targets
@@ -522,15 +549,11 @@ def _decompose_instruction_for_loss(
     boundary: int,
     span: int,
 ) -> list[LossGate]:
-    decomposed = stim.Circuit(str(statement)).decomposed()
+    decomposed = decompose_instruction(statement)
     gates: list[LossGate] = []
     measurement_cursor = 0
     instruction_offset = 0
     for instruction in decomposed:
-        if not isinstance(instruction, stim.CircuitInstruction):
-            raise UnsupportedLossModelError(
-                f"decomposition of {statement.name} contains a repeat block"
-            )
         name = instruction.name
         if name == "TICK":
             continue
@@ -543,7 +566,7 @@ def _decompose_instruction_for_loss(
             continue
         if name not in {"H", "S", "CX", "M", "R"}:
             raise UnsupportedLossModelError(
-                f"Stim decomposition of {statement.name} produced unsupported "
+                f"decomposition of {statement.name} produced unsupported "
                 f"primitive {name}"
             )
         targets = instruction.targets_copy()
@@ -555,6 +578,7 @@ def _decompose_instruction_for_loss(
         for index in range(0, len(targets), group_size):
             group = targets[index : index + group_size]
             control_measurement_index = None
+            qubits: tuple[int, ...]
             if group[0].is_measurement_record_target:
                 if len(group) != 2 or not group[1].is_qubit_target:
                     raise UnsupportedLossModelError(
@@ -628,32 +652,42 @@ def _loss_gates_for_instruction(
             return [], measurement_index
         if source_name in NON_CLIFFORD_PRODUCT_GATES:
             supports = [
-                tuple(qubit for qubit in range(len(product)) if product[qubit])
+                tuple(product.support)
                 for product in non_clifford_pauli_products(statement)
             ]
         else:
             group_size = 2 if source_name in NON_CLIFFORD_TWO_QUBIT_GATES else 3
             supports = [
-                tuple(target.index for target in statement.targets[offset:offset + group_size])
+                tuple(
+                    target.index
+                    for target in statement.targets[offset : offset + group_size]
+                )
                 for offset in range(0, len(statement.targets), group_size)
             ]
         return [
             LossGate(
-                name=source_name, source_name=source_name,
-                arguments=tuple(statement.arguments), qubits=support,
-                measurement_index=None, control_measurement_index=None,
-                body_index=body_index, boundary_before=boundary,
+                name=source_name,
+                source_name=source_name,
+                arguments=tuple(statement.arguments),
+                qubits=support,
+                measurement_index=None,
+                control_measurement_index=None,
+                body_index=body_index,
+                boundary_before=boundary,
                 boundary_after=boundary + span,
-                produces_measurement=False, resets_qubits=False, is_source_gate=True,
+                produces_measurement=False,
+                resets_qubits=False,
+                is_source_gate=True,
             )
             for support in supports
         ], measurement_index
     try:
-        source_gate = stim.gate_data(source_name)
+        source_gate = gate_data(source_name)
     except IndexError:
         raise UnsupportedLossModelError(
-            f"unknown gate {statement.name} is not supported by Stim"
+            f"unknown gate {statement.name} is not supported"
         ) from None
+    assert isinstance(source_gate, GateData)
     statement_measurement_count = instruction_num_measurements(str(statement))
     if source_gate.name == "MPAD":
         return [], measurement_index + statement_measurement_count
@@ -737,8 +771,7 @@ def analyze_loss_events(
         qubit for port in gadget.input_ports for qubit in port.qubit_indices
     ]
     input_event_id_by_qubit = {
-        qubit: len(loss_sources) + offset
-        for offset, qubit in enumerate(input_qubits)
+        qubit: len(loss_sources) + offset for offset, qubit in enumerate(input_qubits)
     }
 
     if not loss_sources and not input_event_id_by_qubit:
@@ -748,9 +781,7 @@ def analyze_loss_events(
             input_event_id_by_qubit={},
         )
 
-    sources_by_body_index: dict[int, list[tuple[int, _LossSource]]] = (
-        defaultdict(list)
-    )
+    sources_by_body_index: dict[int, list[tuple[int, _LossSource]]] = defaultdict(list)
     for event_id, source in enumerate(loss_sources):
         sources_by_body_index[source.body_index].append((event_id, source))
 
@@ -768,9 +799,7 @@ def analyze_loss_events(
     measurement_index = 0
     for body_index, statement in enumerate(body):
         boundary = decomposed_body.body_start_at[body_index]
-        for event_id, source in sources_by_body_index.get(
-            body_index, ()
-        ):
+        for event_id, source in sources_by_body_index.get(body_index, ()):
             state.add_source_event(
                 event_id=event_id,
                 body_index=body_index,
@@ -781,7 +810,8 @@ def analyze_loss_events(
             )
             model.handle_loss_source(event_id, state)
             state.events[event_id].source_pauli_insertions.update(
-                PauliInsertion(boundary, target.index, (target.pauli,)) for target in source.paulis
+                PauliInsertion(boundary, target.index, (target.pauli,))
+                for target in source.paulis
             )
 
         if not isinstance(statement, Instruction):
@@ -807,10 +837,13 @@ def analyze_loss_events(
         )
         for gate in gates:
             if gate.name in NON_CLIFFORD_INSTRUCTIONS and gate.name not in native_gates:
-                if len(gate.qubits) > 1 and any(state.active_event_ids(qubit) for qubit in gate.qubits):
+                if len(gate.qubits) > 1 and any(
+                    state.active_event_ids(qubit) for qubit in gate.qubits
+                ):
                     raise UnsupportedLossModelError(
-                        f"loss model does not define multi-qubit non-Clifford gate {gate.name}; "
-                        "provide explicit LOSS metadata or a custom loss model with this native gate"
+                        "loss model does not define multi-qubit non-Clifford gate "
+                        f"{gate.name}; provide explicit LOSS metadata or a custom "
+                        "loss model with this native gate"
                     )
                 continue
             model.handle_gate(gate, state)

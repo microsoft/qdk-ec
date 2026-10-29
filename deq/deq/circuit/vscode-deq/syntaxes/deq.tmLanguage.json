@@ -521,7 +521,7 @@
           "include": "#mako-expression"
         },
         {
-          "match": "\\b(FLIP)\\b",
+          "match": "\\b(AUTO|FLIP)\\b|(?<!\\w)_(?!\\w)",
           "name": "keyword.directive.deq"
         },
         {
