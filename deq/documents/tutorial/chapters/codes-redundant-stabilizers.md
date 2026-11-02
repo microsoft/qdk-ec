@@ -55,6 +55,9 @@ GADGET Idle {
     CX 2 1 4 3 0 5                # round 2: Z1→a1, Z2→a3, Z0→a5
     M(0.01) 1 3 5                 # measurement errors
     OUTPUT RepetitionCode 0 2 4
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 ```
 <!-- deq-highlight-end: ../examples/redundant-stabilizers/snippet_idle.deq -->
@@ -99,6 +102,9 @@ GADGET Idle {
     #   weight distribution: { 2:2 }
     # errors: 6
     #   check-weight distribution: { 1:3, 2:1, 3:2 }
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 ```
 <!-- deq-highlight-end: ../examples/redundant-stabilizers/snippet_01_non_redundant_idle.deq -->
@@ -175,6 +181,9 @@ GADGET Idle {
     #   weight distribution: { 2:3 }
     # errors: 6
     #   check-weight distribution: { 2:6 }
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 ```
 <!-- deq-highlight-end: ../examples/redundant-stabilizers/snippet_02_redundant_idle.deq -->
