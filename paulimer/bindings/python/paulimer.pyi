@@ -16,6 +16,8 @@ XOrZ = Literal["X", "Z"]
 Exponent = int
 
 __all__ = [
+    "Circuit",
+    "CircuitAction",
     "CliffordUnitary",
     "DensePauli",
     "FaultySimulation",
@@ -28,7 +30,9 @@ __all__ = [
     "PauliFault",
     "PauliGroup",
     "SparsePauli",
+    "SignedPauli",
     "UnitaryOpcode",
+    "action_of",
     "centralizer_of",
     "encoding_clifford_of",
     "is_diagonal_resource_encoder",
@@ -717,6 +721,124 @@ def encoding_clifford_of(
 
     Returns:
         Clifford unitary that maps logical Paulis to given generators.
+    """
+    ...
+
+@final
+class SignedPauli:
+    """A Pauli whose sign is an affine function of circuit outcomes."""
+
+    @property
+    def pauli(self) -> SparsePauli:
+        """The Pauli, including its outcome-independent sign."""
+        ...
+
+    @property
+    def outcomes_sign_mask(self) -> BitVector:
+        """Mask whose parity determines whether the Pauli sign is flipped."""
+        ...
+
+    def sign_support(self) -> list[int]:
+        """Indices of outcomes that contribute to the sign parity."""
+        ...
+
+    def __repr__(self) -> str: ...
+
+@final
+class CircuitAction:
+    """Logical action of a stabilizer circuit, including outcome-dependent signs.
+
+    Qubits in ``observables`` are indexed by ``input_qubits``. Qubits in
+    ``stabilizers`` are indexed by ``output_qubits``. In Choi-state stabilizers,
+    input-reference qubits come first and output qubits follow them.
+    """
+
+    @property
+    def observables(self) -> list[SparsePauli]: ...
+    @property
+    def stabilizers(self) -> list[SparsePauli]: ...
+    @property
+    def choi_state_stabilizers(self) -> list[SparsePauli]: ...
+    @property
+    def auxiliary_stabilizers(self) -> list[SparsePauli]: ...
+    @property
+    def signed_observables(self) -> list[SignedPauli]: ...
+    @property
+    def signed_stabilizers(self) -> list[SignedPauli]: ...
+    @property
+    def signed_choi_state_stabilizers(self) -> list[SignedPauli]: ...
+    @property
+    def signed_auxiliary_stabilizers(self) -> list[SignedPauli]: ...
+    @property
+    def input_qubits(self) -> list[int]: ...
+    @property
+    def output_qubits(self) -> list[int]: ...
+    @property
+    def auxiliary_qubits(self) -> list[int]: ...
+    @property
+    def outcome_count(self) -> int: ...
+    @property
+    def outcome_matrix(self) -> BitMatrix:
+        """Linear map from independent random bits to circuit outcomes."""
+        ...
+    @property
+    def outcome_shift(self) -> BitVector:
+        """Constant offset added after applying :attr:`outcome_matrix`."""
+        ...
+    def __repr__(self) -> str: ...
+
+@final
+class Circuit:
+    """Recorded stabilizer circuit that can be analyzed with :func:`action_of`.
+
+    This is a programmatic pauliverse circuit, not a parser for Stim circuit
+    text. It accepts Clifford, Pauli, measurement, and outcome-conditioned
+    operations through the same method names as the simulator classes.
+    """
+
+    def __new__(cls) -> "Circuit": ...
+    @property
+    def qubit_count(self) -> int: ...
+    @property
+    def outcome_count(self) -> int: ...
+    @property
+    def instruction_count(self) -> int: ...
+    def apply_unitary(
+        self, unitary_op: UnitaryOpcode, support: Sequence[int]
+    ) -> None: ...
+    def apply_pauli_exp(self, observable: SparsePauli) -> None: ...
+    def apply_pauli(
+        self, observable: SparsePauli, controlled_by: SparsePauli | None = None
+    ) -> None: ...
+    def apply_conditional_pauli(
+        self,
+        observable: SparsePauli,
+        outcomes: Sequence[int],
+        parity: bool = True,
+    ) -> None: ...
+    def apply_permutation(
+        self, permutation: Sequence[int], supported_by: Sequence[int] | None = None
+    ) -> None: ...
+    def apply_clifford(
+        self, clifford: CliffordUnitary, supported_by: Sequence[int] | None = None
+    ) -> None: ...
+    def measure(self, observable: SparsePauli) -> int: ...
+    def allocate_random_bit(self) -> int: ...
+    def action(
+        self, input_qubits: Sequence[int], output_qubits: Sequence[int]
+    ) -> CircuitAction: ...
+    def __repr__(self) -> str: ...
+
+def action_of(
+    circuit: Circuit,
+    input_qubits: Sequence[int],
+    output_qubits: Sequence[int],
+) -> CircuitAction:
+    """Compute the logical action of a recorded stabilizer circuit.
+
+    Raises:
+        ValueError: If simulation fails or an omitted auxiliary qubit remains
+            entangled with the input/output Choi state.
     """
     ...
 

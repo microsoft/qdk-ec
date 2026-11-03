@@ -2,6 +2,7 @@ use pyo3::prelude::*;
 
 mod enums;
 mod format_spec;
+mod py_action;
 mod py_clifford;
 mod py_dense_pauli;
 mod py_faulty_simulation;
@@ -12,6 +13,7 @@ mod py_sparse_pauli;
 mod simulation;
 
 pub use enums::PyUnitaryOp;
+pub use py_action::{py_action_of, PyCircuit, PyCircuitAction, PySignedPauli};
 pub use py_clifford::{
     py_encoding_clifford_of, py_is_diagonal_resource_encoder, py_split_phased_css, py_split_qubit_cliffords_and_css,
     py_unitary_from_diagonal_resource_state, PyCliffordUnitary,
@@ -29,6 +31,9 @@ pub use simulation::{PyOutcomeCompleteSimulation, PyOutcomeFreeSimulation, PyOut
 /// Will return Err
 #[pymodule]
 pub fn paulimer(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyCircuit>()?;
+    m.add_class::<PyCircuitAction>()?;
+    m.add_class::<PySignedPauli>()?;
     m.add_class::<PyDensePauli>()?;
     m.add_class::<PySparsePauli>()?;
     m.add_class::<PyPauliGroup>()?;
@@ -42,6 +47,7 @@ pub fn paulimer(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFault>()?;
     m.add_class::<PyPauliDistribution>()?;
     m.add_class::<PyOutcomeCondition>()?;
+    m.add_function(wrap_pyfunction!(py_action_of, m)?)?;
     m.add_function(wrap_pyfunction!(py_centralizer_of, m)?)?;
     m.add_function(wrap_pyfunction!(py_symplectic_form_of, m)?)?;
     m.add_function(wrap_pyfunction!(py_is_diagonal_resource_encoder, m)?)?;

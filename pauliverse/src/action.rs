@@ -329,6 +329,16 @@ impl CircuitAction {
     pub fn outcome_count(&self) -> usize {
         self.branch_bits_from_outcomes.input_dimension()
     }
+
+    /// Linear map from the action's independent random bits to circuit outcomes.
+    pub fn outcome_matrix(&self) -> &BitMatrix {
+        self.outcomes_from_branch_bits.matrix()
+    }
+
+    /// Constant offset added to [`CircuitAction::outcome_matrix`] when computing outcomes.
+    pub fn outcome_shift(&self) -> &BitVec {
+        self.outcomes_from_branch_bits.shift()
+    }
 }
 
 // ================================================================================================
