@@ -55,12 +55,14 @@ COMPOSE FTSyndrome {
     OUTPUT RepetitionCode 0
 }
 
-@REPROPAGATE
 COMPOSE FTPrepareZ {
     PrepareZ 0
     REPEAT ${d} {
         Syndrome 0
     }
+    OUTPUT RepetitionCode 0
+} ACTION {
+    R 0
     OUTPUT RepetitionCode 0
 }
 

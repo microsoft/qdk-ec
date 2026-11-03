@@ -3,4 +3,7 @@ GADGET SingleQubitLoss {
     H 0
     M 0
     READOUT rec[-1]
+} ACTION {
+    H 0
+    M 0
 }
