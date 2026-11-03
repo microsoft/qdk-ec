@@ -9,6 +9,9 @@ GADGET PrepareZ {
     R 0 1 2
     X_ERROR(0.05) 0 1 2
     OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET Syndrome {
@@ -20,6 +23,9 @@ GADGET Syndrome {
     X_ERROR(0.05) 1 3
     M 1 3
     OUTPUT RepetitionCode 0 2 4
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET MeasureZ {
@@ -27,6 +33,9 @@ GADGET MeasureZ {
     X_ERROR(0.05) 0 1 2
     M 0 1 2
     READOUT rec[-3] rec[-2] rec[-1]
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 # d=3 rounds of syndrome extraction

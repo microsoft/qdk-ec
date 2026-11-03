@@ -17,6 +17,9 @@ GADGET PrepareZ {
     R 0 1 2
 
     OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET MeasureZ {
@@ -27,6 +30,9 @@ GADGET MeasureZ {
     
     # define the logical readout; stim's OBSERVABLE_INCLUDE is an alias of READOUT
     READOUT rec[-3] rec[-2] rec[-1]
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 # for most cases, one should be able to define gadget without specifying checks manually
@@ -61,6 +67,9 @@ GADGET Idle {
     # and possibly multiple input virtual measurements and/or physical measurements
     CHECK rec[-2] rec[-4]
     CHECK rec[-1] rec[-3]
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 # compose multiple gadgets into a single gadget; the underlying gadgets are analyzed
@@ -97,6 +106,20 @@ GADGET EjectionBase {
     READOUT rec[-1]
 
     OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    INPUT RepetitionCode 0
+    RX 1
+    M 1
+    OUTPUT RepetitionCode 0
+}
+
+GADGET LogicalZ {
+    INPUT RepetitionCode 0 1 2
+    OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    INPUT RepetitionCode 0
+    Z 0
+    OUTPUT RepetitionCode 0
 }
 
 COMPOSE Ejection {
@@ -105,9 +128,8 @@ COMPOSE Ejection {
     # we can apply a conditional pauli correction by using the previous readout as control bit
     # and then apply a Pauli on the target logical qubits. The decoder handles these conditional
     # Pauli extremely efficient. Only Pauli is permitted but not arbitrary Clifford
-    CX rec[-1] 0
-    # One can also apply Pauli correction on any logical qubit in the COMPOSE or PROGRAM block
-    Z 0
+    CONDITIONAL rec[-1] X0 0
+    LogicalZ 0
     OUTPUT RepetitionCode 0
 }
 

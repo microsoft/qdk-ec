@@ -10,14 +10,23 @@ CODE Trivial [[1,1,1]] {
 GADGET PrepareX {
     RX 0
     OUTPUT Trivial 0
+} ACTION {
+    RX 0
+    OUTPUT Trivial 0
 }
 
 GADGET PrepareY {
     RY 0
     OUTPUT Trivial 0
+} ACTION {
+    RY 0
+    OUTPUT Trivial 0
 }
 
 GADGET PrepareZ {
+    RZ 0
+    OUTPUT Trivial 0
+} ACTION {
     RZ 0
     OUTPUT Trivial 0
 }
@@ -26,18 +35,27 @@ GADGET MeasureX {
     INPUT Trivial 0
     MX 0
     READOUT M0
+} ACTION {
+    INPUT Trivial 0
+    MX 0
 }
 
 GADGET MeasureY {
     INPUT Trivial 0
     MY 0
     READOUT M0
+} ACTION {
+    INPUT Trivial 0
+    MY 0
 }
 
 GADGET MeasureZ {
     INPUT Trivial 0
     MZ 0
     READOUT M0
+} ACTION {
+    INPUT Trivial 0
+    MZ 0
 }
 
 GADGET PrepareTZ {
