@@ -653,8 +653,10 @@ class Sampler:
         so most callers never pay for the per-gadget Clifford
         analysis, noise propagation, and check resolution that the
         full :func:`~deq.transpiler.jit_library_builder.build_jit_library`
-        performs. The first ``sampler.library`` access does pay for it;
-        subsequent accesses return the cached result.
+        performs. ACTION validation and READOUT AUTO inference also occur on
+        this first access, not when constructing the raw sampler. A physical
+        program can therefore sample successfully but have a logical contract
+        that fails validation here. Subsequent accesses return the cached result.
         """
         if self._library is None:
             from deq.transpiler.jit_library_builder import build_jit_library

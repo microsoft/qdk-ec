@@ -1,3 +1,4 @@
+# pylint: disable=no-member,too-many-return-statements
 """Expand stim noise channels in a gadget body into JIT ``Error`` rows,
 and compute the ``correction_propagation`` and ``physical_correction``
 matrices that the runtime uses to track logical observables across
@@ -18,12 +19,9 @@ tests.
 
 Two complementary techniques drive the computation:
 
-- **Heisenberg walk** (:func:`walk_pauli_forward`) propagates a single
-  Pauli at a body position forward through the remaining instructions,
-  tracking which real measurements it flips and the residual Pauli at
-  the body's end.  Used by :func:`compute_noise_errors` (each noise
-  mechanism's footprint) and by :func:`compute_implicit_readout_propagation`
-  (input-port-observable readouts).
+- **Frame propagation** batches injected Paulis through the decomposed circuit,
+    tracking which measurements and output observables they flip. It is used by
+    noise-error projection and implicit readout propagation.
 - **Symplectic flow analysis** (:func:`_compute_pc_logical_via_flows`)
   drives **all** logical-row entries of ``correction_propagation`` and
   ``physical_correction``.  A single GF(2) null-space computation on
@@ -43,10 +41,6 @@ This module provides:
 
 - :func:`enumerate_noise_mechanisms` — given a single noise instruction,
   yield ``(pauli_at_site, probability)`` pairs.
-- :func:`walk_pauli_forward` — given an initial Pauli at a body
-  position, propagate it through the rest of the body (Cliffords,
-  measurements, resets) and report which real measurements it flipped
-  and what residual Pauli is left at the end.
 - :func:`compute_correction_propagation` — assemble the cp matrix
   from flow analysis (logical rows), unfinished checks (stab rows),
   and virtual logical statements (FLIP).
@@ -55,10 +49,11 @@ This module provides:
 """
 
 from dataclasses import dataclass
-from typing import Iterator, Literal, Sequence
+from typing import Iterator, Literal, Sequence, cast
 
-import stim
 from binar import BitMatrix, BitVector, EchelonForm, null_space
+from paulimer import Circuit as PaulimerCircuit
+from paulimer import SparsePauli, UnitaryOpcode, action_of
 
 import deq.proto.deq_bin_pb2 as pb
 import deq.proto.deq_jit_pb2 as jit_pb
@@ -69,20 +64,22 @@ from deqagram import (
     GadgetDefinition,
     InputPort,
     Instruction,
-    LogicalPauliTarget,
     LossTarget,
+    LogicalPauliTarget,
     MeasurementRecordTarget,
     OutputPort,
+    PauliTarget,
     PhysicalMeasurementTarget,
     PropagateStatement,
+    ReadoutStatement,
     ReadoutTarget,
+    ReadoutTargetItem,
     VirtualLogicalStatement,
 )
 from deq.transpiler.circuit_lowering import (
     DecomposedBody,
     build_decomposed_body,
     flatten_body,
-    max_qubit_index,
 )
 from deq.transpiler.fault_propagation import (
     ErrorProjectionContext,
@@ -105,12 +102,11 @@ from deq.transpiler.stim_constants import (
     NOISE_INSTRUCTIONS_ALL,
     PASSTHROUGH_NOISE_INSTRUCTIONS,
     instruction_num_measurements,
-    pauli_name_to_int,
-    pauli_pair_to_stim,
-    pauli_product_to_stim,
-    pauli_string_to_symplectic,
-    pauli_terms_to_stim,
-    single_pauli_to_stim,
+    pauli_pair_as_sparse,
+    pauli_product_as_sparse,
+    sparse_pauli_to_symplectic,
+    pauli_terms_as_sparse,
+    single_pauli_as_sparse,
 )
 from deq.transpiler.stim_constants import qubit_indices as _qubit_indices
 
@@ -143,7 +139,7 @@ def enumerate_noise_mechanisms(
     num_qubits: int,
     *,
     else_chain_remaining: float = 1.0,
-) -> list[tuple[stim.PauliString, float]]:
+) -> list[tuple[SparsePauli, float]]:
     """Decompose a stim noise instruction into independent Pauli mechanisms.
 
     Each returned ``(pauli, prob)`` pair represents one independent
@@ -165,8 +161,6 @@ def enumerate_noise_mechanisms(
       is the same independent-error approximation (unlike
       ``DEPOLARIZE1/2``, which are converted exactly).
     - ``I_ERROR`` / ``II_ERROR`` produce no mechanisms.
-        - Loss targets in a correlated instruction are handled by the loss pass;
-            any accompanying Pauli targets still form one ordinary Pauli mechanism.
     """
     name = instr.name.upper()
     if name in PASSTHROUGH_NOISE_INSTRUCTIONS:
@@ -192,7 +186,7 @@ def enumerate_noise_mechanisms(
         prob = float(args[0])
         pauli = name[0]
         return [
-            (single_pauli_to_stim(pauli, q, num_qubits), prob)
+            (single_pauli_as_sparse(pauli, q, num_qubits), prob)
             for q in qubits
             if prob > 0
         ]
@@ -209,10 +203,10 @@ def enumerate_noise_mechanisms(
         prob = (1.0 - (1.0 - 4.0 * p / 3.0) ** 0.5) / 2.0
         if prob <= 0:
             return []
-        out: list[tuple[stim.PauliString, float]] = []
+        out: list[tuple[SparsePauli, float]] = []
         for q in qubits:
             for pauli in ("X", "Y", "Z"):
-                out.append((single_pauli_to_stim(pauli, q, num_qubits), prob))
+                out.append((single_pauli_as_sparse(pauli, q, num_qubits), prob))
         return out
 
     if name == "DEPOLARIZE2":
@@ -235,9 +229,7 @@ def enumerate_noise_mechanisms(
                 for p2 in ("I", "X", "Y", "Z"):
                     if p1 == "I" and p2 == "I":
                         continue
-                    out.append(
-                        (pauli_pair_to_stim(p1, q1, p2, q2, num_qubits), prob)
-                    )
+                    out.append((pauli_pair_as_sparse(p1, q1, p2, q2, num_qubits), prob))
         return out
 
     if name == "PAULI_CHANNEL_1":
@@ -251,7 +243,7 @@ def enumerate_noise_mechanisms(
         for q in qubits:
             for pauli, prob in probs.items():
                 if prob > 0:
-                    out.append((single_pauli_to_stim(pauli, q, num_qubits), prob))
+                    out.append((single_pauli_as_sparse(pauli, q, num_qubits), prob))
         return out
 
     if name == "PAULI_CHANNEL_2":
@@ -287,9 +279,7 @@ def enumerate_noise_mechanisms(
                     continue
                 out.append(
                     (
-                        pauli_pair_to_stim(
-                            label[0], q1, label[1], q2, num_qubits
-                        ),
+                        pauli_pair_as_sparse(label[0], q1, label[1], q2, num_qubits),
                         prob,
                     )
                 )
@@ -303,135 +293,21 @@ def enumerate_noise_mechanisms(
             prob *= else_chain_remaining
         if prob <= 0:
             return []
-        # Targets are Pauli targets like X3 Y4 Z5 (parsed as PauliTarget).
-        # Build a single PauliString from them.
         terms: list[tuple[int, str]] = []
         for target in instr.targets:
             if isinstance(target, LossTarget):
                 continue
-            # PauliTarget has .pauli ("X"/"Y"/"Z") and .index.
-            pauli = getattr(target, "pauli", None)
-            index = getattr(target, "index", None)
-            if pauli is None or index is None:
+            if not isinstance(target, PauliTarget):
                 raise ValueError(f"{name} target {target!r} is not a Pauli target")
-            if index >= num_qubits:
+            if target.index >= num_qubits:
                 raise ValueError(
-                    f"{name} target {target} references qubit {index} but the "
+                    f"{name} target {target} references qubit {target.index} but the "
                     f"gadget body only references qubits 0..{num_qubits - 1}"
                 )
-            terms.append((index, pauli))
-        return [(pauli_terms_to_stim(terms, num_qubits), prob)] if terms else []
+            terms.append((target.index, target.pauli))
+        return [(pauli_terms_as_sparse(terms, num_qubits), prob)] if terms else []
 
     raise ValueError(f"Unsupported noise instruction: {name}")
-
-
-# ---------------------------------------------------------------------------
-# Decomposed circuit builder
-# ---------------------------------------------------------------------------
-
-# Pre-computed tableaux for the base gates used by decomposed().
-_H_TABLEAU = stim.Tableau.from_named_gate("H")
-_S_TABLEAU = stim.Tableau.from_named_gate("S")
-_CX_TABLEAU = stim.Tableau.from_named_gate("CX")
-_X_TABLEAU = stim.Tableau.from_named_gate("X")
-
-
-# ---------------------------------------------------------------------------
-# Forward Pauli walker (decomposed)
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class _WalkResult:
-    flipped_real: set[int]
-    residual: stim.PauliString
-
-
-def walk_pauli_forward(
-    decomposed: DecomposedBody,
-    start_index: int,
-    initial: stim.PauliString,
-) -> _WalkResult:
-    """Propagate ``initial`` through ``decomposed.instructions[start_index:]``.
-
-    The decomposed body contains only ``{H, S, CX, M, R, MPAD}``
-    instructions (plus ``CX rec[-k] qubit`` for classically-controlled
-    X gates).  Returns the set of real measurement indices that the
-    propagated Pauli flipped along the way, and the residual Pauli at
-    the end.
-    """
-    flipped: set[int] = set()
-    current = stim.PauliString(initial)
-    current *= stim.PauliString(decomposed.qubit_count)
-    z_pauli = pauli_name_to_int("Z")
-    instructions = decomposed.instructions
-    meas_start_at = decomposed.measurement_start_at
-    # Track measurement indices in stim-circuit order to resolve rec[-k].
-    assert 0 <= start_index <= len(instructions)
-    measurements_before_start = (
-        meas_start_at[start_index]
-        if start_index < len(meas_start_at)
-        else decomposed.total_measurements
-    )
-    stim_meas_outcomes = [-1] * measurements_before_start
-
-    for i in range(start_index, len(instructions)):
-        inst = instructions[i]
-        name = inst.name
-        raw_targets = inst.targets_copy()
-        targets = [t.value for t in raw_targets]
-
-        if name == "H":
-            for q in targets:
-                current = current.after(_H_TABLEAU, targets=[q])
-
-        elif name == "S":
-            for q in targets:
-                current = current.after(_S_TABLEAU, targets=[q])
-
-        elif name == "CX":
-            for j in range(0, len(raw_targets), 2):
-                ctrl = raw_targets[j]
-                tgt = raw_targets[j + 1]
-                if ctrl.is_measurement_record_target:
-                    rec_idx = len(stim_meas_outcomes) + ctrl.value
-                    if stim_meas_outcomes[rec_idx] in flipped:
-                        current = current.after(_X_TABLEAU, targets=[tgt.value])
-                else:
-                    current = current.after(
-                        _CX_TABLEAU, targets=[ctrl.value, tgt.value]
-                    )
-
-        elif name == "M":
-            meas_start = meas_start_at[i]
-            z_basis = stim.PauliString(decomposed.qubit_count)
-            for offset, q in enumerate(targets):
-                real_idx = meas_start + offset
-                z_basis[q] = z_pauli
-                if not current.commutes(z_basis):
-                    flipped.add(real_idx)
-                z_basis[q] = 0
-                stim_meas_outcomes.append(real_idx)
-
-        elif name == "R":
-            for q in targets:
-                current[q] = 0
-
-        elif name == "MPAD":
-            # MPAD produces deterministic measurement results with no
-            # qubit interaction.  A propagated Pauli never flips an
-            # MPAD result, so just record the measurement indices.
-            meas_start = meas_start_at[i]
-            for offset in range(len(targets)):
-                stim_meas_outcomes.append(meas_start + offset)
-
-        else:
-            raise ValueError(
-                f"jit_noise_builder: unexpected instruction in decomposed "
-                f"circuit: {name}"
-            )
-
-    return _WalkResult(flipped_real=flipped, residual=current)
 
 
 # ---------------------------------------------------------------------------
@@ -455,21 +331,16 @@ def walk_pauli_forward(
 # sign offset absorbed by the affine ``FLIP`` column of
 # ``correction_propagation``.
 #
-# We solve this equation via a symplectic linear system over
-# :py:meth:`stim.Circuit.flow_generators`.  Every element of the
-# body's flow space that lies simultaneously in the input basis
-# span *and* the output basis span contributes one linear
-# constraint on the propagation matrix rows; jointly they pin
-# ``cp``, ``pc``, and the ``FLIP`` column up to any residual
-# GF(2) null space (which corresponds to output rows that are
-# only jointly determined — the linear-algebra solver picks one
-# self-consistent anchor).  This unifies handling of unitary
-# bodies (where the flow space is the body's tableau), bodies
-# with internal measurements (e.g. Floquet honeycomb rounds,
-# where the flow space encodes which measurement outcomes are
-# needed to close the operator equation), and multi-port merges
-# with joint-observable invariants (e.g. lattice-surgery
-# :math:`\\bar X_A \\bar X_B` preservation).
+# We derive the body's flow space from pauliverse's ``CircuitAction``:
+# signed Choi-state stabilizers provide input/output Pauli relations,
+# and the affine outcome code provides pure measurement constraints.
+# Every flow that lies simultaneously in the input basis span and the
+# output basis span contributes one linear constraint on the propagation
+# matrix rows; jointly they pin ``cp``, ``pc``, and the ``FLIP`` column
+# up to any residual GF(2) null space.  This unifies unitary bodies,
+# bodies with internal measurements (e.g. Floquet honeycomb rounds),
+# and multi-port merges with joint-observable invariants (e.g.
+# lattice-surgery :math:`\bar X_A \bar X_B` preservation).
 #
 # When an output observable is not determined by any flow (e.g. a
 # freshly prepared logical with no deterministic pre-image), the
@@ -477,6 +348,63 @@ def walk_pauli_forward(
 # observable's value as the default constant, which is correct as
 # long as no downstream gadget consumes the observable's specific
 # value.
+
+
+@dataclass(frozen=True)
+class _ActionFlow:
+    input_pauli: SparsePauli
+    output_pauli: SparsePauli
+    measurements: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class _RawActionFlow:
+    input_pauli: SparsePauli
+    output_pauli: SparsePauli
+    outcome_sign_mask: frozenset[int]
+
+
+def _sparse_pauli_to_symplectic(pauli: SparsePauli, num_qubits: int) -> list[bool]:
+    result = [False] * (2 * num_qubits)
+    for qubit in pauli.support:
+        character = pauli[qubit]
+        if character in ("X", "Y"):
+            result[qubit] = True
+        if character in ("Z", "Y"):
+            result[num_qubits + qubit] = True
+    return result
+
+
+def _split_signed_choi_pauli(
+    pauli: SparsePauli, num_qubits: int
+) -> tuple[SparsePauli, SparsePauli]:
+    """Convert a Choi stabilizer into its input/output flow Paulis."""
+    input_terms: dict[int, str] = {}
+    output_terms: dict[int, str] = {}
+    input_y_count = 0
+    for qubit in pauli.support:
+        character = pauli[qubit]
+        if qubit < num_qubits:
+            input_terms[qubit] = character
+            if character == "Y":
+                input_y_count += 1
+        else:
+            output_terms[qubit - num_qubits] = character
+
+    input_pauli = SparsePauli(cast(dict, input_terms))
+    output_pauli = SparsePauli(cast(dict, output_terms))
+    if input_y_count % 2:
+        input_pauli = -input_pauli
+
+    fixed_phase = pauli.phase
+    if fixed_phase == -1:
+        output_pauli = -output_pauli
+    elif fixed_phase != 1:
+        raise RuntimeError(
+            "jit_noise_builder: circuit action produced a non-real Choi "
+            f"stabilizer phase {fixed_phase!r}"
+        )
+    return input_pauli, output_pauli
 
 
 def _compute_pc_logical_via_flows(

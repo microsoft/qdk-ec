@@ -80,8 +80,8 @@ from deq.transpiler.loss.transpiler import transpile_inferred_loss_model
 from deq.transpiler.loss.api import LossModel
 from deq.transpiler.loss.model_neutral_atom import NeutralAtomLossModel
 from deq.transpiler.loss.model_none import NoLossModel
+from deq.transpiler.logical_action import automatic_readouts, synthesize_action
 from deq.transpiler.loss.syntax import transpile_declared_loss_model
-import stim
 
 from deq.spec.common import bitmatrix_from_sparse
 from deq.transpiler.code_validation import validate_code
@@ -91,8 +91,8 @@ from deq.transpiler.stim_constants import (
     NON_CLIFFORD_INSTRUCTIONS,
     is_loss_instruction,
     instruction_num_measurements,
-    split_mpp_targets,
 )
+from deq.transpiler.stim_gate_registry import GateData, gate_data, split_pauli_targets
 
 
 @dataclass(frozen=True)
@@ -175,14 +175,15 @@ def _measurement_tags_of(inst: Instruction) -> list[str]:
         # ``LOSS_ERROR`` (and other QDK-style passthrough extensions) are
         # unknown to upstream Stim; they produce no measurement bits.
         return []
-    gate = stim.gate_data(name)
+    gate = gate_data(name)
+    assert isinstance(gate, GateData)
     if not gate.produces_measurements:
         return []
     if gate.takes_pauli_targets:
         # MPP / SPP — one measurement per Pauli-product group.
         # The first PauliTarget in a group may be inverted (``!``).
         tags: list[str] = []
-        for group in split_mpp_targets(list(inst.targets)):
+        for group in split_pauli_targets(inst.targets, instruction_name=inst.name):
             prefix = "!" if group[0].inverted else ""
             paulis = "*".join(f"{pt.pauli}{pt.index}" for pt in group)
             tags.append(f"{name} {prefix}{paulis}")
@@ -245,7 +246,8 @@ def build_jit_library_artifacts(
     # statement -- so loss-free libraries stay loss-model-free and gain no dead
     # loss-generator error rows. ``NoLossModel`` opts out even when the circuit
     # does declare loss.
-    library_has_loss = not isinstance(loss_model, NoLossModel) and any(
+    loss_enabled = not isinstance(loss_model, NoLossModel)
+    library_has_loss = loss_enabled and any(
         (isinstance(statement, Instruction) and is_loss_instruction(statement))
         or isinstance(statement, LossStatement)
         for gadget in scaffold.gadgets
@@ -311,6 +313,7 @@ def build_jit_library_artifacts(
             ),
             metadata={
                 "loss_strategy": loss_model.config.to_json_object(),
+                "loss_enabled": loss_enabled,
                 **({"private_gadgets": scaffold.private_gadgets} if scaffold.private_gadgets else {}),
             },
         ),
@@ -335,7 +338,10 @@ def build_jit_program(qfile: DeqFile) -> jit_pb.JitLibrary:
     and check resolution, so it's typically more than an order of
     magnitude faster than :func:`build_jit_library`. The result is
     **not** decoder-compatible. Like the full builder, it exports only public
-    gadget types.
+    gadget types. ACTION contracts and READOUT AUTO equations are not analyzed
+    here: every READOUT contributes one placeholder regardless of its equation.
+    Use :func:`build_jit_library` to validate contracts and obtain decoder data.
+    This builder does not select a physical loss policy.
     """
     scaffold = _build_library_scaffold(qfile)
 
@@ -375,10 +381,18 @@ def build_jit_program(qfile: DeqFile) -> jit_pb.JitLibrary:
     return jit_pb.JitLibrary(
         port_types=sorted(scaffold.port_types, key=lambda p: p.base.ptype),
         gadget_types=sorted(
-            (gadget for gadget in gadget_types if gadget.base.name not in scaffold.private_gadgets),
+            (
+                gadget
+                for gadget in gadget_types
+                if gadget.base.name not in scaffold.private_gadgets
+            ),
             key=lambda gadget: gadget.base.gtype,
         ),
-        metadata={"private_gadgets": scaffold.private_gadgets} if scaffold.private_gadgets else {},
+        metadata=(
+            {"private_gadgets": scaffold.private_gadgets}
+            if scaffold.private_gadgets
+            else {}
+        ),
     )
 
 
@@ -431,6 +445,7 @@ def _build_library_scaffold(qfile: DeqFile) -> _LibraryScaffold:
     for code in codes:
         warn_unrecognized_decorators(code)
     for gadget in gadgets:
+        automatic_readouts(gadget)
         warn_unrecognized_decorators(gadget)
     for compose in composes:
         warn_unrecognized_decorators(compose)
@@ -740,7 +755,7 @@ def _build_jit_gadget_type(
     gadget body.  The propagation matrices and noise-derived ERROR
     rows are then computed against this externally supplied check basis
     so all downstream check indices remain self-consistent.  This is
-    used by the ``@REPROPAGATE`` compose path to graft the merge()
+    used by the composite ACTION path to graft the merge()
     pipeline's check structure onto a flat-circuit propagation /
     error derivation.
     """
@@ -876,10 +891,8 @@ def _build_jit_gadget_type(
     # CONDITIONAL R<j> statements and PROPAGATE R<k> terms in the body
     # are both translated faithfully into the ``logical_correction``
     # matrix (see :func:`_build_logical_correction` below).  PROPAGATE
-    # rows are authoritative: whatever the user declares is installed
-    # verbatim into ``correction_propagation`` / ``physical_correction``
-    # for that output row, with no basis-freedom check against the
-    # natural-Heisenberg derivation.
+    # rows are installed verbatim. With ACTION they constrain synthesis;
+    # without ACTION they retain their legacy override semantics.
 
     correction_propagation_pb, logical_physical_entries = (
         compute_correction_propagation(
@@ -920,6 +933,31 @@ def _build_jit_gadget_type(
         physical_conditionals=resolved_physical_conditionals,
         logical_physical_entries=logical_physical_entries,
     )
+    if gadget.action is not None:
+        (
+            correction_propagation_pb,
+            physical_correction_pb,
+            readout_propagation_pb,
+            readouts_pb,
+        ) = synthesize_action(
+            gadget,
+            codes,
+            readouts_pb,
+            readout_propagation_pb,
+            correction_propagation_pb,
+            physical_correction_pb,
+            logical_correction_pb,
+            propagations,
+        )
+        readout_flips = {
+            row
+            for row, column in zip(readout_propagation_pb.i, readout_propagation_pb.j)
+            if column == readout_propagation_pb.cols - 1
+        }
+        for index, readout in enumerate(readouts_pb):
+            readout.tag = _readout_tag(
+                list(readout.measurement_indices), index in readout_flips
+            )
 
     declared_errors = _build_errors(
         gadget,
@@ -1573,7 +1611,9 @@ def _resolve_measurement_target(
 
 
 def _render_readout(stmt: ReadoutStatement) -> str:
-    targets = " ".join(str(t) for t in stmt.targets)
+    if stmt.auto:
+        return "READOUT AUTO"
+    targets = " ".join(str(t) for t in stmt.targets) or "_"
     suffix = " FLIP" if stmt.flip else ""
     return f"READOUT {targets}{suffix}".rstrip()
 
@@ -1586,7 +1626,7 @@ def _xor_deduplicate(indices: list[int]) -> list[int]:
 
 
 def _readout_tag(measurement_indices: list[int], flip: bool) -> str:
-    body = " ".join(f"m{m}" for m in measurement_indices)
+    body = " ".join(f"m{m}" for m in measurement_indices) or "_"
     suffix = " FLIP" if flip else ""
     return f"READOUT {body}{suffix}".strip()
 

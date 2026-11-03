@@ -33,6 +33,7 @@ Transformations applied
 - ``PROGRAM`` definitions are emitted verbatim.
 """
 
+from dataclasses import replace
 from typing import Iterable, Sequence
 
 from deqagram import (
@@ -71,15 +72,18 @@ from deq.transpiler.check_plugins import compute_layout, resolve_gadget_checks
 from deq.transpiler.code_validation import validate_code
 from deq.transpiler.compose_builder import (
     _check_basis_from_jit_gadget_type,
+    bind_composed_readouts,
     compose_to_synthetic_gadget,
     expand_compose_circuit,
-    has_repropagate,
 )
 from deq.transpiler.jit_library_builder import (
     JitGadgetArtifacts,
     build_jit_library_artifacts,
 )
-from deq.transpiler.jit_noise_builder import compute_implicit_readout_propagation
+from deq.transpiler.jit_noise_builder import (
+    compute_implicit_readout_propagation,
+    resolved_readout_statements,
+)
 from deq.transpiler.loss.syntax import loss_model_to_statements
 from deq.transpiler.loss.api import LossModel
 from deq.spec.common import bitmatrix_of
@@ -141,7 +145,7 @@ def annotate(qfile: DeqFile, *, loss_model: LossModel | None = None) -> str:
     }
 
     # COMPOSE definitions visible up to (and including) each compose,
-    # used by ``compose_to_synthetic_gadget`` for nested @REPROPAGATE.
+    # used by ``compose_to_synthetic_gadget`` for nested composite actions.
     compose_so_far: dict[str, ComposeDefinition] = {}
 
     blocks: list[str] = []
@@ -161,8 +165,8 @@ def annotate(qfile: DeqFile, *, loss_model: LossModel | None = None) -> str:
                 )
             )
         elif isinstance(definition, ComposeDefinition):
-            if has_repropagate(definition):
-                # @REPROPAGATE: render via the standard GADGET pipeline so
+            if definition.action is not None:
+                # Render through the ACTION-checked GADGET pipeline so
                 # propagation matrices and ERROR rows come from circuit
                 # flow on the inlined body, not from sub-gadget matrix
                 # composition.  The check basis, however, comes from
@@ -172,7 +176,18 @@ def annotate(qfile: DeqFile, *, loss_model: LossModel | None = None) -> str:
                 # statements and the internally derived propagation /
                 # ERROR rows reference the same check indices.
                 synthetic = compose_to_synthetic_gadget(
-                    definition, gadget_defs, compose_so_far, codes
+                    definition,
+                    gadget_defs,
+                    compose_so_far,
+                    codes,
+                )
+                bind_composed_readouts(
+                    synthetic,
+                    codes,
+                    readouts=jit_by_name[definition.name].base.readouts,
+                    readout_propagation=jit_by_name[
+                        definition.name
+                    ].base.readout_propagation,
                 )
                 check_override = _check_basis_from_jit_gadget_type(
                     jit_by_name[definition.name], synthetic, codes
@@ -237,15 +252,7 @@ def _annotate_code(code: CodeDefinition, ptype: int | None = None) -> str:
             stab_str = _render_pauli_product(stab)
             if si in gen_map:
                 dp = sel.destabilizer_paulis[gen_map[si]]
-                terms = []
-                for q in range(len(dp)):
-                    v = dp[q]
-                    if v == 1:
-                        terms.append(f"X{q}")
-                    elif v == 2:
-                        terms.append(f"Y{q}")
-                    elif v == 3:
-                        terms.append(f"Z{q}")
+                terms = [f"{dp[qubit]}{qubit}" for qubit in dp.support]
                 ds_str = "*".join(terms) if terms else "I"
                 lines.append(
                     f"    STABILIZER {stab_str}"
@@ -307,7 +314,7 @@ def _annotate_gadget(
 
     When *check_override* is provided as ``(finished, unfinished)``, it
     replaces what :func:`resolve_gadget_checks` would derive from the
-    gadget body.  Used by ``@REPROPAGATE`` composes so the emitted
+    gadget body.  Used by action-bearing composes so the emitted
     CHECK statements match the merge-derived check basis (the same
     one the build pipeline grafts onto the flat-circuit propagation /
     error derivation).
@@ -330,7 +337,7 @@ def _annotate_gadget(
 
     # Use the plugin system to derive the final check basis,
     # respecting the gadget's @CHECKS decorator.  When the caller
-    # supplies an override (used by the @REPROPAGATE compose path to
+    # supplies an override (used by the composite ACTION path to
     # keep the merge-derived basis), use that instead.
     if check_override is not None:
         finished = check_override[0]
@@ -399,6 +406,21 @@ def _annotate_gadget(
     layout = compute_layout(gadget, codes)
     input_virtual_count = layout.input_virtual_count
     propagation = jit_gadget.base.readout_propagation
+    resolved_readouts = (
+        resolved_readout_statements(
+            gadget, codes, jit_gadget.base.readouts, propagation
+        )
+        if any(
+            isinstance(statement, ReadoutStatement) and statement.auto
+            for statement in flat_body
+        )
+        else []
+    )
+    readout_flips = {
+        row
+        for row, column in zip(propagation.i, propagation.j)
+        if column == propagation.cols - 1
+    }
 
     input_port_stab_counts = [len(codes[p.code_name].stabilizers) for p in input_ports]
     output_port_stab_counts = [
@@ -447,8 +469,16 @@ def _annotate_gadget(
                 propagation,
                 readout_counter,
                 layout=input_col_layout,
+                include_flip=False,
             )
-            lines.append(f"    {_render_readout_statement(stmt, comment)}")
+            resolved = (
+                replace(
+                    resolved_readouts[readout_counter], decorators=list(stmt.decorators)
+                )
+                if stmt.auto
+                else replace(stmt, flip=readout_counter in readout_flips)
+            )
+            lines.append(f"    {_render_readout_statement(resolved, comment)}")
             readout_counter += 1
         elif isinstance(stmt, ErrorStatement):
             error_index = declared_error_index_by_body[body_index]
@@ -533,6 +563,11 @@ def _annotate_gadget(
         )
     )
 
+    if gadget.action is not None:
+        lines.append("} ACTION {")
+        lines.extend(
+            f"    {statement}" for statement in flatten_body(gadget.action)
+        )
     lines.append("}")
     return "\n".join(lines)
 
@@ -875,7 +910,11 @@ def _render_readout_statement(
     stmt: ReadoutStatement,
     propagation_comment: str = "",
 ) -> str:
-    targets = " ".join(str(t) for t in stmt.targets)
+    if stmt.auto:
+        raise ValueError(
+            "unresolved READOUT AUTO cannot be emitted in annotated output"
+        )
+    targets = " ".join(str(t) for t in stmt.targets) or "_"
     suffix = " FLIP" if stmt.flip else ""
     comment = f"  {propagation_comment}" if propagation_comment else ""
     return f"READOUT {targets}{suffix}{comment}"
@@ -885,19 +924,21 @@ def _format_propagation_comment(
     propagation: util_pb.BitMatrix,
     row_index: int,
     layout: PortColumnLayout,
+    *,
+    include_flip: bool = True,
 ) -> str:
     """Format a ``# LX0 ...`` comment for one readout row.
 
-    Shows which input-frame bits flip this readout in addition to what
-    is already on the READOUT line — semantically, the readout value is
-    the XOR of everything on the line and everything in this comment.
+    Shows the complete input-frame dependence, including any explicit frame
+    terms on the READOUT line. ``include_flip=False`` omits the affine bit
+    when it has already been emitted as an executable FLIP suffix.
 
     *layout* provides the column-to-observable mapping and stabilizer
     generator indices for correct multi-port rendering.
     """
     affine_col = propagation.cols - 1
     row_cols = set(bitmatrix_of(propagation).rows[row_index].support)
-    has_affine = affine_col in row_cols
+    has_affine = include_flip and affine_col in row_cols
     cols_set = row_cols - {affine_col}
 
     parts: list[str] = []
@@ -1228,12 +1269,15 @@ def _render_composed_gadget(
         # The affine flip has no source in the flattened body (it originates
         # from a dropped VIRTUAL or a CONDITIONAL correction), so emit it as
         # an explicit ``FLIP`` token to keep the readout row round-tripping.
+        if not rec_refs:
+            rec_refs.append("_")
         if affine_col in binary_cols:
             rec_refs.append("FLIP")
         comment = _format_propagation_comment(
             prop,
             row_index,
             layout=input_col_layout,
+            include_flip=False,
         )
         suffix = f"  {comment}" if comment else ""
         lines.append("    READOUT " + " ".join(rec_refs) + suffix)
