@@ -16,7 +16,7 @@ from deqagram import (
     QubitTarget,
     Target,
 )
-from deq.transpiler.circuit_lowering import build_decomposed_body, flatten_body
+from deq.transpiler.circuits.lowering import build_decomposed_body, flatten_body
 from deq.transpiler.loss.api import (
     LossAnalysisState,
     LossGate,
@@ -30,7 +30,7 @@ from deq.transpiler.loss.loss_graph import (
     PauliInsertion,
     build_loss_event_graph,
 )
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import (
     ANNOTATION_INSTRUCTIONS,
     CORRELATED_ERROR_INSTRUCTIONS,
     CorrelatedErrorChain,
@@ -41,12 +41,12 @@ from deq.transpiler.stim_constants import (
     NON_CLIFFORD_PRODUCT_GATES,
     non_clifford_pauli_products,
     instruction_num_measurements,
-    split_mpp_targets,
 )
-from deq.transpiler.stim_gate_registry import (
+from deq.transpiler.circuits.gates import (
     GateData,
     decompose_instruction,
     gate_data,
+    split_pauli_targets,
 )
 
 
@@ -435,7 +435,9 @@ def _split_source_occurrences(statement: Instruction) -> list[Instruction]:
         ]
     if gate.takes_pauli_targets:
         occurrences: list[Instruction] = []
-        for pauli_group in split_mpp_targets(list(statement.targets)):
+        for pauli_group in split_pauli_targets(
+            statement.targets, instruction_name=statement.name
+        ):
             occurrence_targets: list[Target] = []
             for index, target in enumerate(pauli_group):
                 if index:

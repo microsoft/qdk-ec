@@ -16,13 +16,16 @@ from deqagram import (
     InputPort,
     OutputPort,
 )
-from deq.transpiler.circuit_lowering import DecomposedBody
+from deq.transpiler.circuits.lowering import DecomposedBody, resolve_record_outcome
 from deq.transpiler.jit_transpiler import (
     PortColumnLayout,
     select_stabilizer_generators,
 )
-from deq.transpiler.stim_constants import format_sparse_pauli, pauli_product_as_sparse
-from deq.transpiler.stim_gate_registry import PrimitiveInstruction
+from deq.transpiler.circuits.metadata import (
+    format_sparse_pauli,
+    pauli_product_as_sparse,
+)
+from deq.transpiler.circuits.gates import PrimitiveInstruction
 
 
 def build_port_paulis(
@@ -144,6 +147,11 @@ def _apply_instruction(
     real_measurement_outcomes: list[int],
     measurement_fault_columns: dict[int, int],
 ) -> None:
+    """Propagate deltas with frame-only resets and immediate measurement-fault injection.
+
+    Fixed measurement signs do not affect deltas. Unlike ideal circuit
+    construction, resets clear frames without producing hidden outcomes.
+    """
     targets = instruction.targets_copy()
     match instruction.name:
         case "H":
@@ -156,18 +164,22 @@ def _apply_instruction(
             for index in range(0, len(targets), 2):
                 control, target = targets[index], targets[index + 1]
                 if control.is_measurement_record_target:
-                    record_index = len(real_measurement_outcomes) + control.value
-                    assert 0 <= record_index < len(real_measurement_outcomes)
+                    outcome = resolve_record_outcome(
+                        real_measurement_outcomes, control.value
+                    )
                     propagator.apply_conditional_pauli(
                         SparsePauli.x(target.value),
-                        [real_measurement_outcomes[record_index]],
+                        [outcome],
                     )
                 else:
                     propagator.apply_unitary(_FRAME_CX, [control.value, target.value])
         case "M":
             for target in targets:
                 _measure_with_record_flips(
-                    propagator, SparsePauli.z(target.value), real_measurement_outcomes, measurement_fault_columns,
+                    propagator,
+                    SparsePauli.z(target.value),
+                    real_measurement_outcomes,
+                    measurement_fault_columns,
                 )
         case "R":
             for target in targets:
@@ -175,7 +187,10 @@ def _apply_instruction(
         case "MPAD":
             for _target in targets:
                 _measure_with_record_flips(
-                    propagator, SparsePauli.identity(), real_measurement_outcomes, measurement_fault_columns,
+                    propagator,
+                    SparsePauli.identity(),
+                    real_measurement_outcomes,
+                    measurement_fault_columns,
                 )
         case other:
             raise ValueError(
@@ -208,6 +223,8 @@ def propagate_pauli_mechanisms(
     )
     shots_by_start: dict[int, list[int]] = {}
     for shot, (start, _pauli) in enumerate(mechanisms):
+        if not 0 <= start <= len(body.instructions):
+            raise ValueError("Pauli fault boundary is outside the lowered body")
         shots_by_start.setdefault(start, []).append(shot)
     measurement_fault_columns: dict[int, int] = {}
     for fault_column, real_index in enumerate(measurement_flips, start=len(mechanisms)):
@@ -229,10 +246,15 @@ def propagate_pauli_mechanisms(
     for boundary, instruction in enumerate(body.instructions):
         inject_at(boundary)
         _apply_instruction(
-            propagator, instruction, real_measurement_outcomes, measurement_fault_columns,
+            propagator,
+            instruction,
+            real_measurement_outcomes,
+            measurement_fault_columns,
         )
     inject_at(len(body.instructions))
-    assert injected == len(mechanisms), "each Pauli mechanism must be injected exactly once"
+    assert injected == len(
+        mechanisms
+    ), "each Pauli mechanism must be injected exactly once"
 
     output_stabilizer_outcomes = [
         propagator.measure(pauli) for pauli in output_stabilizer_paulis

@@ -22,7 +22,9 @@ class NoLossModel:
 
     Selecting this model leaves every gadget without loss metadata and drops
     ``LOSS_ERROR`` from the exported Stim circuit, so the decoder and the
-    simulator agree that loss never happens. Use it when a circuit declares
+    simulator agree that loss never happens. The compiled library records
+    ``loss_enabled=False`` explicitly; merely omitting loss analysis does not
+    select this policy. Use it when a circuit declares
     ``LOSS_ERROR`` for other backends, or when its gates fall outside every
     built-in platform model's supported scope.
     """

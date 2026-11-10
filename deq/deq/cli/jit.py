@@ -2,7 +2,7 @@
 #   no-member: protobuf generated classes do not have members detected by pylint
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import arguably
@@ -12,7 +12,7 @@ from deq.compiler.jit_compiler import static_jit_compiler
 from deq.spec.common import bitmatrix_from_sparse
 
 if TYPE_CHECKING:
-    from deqagram import DeqFile
+    from deqagram import CodeDefinition, DeqFile, GadgetApplication, GadgetDefinition, ProgramDefinition
 
 
 @arguably.command
@@ -72,18 +72,16 @@ def transpile(
     a teleportation), and exposing those would make Stim reject the circuit
     as having non-deterministic observables.
     """
-    from deq.circuit.parser import render_and_parse_files
+    from deq.cli.util import load_deq_files
     from deq.transpiler.jit_library_builder import build_jit_library
     from deq.transpiler.loss import create_loss_model
-    from deq.circuit.mako_support import parse_mako_vars
-
-    if not deq_files:
-        raise ValueError("at least one .deq file is required")
 
     if detectors and program is None:
         raise ValueError("--detectors requires --program")
 
-    mako_vars = parse_mako_vars(mako) if mako else None
+    merged = load_deq_files(
+        deq_files, mako=mako, skip_mako_warning=skip_mako_warning
+    )
 
     if plugin:
         from deq.transpiler.check_plugins import register_plugin_file
@@ -91,10 +89,6 @@ def transpile(
         for p in plugin:
             name = register_plugin_file(p)
             print(f"Registered check plugin: {name!r} from {p}")
-
-    merged = render_and_parse_files(
-        list(deq_files), mako_defs=mako_vars, skip_mako_warning=skip_mako_warning
-    )
 
     jit_library = build_jit_library(
         merged,
@@ -302,7 +296,7 @@ def _annotate_stim_with_detectors(
     that determinism (which Stim then verifies).
     """
     from deq.spec.canonical import canonicalize
-    from deq.transpiler.stim_constants import circuit_num_measurements
+    from deq.transpiler.circuits.metadata import circuit_num_measurements
 
     try:
         canonical = canonicalize(static_jit_compiler(jit_library))
@@ -584,7 +578,7 @@ def _flatten_repeats(
 
 def _expand_program_calls(
     body: Sequence[object],
-    program_defs: dict[str, object],
+    program_defs: Mapping[str, object],
     gtype_names: set[str],
     wire_counter: list[int],
     expanding: frozenset[str] = frozenset(),
@@ -707,7 +701,7 @@ def _expand_program_calls(
 def compile_program_for_jit(
     jit_library: jit_pb.JitLibrary,
     program_def: "ProgramDefinition",  # noqa: F821 - imported lazily by caller
-    program_defs: dict[str, object] | None = None,
+    program_defs: Mapping[str, object] | None = None,
     codes: dict[str, "CodeDefinition"] | None = None,  # noqa: F821
 ) -> tuple[
     list[tuple[jit_pb.JitInstruction, "GadgetApplication"]],  # noqa: F821
@@ -1137,6 +1131,9 @@ def export_program_stim(
       so the next gadget starts from a clean state.
 
     A header comment per invocation prints the local→physical map.
+    Authored loss instructions are retained unless passthrough noise is disabled
+    or the library explicitly records ``loss_enabled=False``. Missing decoder
+    loss metadata does not mean the physical circuit is loss-free.
     """
     from deqagram import (
         Instruction,
@@ -1147,7 +1144,7 @@ def export_program_stim(
         Target,
     )
     from deqagram import MeasurementRecordTarget
-    from deq.transpiler.stim_constants import (
+    from deq.transpiler.circuits.metadata import (
         PASSTHROUGH_NOISE_INSTRUCTIONS,
         instruction_num_measurements,
     )
@@ -1155,12 +1152,12 @@ def export_program_stim(
     chunks: list[str] = []
     next_physical = 0
     next_meas_idx = 0
-    # Sample loss only when the compiled library carries the metadata a decoder
-    # needs to explain it; the ``none`` loss model leaves every gadget without it.
-    library_models_loss = any(
-        gadget_type.base.HasField("loss_model")
-        for gadget_type in jit_library.gadget_types
-    )
+    loss_enabled = True
+    if "loss_enabled" in jit_library.metadata.fields:
+        loss_policy = jit_library.metadata.fields["loss_enabled"]
+        if loss_policy.WhichOneof("kind") != "bool_value":
+            raise ValueError("JIT metadata loss_enabled must be a boolean")
+        loss_enabled = loss_policy.bool_value
     # (gid, port_index) -> list of physical qubit ids for that output port
     output_physicals: dict[tuple[int, int], list[int]] = {}
 
@@ -1334,7 +1331,7 @@ def export_program_stim(
             if not isinstance(stmt, Instruction):
                 continue
             if stmt.name.upper() in PASSTHROUGH_NOISE_INSTRUCTIONS and (
-                not library_models_loss or not include_passthrough_noise
+                not loss_enabled or not include_passthrough_noise
             ):
                 continue
             new_targets: list[Target] = []
@@ -1518,7 +1515,7 @@ def compile_(
 def parse_jit_program(
     jit_library: jit_pb.JitLibrary,
     program: str,
-    program_defs: dict[str, object] | None = None,
+    program_defs: Mapping[str, object] | None = None,
     codes: dict[str, "CodeDefinition"] | None = None,  # noqa: F821
 ) -> list[jit_pb.JitInstruction]:
     """Parse a ``.deq`` PROGRAM body string and return JIT instructions.

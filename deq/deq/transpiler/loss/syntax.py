@@ -33,7 +33,7 @@ from deqagram import (
     OutputPort,
 )
 from deq.transpiler.jit_transpiler import flatten_body
-from deq.transpiler.stim_constants import is_loss_instruction
+from deq.transpiler.circuits.metadata import is_loss_instruction
 
 
 @dataclass(frozen=True)

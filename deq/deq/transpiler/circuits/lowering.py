@@ -1,7 +1,8 @@
 # pylint: disable=invalid-name
 """Shared circuit preparation for decoder analyses.
 
-This module owns body views, Clifford lowering, and source-boundary mappings.
+This module owns body views, Clifford lowering, source-boundary mappings, and
+ideal primitive application to recorded circuits and outcome simulations.
 It does not depend on check discovery, logical-flow analysis, or fault
 propagation. Physical simulation uses the unlowered simulation view.
 """
@@ -9,6 +10,8 @@ propagation. Physical simulation uses the unlowered simulation view.
 from collections.abc import Sequence
 from dataclasses import dataclass
 from math import remainder
+
+from paulimer import Circuit, OutcomeCompleteSimulation, SparsePauli, UnitaryOpcode
 
 from deqagram import (
     CheckStatement,
@@ -29,7 +32,7 @@ from deqagram import (
     VirtualLogicalStatement,
 )
 from deq.defaults import DEFAULT_U3_AXIS_TOLERANCE
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import (
     ANNOTATION_INSTRUCTIONS,
     NON_CLIFFORD_AXES,
     NON_CLIFFORD_INSTRUCTIONS,
@@ -39,7 +42,7 @@ from deq.transpiler.stim_constants import (
     non_clifford_pauli_products,
     validate_non_clifford_instruction,
 )
-from deq.transpiler.stim_gate_registry import (
+from deq.transpiler.circuits.gates import (
     PrimitiveInstruction,
     decompose_instruction,
 )
@@ -128,6 +131,8 @@ def max_qubit_index(statements: Sequence[GadgetStatement]) -> int:
     max_idx = -1
     for stmt in statements:
         if isinstance(stmt, Instruction):
+            if stmt.name.upper() == "MPAD":
+                continue
             for target in stmt.targets:
                 if isinstance(target, QubitTarget):
                     max_idx = max(max_idx, target.index)
@@ -268,6 +273,90 @@ class DecomposedBody:
     total_measurements: int
     body_start_at: tuple[int, ...]
     qubit_count: int
+
+
+@dataclass(frozen=True)
+class CircuitOutcomes:
+    """Backend outcome IDs, separating source measurements from reset internals.
+
+    Measurement-record offsets address only ``measurement_outcomes``. Backend
+    IDs may also include pre-existing virtual outcomes and hidden reset outcomes.
+    """
+
+    measurement_outcomes: tuple[int, ...]
+    reset_outcomes: tuple[int, ...]
+
+
+def resolve_record_outcome(outcomes: Sequence[int], offset: int) -> int:
+    """Resolve a negative record offset without admitting hidden backend outcomes."""
+    index = len(outcomes) + offset
+    if not 0 <= index < len(outcomes):
+        raise ValueError(
+            f"measurement reference rec[{offset}] has no preceding outcome "
+            f"({len(outcomes)} available)"
+        )
+    return outcomes[index]
+
+
+def apply_decomposed_instructions(
+    circuit: Circuit | OutcomeCompleteSimulation,
+    instructions: Sequence[PrimitiveInstruction],
+) -> CircuitOutcomes:
+    """Apply ideal primitives with signed measurements and hidden reset outcomes.
+
+    The backend may already contain input preparation or virtual measurements.
+    Resets measure Z and conditionally apply X; their outcomes never enter the
+    source measurement record. Record offsets are local to this instruction
+    sequence. Measurement signs are applied before feedback.
+    Fault injection and frame-only resets belong to the separate fault walker.
+    """
+    measurements: list[int] = []
+    resets: list[int] = []
+    for instruction in instructions:
+        targets = instruction.targets
+        match instruction.name:
+            case "H":
+                for target in targets:
+                    circuit.apply_unitary(UnitaryOpcode.Hadamard, [target.value])
+            case "S":
+                for target in targets:
+                    circuit.apply_unitary(UnitaryOpcode.SqrtZ, [target.value])
+            case "CX":
+                for index in range(0, len(targets), 2):
+                    control, target = targets[index], targets[index + 1]
+                    if control.is_measurement_record_target:
+                        outcome = resolve_record_outcome(measurements, control.value)
+                        circuit.apply_conditional_pauli(
+                            SparsePauli.x(target.value), [outcome]
+                        )
+                    else:
+                        circuit.apply_unitary(
+                            UnitaryOpcode.ControlledX, [control.value, target.value]
+                        )
+            case "M":
+                for target in targets:
+                    observable = SparsePauli.z(target.value)
+                    if target.is_inverted_result_target:
+                        observable = -observable
+                    measurements.append(circuit.measure(observable))
+            case "R":
+                for target in targets:
+                    outcome = circuit.measure(SparsePauli.z(target.value))
+                    resets.append(outcome)
+                    circuit.apply_conditional_pauli(
+                        SparsePauli.x(target.value), [outcome]
+                    )
+            case "MPAD":
+                for target in targets:
+                    observable = SparsePauli.identity()
+                    if target.value:
+                        observable = -observable
+                    measurements.append(circuit.measure(observable))
+            case other:
+                raise ValueError(
+                    f"ideal circuit construction encountered unexpected primitive {other}"
+                )
+    return CircuitOutcomes(tuple(measurements), tuple(resets))
 
 
 def build_decomposed_body(

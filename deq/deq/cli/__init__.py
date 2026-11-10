@@ -13,6 +13,7 @@ from . import interpret
 from . import merge_errors
 from . import strip_tags
 from . import sample
+from . import logical_action
 
 
 # Subcommands implemented in the Rust runtime (`deq_runtime`) rather than in
