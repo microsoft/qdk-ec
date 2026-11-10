@@ -1,5 +1,5 @@
 # pylint: disable=invalid-name
-"""Shared Stim-format constants and paulimer conversion helpers."""
+"""Shared Stim-format metadata and paulimer conversion helpers."""
 
 from collections.abc import Iterable
 import math
@@ -15,7 +15,7 @@ from deqagram import (
     QubitTarget,
     Target,
 )
-from deq.transpiler.stim_gate_registry import GateData, gate_data, split_pauli_targets
+from deq.transpiler.circuits.gates import GateData, gate_data, split_pauli_targets
 
 _GATE_DATA = gate_data()
 assert isinstance(_GATE_DATA, dict)
@@ -101,21 +101,22 @@ def validate_non_clifford_instruction(instruction: Instruction) -> None:
     if name in NON_CLIFFORD_PRODUCT_GATES:
         non_clifford_pauli_products(instruction)
         return
-    if not instruction.targets or any(
-        not isinstance(target, QubitTarget) or target.inverted or target.index < 0
-        for target in instruction.targets
-    ):
+    if not instruction.targets:
         raise ValueError(f"{name} requires non-inverted qubit targets")
+    qubits: list[int] = []
+    for target in instruction.targets:
+        if not isinstance(target, QubitTarget) or target.inverted or target.index < 0:
+            raise ValueError(f"{name} requires non-inverted qubit targets")
+        qubits.append(target.index)
     group_size = 1
     if name in NON_CLIFFORD_TWO_QUBIT_GATES:
         group_size = 2
     elif name in NON_CLIFFORD_THREE_QUBIT_GATES:
         group_size = 3
-    if len(instruction.targets) % group_size:
+    if len(qubits) % group_size:
         raise ValueError(f"{name} requires groups of {group_size} qubit targets")
-    for offset in range(0, len(instruction.targets), group_size):
-        group = instruction.targets[offset : offset + group_size]
-        if len({target.index for target in group}) != group_size:
+    for offset in range(0, len(qubits), group_size):
+        if len(set(qubits[offset : offset + group_size])) != group_size:
             raise ValueError(
                 f"{name} requires distinct qubits within each target group"
             )

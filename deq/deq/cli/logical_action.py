@@ -1,11 +1,9 @@
-"""Report physical Pauli actions and candidate ACTION circuits as JSON."""
+"""Print equivalent logical circuits as directly copyable ACTION blocks."""
 
+from collections.abc import Iterator
 from contextlib import redirect_stdout
-from dataclasses import asdict
 from pathlib import Path
-import json
 import sys
-import traceback
 
 import arguably
 from deqagram import (
@@ -15,13 +13,9 @@ from deqagram import (
 
 from deq.circuit.parser import DefinitionIndex
 from deq.cli.util import load_deq_files
-from deq.transpiler.code_validation import MissingDefinitionError
-from deq.transpiler.action_synthesis import (
-    UnsupportedActionSynthesis,
+from deq.transpiler.actions.synthesis import (
     synthesize_action_circuit,
 )
-from deq.transpiler.pauli_action import compose_action, gadget_action
-from deq.transpiler.stim_constants import format_sparse_pauli
 
 
 @arguably.command
@@ -31,7 +25,7 @@ def logical_action(
     mako: list[str] | None = None,
     skip_mako_warning: bool = False,
 ) -> None:
-    """Print JSON containing logical Pauli flows and verified candidate ACTIONs.
+    """Print verified ACTION blocks, each preceded by a gadget-name comment.
 
     Args:
         deq_files: DEQ files to render and analyze, with imports.
@@ -39,8 +33,48 @@ def logical_action(
         mako: Mako key=value strings; implies --skip-mako-warning.
         skip_mako_warning: Suppress the renderer's Mako warning.
     """
-    with redirect_stdout(sys.stderr):
-        report = _reports(deq_files, gadgets, mako, skip_mako_warning)
-    print(json.dumps(report, indent=2, default=format_sparse_pauli))
+    for name, circuit in _actions(deq_files, gadgets, mako, skip_mako_warning):
+        print(f"# {name}\n{circuit}\n")
 
 
+def _actions(
+    deq_files: tuple[str, ...],
+    gadgets: list[str] | None,
+    mako: list[str] | None,
+    skip_mako_warning: bool,
+) -> Iterator[tuple[str, str]]:
+    try:
+        document = load_deq_files(
+            deq_files, mako=mako, skip_mako_warning=skip_mako_warning
+        )
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return
+    index = DefinitionIndex.from_file(document)
+    codes, gadget_defs, compose_defs = index.codes, index.gadgets, index.composes
+    requested = {name.strip() for name in gadgets} if gadgets else None
+    sources = {Path(path).resolve() for path in deq_files}
+    definitions: list[GadgetDefinition | ComposeDefinition] = [
+        *gadget_defs.values(),
+        *compose_defs.values(),
+    ]
+    for definition in definitions:
+        if requested is not None:
+            if definition.name not in requested:
+                continue
+        elif (
+            definition.source_file is None
+            or Path(definition.source_file).resolve() not in sources
+        ):
+            continue
+        try:
+            circuit = synthesize_action_circuit(
+                definition, codes, gadget_defs, compose_defs
+            )
+        except ValueError as error:
+            print(f"{definition.name}: {error}", file=sys.stderr)
+            continue
+        yield (
+            definition.name,
+            "ACTION {\n" + "".join(f"    {statement}\n" for statement in circuit) + "}",
+        )
