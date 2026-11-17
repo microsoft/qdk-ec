@@ -46,7 +46,7 @@ function scoped(tokens, text, scope) {
 }
 
 test("nested multiline metadata has keys, values, and scientific numbers", () => {
-  const tokens = tokenize(`@METADATA("mytool", {
+  const tokens = tokenize(`@METADATA(mytool={
   "enabled": true,
   "nothing": null,
   "items": [
@@ -60,9 +60,8 @@ GADGET Read {
   for (const key of ["enabled", "nothing", "items", "name", "flag"]) {
     scoped(tokens, `"${key}"`, "support.type.property-name.deq");
   }
-  for (const value of ["mytool", "ancilla"]) {
-    scoped(tokens, `"${value}"`, "string.quoted.double.deq");
-  }
+  scoped(tokens, "mytool", "variable.parameter.deq");
+  scoped(tokens, '"ancilla"', "string.quoted.double.deq");
   for (const number of ["1e-3", "-.5", ".25", "2.", "1E+6"]) {
     scoped(tokens, number, "constant.numeric.deq");
   }
@@ -78,7 +77,7 @@ GADGET Read {
 
 test("quoted delimiters and escaped quotes do not end metadata early", () => {
   const value = String.raw`") } ] # true null @START \"quoted\""`;
-  const tokens = tokenize(`@METADATA("tool", {"message": ${value}, "ok": true})
+  const tokens = tokenize(`@METADATA(tool={"message": ${value}, "ok": true})
 PROGRAM Main {
   Prepare 0
 }`);
@@ -91,7 +90,7 @@ PROGRAM Main {
 
 test("comments preserve multiline argument and array contexts", () => {
   const tokens = tokenize(`@METADATA( # annotation
-  "tool",
+  tool=
   [true, # array
    null]
 )
@@ -100,13 +99,13 @@ GADGET G {
 }`);
   scoped(tokens, "# annotation", "comment.line.number-sign.deq");
   scoped(tokens, "# array", "comment.line.number-sign.deq");
-  scoped(tokens, '"tool"', "string.quoted.double.deq");
+  scoped(tokens, "tool", "variable.parameter.deq");
   scoped(tokens, "true", "constant.language.boolean.deq");
   scoped(tokens, "null", "constant.language.null.deq");
 });
 
 test("object keys remain distinct from values across lines and comments", () => {
-  const tokens = tokenize(`@METADATA("tool", {
+  const tokens = tokenize(`@METADATA(tool={
   "key" # key description
     :
     "value",
@@ -127,13 +126,27 @@ test("metadata works inside CODE, GADGET, COMPOSE, and PROGRAM blocks", () => {
     ["PROGRAM Main", "Prepare 0"],
   ]) {
     const tokens = tokenize(`${header} {
-  @METADATA("record", {"tags": ["X", "Z"]})
+  @METADATA(record={"tags": ["X", "Z"]})
   ${statement}
 }`);
     scoped(tokens, "@METADATA", "entity.name.function.decorator.deq");
     scoped(tokens, '"tags"', "support.type.property-name.deq");
     scoped(tokens, '"X"', "string.quoted.double.deq");
   }
+});
+
+test("grouped and stacked metadata highlight dotted and quoted keyword keys", () => {
+  const tokens = tokenize(`@METADATA(key1="first", key2={"active": true})
+# @METADATA(disabled="commented out")
+@METADATA(tools.label="tag", "display name"="title")
+GADGET G {
+  M 0
+}`);
+  for (const key of ["key1", "key2", "tools.label", '"display name"']) {
+    scoped(tokens, key, "variable.parameter.deq");
+  }
+  scoped(tokens, "# @METADATA(disabled=\"commented out\")", "comment.line.number-sign.deq");
+  scoped(tokens, '"active"', "support.type.property-name.deq");
 });
 
 test("bare decorators and existing numeric keyword arguments still work", () => {

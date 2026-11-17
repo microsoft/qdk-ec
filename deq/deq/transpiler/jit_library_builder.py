@@ -21,7 +21,7 @@ from typing import Sequence
 import deq.proto.deq_bin_pb2 as pb
 import deq.proto.deq_jit_pb2 as jit_pb
 import deq.proto.util_pb2 as util_pb
-from deq.circuit.body_validation import is_private, validate_preselect
+from deq.circuit.body_validation import is_private, validate_metadata, validate_preselect
 from deqagram import (
     CheckTarget,
     CodeDefinition,
@@ -64,6 +64,7 @@ from deq.transpiler.jit_transpiler import (
     parse_checks_manual,
 )
 from deq.circuit.metadata import metadata_from
+from decimal import Decimal
 from deqagram import CheckStatement
 from deq.transpiler.check_plugins import (
     compute_layout,
@@ -435,8 +436,10 @@ def _build_library_scaffold(qfile: DeqFile) -> _LibraryScaffold:
         warn_unrecognized_decorators(code)
     for gadget in gadgets:
         warn_unrecognized_decorators(gadget)
+        validate_metadata(gadget.body, context="GADGET")
     for compose in composes:
         warn_unrecognized_decorators(compose)
+        validate_metadata(compose.body, context="COMPOSE")
 
     private_gadgets = sorted(
         definition.name for definition in [*gadgets, *composes]
@@ -620,14 +623,18 @@ def _pinned_id(decorators: Sequence[Decorator], decorator_name: str) -> int | No
                 f"got {deco.arguments!r}"
             )
         arg = deco.arguments[0]
-        if not isinstance(arg, int) or isinstance(arg, bool) or arg <= 0:
+        if (
+            not isinstance(arg, Decimal) or not arg.is_finite()
+            or arg != arg.to_integral_value() or not 0 < arg <= (1 << 64) - 1
+        ):
             raise ValueError(
-                f"@{decorator_name} argument must be a positive integer; "
+                f"@{decorator_name} argument must be a positive integer fitting uint64; "
                 f"got {arg!r}"
             )
-        if pinned is not None and pinned != arg:
+        value = int(arg)
+        if pinned is not None and pinned != value:
             raise ValueError(f"multiple conflicting @{decorator_name}(...) decorators")
-        pinned = arg
+        pinned = value
     return pinned
 
 
