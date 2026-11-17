@@ -23,16 +23,16 @@ artifacts off the returned :class:`ProgramArtifacts`.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, List, Optional
 
 from deqagram import (
     CodeDefinition,
     ComposeDefinition,
     GadgetDefinition,
     ProgramDefinition,
+    DeqFile,
 )
+from deq.circuit.parser import DefinitionIndex
 from deq.proto import deq_jit_pb2 as _jit_pb
-
 
 __all__ = [
     "ProgramArtifacts",
@@ -58,19 +58,15 @@ class ProgramDefinitions:
     composes: dict[str, ComposeDefinition] = field(default_factory=dict)
 
     @classmethod
-    def from_deq_file(cls, deq_file: Any) -> "ProgramDefinitions":
-        """Classify every top-level definition of ``deq_file`` by kind."""
-        result = cls()
-        for definition in deq_file.definitions:
-            if isinstance(definition, ProgramDefinition):
-                result.programs[definition.name] = definition
-            elif isinstance(definition, GadgetDefinition):
-                result.gadgets[definition.name] = definition
-            elif isinstance(definition, CodeDefinition):
-                result.codes[definition.name] = definition
-            elif isinstance(definition, ComposeDefinition):
-                result.composes[definition.name] = definition
-        return result
+    def from_deq_file(cls, deq_file: DeqFile) -> "ProgramDefinitions":
+        """Use the shared index and its duplicate-definition checks."""
+        definitions = DefinitionIndex.from_file(deq_file)
+        return cls(
+            programs=definitions.programs,
+            gadgets=definitions.gadgets,
+            codes=definitions.codes,
+            composes=definitions.composes,
+        )
 
     def get_program(self, name: str) -> ProgramDefinition:
         """Look up a ``PROGRAM`` by name.
@@ -113,15 +109,15 @@ class ProgramArtifacts:
     """
 
     library: _jit_pb.JitLibrary
-    instructions: List[_jit_pb.JitInstruction]
+    instructions: list[_jit_pb.JitInstruction]
     circuit: str
-    partition: List[int]
+    partition: list[int]
 
 
 def gadget_measurement_partition(
     library: _jit_pb.JitLibrary,
-    instructions: Optional[List[_jit_pb.JitInstruction]] = None,
-) -> List[int]:
+    instructions: list[_jit_pb.JitInstruction] | None = None,
+) -> list[int]:
     """Per-gadget measurement counts in instruction order.
 
     Returns the partition the runtime expects: one entry per
@@ -137,7 +133,7 @@ def gadget_measurement_partition(
 
 
 def transpile_program(
-    deq_file: Any,
+    deq_file: DeqFile,
     program_name: str,
     *,
     decoder_data: bool = True,
@@ -162,14 +158,17 @@ def transpile_program(
         :class:`~deq.proto.deq_jit_pb2.JitLibrary` via
         :func:`deq.transpiler.jit_library_builder.build_jit_library`.
         Use this when the result library will be fed into a decoder /
-        coordinator.
+        coordinator. This path validates ACTION contracts and resolves
+        READOUT AUTO equations using the decoder analysis.
 
         When ``False``, builds a program-only library via
         :func:`deq.transpiler.jit_library_builder.build_jit_program`,
         skipping per-gadget stabilizer simulation, noise propagation,
-        and check resolution. Typically more than an order of magnitude
+        check resolution, and ACTION verification. Typically more than an order of magnitude
         faster than the full build, and still supports VIRTUAL Pauli
-        corrections in PROGRAM bodies.
+        corrections in PROGRAM bodies. Readouts are count-only placeholders,
+        including AUTO declarations. Authored physical noise, including
+        LOSS_ERROR, is preserved without choosing a decoder loss model.
 
     ``COMPOSE`` definitions are inlined into synthetic gadgets via
     :func:`deq.transpiler.compose_builder.compose_to_synthetic_gadget`
@@ -202,8 +201,8 @@ def transpile_program(
     # it sees in the program; COMPOSEs only exist as synthetic gadgets
     # built by inlining their bodies. Process them in source order so
     # nested COMPOSEs can reference earlier ones.
-    gadgets_for_stim: dict[str, Any] = dict(definitions.gadgets)
-    compose_so_far: dict[str, Any] = {}
+    gadgets_for_stim = dict(definitions.gadgets)
+    compose_so_far: dict[str, ComposeDefinition] = {}
     for compose in definitions.composes.values():
         synthetic = compose_to_synthetic_gadget(
             compose, gadgets_for_stim, compose_so_far, definitions.codes
