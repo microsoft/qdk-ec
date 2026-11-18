@@ -1002,7 +1002,7 @@ fn parse_decorator(pair: Pair<Rule>) -> Result<Decorator, ParseError> {
             match arg.as_rule() {
                 Rule::keyword_argument => {
                     let mut kv = arg.into_inner();
-                    let key = kv.next().unwrap().as_str().to_string();
+                    let key = kv.next().unwrap().as_str().to_owned();
                     let value = parse_decorator_value(kv.next().unwrap())?;
                     arguments.push(DecoratorArg::Keyword { key, value });
                 }

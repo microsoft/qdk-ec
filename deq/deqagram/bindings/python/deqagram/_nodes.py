@@ -1,7 +1,7 @@
 """The dataclasses :func:`deqagram.parse` builds from a ``.deq`` file.
 
-Statements other than corrections carry their ``decorators``; several also
-record a 1-based ``source_line`` for diagnostics.
+Statements carry their ``decorators`` without interpreting their names; several
+also record a 1-based ``source_line`` for diagnostics.
 """
 
 from dataclasses import dataclass, field
@@ -794,10 +794,12 @@ class VirtualCorrection:
 
     paulis: list[tuple[str, int]]
     wire: int
+    decorators: list[Decorator] = field(default_factory=list)
 
     def __str__(self) -> str:
+        decos = "".join(f"{d}\n" for d in self.decorators)
         parts = "*".join(f"{p}{q}" for p, q in self.paulis)
-        return f"VIRTUAL {parts} {self.wire}"
+        return f"{decos}VIRTUAL {parts} {self.wire}"
 
 
 @dataclass
@@ -815,10 +817,12 @@ class ConditionalCorrection:
     readout_offset: int
     paulis: list[tuple[str, int]]
     wire: int
+    decorators: list[Decorator] = field(default_factory=list)
 
     def __str__(self) -> str:
+        decos = "".join(f"{d}\n" for d in self.decorators)
         parts = "*".join(f"{p}{q}" for p, q in self.paulis)
-        return f"CONDITIONAL rec[-{self.readout_offset}] {parts} {self.wire}"
+        return f"{decos}CONDITIONAL rec[-{self.readout_offset}] {parts} {self.wire}"
 
 
 ComposeStatement = (

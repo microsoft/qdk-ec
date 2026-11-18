@@ -35,14 +35,14 @@ fn timing_literals_roundtrip_without_float_rounding() {
 fn nested_metadata_and_code_annotations_roundtrip() {
     assert_roundtrip(
         r#"
-@METADATA("custom", {"values": [true, false, null, -2, 1.25, {"escaped": "a\"b\nc"}]})
+@METADATA(custom={"values": [true, false, null, -2, 1.25, {"escaped": "a\"b\nc"}]})
 CODE C [[3,1]] {
-    @METADATA("logical", ["X", "Z"])
+    @METADATA(logical=["X", "Z"])
     LOGICAL X0*X1*X2 Z0
-    @METADATA("stabilizer", {"group": 1})
+    @METADATA(stabilizer={"group": 1})
     STABILIZER Z0*Z1 Z1*Z2
 }
-PROGRAM P { @METADATA("iteration", {"tags": []}) REPEAT 2 { G 0 } }
+PROGRAM P { @METADATA(iteration={"tags": []}) REPEAT 2 { G 0 } }
 "#,
     );
 }
@@ -50,12 +50,58 @@ PROGRAM P { @METADATA("iteration", {"tags": []}) REPEAT 2 { G 0 } }
 #[test]
 fn malformed_metadata_literals_are_rejected() {
     for source in [
-        r#"@METADATA("key", {"a": 1, "a": 2}) GADGET G {}"#,
-        r#"@METADATA("key", {unquoted: 1}) GADGET G {}"#,
-        r#"@METADATA("key", [true false]) GADGET G {}"#,
-        r#"CODE C [[1,0]] { @METADATA("key", 1) STABILIZER }"#,
+        r#"@METADATA(key={"a": 1, "a": 2}) GADGET G {}"#,
+        "@METADATA(key={unquoted: 1}) GADGET G {}",
+        "@METADATA(key=[true false]) GADGET G {}",
+        "CODE C [[1,0]] { @METADATA(key=1) STABILIZER }",
     ] {
         assert!(source.parse::<DeqFile>().is_err(), "{source}");
+    }
+}
+
+#[test]
+fn identifier_keyword_names_are_generic_and_roundtrip() {
+    for name in ["METADATA", "CUSTOM"] {
+        let source = format!(r#"@{name}(tools_label="name", display_name=true, key3=null) GADGET G {{}}"#);
+        assert_roundtrip(&source);
+        let ast: DeqFile = source.parse().unwrap();
+        let Definition::Gadget(gadget) = &ast.definitions[0].node else {
+            panic!("expected GADGET");
+        };
+        assert_eq!(
+            gadget.decorators[0].arguments,
+            vec![
+                DecoratorArg::Keyword {
+                    key: "tools_label".into(),
+                    value: DecoratorValue::String("name".into())
+                },
+                DecoratorArg::Keyword {
+                    key: "display_name".into(),
+                    value: DecoratorValue::Bool(true)
+                },
+                DecoratorArg::Keyword {
+                    key: "key3".into(),
+                    value: DecoratorValue::Null
+                },
+            ],
+        );
+    }
+}
+
+#[test]
+fn non_identifier_keyword_names_are_rejected() {
+    for name in ["METADATA", "CUSTOM"] {
+        for key in [
+            "tools.label",
+            "\"label\"",
+            "\"display name\"",
+            "_label",
+            "1label",
+            "label-name",
+        ] {
+            let source = format!("@{name}({key}=true) GADGET G {{}}");
+            assert!(source.parse::<DeqFile>().is_err(), "{source}");
+        }
     }
 }
 
