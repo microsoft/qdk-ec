@@ -32,9 +32,9 @@ def resolve_checks(inp: CheckPluginInput) -> CheckPluginOutput:
     # max_weight is the total check weight including the OV index.
     max_weight: int | None = None
     if "max_weight" in inp.plugin_kwargs:
-        max_weight = int(inp.plugin_kwargs.pop("max_weight"))
+        max_weight = int(inp.plugin_kwargs.pop("max_weight"))  # type: ignore[arg-type]
     elif inp.plugin_args:
-        max_weight = int(inp.plugin_args[0])
+        max_weight = int(inp.plugin_args[0])  # type: ignore[arg-type]
     assert inp.plugin_kwargs == {}, f"unexpected plugin kwargs: {inp.plugin_kwargs}"
 
     if inp.num_ov == 0:

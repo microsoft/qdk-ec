@@ -135,18 +135,27 @@ test("metadata works inside CODE, GADGET, COMPOSE, and PROGRAM blocks", () => {
   }
 });
 
-test("grouped and stacked metadata highlight dotted and quoted keyword keys", () => {
+test("grouped and stacked metadata highlight identifier keyword names", () => {
   const tokens = tokenize(`@METADATA(key1="first", key2={"active": true})
 # @METADATA(disabled="commented out")
-@METADATA(tools.label="tag", "display name"="title")
+@METADATA(tools_label="tag", display_name="title", details={"display name": "label"})
 GADGET G {
   M 0
 }`);
-  for (const key of ["key1", "key2", "tools.label", '"display name"']) {
+  for (const key of ["key1", "key2", "tools_label", "display_name", "details"]) {
     scoped(tokens, key, "variable.parameter.deq");
   }
   scoped(tokens, "# @METADATA(disabled=\"commented out\")", "comment.line.number-sign.deq");
   scoped(tokens, '"active"', "support.type.property-name.deq");
+  scoped(tokens, '"display name"', "support.type.property-name.deq");
+});
+
+test("dotted and quoted names are not highlighted as keyword parameters", () => {
+  const tokens = tokenize('@CUSTOM(tools.label=1, "label"=2, label3=3)');
+  assert.deepEqual(
+    tokens.filter((token) => token.scopes.includes("variable.parameter.deq")).map((token) => token.text),
+    ["label3"],
+  );
 });
 
 test("bare decorators and existing numeric keyword arguments still work", () => {

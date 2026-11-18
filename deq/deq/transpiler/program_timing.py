@@ -15,7 +15,7 @@ from deq.proto.deq_bin_pb2 import Gadget
 from deq.proto.deq_jit_pb2 import JitInstruction
 
 MAX_TIME_NS = (1 << 63) - 1
-TIMING_METADATA_KEY = "deq.simulation.timing"
+TIMING_METADATA_KEY = "timing"
 
 
 def has_timing(body: Sequence[object]) -> bool:
@@ -99,7 +99,7 @@ def gadget_timing(gadget: Gadget) -> Timing | None:
         if not text.isascii() or not text.isdecimal() or len(text) > 19 or int(text) > MAX_TIME_NS:
             raise ValueError(f"{TIMING_METADATA_KEY}.{name} must fit nonnegative signed 63-bit nanoseconds")
         times.append(int(text))
-    timing = Timing(*times)
+    timing = Timing(start=times[0], duration=times[1])
     timing.end
     return timing
 
