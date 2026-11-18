@@ -174,18 +174,49 @@ def test_numeric_literals_have_one_exact_representation(name: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "source,reason",
+    "block,statement",
     [
-        ("GADGET G {\nR 0\n@FOO\n}\n", "at end of block have no target"),
-        ("COMPOSE C {\n@FOO\nCONDITIONAL rec[-1] X0 0\n}\n", "on a CONDITIONAL correction"),
-        ("PROGRAM P {\n@FOO\nCONDITIONAL rec[-1] X0 0\n}\n", "on a CONDITIONAL correction"),
-        ("PROGRAM P {\n@FOO\nVIRTUAL X0 0\n}\n", "on a VIRTUAL correction"),
+        ("COMPOSE", "CONDITIONAL rec[-1] X0 0"),
+        ("PROGRAM", "CONDITIONAL rec[-1] X0 0"),
+        ("PROGRAM", "VIRTUAL X0 0"),
     ],
 )
-def test_unstorable_decorator_warns(source: str, reason: str) -> None:
-    with pytest.warns(UserWarning, match=f"@FOO {reason}"):
-        definition = deqagram.parse(source).definitions[0]
-    assert len(definition.body) == 1
+@pytest.mark.parametrize("name", ["CUSTOM", "START", "DELAY", "METADATA"])
+def test_correction_decorators_are_opaque_and_roundtrip(block: str, statement: str, name: str) -> None:
+    source = f'''{block} B {{
+    REPEAT 2 {{
+        @{name}(value=[1, true, null, {{"nested": "data"}}])
+        @SECOND
+        {statement}
+    }}
+}}'''
+    definition = deqagram.parse(source).definitions[0]
+    assert isinstance(definition, (deqagram.ComposeDefinition, deqagram.ProgramDefinition))
+    repeat = definition.body[0]
+    assert isinstance(repeat, deqagram.RepeatBlock)
+    correction = repeat.body[0]
+    assert isinstance(correction, (deqagram.VirtualCorrection, deqagram.ConditionalCorrection))
+    assert correction.decorators == [
+        deqagram.Decorator(name, (deqagram.KeywordArg("value", [Decimal(1), True, None, {"nested": "data"}]),)),
+        deqagram.Decorator("SECOND"),
+    ]
+    repeated = deqagram.parse(f"{block} B {{ {repeat} }}").definitions[0]
+    assert isinstance(repeated, (deqagram.ComposeDefinition, deqagram.ProgramDefinition))
+    repeated_body = repeated.body[0]
+    assert isinstance(repeated_body, deqagram.RepeatBlock)
+    assert repeated_body.body[0] == correction
+
+
+@pytest.mark.parametrize("name", ["CUSTOM", "START", "DELAY", "METADATA"])
+@pytest.mark.parametrize("block", ["GADGET", "COMPOSE", "PROGRAM"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_dangling_decorators_are_rejected_uniformly(name: str, block: str, nested: bool) -> None:
+    body = f"@{name}"
+    if nested:
+        body = f"REPEAT 2 {{\n{body}\n}}\nG 0"
+    line = 3 if nested else 2
+    with pytest.raises(ValueError, match=f"@{name} at line {line} has no following statement"):
+        deqagram.parse(f"{block} B {{\n{body}\n}}")
 
 
 def test_identity_product_has_no_terms() -> None:

@@ -229,9 +229,7 @@ fn compose_statement<'py>(
         ComposeStatement::InputPort(port) => self::port(model, "InputPort", port, attached, line),
         ComposeStatement::OutputPort(port) => self::port(model, "OutputPort", port, attached, line),
         ComposeStatement::GadgetApplication(application) => gadget_application(model, application, attached, line),
-        ComposeStatement::ConditionalCorrection(correction) => {
-            conditional_correction(model, correction, attached)
-        }
+        ComposeStatement::ConditionalCorrection(correction) => conditional_correction(model, correction, attached),
         ComposeStatement::Repeat { .. } | ComposeStatement::Decorator(_) => {
             unreachable!("decorator attachment folds REPEAT blocks and decorators")
         }
@@ -258,9 +256,7 @@ fn program_statement<'py>(
             wire: correction.wire,
             decorators: decorators(model, attached)?,
         }),
-        ProgramStatement::ConditionalCorrection(correction) => {
-            conditional_correction(model, correction, attached)
-        }
+        ProgramStatement::ConditionalCorrection(correction) => conditional_correction(model, correction, attached),
         ProgramStatement::Repeat { .. } | ProgramStatement::Decorator(_) => {
             unreachable!("decorator attachment folds REPEAT blocks and decorators")
         }
