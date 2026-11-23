@@ -640,12 +640,13 @@ def _remap_stmt(
             decorators=stmt.decorators,
         )
     if isinstance(stmt, VirtualCorrection):
-        return VirtualCorrection(paulis=stmt.paulis, wire=wire_map[stmt.wire])
+        return VirtualCorrection(paulis=stmt.paulis, wire=wire_map[stmt.wire], decorators=stmt.decorators)
     if isinstance(stmt, ConditionalCorrection):
         return ConditionalCorrection(
             readout_offset=stmt.readout_offset,
             paulis=stmt.paulis,
             wire=wire_map[stmt.wire],
+            decorators=stmt.decorators,
         )
     if isinstance(stmt, Instruction):
         new_targets = [
@@ -748,6 +749,7 @@ def _expand_program_calls(
         RepeatBlock,
         VirtualCorrection,
     )
+    from deq.circuit.body_validation import validate_metadata
 
     result: list[object] = []
     for stmt in body:
@@ -814,6 +816,7 @@ def _expand_program_calls(
 
         sub_prog = program_defs[name]
         assert isinstance(sub_prog, ProgramDefinition)
+        validate_metadata(sub_prog.body, context="PROGRAM")
         sub_inputs, sub_outputs = _program_ports(sub_prog)
         sub_body: list[object] = [
             item for item in sub_prog.body if not isinstance(item, (InputPort, OutputPort))
@@ -960,6 +963,9 @@ def compile_program_for_jit(
     from deq.transpiler.compose_builder import (
         emit_conditional_correction_instruction,
     )
+    from deq.circuit.body_validation import validate_metadata
+
+    validate_metadata(program_def.body, context="PROGRAM")
     inputs, outputs = _program_ports(program_def)
     if inputs or outputs:
         raise ValueError(

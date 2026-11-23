@@ -2,16 +2,14 @@
 use crate::controller::static_controller::static_controller_client::StaticControllerClient;
 #[cfg(feature = "cli")]
 use crate::coordinator;
-#[cfg(feature = "cli")]
-use crate::misc::bit_vector;
 use crate::simulator::DeterministicRng;
 use crate::simulator::common::{CommonSimulatorConfig, DelayBatch, Sampler, load_stim_circuit};
 #[cfg(feature = "cli")]
 use crate::simulator::common::{DecoderClient, ErrorSet, run_simulation_loop};
-#[cfg(feature = "cli")]
-use crate::util::BitVector;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "cli")]
+use std::time::{Duration, Instant};
 #[cfg(feature = "cli")]
 use structdoc::StructDoc;
 #[cfg(feature = "cli")]
@@ -60,16 +58,15 @@ impl StaticSimulator {
             self.embedded_rhai_script.as_deref(),
             self.config.common.logical_assert_filepath.as_deref(),
         );
-
-        let delay_schedule = if self.config.common.strict_timing {
-            self.delay_schedule.clone()
+        let schedule = if self.config.common.strict_timing {
+            std::mem::take(&mut self.delay_schedule)
         } else {
             vec![]
         };
         let mut client = StaticDecoderClient {
             client: None,
             endpoint,
-            delay_schedule,
+            schedule,
             last_latency_secs: 0.0,
         };
         run_simulation_loop(
@@ -88,14 +85,39 @@ impl StaticSimulator {
 struct StaticDecoderClient {
     client: Option<StaticControllerClient<tonic::transport::Channel>>,
     endpoint: tonic::transport::Endpoint,
-    delay_schedule: Vec<DelayBatch>,
+    schedule: Vec<DelayBatch>,
     last_latency_secs: f64,
+}
+
+#[cfg(feature = "cli")]
+impl StaticDecoderClient {
+    async fn deliver(
+        &mut self,
+        sample: &ErrorSet,
+        start: usize,
+        end: usize,
+    ) -> Result<Vec<coordinator::Readouts>, tonic::Status> {
+        let request = coordinator::Outcomes {
+            outcomes: Some(crate::misc::bit_vector::slice(&sample.measurements, start, end - start)),
+            loss_mask: sample
+                .loss_mask
+                .as_ref()
+                .map(|mask| crate::misc::bit_vector::slice(mask, start, end - start)),
+            ..Default::default()
+        };
+        let response = self.client.as_mut().unwrap().decode_gadgets(request).await?;
+        Ok(response.into_inner().readouts)
+    }
 }
 
 #[cfg(feature = "cli")]
 impl DecoderClient for StaticDecoderClient {
     async fn initialize(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.client = Some(StaticControllerClient::connect(self.endpoint.clone()).await?);
+        self.client = Some(
+            StaticControllerClient::connect(self.endpoint.clone())
+                .await?
+                .max_decoding_message_size(usize::MAX),
+        );
         Ok(())
     }
 
@@ -103,78 +125,65 @@ impl DecoderClient for StaticDecoderClient {
         &mut self,
         sample: &ErrorSet,
     ) -> Result<Vec<coordinator::Readouts>, Box<dyn std::error::Error + Send + Sync>> {
+        self.decode_at(sample, Instant::now()).await
+    }
+
+    async fn decode_at(
+        &mut self,
+        sample: &ErrorSet,
+        origin: Instant,
+    ) -> Result<Vec<coordinator::Readouts>, Box<dyn std::error::Error + Send + Sync>> {
         self.last_latency_secs = 0.0;
-        let client = self.client.as_mut().unwrap();
-
-        if self.delay_schedule.is_empty() {
-            let t0 = std::time::Instant::now();
-            let response = client
-                .decode_gadgets(coordinator::Outcomes {
-                    gid: 0,
-                    outcomes: Some(sample.measurements.clone()),
-                    modifiers: vec![],
-                    loss_mask: sample.loss_mask.clone(),
-                    decoder_seed: None,
-                })
-                .await;
-            self.last_latency_secs = t0.elapsed().as_secs_f64();
-            return Ok(response?.into_inner().readouts);
+        let total = usize::try_from(sample.measurements.size)?;
+        crate::misc::validation::validate_outcomes(
+            &sample.measurements,
+            sample.loss_mask.as_ref(),
+            sample.measurements.size,
+        )?;
+        if self.schedule.is_empty() {
+            let result = self.deliver(sample, 0, total).await;
+            self.last_latency_secs = origin.elapsed().as_secs_f64();
+            return Ok(result?);
         }
-
-        let all_bits = bit_vector::unpack_bits(&sample.measurements.data, sample.measurements.size);
-        let all_loss_bits: Option<Vec<bool>> =
-            sample.loss_mask.as_ref().map(|bv| bit_vector::unpack_bits(&bv.data, bv.size));
-        let mut gadget_readouts = Vec::new();
-        let mut prev_count = 0usize;
-        let n_batches = self.delay_schedule.len();
-
-        for (i, batch) in self.delay_schedule.iter().enumerate() {
-            let sleep_duration = if i == 0 {
-                batch.delay_seconds
-            } else {
-                batch.delay_seconds - self.delay_schedule[i - 1].delay_seconds
-            };
-            if sleep_duration > 0.0 {
-                tokio::time::sleep(std::time::Duration::from_secs_f64(sleep_duration)).await;
+        let mut previous = 0;
+        let mut previous_completion = Duration::ZERO;
+        for batch in &self.schedule {
+            let completion = Duration::from_nanos(batch.delay_ns);
+            if batch.cumulative_count <= previous || batch.cumulative_count > total || completion < previous_completion {
+                return Err("invalid chronological measurement schedule".into());
             }
-
-            let end = batch.cumulative_count.min(all_bits.len());
-            let slice = &all_bits[prev_count..end];
-            let partial = BitVector {
-                size: slice.len() as u64,
-                data: bit_vector::pack_bits(slice),
-            };
-            let partial_loss = all_loss_bits.as_ref().map(|lb| {
-                let loss_slice = &lb[prev_count..end];
-                BitVector {
-                    size: loss_slice.len() as u64,
-                    data: bit_vector::pack_bits(loss_slice),
-                }
-            });
-            prev_count = end;
-
-            let t0 = std::time::Instant::now();
-            let response = client
-                .decode_gadgets(coordinator::Outcomes {
-                    gid: 0,
-                    outcomes: Some(partial),
-                    modifiers: vec![],
-                    loss_mask: partial_loss,
-                    decoder_seed: None,
-                })
+            origin.checked_add(completion).ok_or("completion deadline overflow")?;
+            previous = batch.cumulative_count;
+            previous_completion = completion;
+        }
+        if previous != total {
+            return Err("schedule does not consume every sample measurement".into());
+        }
+        let timer = crate::misc::deadline::DeadlineTimer::new()?;
+        if self.schedule[0].delay_ns > 0 {
+            self.deliver(sample, 0, 0).await?;
+        }
+        let mut previous = 0;
+        let mut readouts = vec![];
+        for index in 0..self.schedule.len() {
+            let batch = &self.schedule[index];
+            let end = batch.cumulative_count;
+            timer
+                .wait_until(
+                    origin
+                        .checked_add(Duration::from_nanos(batch.delay_ns))
+                        .ok_or("completion deadline overflow")?,
+                )
                 .await?;
-            if i == n_batches - 1 {
-                self.last_latency_secs = t0.elapsed().as_secs_f64();
-            }
-            gadget_readouts.extend(response.into_inner().readouts);
+            readouts = self.deliver(sample, previous, end).await?;
+            previous = end;
         }
-
-        Ok(gadget_readouts)
+        self.last_latency_secs = origin.elapsed().saturating_sub(previous_completion).as_secs_f64();
+        Ok(readouts)
     }
 
     async fn reset(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let client = self.client.as_mut().unwrap();
-        client.reset(()).await?;
+        self.client.as_mut().unwrap().reset(()).await?;
         Ok(())
     }
 
@@ -186,3 +195,7 @@ impl DecoderClient for StaticDecoderClient {
         self.last_latency_secs
     }
 }
+
+#[cfg(all(test, feature = "cli"))]
+#[path = "../../tests/unit/static_simulator_timing_test.rs"]
+mod tests;

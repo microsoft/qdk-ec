@@ -66,15 +66,21 @@ struct StaticControllerInfo {
     accumulated_measurements: Vec<usize>,
     /// the number of measurements in total
     total_measurements: usize,
+    #[cfg_attr(not(feature = "cli"), allow(dead_code))]
+    measurement_free_indices: Vec<usize>,
 }
 
 impl StaticControllerInfo {
     pub fn new(library: &bin::Library) -> Self {
         let mut accumulated_measurements: Vec<usize> = vec![];
         let mut total_measurements: usize = 0;
+        let mut measurement_free_indices = Vec::new();
         for instruction in library.program.iter() {
             if let bin::instruction::Create::Gadget(gadget) = instruction.create.as_ref().unwrap() {
                 let gadget_type = library.gadget_types.iter().find(|gt| gt.gtype == gadget.gtype).unwrap();
+                if gadget_type.measurements.is_empty() {
+                    measurement_free_indices.push(accumulated_measurements.len());
+                }
                 total_measurements += gadget_type.measurements.len();
                 accumulated_measurements.push(total_measurements);
             }
@@ -82,6 +88,7 @@ impl StaticControllerInfo {
         Self {
             accumulated_measurements,
             total_measurements,
+            measurement_free_indices,
         }
     }
 }
@@ -193,7 +200,7 @@ impl StaticController {
         state.outcomes.clear();
         state.loss_mask = None;
         state.decoder_seed = None;
-        state.pending_readouts.clear();
+        state.pending_readouts = vec![None; state.gid_vec.len()];
     }
 }
 
@@ -212,27 +219,6 @@ impl static_controller_server::StaticController for StaticController {
         &self,
         request: Request<coordinator::Outcomes>,
     ) -> std::result::Result<Response<BatchReadouts>, Status> {
-        self.decode_gadgets_through(request, None).await
-    }
-
-    async fn reset(&self, _request: Request<()>) -> std::result::Result<Response<()>, Status> {
-        let mut coordinator = self.wait_until_library_loaded().await;
-        self.reset_and_instantiate_all(&mut coordinator).await;
-        Ok(Response::new(()))
-    }
-}
-
-#[cfg(feature = "cli")]
-impl StaticController {
-    /// Deliver a batch through an explicit cumulative gadget boundary.
-    ///
-    /// Timed local callers use this boundary to keep measurement-free gadgets
-    /// pending until their own deadlines. `None` preserves measurement-driven RPC behavior.
-    pub async fn decode_gadgets_through(
-        &self,
-        request: Request<coordinator::Outcomes>,
-        completed_gadgets: Option<usize>,
-    ) -> Result<Response<BatchReadouts>, Status> {
         let request = request.into_inner();
         let coordinator = self.wait_until_library_loaded().await;
 
@@ -259,19 +245,6 @@ impl StaticController {
                 .is_none_or(|size| size > self.info.total_measurements)
             {
                 return Err(Status::invalid_argument("too many outcomes"));
-            }
-            if let Some(limit) = completed_gadgets {
-                if limit < state.next_index || limit > self.info.accumulated_measurements.len() {
-                    return Err(Status::invalid_argument("invalid cumulative gadget boundary"));
-                }
-                let expected = limit
-                    .checked_sub(1)
-                    .map_or(0, |index| self.info.accumulated_measurements[index]);
-                if state.outcomes.len() + outcomes.len() != expected {
-                    return Err(Status::invalid_argument(
-                        "outcomes do not match the cumulative gadget boundary",
-                    ));
-                }
             }
             let is_first_call_of_shot = state.decoder_seed.is_none();
             crate::coordinator::accept_decoder_seed(&mut state.decoder_seed, request.decoder_seed)?;
@@ -300,35 +273,50 @@ impl StaticController {
             }
             state.outcomes.extend_from_slice(&outcomes);
 
-            // send outcomes that are sufficient to decode a gadget
-            let mut eager = true;
-            while state.next_index < completed_gadgets.unwrap_or(self.info.accumulated_measurements.len()) {
+            let mut ready = if is_first_call_of_shot {
+                self.info.measurement_free_indices.clone()
+            } else {
+                vec![]
+            };
+            while state.next_index < self.info.accumulated_measurements.len() {
                 if state.outcomes.len() < self.info.accumulated_measurements[state.next_index] {
                     break; // insufficient outcomes
                 }
-                let gid = state.gid_vec[state.next_index];
-                let start = if state.next_index == 0 {
+                let previous = state
+                    .next_index
+                    .checked_sub(1)
+                    .map_or(0, |index| self.info.accumulated_measurements[index]);
+                if self.info.accumulated_measurements[state.next_index] > previous {
+                    ready.push(state.next_index);
+                }
+                state.next_index += 1;
+            }
+            let mut eager = true;
+            for dispatch_idx in ready {
+                let gid = state.gid_vec[dispatch_idx];
+                let start = if dispatch_idx == 0 {
                     0
                 } else {
-                    self.info.accumulated_measurements[state.next_index - 1]
+                    self.info.accumulated_measurements[dispatch_idx - 1]
                 };
-                let end = self.info.accumulated_measurements[state.next_index];
-                let slice: Vec<bool> = state.outcomes[start..end].into();
+                let end = self.info.accumulated_measurements[dispatch_idx];
+                let slice: Vec<bool> = if start == end {
+                    vec![]
+                } else {
+                    state.outcomes[start..end].into()
+                };
                 let bit_vector = BitVector {
                     size: slice.len() as u64,
                     data: crate::misc::bit_vector::pack_bits(&slice),
                 };
                 let loss_mask_bv = state.loss_mask.as_ref().map(|m| {
-                    let loss_slice: Vec<bool> = m[start..end].into();
+                    let loss_slice: Vec<bool> = if start == end { vec![] } else { m[start..end].into() };
                     BitVector {
                         size: loss_slice.len() as u64,
                         data: crate::misc::bit_vector::pack_bits(&loss_slice),
                     }
                 });
-                let dispatch_idx = state.next_index;
                 let decoder_seed = state.decoder_seed.flatten();
-                state.pending_readouts.push(None);
-                state.next_index += 1;
 
                 let coordinator_clone = coordinator.clone();
                 let mut decoding = Box::pin(async move {
@@ -395,6 +383,12 @@ impl StaticController {
             .map(|readouts| readouts.ok_or_else(|| Status::internal("missing readouts")))
             .collect::<Result<_, _>>()?;
         Ok(Response::new(BatchReadouts { readouts }))
+    }
+
+    async fn reset(&self, _request: Request<()>) -> std::result::Result<Response<()>, Status> {
+        let mut coordinator = self.wait_until_library_loaded().await;
+        self.reset_and_instantiate_all(&mut coordinator).await;
+        Ok(Response::new(()))
     }
 }
 

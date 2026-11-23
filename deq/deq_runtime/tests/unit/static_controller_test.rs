@@ -40,6 +40,61 @@ fn batch() -> Request<coordinator::Outcomes> {
 }
 
 #[tokio::test]
+async fn first_batch_releases_known_empty_gadgets_even_after_missing_measurements() {
+    let mut library = controller().library.clone();
+    library.gadget_types.push(bin::GadgetType {
+        gtype: 2,
+        ..Default::default()
+    });
+    let Some(bin::instruction::Create::Gadget(gadget)) = library.program[1].create.as_mut() else {
+        unreachable!()
+    };
+    gadget.gtype = 2;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), library.encode_to_vec()).unwrap();
+    let controller = Arc::new(StaticController::new(serde_json::json!({"filepath": file.path()})));
+    controller
+        .start(CoordinatorClient::Local(DynCoordinator::Mock(MockCoordinator::new())))
+        .await;
+    let empty = |with_loss| {
+        Request::new(coordinator::Outcomes {
+            outcomes: Some(BitVector::default()),
+            loss_mask: if with_loss { Some(BitVector::default()) } else { None },
+            decoder_seed: Some(42),
+            ..Default::default()
+        })
+    };
+    for with_loss in [false, true] {
+        assert!(
+            controller
+                .decode_gadgets(empty(with_loss))
+                .await
+                .unwrap()
+                .into_inner()
+                .readouts
+                .is_empty()
+        );
+        {
+            let state = controller.state.lock().await;
+            assert_eq!(state.next_index, 0);
+            assert!(state.pending_readouts[0].is_none());
+            assert_eq!(state.pending_readouts[1].as_ref().unwrap().gid, 2);
+        }
+        let mut measured = batch().into_inner();
+        measured.decoder_seed = Some(42);
+        measured.loss_mask = with_loss.then(|| BitVector { size: 1, data: vec![0] });
+        let readouts = controller
+            .decode_gadgets(Request::new(measured))
+            .await
+            .unwrap()
+            .into_inner()
+            .readouts;
+        assert_eq!(readouts.iter().map(|readout| readout.gid).collect::<Vec<_>>(), vec![1, 2]);
+        controller.reset(Request::new(())).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn malformed_batches_leave_input_and_seed_state_unchanged() {
     let controller = controller();
     controller
