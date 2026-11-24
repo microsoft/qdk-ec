@@ -5,6 +5,7 @@ include!("proto/deq.jit.rs");
 pub mod benchmark;
 pub mod jit_compiler;
 pub mod loss_compiler;
+pub mod sampler;
 
 use crate::bin;
 use crate::controller::jit_controller::TypeCache;

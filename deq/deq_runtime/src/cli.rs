@@ -42,6 +42,19 @@ enum Commands {
         #[clap(subcommand)]
         command: BenchmarkCommands,
     },
+    /// Stream physical measurement samples of a .deq.jit program to a Stim b8 file
+    SampleJit {
+        /// the .deq.jit library with an embedded program
+        input: std::path::PathBuf,
+        /// the output file; each shot is padded to a whole byte
+        output: std::path::PathBuf,
+        /// random seed; drawn from the OS when omitted
+        #[clap(long)]
+        seed: Option<u64>,
+        /// number of shots
+        #[clap(long, default_value_t = 1)]
+        shots: u64,
+    },
     /// Run the standard decoder test suite against a user-provided decoder
     #[cfg(feature = "python")]
     Test {
@@ -72,6 +85,23 @@ impl Cli {
             }
             Commands::Benchmark { command } => {
                 command.run().await;
+            }
+            Commands::SampleJit {
+                input,
+                output,
+                seed,
+                shots,
+            } => {
+                use rand::Rng;
+                let seed = seed.unwrap_or_else(|| rand::rng().next_u64());
+                let options = crate::jit::sampler::JitSampleOptions { seed, shots };
+                match crate::jit::sampler::sample_jit_file(&input, &output, &options) {
+                    Ok(summary) => println!("{}", summary.to_json(seed)),
+                    Err(error) => {
+                        eprintln!("sample-jit failed: {error}");
+                        std::process::exit(1);
+                    }
+                }
             }
             #[cfg(feature = "python")]
             Commands::Test { command } => {
