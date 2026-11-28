@@ -1354,12 +1354,71 @@ def compile_program_for_jit(
     for instruction, _ in instructions:
         instruction.gadget.expected_remote_references = consumers.get(instruction.gadget.gid, 0)
     if schedule.used:
-        return order_program(
+        instructions, assertions = order_program(
             [(instruction, application, len(gid_to_gadget_type[instruction.gadget.gid].base.readouts))
              for instruction, application in instructions],
             assertions, schedule,
         )
+    attach_assertion_metadata(
+        [instruction for instruction, _ in instructions],
+        assertions,
+        {gadget_type.base.gtype: len(gadget_type.base.readouts) for gadget_type in jit_library.gadget_types},
+    )
     return instructions, assertions
+
+
+ASSERTIONS_METADATA_KEY = "assertions"
+
+
+def attach_assertion_metadata(
+    instructions: list[jit_pb.JitInstruction],
+    assertions: list[tuple[list[int], bool, str]],
+    readout_counts: dict[int, int],
+) -> None:
+    """Record ``ASSERT_EQ`` parities on the gadgets that complete them.
+
+    The assertions are reduced by GF(2) elimination so that every row has a
+    distinct *pivot*: its largest program-wide logical readout index. A row
+    ``{"readouts": [i, ..., pivot], "value": v}`` is stored in
+    ``metadata["assertions"]`` of the instruction producing ``pivot``; the
+    reduced rows are equivalent to the original assertions. A streaming
+    sampler can therefore fix each pivot readout when it reaches that gadget,
+    after every other readout in the row is known. Consistent redundant
+    assertions are dropped; a contradiction is stored on the last instruction
+    as a row with no readouts and value ``true``, which samplers reject.
+    """
+    owners: list[int] = []
+    for position, instruction in enumerate(instructions):
+        if ASSERTIONS_METADATA_KEY in instruction.gadget.metadata:
+            raise ValueError(
+                f"gadget metadata key {ASSERTIONS_METADATA_KEY!r} is reserved for ASSERT_EQ"
+            )
+        owners.extend([position] * readout_counts[instruction.gadget.gtype])
+    rows: dict[int, tuple[frozenset[int], bool]] = {}
+    contradictory = False
+    for readout_indices, expected, _source in assertions:
+        row: frozenset[int] = frozenset()
+        for index in readout_indices:
+            row ^= {index}
+        value = bool(expected)
+        while row:
+            pivot = max(row)
+            if pivot not in rows:
+                rows[pivot] = (row, value)
+                break
+            other_row, other_value = rows[pivot]
+            row, value = row ^ other_row, value ^ other_value
+        else:
+            contradictory |= value
+    by_owner: dict[int, list[dict[str, object]]] = {}
+    for pivot, (row, value) in sorted(rows.items()):
+        by_owner.setdefault(owners[pivot], []).append(
+            {"readouts": sorted(row), "value": value}
+        )
+    if contradictory and instructions:
+        by_owner.setdefault(len(instructions) - 1, []).append({"readouts": [], "value": True})
+    for position, entries in by_owner.items():
+        instructions[position].gadget.metadata[ASSERTIONS_METADATA_KEY] = entries
 
 
 def export_program_stim(
