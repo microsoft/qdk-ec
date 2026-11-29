@@ -14,7 +14,7 @@ pub(crate) struct ProgramTiming {
     pub cumulative_measurements: Vec<usize>,
 }
 
-fn gadget_timing(gadget: &bin::Gadget) -> Result<Option<(u64, u64)>, String> {
+pub(crate) fn gadget_timing(gadget: &bin::Gadget) -> Result<Option<(u64, u64)>, String> {
     let Some(value) = gadget
         .metadata
         .as_ref()
@@ -55,6 +55,33 @@ pub(crate) fn validate(library: &jit::JitLibrary) -> Result<Option<ProgramTiming
     for instruction in &library.program {
         gadgets.push(instruction.gadget.as_ref().ok_or("missing gadget")?);
     }
+    validate_gadgets(
+        gadgets,
+        library.gadget_types.iter().filter_map(|definition| definition.base.as_ref()),
+    )
+}
+
+/// Validate a static library's simulation timing, if it declares any.
+#[cfg(any(feature = "cli", feature = "python"))]
+pub(crate) fn validate_static(library: &bin::Library) -> Result<Option<ProgramTiming>, String> {
+    validate_gadgets(
+        library
+            .program
+            .iter()
+            .filter_map(|instruction| match instruction.create.as_ref() {
+                Some(bin::instruction::Create::Gadget(gadget)) => Some(gadget),
+                _ => None,
+            }),
+        &library.gadget_types,
+    )
+}
+
+/// Validate the timing of gadgets in program order against their types.
+pub(crate) fn validate_gadgets<'a>(
+    gadgets: impl IntoIterator<Item = &'a bin::Gadget>,
+    types: impl IntoIterator<Item = &'a bin::GadgetType>,
+) -> Result<Option<ProgramTiming>, String> {
+    let gadgets: Vec<_> = gadgets.into_iter().collect();
     if !gadgets.iter().any(|gadget| {
         gadget
             .metadata
@@ -64,7 +91,7 @@ pub(crate) fn validate(library: &jit::JitLibrary) -> Result<Option<ProgramTiming
         return Ok(None);
     }
     let mut definitions = HashMap::new();
-    for definition in library.gadget_types.iter().filter_map(|definition| definition.base.as_ref()) {
+    for definition in types {
         if definitions.insert(definition.gtype, definition).is_some() {
             return Err(format!("duplicate gadget type {}", definition.gtype));
         }

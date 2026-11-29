@@ -74,21 +74,6 @@ enum Commands {
     },
 }
 
-/// Peak resident memory of this process, from `/proc/self/status` on Linux.
-#[cfg(feature = "simulator")]
-fn peak_rss_gib() -> Option<f64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let kib: f64 = status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmHWM:"))?
-        .trim()
-        .trim_end_matches("kB")
-        .trim()
-        .parse()
-        .ok()?;
-    Some(kib / f64::from(1 << 20))
-}
-
 #[cfg(feature = "python")]
 #[derive(Subcommand, Clone)]
 enum TestCommands {
