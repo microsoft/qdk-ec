@@ -10,19 +10,21 @@ RUST_CMAKE = Path(__file__).resolve().parents[1] / "bindings/c/cmake/QodecRust.c
 
 
 class RustTargetTests(unittest.TestCase):
-    def infer(self, **variables: str) -> subprocess.CompletedProcess[str]:
-        script = (
-            f'include("{RUST_CMAKE.as_posix()}")\n'
-            "qodec_rust_target(target)\n"
-            'message(STATUS "selected=${target}")\n'
-        )
+    def run_cmake(self, script: str, **variables: str) -> subprocess.CompletedProcess[str]:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "target.cmake"
-            path.write_text(script, encoding="utf-8")
+            path.write_text(f'include("{RUST_CMAKE.as_posix()}")\n{script}', encoding="utf-8")
             return subprocess.run(
                 ["cmake", *(f"-D{name}={value}" for name, value in variables.items()), "-P", str(path)],
                 capture_output=True, text=True, check=False,
             )
+
+    def infer(self, **variables: str) -> subprocess.CompletedProcess[str]:
+        return self.run_cmake(
+            "qodec_rust_target(target)\n"
+            'message(STATUS "selected=${target}")\n',
+            **variables,
+        )
 
     def test_rejects_non_x64_windows_targets_on_an_x64_host(self):
         for variable, architectures in (
@@ -54,6 +56,19 @@ class RustTargetTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("selected=aarch64-pc-windows-msvc", result.stdout)
+
+    def test_static_msvc_runtime_adds_rust_static_crt_flag(self):
+        result = self.run_cmake(
+            'qodec_cargo_environment(environment "x86_64-pc-windows-msvc")\n'
+            'message(STATUS "environment=${environment}")\n',
+            MSVC="ON",
+            QODEC_RUSTC="rustc",
+            CMAKE_LINKER="link.exe",
+            CMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=link.exe", result.stdout)
+        self.assertIn("-Ctarget-feature=+crt-static", result.stdout)
 
 
 if __name__ == "__main__":
