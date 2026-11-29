@@ -5,7 +5,7 @@ registry package that qodec-c needs to build (normal and build dependencies, all
 platforms) with the SHA-512 of its `.crate` archive, which `vcpkg_download_distfile`
 requires. Run it with the release's resolved Cargo.lock in the workspace root:
 
-    python qodec/tools/vcpkg_crates.py > <vcpkg>/ports/qodec/crates.cmake
+    python qodec/tools/vcpkg_crates.py > ports/qodec/crates.cmake
 """
 
 from collections.abc import Iterable

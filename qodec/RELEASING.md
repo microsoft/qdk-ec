@@ -125,7 +125,7 @@ To update the port for a new qodec source commit:
 
 ```bash
 cargo generate-lockfile   # or reuse the lockfile CI tested
-python qodec/tools/vcpkg_crates.py > <vcpkg>/ports/qodec/crates.cmake
+python qodec/tools/vcpkg_crates.py > ports/qodec/crates.cmake
 ```
 
 Update `REF` in `ports/qodec/portfile.cmake` to the new source commit. Then,

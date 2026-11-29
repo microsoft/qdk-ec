@@ -66,6 +66,9 @@ Set the qodec-specific cache variables `QODEC_CARGO`, `QODEC_RUSTC`, and
 `QODEC_RUST_TARGET` to override the Cargo executable, rustc executable, and
 Rust target triple. The prefix avoids conflicts with parent build variables.
 Only native x86_64 Linux, macOS, and Windows/MSVC targets are inferred.
+Inference uses the selected compiler architecture, not just the host processor.
+Other targets, including Visual Studio Win32 and ARM64 builds, require an
+explicit `QODEC_RUST_TARGET`.
 
 The package exports one imported target, `qodec::qodec`. The library files keep
 the `qodec_c` name because the core Rust crate already owns `qodec` in the same

@@ -6,18 +6,22 @@
 # INSTALL_NAME (macOS shared-library install name; empty otherwise).
 
 list(GET LIBRARY_FILES 0 location)
-set(contents "set_property(TARGET qodec::qodec APPEND PROPERTY IMPORTED_CONFIGURATIONS ${CONFIG})\n")
-string(APPEND contents "set_target_properties(qodec::qodec PROPERTIES\n")
-string(APPEND contents "    IMPORTED_LOCATION_${CONFIG} \"\${_IMPORT_PREFIX}/${location}\"")
+set(properties IMPORTED_LOCATION_${CONFIG} "\${_IMPORT_PREFIX}/${location}")
 list(LENGTH LIBRARY_FILES file_count)
 if(file_count GREATER 1)
     list(GET LIBRARY_FILES 1 import_library)
-    string(APPEND contents "\n    IMPORTED_IMPLIB_${CONFIG} \"\${_IMPORT_PREFIX}/${import_library}\"")
+    list(APPEND properties IMPORTED_IMPLIB_${CONFIG} "\${_IMPORT_PREFIX}/${import_library}")
 endif()
 if(INSTALL_NAME)
     # CMake needs this to add the library's directory to consumer rpaths.
-    string(APPEND contents "\n    IMPORTED_SONAME_${CONFIG} \"${INSTALL_NAME}\"")
+    list(APPEND properties IMPORTED_SONAME_${CONFIG} "${INSTALL_NAME}")
 endif()
+set(contents "set_property(TARGET qodec::qodec APPEND PROPERTY IMPORTED_CONFIGURATIONS ${CONFIG})\n")
+string(APPEND contents "set_target_properties(qodec::qodec PROPERTIES\n")
+while(properties)
+    list(POP_FRONT properties property value)
+    string(APPEND contents "    ${property} \"${value}\"\n")
+endwhile()
 string(APPEND contents ")\n")
 
 if(NATIVE_LIBRARIES_FILE)
