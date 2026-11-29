@@ -81,11 +81,27 @@ fn validate_gap_decoder_config(config: serde_json::Value) -> Result<serde_json::
                 .into(),
         );
     }
+    if config.get("pools").is_some() {
+        return Err(
+            "gap decoder configuration must not contain 'pools'; configure the shared pools in decoder-config".into(),
+        );
+    }
     Ok(config)
 }
 
 impl ServerConfigs {
+    /// Start the configured services.
+    ///
+    /// # Panics
+    /// Panics on invalid startup configuration, including a compiled coordinator
+    /// without a local static controller, or if a service cannot start.
     pub async fn run(self) {
+        if self.coordinator == coordinator::CoordinatorType::CompiledWindow {
+            assert!(
+                self.controller == controller::ControllerType::Static && !self.controller_use_remote_client,
+                "compiled-window requires the local static controller"
+            );
+        }
         let addr: core::net::SocketAddr = self.addr.parse().unwrap();
         let mut server = tonic::transport::Server::builder();
         let tcp_nodelay = true; // enabled by default
@@ -111,7 +127,10 @@ impl ServerConfigs {
 
         if let Some(trace_file) = self.trace.as_ref() {
             #[cfg(feature = "cli")]
-            crate::misc::fastrace::set_reporter(FileReporter::new(trace_file), Config::default());
+            crate::misc::fastrace::set_reporter(
+                FileReporter::new(trace_file),
+                Config::default().report_interval(std::time::Duration::from_millis(10)),
+            );
             #[cfg(not(feature = "cli"))]
             eprintln!("warning: --trace requires the 'fastrace' feature; ignoring trace_file={trace_file}");
         }
@@ -142,28 +161,56 @@ impl ServerConfigs {
         let (tx, rx) = oneshot::channel::<()>();
         // lastly, create the simulator and start it. the simulator acts as a client to the services
         let simulator = self.simulator.create(self.simulator_config);
-        let simulator_task = tokio::spawn(async move { simulator.start(endpoint, tx).await });
+        #[cfg(feature = "simulator")]
+        let compiled = self.coordinator == coordinator::CoordinatorType::CompiledWindow;
+        let simulator_task = tokio::spawn(async move {
+            // Compiled windows and Python-sampled replays deliver timed batches
+            // in process; other static runs use the standard controller RPC.
+            #[cfg(feature = "simulator")]
+            match (simulator, controller) {
+                (simulator::DynSimulator::Static(simulator), controller::DynController::Static(controller))
+                    if compiled || simulator.requires_local_controller() =>
+                {
+                    simulator.start_with_controller(endpoint, tx, controller).await;
+                }
+                (simulator::DynSimulator::StaticStream(simulator), controller::DynController::Static(controller)) => {
+                    simulator.start_with_controller(endpoint, tx, controller).await;
+                }
+                (simulator, _) => simulator.start(endpoint, tx).await,
+            }
+            #[cfg(not(feature = "simulator"))]
+            simulator.start(endpoint, tx).await;
+        });
 
         // serve the gRPC requests
         router.serve_with_incoming_shutdown(incoming, rx.map(drop)).await.unwrap();
 
         let simulator_result = simulator_task.await;
         #[cfg(feature = "cli")]
-        fastrace::flush();
+        crate::misc::fastrace::flush();
         simulator_result.expect("simulator task failed");
     }
 
     fn create_decoders(&self) -> (decoder::DynDecoder, Option<decoder::DynDecoder>) {
         let gap_config = validate_gap_decoder_config(self.gap_decoder_config.clone().unwrap_or_else(|| json!({})))
             .expect("invalid gap decoder configuration");
-        let hard = self.decoder.create(self.decoder_config.clone());
+        let mut decoder_config = self.decoder_config.clone();
+        if self.coordinator == coordinator::CoordinatorType::CompiledWindow
+            && self.decoder.supports_pools()
+            && let Some(object) = decoder_config.as_object_mut()
+            && !object.contains_key("pools")
+            && !object.contains_key("parallel")
+        {
+            object.insert("pools".into(), json!("auto"));
+        }
+        let hard = self.decoder.create(decoder_config);
         let gap = if self.gap_decoder.is_none() && self.gap_decoder_config.is_none() {
             None
         } else {
             Some(
                 self.gap_decoder
                     .unwrap_or(self.decoder)
-                    .create_with_thread_pool(gap_config, hard.thread_pool().cloned()),
+                    .create_with_execution(gap_config, hard.execution()),
             )
         };
         (hard, gap)
@@ -173,7 +220,17 @@ impl ServerConfigs {
     /// a network address. The `controller_use_remote_client` flag is ignored;
     /// in-process callers have no reason to pay gRPC overhead. Use
     /// [`LocalServer::bind_grpc`] to optionally expose a network endpoint on top.
+    ///
+    /// # Panics
+    /// Panics on invalid configuration, including a compiled coordinator without
+    /// a static controller, or if its workers cannot start.
     pub async fn build_local(self) -> Arc<LocalServer> {
+        if self.coordinator == coordinator::CoordinatorType::CompiledWindow {
+            assert!(
+                self.controller == controller::ControllerType::Static,
+                "compiled-window requires the static controller"
+            );
+        }
         let (decoder, gap_decoder) = self.create_decoders();
         let coordinator = self
             .coordinator
@@ -476,6 +533,36 @@ mod tests {
                 assert_eq!(gap.thread_pool().unwrap().current_num_threads(), 1);
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn locality_hard_and_gap_decoders_share_one_capacity_budget() {
+        let cpu = unsafe { libc::sched_getcpu() };
+        assert!(cpu >= 0);
+        let pools = serde_json::json!({"pools": [{"cpus": cpu.to_string()}]}).to_string();
+        let config = ServerConfigs::try_parse_from([
+            "server",
+            "--decoder",
+            "relay-bp",
+            "--decoder-config",
+            &pools,
+            "--gap-decoder",
+            "relay-bp-f32",
+        ])
+        .unwrap();
+        let (hard, gap) = config.create_decoders();
+        let gap = gap.unwrap();
+        let Some(decoder::DecoderExecution::Locality(hard_pool)) = hard.execution() else {
+            panic!("expected locality executor");
+        };
+        let Some(decoder::DecoderExecution::Locality(gap_pool)) = gap.execution() else {
+            panic!("expected locality executor");
+        };
+        assert!(Arc::ptr_eq(&hard_pool, &gap_pool));
+        assert_eq!(hard.execution_capacity(), Some(1));
+        assert_eq!(gap.execution_capacity(), Some(1));
+        assert!(validate_gap_decoder_config(serde_json::json!({"pools": []})).is_err());
     }
 
     #[test]

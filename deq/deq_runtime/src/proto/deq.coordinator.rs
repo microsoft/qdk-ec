@@ -132,6 +132,11 @@ pub struct Readouts {
     /// uncertainty. Does not add or change logical bits.
     #[prost(double, repeated, tag = "7")]
     pub frame_probabilities: ::prost::alloc::vec::Vec<f64>,
+    /// The gid of the latest gadget whose measurements these readouts depend on,
+    /// so a client can time a readout from the completion of its last input; 0
+    /// when the coordinator does not report it.
+    #[prost(uint64, tag = "8")]
+    pub latest_input_gid: u64,
 }
 /// Generated client implementations.
 #[cfg(feature = "cli")]

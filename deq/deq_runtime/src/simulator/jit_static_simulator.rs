@@ -31,8 +31,18 @@ use tokio::sync::watch;
 #[cfg_attr(feature = "cli", derive(StructDoc))]
 #[serde(deny_unknown_fields)]
 pub struct JitStaticSimulatorConfig {
-    /// the filepath to a Stim circuit file for sampling
+    /// the filepath to a Stim circuit file for sampling; unused with `samples_filepath`
+    #[serde(default)]
     pub filepath: String,
+    /// a Stim b8 file written by `deq sample --fast-dem` for this library; when
+    /// set, the program and its samples are streamed from disk instead of
+    /// sampling the Stim circuit, and logical errors are judged by the library's assertions
+    #[serde(default)]
+    pub samples_filepath: Option<String>,
+    /// Python sampling using the JIT library's measurement count and typed schedule.
+    #[cfg(feature = "python")]
+    #[serde(default)]
+    pub python_sampler: Option<super::python_sampler::PythonSamplerConfig>,
     /// the filepath to the JIT library containing gadget types, port types, and program
     pub jit_library_filepath: String,
     /// In strict timing, register gadgets this many seconds before their
@@ -79,13 +89,52 @@ impl JitStaticSimulator {
             .validate_registration_timing()
             .expect("invalid JIT registration timing");
         let seed: u64 = config.common.seed.unwrap_or_else(|| rand::rng().next_u64());
+        if config.samples_filepath.is_some() {
+            assert!(
+                config.filepath.is_empty(),
+                "set either filepath or samples_filepath, not both"
+            );
+            return Self {
+                config,
+                rng: DeterministicRng::seed_from_u64(seed),
+                sampler: Box::new(StreamedSamples),
+                jit_library: jit::JitLibrary::default(),
+                delay_schedule: vec![],
+                embedded_rhai_script: None,
+            };
+        }
 
         // Load JIT library (always needed for controller setup)
-        let jit_data = std::fs::read(&config.jit_library_filepath).unwrap();
-        let jit_library: jit::JitLibrary = prost::Message::decode(&mut jit_data.as_slice()).unwrap();
+        let jit_library = crate::jit::sampler::read_jit_library(&config.jit_library_filepath)
+            .unwrap_or_else(|error| panic!("failed to load '{}': {error}", config.jit_library_filepath));
 
-        let (sampler, delay_schedule, embedded_rhai_script) =
-            load_stim_circuit(&config.filepath, seed, config.common.skip_shots, config.common.strict_timing);
+        #[cfg(feature = "python")]
+        let python_sampling = config.python_sampler.as_ref().map(|sampler| {
+            assert!(
+                config.filepath.is_empty(),
+                "Python PROGRAM sampling cannot also specify a Stim filepath"
+            );
+            assert!(
+                config.common.logical_assert_filepath.is_some(),
+                "Python PROGRAM sampling requires logical assertions"
+            );
+            let timing = super::program_timing::validate(&jit_library)
+                .expect("invalid sampling program timing")
+                .expect("Python PROGRAM sampling requires typed timing metadata");
+            super::python_sampler::from_timed_program(sampler, seed, config.common.skip_shots, timing)
+        });
+        #[cfg(not(feature = "python"))]
+        let python_sampling = None;
+        #[cfg_attr(
+            not(feature = "python"),
+            allow(
+                clippy::unnecessary_literal_unwrap,
+                reason = "only Python sampling replaces the Stim circuit"
+            )
+        )]
+        let (sampler, delay_schedule, embedded_rhai_script) = python_sampling.unwrap_or_else(|| {
+            load_stim_circuit(&config.filepath, seed, config.common.skip_shots, config.common.strict_timing)
+        });
         if let Some(timing) = super::program_timing::validate(&jit_library).expect("invalid program timing") {
             super::program_timing::validate_stim(&timing, &delay_schedule).expect("invalid Stim/program timing");
         }
@@ -101,6 +150,23 @@ impl JitStaticSimulator {
 
     #[cfg(feature = "cli")]
     pub async fn start(mut self, endpoint: tonic::transport::Endpoint, shutdown: Sender<()>) {
+        if let Some(samples_filepath) = self.config.samples_filepath.clone() {
+            let lead = self
+                .config
+                .registration_lead_seconds
+                .map(super::program_timing::duration)
+                .transpose()
+                .expect("invalid registration lead")
+                .unwrap_or_default();
+            let config = super::jit_sample_stream::StreamConfig {
+                jit_library_filepath: self.config.jit_library_filepath.clone(),
+                samples_filepath,
+                registration_lead: lead,
+                common: self.config.common.clone(),
+            };
+            super::jit_sample_stream::run(config, endpoint, shutdown).await;
+            return;
+        }
         let rhai_engine = crate::simulator::rhai_assert::RhaiAssertEngine::build(
             &self.config.filepath,
             self.embedded_rhai_script.as_deref(),
@@ -133,6 +199,27 @@ impl JitStaticSimulator {
             &rhai_engine,
         )
         .await;
+    }
+}
+
+/// Placeholder sampler: streamed samples are read by the streaming client.
+struct StreamedSamples;
+
+impl Sampler for StreamedSamples {
+    fn sample(&self, _rng: &mut DeterministicRng) -> crate::simulator::common::ErrorSet {
+        panic!("streamed samples are read by the streaming JIT client")
+    }
+    fn sample_single_error(&self, _index: usize) -> crate::simulator::common::ErrorSet {
+        panic!("streamed samples do not support single-error iteration")
+    }
+    fn count_single_error(&self) -> usize {
+        panic!("streamed samples do not support single-error iteration")
+    }
+    fn readouts_match(&self, _actual: &crate::util::BitVector, _expected: &crate::util::BitVector) -> bool {
+        true
+    }
+    fn error_tag(&self, _marginal_index: usize, _error_index: usize) -> &str {
+        ""
     }
 }
 
@@ -612,7 +699,7 @@ mod tests {
         for coordinator in ["window", "monolithic"] {
             for workers in [1, 2] {
                 for lead in [None, Some(0.002)] {
-                    check_future_context_capacity(coordinator, lead, false, workers).await;
+                    check_future_context_capacity(coordinator, lead, false, workers, None).await;
                 }
             }
         }
@@ -621,7 +708,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reset_cancels_ready_work_waiting_for_graph_slots() {
         for coordinator in ["window", "monolithic"] {
-            check_future_context_capacity(coordinator, None, true, 1).await;
+            check_future_context_capacity(coordinator, None, true, 1, None).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explicit_ready_window_limit_preserves_future_inputs_and_cancellation() {
+        for cancel in [false, true] {
+            check_future_context_capacity("window", Some(0.002), cancel, 2, Some(1)).await;
         }
     }
 
@@ -634,6 +728,7 @@ mod tests {
         registration_lead_seconds: Option<f64>,
         cancel: bool,
         workers: u32,
+        ready_capacity: Option<u32>,
     ) {
         use crate::coordinator::{CoordinatorClient, DynCoordinator};
         use crate::server::ServerConfigs;
@@ -643,6 +738,15 @@ mod tests {
         const GADGETS: u64 = 65;
         let library = future_context_library(GADGETS);
         let decoder_config = serde_json::json!({"parallel": workers}).to_string();
+        let mut coordinator_config = if coordinator_name == "window" {
+            serde_json::json!({"buffer_radius": 128, "lookahead_radius": 0, "persistent_decoder": false})
+        } else {
+            serde_json::json!({"persistent_decoder": false})
+        };
+        if let Some(capacity) = ready_capacity {
+            coordinator_config["max_ready_windows"] = serde_json::json!(capacity);
+        }
+        let coordinator_config = coordinator_config.to_string();
         let config = ServerConfigs::try_parse_from([
             "server",
             "--decoder",
@@ -652,11 +756,7 @@ mod tests {
             "--coordinator",
             coordinator_name,
             "--coordinator-config",
-            if coordinator_name == "window" {
-                "{\"buffer_radius\":128,\"lookahead_radius\":0,\"persistent_decoder\":false}"
-            } else {
-                "{\"persistent_decoder\":false}"
-            },
+            &coordinator_config,
             "--controller",
             "jit",
         ])
@@ -671,7 +771,7 @@ mod tests {
             DynCoordinator::Monolithic(monolithic) => (&monolithic.decoding_slots, &monolithic.decoder),
             _ => panic!("expected a decoding coordinator"),
         };
-        let capacity = 2 * workers;
+        let capacity = ready_capacity.unwrap_or(2 * workers);
         assert_eq!(slots.available_permits(), usize::try_from(capacity).unwrap());
         let graph_slot = slots.acquire_many(capacity).await.unwrap();
         let endpoint =

@@ -182,3 +182,27 @@ pub async fn execute_in_cli<'a>(iter: impl Iterator<Item = &'a String> + Clone, 
     }
     Cli::parse_from(iter).run().await;
 }
+
+/// The detected topology and its default thread placement.
+///
+/// # Errors
+/// Fails when the topology cannot be detected.
+pub fn thread_plan_json() -> std::io::Result<String> {
+    use crate::misc::topology::{Topology, format_cpus};
+    let topology = Topology::detect()?;
+    let plan = topology.plan();
+    let frontend = format_cpus(&plan.frontend_cpus);
+    let document = serde_json::json!({
+        "topology": topology,
+        "frontend_cpus": frontend,
+        "environment": {"TOKIO_WORKER_THREADS": plan.tokio_worker_threads.to_string()},
+        "decoder_config": {"pools": plan.decoder_pools},
+        "coordinator_config": {
+            "worker_threads": plan.compiled_worker_threads,
+            "cpus": frontend,
+            "batch_size": 8,
+            "max_templates": 2048,
+        },
+    });
+    Ok(serde_json::to_string_pretty(&document).unwrap())
+}

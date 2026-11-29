@@ -5,6 +5,12 @@ use prost::Message;
 use std::io::Read;
 use std::path::Path;
 
+const LIBRARY_GADGET_TYPES: u64 = 2;
+const LIBRARY_PORT_TYPES: u64 = 3;
+const LIBRARY_CHECK_TYPES: u64 = 4;
+const LIBRARY_ERROR_TYPES: u64 = 5;
+const LIBRARY_PROGRAM: u64 = 6;
+
 /// A static library (`.deq.bin`, optionally gzip-compressed) read one program
 /// instruction at a time, after its types.
 pub struct ProgramStream {

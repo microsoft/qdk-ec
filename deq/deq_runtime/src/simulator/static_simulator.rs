@@ -1,5 +1,7 @@
 #[cfg(feature = "cli")]
-use crate::controller::static_controller::static_controller_client::StaticControllerClient;
+use crate::controller::static_controller::{
+    StaticController, static_controller_client::StaticControllerClient, static_controller_server::StaticController as _,
+};
 #[cfg(feature = "cli")]
 use crate::coordinator;
 use crate::simulator::DeterministicRng;
@@ -9,7 +11,10 @@ use crate::simulator::common::{DecoderClient, ErrorSet, run_simulation_loop};
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "cli")]
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 #[cfg(feature = "cli")]
 use structdoc::StructDoc;
 #[cfg(feature = "cli")]
@@ -20,7 +25,16 @@ use tokio::sync::oneshot::Sender;
 #[serde(deny_unknown_fields)]
 pub struct StaticSimulatorConfig {
     /// the filepath to a Stim circuit file
+    #[serde(default)]
     pub filepath: String,
+    /// Python sampling from typed PROGRAM metadata instead of a Stim file.
+    #[cfg(feature = "python")]
+    #[serde(default)]
+    pub python_sampler: Option<super::python_sampler::PythonSamplerConfig>,
+    /// Static library supplying the Python sampler's measurement count and schedule.
+    #[cfg(feature = "python")]
+    #[serde(default)]
+    pub program_filepath: Option<String>,
     /// common simulation configuration
     #[serde(flatten)]
     pub common: CommonSimulatorConfig,
@@ -40,8 +54,44 @@ impl StaticSimulator {
     pub fn new(config: serde_json::Value) -> Self {
         let config: StaticSimulatorConfig = serde_json::from_value(config).unwrap();
         let seed: u64 = config.common.seed.unwrap_or_else(|| rand::rng().next_u64());
-        let (sampler, delay_schedule, embedded_rhai_script) =
-            load_stim_circuit(&config.filepath, seed, config.common.skip_shots, config.common.strict_timing);
+        #[cfg(feature = "python")]
+        let python_sampling = config.python_sampler.as_ref().map(|sampler| {
+            assert!(
+                config.filepath.is_empty(),
+                "Python PROGRAM sampling cannot also specify a Stim filepath"
+            );
+            assert!(
+                config.common.logical_assert_filepath.is_some(),
+                "Python PROGRAM sampling requires logical assertions"
+            );
+            let path = config
+                .program_filepath
+                .as_ref()
+                .expect("Python PROGRAM sampling requires program_filepath");
+            let data = std::fs::read(path).expect("failed to read the sampling program");
+            let library: crate::bin::Library = prost::Message::decode(data.as_slice()).expect("invalid sampling program");
+            let timing = super::program_timing::validate_static(&library)
+                .expect("invalid sampling program timing")
+                .expect("Python PROGRAM sampling requires typed timing metadata");
+            super::python_sampler::from_timed_program(sampler, seed, config.common.skip_shots, timing)
+        });
+        #[cfg(feature = "python")]
+        assert!(
+            config.python_sampler.is_some() || config.program_filepath.is_none(),
+            "program_filepath requires python_sampler"
+        );
+        #[cfg(not(feature = "python"))]
+        let python_sampling = None;
+        #[cfg_attr(
+            not(feature = "python"),
+            allow(
+                clippy::unnecessary_literal_unwrap,
+                reason = "only Python sampling replaces the Stim circuit"
+            )
+        )]
+        let (sampler, delay_schedule, embedded_rhai_script) = python_sampling.unwrap_or_else(|| {
+            load_stim_circuit(&config.filepath, seed, config.common.skip_shots, config.common.strict_timing)
+        });
         Self {
             config,
             rng: DeterministicRng::seed_from_u64(seed),
@@ -51,21 +101,72 @@ impl StaticSimulator {
         }
     }
 
+    /// Whether this simulator can only deliver through a local static controller.
+    #[must_use]
+    pub fn requires_local_controller(&self) -> bool {
+        #[cfg(feature = "python")]
+        return self.config.python_sampler.is_some();
+        #[cfg(not(feature = "python"))]
+        false
+    }
+
     #[cfg(feature = "cli")]
-    pub async fn start(mut self, endpoint: tonic::transport::Endpoint, shutdown: Sender<()>) {
+    pub async fn start(self, endpoint: tonic::transport::Endpoint, shutdown: Sender<()>) {
+        self.run(endpoint, shutdown, None).await;
+    }
+
+    /// Use typed program timing and local delivery in strict timing mode.
+    #[cfg(feature = "cli")]
+    pub async fn start_with_controller(
+        self,
+        endpoint: tonic::transport::Endpoint,
+        shutdown: Sender<()>,
+        controller: Arc<StaticController>,
+    ) {
+        self.run(endpoint, shutdown, Some(controller)).await;
+    }
+
+    #[cfg(feature = "cli")]
+    async fn run(
+        mut self,
+        endpoint: tonic::transport::Endpoint,
+        shutdown: Sender<()>,
+        controller: Option<Arc<StaticController>>,
+    ) {
+        #[cfg(feature = "python")]
+        assert!(
+            self.config.python_sampler.is_none() || controller.is_some(),
+            "Python PROGRAM sampling requires a local static controller"
+        );
         let rhai_engine = crate::simulator::rhai_assert::RhaiAssertEngine::build(
             &self.config.filepath,
             self.embedded_rhai_script.as_deref(),
             self.config.common.logical_assert_filepath.as_deref(),
         );
-        let schedule = if self.config.common.strict_timing {
-            std::mem::take(&mut self.delay_schedule)
-        } else {
+        let timing = controller.as_ref().and_then(|controller| {
+            super::program_timing::validate_static(&controller.library).expect("invalid program timing")
+        });
+        if let Some(timing) = &timing {
+            super::program_timing::validate_stim(timing, &self.delay_schedule).expect("invalid Stim/program timing");
+        }
+        let schedule = if !self.config.common.strict_timing {
             vec![]
+        } else if let Some(timing) = &timing {
+            DeliveryBatch::from_program(timing)
+        } else {
+            self.delay_schedule
+                .iter()
+                .map(|batch| DeliveryBatch {
+                    cumulative_count: batch.cumulative_count,
+                    completion: Duration::from_nanos(batch.delay_ns),
+                    completed_gadgets: None,
+                })
+                .collect()
         };
         let mut client = StaticDecoderClient {
             client: None,
             endpoint,
+            local: controller.filter(|_| self.config.common.strict_timing),
             schedule,
             last_latency_secs: 0.0,
         };
@@ -82,10 +183,42 @@ impl StaticSimulator {
 }
 
 #[cfg(feature = "cli")]
+struct DeliveryBatch {
+    cumulative_count: usize,
+    completion: Duration,
+    completed_gadgets: Option<usize>,
+}
+
+#[cfg(feature = "cli")]
+impl DeliveryBatch {
+    fn from_program(timing: &super::program_timing::ProgramTiming) -> Vec<Self> {
+        let mut batches: Vec<Self> = Vec::new();
+        for (index, (&cumulative_count, &completion)) in
+            timing.cumulative_measurements.iter().zip(&timing.completions).enumerate()
+        {
+            if let Some(previous) = batches.last_mut()
+                && previous.completion == completion
+            {
+                previous.cumulative_count = cumulative_count;
+                previous.completed_gadgets = Some(index + 1);
+            } else {
+                batches.push(Self {
+                    cumulative_count,
+                    completion,
+                    completed_gadgets: Some(index + 1),
+                });
+            }
+        }
+        batches
+    }
+}
+
+#[cfg(feature = "cli")]
 struct StaticDecoderClient {
     client: Option<StaticControllerClient<tonic::transport::Channel>>,
     endpoint: tonic::transport::Endpoint,
-    schedule: Vec<DelayBatch>,
+    local: Option<Arc<StaticController>>,
+    schedule: Vec<DeliveryBatch>,
     last_latency_secs: f64,
 }
 
@@ -96,6 +229,7 @@ impl StaticDecoderClient {
         sample: &ErrorSet,
         start: usize,
         end: usize,
+        boundary: Option<usize>,
     ) -> Result<Vec<coordinator::Readouts>, tonic::Status> {
         let request = coordinator::Outcomes {
             outcomes: Some(crate::misc::bit_vector::slice(&sample.measurements, start, end - start)),
@@ -105,7 +239,11 @@ impl StaticDecoderClient {
                 .map(|mask| crate::misc::bit_vector::slice(mask, start, end - start)),
             ..Default::default()
         };
-        let response = self.client.as_mut().unwrap().decode_gadgets(request).await?;
+        let response = if let Some(local) = &self.local {
+            local.decode_gadgets_through(tonic::Request::new(request), boundary).await?
+        } else {
+            self.client.as_mut().unwrap().decode_gadgets(request).await?
+        };
         Ok(response.into_inner().readouts)
     }
 }
@@ -113,11 +251,14 @@ impl StaticDecoderClient {
 #[cfg(feature = "cli")]
 impl DecoderClient for StaticDecoderClient {
     async fn initialize(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.client = Some(
-            StaticControllerClient::connect(self.endpoint.clone())
-                .await?
-                .max_decoding_message_size(usize::MAX),
-        );
+        if self.local.is_none() {
+            self.client = Some(
+                StaticControllerClient::connect(self.endpoint.clone())
+                    .await?
+                    .max_decoding_message_size(usize::MAX),
+            );
+        }
+
         Ok(())
     }
 
@@ -141,41 +282,47 @@ impl DecoderClient for StaticDecoderClient {
             sample.measurements.size,
         )?;
         if self.schedule.is_empty() {
-            let result = self.deliver(sample, 0, total).await;
+            let result = self.deliver(sample, 0, total, None).await;
             self.last_latency_secs = origin.elapsed().as_secs_f64();
             return Ok(result?);
         }
         let mut previous = 0;
         let mut previous_completion = Duration::ZERO;
         for batch in &self.schedule {
-            let completion = Duration::from_nanos(batch.delay_ns);
-            if batch.cumulative_count <= previous || batch.cumulative_count > total || completion < previous_completion {
+            if batch.cumulative_count < previous || batch.cumulative_count > total || batch.completion < previous_completion
+            {
                 return Err("invalid chronological measurement schedule".into());
             }
-            origin.checked_add(completion).ok_or("completion deadline overflow")?;
+            origin.checked_add(batch.completion).ok_or("completion deadline overflow")?;
             previous = batch.cumulative_count;
-            previous_completion = completion;
+            previous_completion = batch.completion;
         }
         if previous != total {
             return Err("schedule does not consume every sample measurement".into());
         }
         let timer = crate::misc::deadline::DeadlineTimer::new()?;
-        if self.schedule[0].delay_ns > 0 {
-            self.deliver(sample, 0, 0).await?;
+        if self.schedule.first().is_some_and(|batch| batch.completion > Duration::ZERO) {
+            self.deliver(sample, 0, 0, Some(0)).await?;
         }
         let mut previous = 0;
         let mut readouts = vec![];
         for index in 0..self.schedule.len() {
             let batch = &self.schedule[index];
             let end = batch.cumulative_count;
+            let boundary = batch.completed_gadgets;
+            let mut delivery = crate::decoder::worker_trace::WorkerTrace::root(
+                "input_delivery",
+                crate::misc::fastrace::system_diagnostics_enabled(),
+            );
+            delivery.property("scheduled_offset_ns", || batch.completion.as_nanos().to_string());
+            delivery.property("completed_gadgets", || format!("{boundary:?}"));
+            delivery.property("measurement_count", || (end - previous).to_string());
             timer
-                .wait_until(
-                    origin
-                        .checked_add(Duration::from_nanos(batch.delay_ns))
-                        .ok_or("completion deadline overflow")?,
-                )
+                .wait_until(origin.checked_add(batch.completion).ok_or("completion deadline overflow")?)
                 .await?;
-            readouts = self.deliver(sample, previous, end).await?;
+            delivery.event("timer_ready");
+            readouts = self.deliver(sample, previous, end, boundary).await?;
+            delivery.event("submitted");
             previous = end;
         }
         self.last_latency_secs = origin.elapsed().saturating_sub(previous_completion).as_secs_f64();
@@ -183,7 +330,11 @@ impl DecoderClient for StaticDecoderClient {
     }
 
     async fn reset(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.client.as_mut().unwrap().reset(()).await?;
+        if let Some(local) = &self.local {
+            local.reset(tonic::Request::new(())).await?;
+        } else {
+            self.client.as_mut().unwrap().reset(()).await?;
+        }
         Ok(())
     }
 

@@ -30,6 +30,9 @@ pub struct ThreadPoolingConfig {
     /// number of parallel threads in the pool, default to number of logical cores
     #[serde(default)]
     pub parallel: usize,
+    /// Optional CPU-local execution pools, selected through `DecoderType::create`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pools: Vec<super::execution_pool::DecoderPoolConfig>,
 }
 
 pub struct ThreadPoolingDecoder<T: DecoderInstance> {
@@ -49,6 +52,7 @@ pub struct ThreadPoolingDecoder<T: DecoderInstance> {
 /// coordinator need not know the decoder type. `prepared::<T>` recovers it with a checked
 /// runtime downcast; requesting another decoder type returns an error.
 pub(crate) struct SharedDecodingHypergraph {
+    identity: u64,
     hypergraph: Arc<DecodingHypergraph>,
     preparation: OnceLock<Result<Arc<dyn Any + Send + Sync>, Status>>,
 }
@@ -56,6 +60,7 @@ pub(crate) struct SharedDecodingHypergraph {
 impl SharedDecodingHypergraph {
     pub(crate) fn new(hypergraph: DecodingHypergraph) -> Self {
         Self {
+            identity: super::execution_pool::next_identity(),
             hypergraph: Arc::new(hypergraph),
             preparation: OnceLock::new(),
         }
@@ -63,6 +68,14 @@ impl SharedDecodingHypergraph {
 
     pub(crate) fn graph(&self) -> &DecodingHypergraph {
         &self.hypergraph
+    }
+
+    pub(super) fn identity(&self) -> u64 {
+        self.identity
+    }
+
+    pub(super) fn bind<T: DecoderInstance + 'static>(&self, configuration: &Arc<serde_json::Value>) -> Result<(), Status> {
+        self.prepared::<T>(configuration).map(|_| ())
     }
 
     fn prepared<T: DecoderInstance + 'static>(
@@ -182,11 +195,11 @@ pub struct DecodeRequest<'a> {
 }
 
 impl DecodeRequest<'_> {
-    fn required_features(&self) -> DecoderFeatures {
+    pub(super) fn required_features(&self) -> DecoderFeatures {
         DecoderFeatures::required(self.decoder_seed.is_some(), !self.reweights.is_empty(), self.loss.is_some())
     }
 
-    fn require_supported(&self, supported: DecoderFeatures) -> Result<(), DecodeError> {
+    pub(super) fn require_supported(&self, supported: DecoderFeatures) -> Result<(), DecodeError> {
         self.required_features()
             .require_supported_by(supported)
             .map_err(DecodeError::Unsupported)
@@ -309,6 +322,10 @@ impl<T: DecoderInstance + Send + 'static> ThreadPoolingDecoder<T> {
     #[must_use]
     pub fn with_thread_pool(original_config: serde_json::Value, thread_pool: Option<Arc<rayon::ThreadPool>>) -> Self {
         let mut config: ThreadPoolingConfig = serde_json::from_value(original_config.clone()).unwrap();
+        assert!(
+            config.pools.is_empty(),
+            "CPU-list pools must be created through DecoderType::create"
+        );
         let features = T::supported_features(&original_config);
         let thread_pool = if let Some(thread_pool) = thread_pool {
             config.parallel = thread_pool.current_num_threads();

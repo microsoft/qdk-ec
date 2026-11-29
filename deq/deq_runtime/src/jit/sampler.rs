@@ -349,6 +349,9 @@ pub struct JitProgramStream<R: Read> {
     pending: bool,
 }
 
+const LIBRARY_GADGET_TYPES: u64 = 2;
+const LIBRARY_PORT_TYPES: u64 = 3;
+const LIBRARY_PROGRAM: u64 = 5;
 
 impl<R: Read> JitProgramStream<R> {
     /// Read the library header up to the first program entry.

@@ -134,4 +134,8 @@ message Readouts {
   // multi-gadget commit region. An empty vector means unavailable, not zero
   // uncertainty. Does not add or change logical bits.
   repeated double frame_probabilities = 7;
+  // The gid of the latest gadget whose measurements these readouts depend on,
+  // so a client can time a readout from the completion of its last input; 0
+  // when the coordinator does not report it.
+  uint64 latest_input_gid = 8;
 }

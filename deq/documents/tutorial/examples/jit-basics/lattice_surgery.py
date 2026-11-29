@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
+from decimal import Decimal
 import hashlib
 import json
 from pathlib import Path
@@ -18,7 +19,6 @@ from deqagram import (
     CodeDefinition,
     ComposeDefinition,
     ConditionalCorrection,
-    GadgetApplication,
     GadgetDefinition,
     Instruction,
     ProgramDefinition,
@@ -31,6 +31,7 @@ from deq.transpiler.compose_builder import expand_compose_circuit
 from deq.transpiler.jit_library_builder import build_jit_library
 from deq.transpiler.jit_transpiler import flatten_body
 from deq.transpiler.loss.model_none import NoLossModel
+from deq.transpiler.program_timing import gadget_timing
 
 
 @dataclass(frozen=True)
@@ -78,16 +79,33 @@ def targets(qubits: Iterable[int | str]) -> str:
     return " ".join(map(str, qubits))
 
 
-def reset(qubits: list[int], basis: str, probability: float) -> list[str]:
+def noise_line(channel: str, probability: float | None, qubits) -> list[str]:
+    """Return a noise instruction, or nothing for an omitted channel (``None``)."""
+    return [] if probability is None else [f"{channel}({probability}) {targets(qubits)}"]
+
+
+def reset(qubits: list[int], basis: str, probability: float | None) -> list[str]:
     if not qubits:
         return []
     error = "Z_ERROR" if basis == "X" else "X_ERROR"
-    return [f"R{basis} {targets(qubits)}", f"{error}({probability}) {targets(qubits)}"]
+    return [f"R{basis} {targets(qubits)}", *noise_line(error, probability, qubits)]
 
 
 def extraction_round(
-    data: dict[tuple[int, int], int], checks: list[Check], probability: float
+    data: dict[tuple[int, int], int], checks: list[Check], probability: float | None,
+    *, use_3aux: bool = False, measurement_probability: float | None = None,
 ) -> list[str]:
+    """Return one syndrome round.
+
+    ``probability`` applies to resets and gates (``None`` omits them);
+    ``measurement_probability`` defaults to ``probability``.
+    """
+    if measurement_probability is None:
+        measurement_probability = probability
+    if use_3aux:
+        return _extraction_round_3aux(
+            data, checks, probability, measurement_probability=measurement_probability
+        )[0]
     ancillas = list(range(max(data.values()) + 1, max(data.values()) + 1 + len(checks)))
     lines = []
     for basis in ("Z", "X"):
@@ -102,7 +120,7 @@ def extraction_round(
                 probability,
             )
         )
-    lines.append(f"DEPOLARIZE1({probability}) {targets(data.values())}")
+    lines.extend(noise_line("DEPOLARIZE1", probability, data.values()))
     offsets = {
         "Z": [(-1, -1), (-1, 0), (0, -1), (0, 0)],
         "X": [(-1, -1), (0, -1), (-1, 0), (0, 0)],
@@ -119,19 +137,107 @@ def extraction_round(
                 )
         if len(set(pairs)) != len(pairs):
             raise ValueError("syndrome-extraction layer reuses a qubit")
-        lines.extend(
-            [f"CX {targets(pairs)}", f"DEPOLARIZE2({probability}) {targets(pairs)}"]
-        )
+        lines.append(f"CX {targets(pairs)}")
+        lines.extend(noise_line("DEPOLARIZE2", probability, pairs))
         idle = sorted((set(data.values()) | set(ancillas)) - set(pairs))
         if idle:
-            lines.append(f"DEPOLARIZE1({probability}) {targets(idle)}")
+            lines.extend(noise_line("DEPOLARIZE1", probability, idle))
         lines.append("TICK")
     for basis in ("Z", "X"):
         lines.append(
-            f"M{basis}({probability}) {targets(ancilla for ancilla, check in zip(ancillas, checks) if check.basis == basis)}"
+            f"M{basis}({measurement_probability}) {targets(ancilla for ancilla, check in zip(ancillas, checks) if check.basis == basis)}"
         )
-    lines.append(f"DEPOLARIZE1({probability}) {targets(data.values())}")
+    lines.extend(noise_line("DEPOLARIZE1", probability, data.values()))
     return lines
+
+
+def _extraction_round_3aux(
+    data: dict[tuple[int, int], int], checks: list[Check], probability: float | None,
+    *, first_basis: str = "Z", measurement_probability: float | None = None,
+) -> tuple[list[str], list[list[int]]]:
+    """Return a standalone 3aux round and each check's measurement parity.
+
+    Figures 2-4 and 8 of https://arxiv.org/abs/2310.12981v1, transposed
+    to align hook errors with this patch's boundaries. Each round includes
+    ramp-up/down; auxiliary qubits do not cross gadget ports.
+    Only ``first_basis`` parities directly measure the input stabilizers;
+    the other basis is measured after the first basis's Pauli byproducts.
+    """
+    offsets = {
+        "Z": [(-1, -1), (0, 0), (-1, 0), (0, -1)],
+        "X": [(0, -1), (-1, 0), (-1, -1), (0, 0)],
+    }
+    stages: list[list[tuple[str, tuple[int, ...], int | None]]] = [
+        [] for _ in range(8)
+    ]
+    next_ancilla = max(data.values()) + 1
+    for index, check in enumerate(checks):
+        conjugate = "X" if check.basis == "Z" else "Z"
+        qubits = [
+            data.get((check.row + row, check.column + column))
+            for row, column in offsets[check.basis]
+        ]
+        present = {position for position, qubit in enumerate(qubits) if qubit is not None}
+        if present not in ({0, 1, 2, 3}, {0, 2}, {1, 3}):
+            raise ValueError("3aux extraction requires bulk or aligned boundary checks")
+        start = 0 if check.basis == first_basis else 2
+
+        def measure(step: int, basis: str, *support: int) -> None:
+            stages[start + step].append(
+                (basis, support, index if basis == check.basis else None)
+            )
+
+        if len(present) == 2:
+            ancilla = next_ancilla
+            next_ancilla += 1
+            first_step = 0 if 0 in present else 1
+            measure(first_step, conjugate, ancilla)
+            for position, qubit in enumerate(qubits):
+                if qubit is not None:
+                    measure(position + 1, check.basis, ancilla, qubit)
+            measure(first_step + 4, conjugate, ancilla)
+        else:
+            auxiliary_a, auxiliary_b, auxiliary_c = range(next_ancilla, next_ancilla + 3)
+            next_ancilla += 3
+            measure(0, conjugate, auxiliary_a)
+            measure(1, check.basis, auxiliary_b)
+            measure(1, conjugate, auxiliary_c)
+            measure(2, conjugate, auxiliary_a, auxiliary_b)
+            measure(3, conjugate, auxiliary_b, auxiliary_c)
+            measure(4, conjugate, auxiliary_a)
+            measure(4, check.basis, auxiliary_b)
+            measure(5, conjugate, auxiliary_c)
+            for position, qubit in enumerate(qubits):
+                if qubit is not None:
+                    ancilla = auxiliary_a if position % 2 == 0 else auxiliary_c
+                    measure(position + 1, check.basis, ancilla, qubit)
+
+    ancillas = list(range(max(data.values()) + 1, next_ancilla))
+    active = set(data.values()) | set(ancillas)
+    # COMPOSE reuses scratch qubits; match each gadget's initial auxiliary state.
+    if measurement_probability is None:
+        measurement_probability = probability
+    lines = reset(ancillas, "Z", probability)
+    syndromes: list[list[int]] = [[] for _ in checks]
+    measurement = 0
+    for stage in stages:
+        used: set[int] = set()
+        for basis, support, check_index in stage:
+            if used.intersection(support):
+                raise ValueError("3aux syndrome-extraction layer reuses a qubit")
+            used.update(support)
+            lines.append(
+                f"M{basis * len(support)}({measurement_probability}) {targets(support)}"
+            )
+            lines.extend(noise_line(f"DEPOLARIZE{len(support)}", probability, support))
+            if check_index is not None:
+                syndromes[check_index].append(measurement)
+            measurement += 1
+        idle = sorted(active - used)
+        if idle:
+            lines.extend(noise_line("DEPOLARIZE1", probability, idle))
+        lines.append("TICK")
+    return lines, syndromes
 
 
 def gadget(
@@ -167,11 +273,57 @@ def compose(name: str, body: list[str], inputs: int, outputs: int) -> str:
     )
 
 
-def surgery_library(distance: int, probability: float) -> str:
+def seconds_to_ns(seconds: float) -> int:
+    value = Decimal(str(seconds)) * 1_000_000_000
+    if not value.is_finite() or value < 0 or value != value.to_integral_value():
+        raise ValueError("seconds must be finite, nonnegative integer nanoseconds")
+    return int(value)
+
+
+def decimal_seconds(nanoseconds: int) -> str:
+    seconds, fraction = divmod(nanoseconds, 1_000_000_000)
+    return f"{seconds}.{fraction:09d}".rstrip("0").rstrip(".")
+
+
+def block_duration_ns(distance: int, block_seconds: float | None) -> int:
+    if distance < 3 or distance % 2 != 1:
+        raise ValueError("distance must be odd and at least 3")
+    duration = (
+        distance * 10_000_000
+        if block_seconds is None
+        else seconds_to_ns(block_seconds)
+    )
+    if duration < distance:
+        raise ValueError("each syndrome round needs at least one nanosecond")
+    return duration
+
+
+def start_annotation(start_ns: int, duration_ns: int = 0) -> str:
+    return (
+        f"@START(at={decimal_seconds(start_ns)},"
+        f"duration={decimal_seconds(duration_ns)})"
+    )
+
+
+NOISE_MODELS = ("circuit", "measurement")
+
+
+def surgery_library(
+    distance: int, probability: float, block_seconds: float | None = None,
+    *, use_3aux: bool = False, noise: str = "circuit",
+) -> str:
+    """Build the surgery library, optionally using pairwise 3aux extraction.
+
+    ``noise="circuit"`` applies ``probability`` to resets, gates, idles, and
+    measurements; ``noise="measurement"`` keeps only measurement flips.
+    """
     if distance < 3 or distance % 2 != 1:
         raise ValueError("distance must be odd and at least 3")
     if not 0 <= probability < 0.5:
         raise ValueError("probability must be in [0, 0.5)")
+    if noise not in NOISE_MODELS:
+        raise ValueError(f"noise must be one of {NOISE_MODELS}")
+    gate_probability = probability if noise == "circuit" else None
     count = distance**2
     first = list(range(count))
     second = list(range(count, 2 * count))
@@ -190,22 +342,30 @@ def surgery_library(distance: int, probability: float) -> str:
         f"CODE SurfaceCode [[{count},1,{distance}]] {{\n"
         f"    LOGICAL {logical_x} {logical_z}\n    STABILIZER {stabilizers}\n}}"
     ]
-    round_body = extraction_round(data, checks, probability)
-    parts.append(gadget("SyndromeRound", [first], round_body, [first]))
+    round_body = extraction_round(
+        data, checks, gate_probability, use_3aux=use_3aux,
+        measurement_probability=probability,
+    )
+    parts.append(
+        gadget("SyndromeRound", [first], round_body, [first], syndrome_checks=not use_3aux)
+    )
     parts.append(compose("Syndrome", ["SyndromeRound 0"] * distance, 1, 1))
     for basis in ("Z", "X"):
         logical = first[:distance] if basis == "Z" else first[::distance]
         for bit in (0, 1):
-            body = reset(first, basis, probability)
+            body = reset(first, basis, gate_probability)
             if bit:
                 body.append(f"{'X' if basis == 'Z' else 'Z'} {targets(logical)}")
-                body.append(f"DEPOLARIZE1({probability}) {targets(logical)}")
+                body.extend(noise_line("DEPOLARIZE1", gate_probability, logical))
             declared_sign = (
                 (f"VIRTUAL L{'X' if basis == 'Z' else 'Z'}0",) if bit else ()
             )
             name = f"Prepare{basis}{bit}"
             parts.append(
-                gadget(f"{name}Begin", [], body + round_body, [first], declared_sign)
+                gadget(
+                    f"{name}Begin", [], body + round_body, [first], declared_sign,
+                    syndrome_checks=not use_3aux,
+                )
             )
             parts.append(
                 compose(
@@ -232,37 +392,13 @@ def surgery_library(distance: int, probability: float) -> str:
             )
         )
 
-    # The ancilla preparation has a data-patch input, preventing future CNOT
-    # ancillas from being scheduled at the beginning of the whole experiment.
-    combined_data = data | {
-        (row, column + distance + 1): qubit + count
-        for (row, column), qubit in data.items()
-    }
-    combined_checks = checks + [
-        Check(
-            check.basis,
-            check.row,
-            check.column + distance + 1,
-            tuple(qubit + count for qubit in check.qubits),
-        )
-        for check in checks
-    ]
     parts.append(
         gadget(
-            "PrepareAncillaBegin",
+            "PrepareXNonFT",
+            [],
+            reset(first, "X", gate_probability) + round_body,
             [first],
-            reset(second, "X", probability)
-            + extraction_round(combined_data, combined_checks, probability),
-            [first, second],
-        )
-    )
-    parts.append(
-        compose(
-            "PrepareAncilla",
-            ["PrepareAncillaBegin IN(0) OUT(0 1)"]
-            + ["SyndromeRound 0", "SyndromeRound 1"] * (distance - 1),
-            1,
-            2,
+            syndrome_checks=not use_3aux,
         )
     )
 
@@ -301,20 +437,32 @@ def surgery_library(distance: int, probability: float) -> str:
             f"CODE {code_name} [[{rows * columns},1,{distance}]] {{\n"
             f"    LOGICAL {merged_x} {merged_z}\n    STABILIZER {merged_stabilizers}\n}}"
         )
-        measurement_order = [
-            check
-            for measured_basis in ("Z", "X")
-            for check in merged_checks
-            if check.basis == measured_basis
-        ]
+        if use_3aux:
+            merged_round, syndrome_measurements = _extraction_round_3aux(
+                merged, merged_checks, gate_probability, first_basis=basis,
+                measurement_probability=probability,
+            )
+            measurement_order = merged_checks
+        else:
+            merged_round = extraction_round(
+                merged, merged_checks, gate_probability,
+                measurement_probability=probability,
+            )
+            measurement_order = [
+                check
+                for measured_basis in ("Z", "X")
+                for check in merged_checks
+                if check.basis == measured_basis
+            ]
+            syndrome_measurements = [[index] for index in range(len(measurement_order))]
         parity = [
-            index
-            for index, check in enumerate(measurement_order)
+            measurement
+            for check, measurements in zip(measurement_order, syndrome_measurements)
             if check.basis == basis and set(check.qubits) & set(seam)
+            for measurement in measurements
         ]
         seam_basis = "X" if basis == "Z" else "Z"
-        body = reset(seam, seam_basis, probability)
-        merged_round = extraction_round(merged, merged_checks, probability)
+        body = reset(seam, seam_basis, gate_probability)
         body += merged_round
         body += [f"READOUT {targets(f'M{index}' for index in parity)}"]
         correcting_pauli = "X" if basis == "Z" else "Z"
@@ -326,6 +474,7 @@ def surgery_library(distance: int, probability: float) -> str:
                 body,
                 [merged_port],
                 output_code=code_name,
+                syndrome_checks=not use_3aux,
             )
         )
         parts.append(
@@ -336,6 +485,7 @@ def surgery_library(distance: int, probability: float) -> str:
                 [merged_port],
                 input_code=code_name,
                 output_code=code_name,
+                syndrome_checks=not use_3aux,
             )
         )
         parts.append(
@@ -352,9 +502,9 @@ def surgery_library(distance: int, probability: float) -> str:
             compose(
                 f"M{basis}{basis}",
                 [
-                    f"{code_name}Begin IN(0 1) OUT(0)",
+                    f"{code_name}Begin 0 1",
                     *([f"{code_name}Round 0"] * (distance - 1)),
-                    f"{code_name}End IN(0) OUT(0 1)",
+                    f"{code_name}End 0 1",
                     f"CONDITIONAL rec[-1] {correcting_pauli}0 1",
                 ],
                 2,
@@ -362,25 +512,39 @@ def surgery_library(distance: int, probability: float) -> str:
             )
         )
 
-    parts.append("""PROGRAM CNOT {
-    PrepareAncilla IN(0) OUT(0 2)
-    Syndrome IN(1) OUT(1)
-    MZZ IN(0 2) OUT(0 2)
-    Syndrome IN(1) OUT(1)
-    MXX IN(2 1) OUT(2 1)
-    Syndrome IN(0) OUT(0)
-    MeasureZ IN(2)
-    Syndrome IN(0) OUT(0)
-    Syndrome IN(1) OUT(1)
+    block_ns = block_duration_ns(distance, block_seconds)
+    round_ns = block_ns // distance
+    parts.append(f"""PROGRAM CNOT {{
+    INPUT SurfaceCode 0
+    INPUT SurfaceCode 1
+    {start_annotation(0, round_ns)}
+    PrepareXNonFT 2
+    {start_annotation(round_ns, block_ns)}
+    MZZ 0 2
+    {start_annotation(round_ns, block_ns)}
+    Syndrome 1
+    {start_annotation(round_ns + block_ns, block_ns)}
+    MXX 2 1
+    {start_annotation(round_ns + block_ns, block_ns)}
+    Syndrome 0
+    {start_annotation(round_ns + 2 * block_ns, block_ns)}
+    MeasureZ 2
+    {start_annotation(round_ns + 2 * block_ns, block_ns)}
+    Syndrome 0
+    {start_annotation(round_ns + 2 * block_ns, block_ns)}
+    Syndrome 1
     CONDITIONAL rec[-2] Z0 0
     CONDITIONAL rec[-3] X0 1
     CONDITIONAL rec[-1] X0 1
-}""")
+    OUTPUT SurfaceCode 0
+    OUTPUT SurfaceCode 1
+}}""")
     return "\n\n".join(parts) + "\n"
 
 
 def brickwall_program(
-    width: int, layers: int, basis: str, seed: int, wire_stride: int = 1
+    width: int, layers: int, basis: str, seed: int, wire_stride: int = 1,
+    *, distance: int = 7, block_seconds: float | None = None,
 ) -> str:
     """Write the brickwall with data qubit ``i`` on wire ``wire_stride * i``."""
     if width < 1 or layers < 1 or basis not in ("X", "Z") or wire_stride < 1:
@@ -388,15 +552,23 @@ def brickwall_program(
             "require width >= 1, layers >= 1, basis X or Z, and wire_stride >= 1"
         )
     rng = random.Random(seed)
+    block_ns = block_duration_ns(distance, block_seconds)
+    round_ns = block_ns // distance
     bits = [rng.randrange(2) for _ in range(width)]
     body = [
-        f"    Prepare{basis}{bit} {wire * wire_stride}" for wire, bit in enumerate(bits)
+        f"    {start_annotation(0, block_ns)}\n"
+        f"    Prepare{basis}{bit} {wire * wire_stride}"
+        for wire, bit in enumerate(bits)
     ]
     for layer in range(layers):
+        layer_start = (3 * layer + 1) * block_ns
         used: set[int] = set()
         for control in range(layer % 2, width - 1, 2):
             target = control + 1
-            body.append(f"    CNOT {control * wire_stride} {target * wire_stride}")
+            body.append(
+                f"    {start_annotation(layer_start - round_ns, 3 * block_ns + round_ns)}\n"
+                f"    CNOT {control * wire_stride} {target * wire_stride}"
+            )
             used.update((control, target))
             if basis == "Z":
                 bits[target] ^= bits[control]
@@ -404,8 +576,16 @@ def brickwall_program(
                 bits[control] ^= bits[target]
         for wire in range(width):
             if wire not in used:
-                body.extend([f"    Syndrome {wire * wire_stride}"] * 4)
-    body.extend(f"    Measure{basis} {wire * wire_stride}" for wire in range(width))
+                body.extend(
+                    f"    {start_annotation(layer_start + block * block_ns, block_ns)}\n"
+                    f"    Syndrome {wire * wire_stride}"
+                    for block in range(3)
+                )
+    final_start = (3 * layers + 1) * block_ns
+    body.extend(
+        f"    {start_annotation(final_start, block_ns)}\n"
+        f"    Measure{basis} {wire * wire_stride}" for wire in range(width)
+    )
     body.extend(
         f"    ASSERT_EQ rec[-{width - wire}] {bit}" for wire, bit in enumerate(bits)
     )
@@ -420,12 +600,27 @@ def circuit_source(
     basis: str,
     seed: int,
     wire_stride: int = 1,
+    *,
+    block_seconds: float | None = None,
+    use_3aux: bool = False,
+    noise: str = "circuit",
 ) -> str:
     return (
-        surgery_library(distance, probability)
+        surgery_library(
+            distance, probability, block_seconds, use_3aux=use_3aux, noise=noise
+        )
         + "\n"
-        + brickwall_program(width, layers, basis, seed, wire_stride)
+        + brickwall_program(
+            width, layers, basis, seed, wire_stride, distance=distance,
+            block_seconds=block_seconds,
+        )
     )
+
+
+def _write_case_artifact(path: Path, data: bytes, max_file_bytes: int | None) -> None:
+    if max_file_bytes is not None and len(data) > max_file_bytes:
+        raise ValueError(f"{path} exceeds the {max_file_bytes}-byte file limit")
+    path.write_bytes(data)
 
 
 def compile_case(
@@ -438,14 +633,22 @@ def compile_case(
     basis: str,
     seed: int,
     export_physical: bool = True,
+    block_seconds: float | None = None,
+    max_file_bytes: int | None = None,
+    use_3aux: bool = False,
+    noise: str = "circuit",
 ) -> dict:
     directory.mkdir(parents=True, exist_ok=True)
     if not export_physical and (directory / "circuit.stim").exists():
         raise ValueError(
             "metadata-only compilation must not leave an existing physical circuit"
         )
-    source = circuit_source(distance, probability, width, layers, basis, seed)
-    (directory / "circuit.deq").write_text(source)
+    block_ns = block_duration_ns(distance, block_seconds)
+    source = circuit_source(
+        distance, probability, width, layers, basis, seed, block_seconds=block_seconds,
+        use_3aux=use_3aux, noise=noise,
+    )
+    _write_case_artifact(directory / "circuit.deq", source.encode(), max_file_bytes)
     parsed = parse(source)
     library = build_jit_library(parsed, jobs=1, loss_model=NoLossModel())
     programs = {
@@ -463,32 +666,16 @@ def compile_case(
         library, programs["Brickwall"], program_defs, codes=codes
     )
     by_type = {item.base.gtype: item.base for item in library.gadget_types}
-    epochs: dict[int, int] = {}
+    epochs = {}
     for instruction, _ in compiled:
-        instance = instruction.gadget
-        predecessors = [connector.gid for connector in instance.connectors]
-        predecessors.extend(
-            readout.gid
-            for readout in instance.modifier.remote_conditional_correction.remote_readouts
-        )
-        epochs[instance.gid] = max(
-            (epochs[gid] for gid in predecessors), default=0
-        ) + bool(by_type[instance.gtype].measurements)
-    compiled.sort(key=lambda item: epochs[item[0].gadget.gid])
-    gid_mapping = {
-        instruction.gadget.gid: index
-        for index, (instruction, _) in enumerate(compiled, start=1)
-    }
-    epochs = {gid_mapping[gid]: epoch for gid, epoch in epochs.items()}
-    for instruction, _ in compiled:
-        instance = instruction.gadget
-        instance.gid = gid_mapping[instance.gid]
-        for connector in instance.connectors:
-            connector.gid = gid_mapping[connector.gid]
-        for readout in instance.modifier.remote_conditional_correction.remote_readouts:
-            readout.gid = gid_mapping[readout.gid]
+        timing = gadget_timing(instruction.gadget)
+        if timing is None:
+            raise ValueError("compiled workload is missing simulation timing metadata")
+        epochs[instruction.gadget.gid] = timing.end // block_ns
     library.program.extend(instruction for instruction, _ in compiled)
-    (directory / "circuit.deq.jit").write_bytes(library.SerializeToString())
+    _write_case_artifact(
+        directory / "circuit.deq.jit", library.SerializeToString(), max_file_bytes
+    )
     circuit = None
     if export_physical:
         gadgets = {
@@ -516,15 +703,20 @@ def compile_case(
             [application for _, application in compiled],
             assertions,
         )
-        (directory / "circuit.stim").write_text(physical)
+        _write_case_artifact(directory / "circuit.stim", physical.encode(), max_file_bytes)
         circuit = stim.Circuit(physical)
     configuration = {
         "distance": distance,
         "probability": probability,
+        "use_3aux": use_3aux,
+        "noise": noise,
         "width": width,
         "layers": layers,
         "basis": basis,
         "seed": seed,
+        "blocks_per_layer": 3,
+        "block_ns": block_ns,
+        "ancilla_preparation_rounds": 1,
         "epochs": epochs,
         "gadgets": len(compiled),
         "measurements": sum(
@@ -552,8 +744,10 @@ def compile_case(
         if circuit.num_measurements != configuration["measurements"]:
             raise ValueError("physical and logical measurement counts disagree")
         configuration["qubits"] = circuit.num_qubits
-    (directory / "configuration.json").write_text(
-        json.dumps(configuration, indent=2) + "\n"
+    _write_case_artifact(
+        directory / "configuration.json",
+        (json.dumps(configuration, indent=2) + "\n").encode(),
+        max_file_bytes,
     )
     return configuration
 
@@ -567,6 +761,13 @@ class Cnot:
 
 def load_circuit(case: Path) -> tuple[dict, list[int], list[Cnot], dict]:
     configuration = json.loads((case / "configuration.json").read_text())
+    if (
+        configuration.get("blocks_per_layer") != 3
+        or configuration.get("ancilla_preparation_rounds") != 1
+    ):
+        raise ValueError(
+            "regenerate the circuit with the one-round overlapped ancilla schedule"
+        )
     source = (case / "circuit.deq").read_text()
     if hashlib.sha256(source.encode()).hexdigest() != configuration["source_sha256"]:
         raise ValueError("saved logical source does not match its recorded hash")
@@ -577,20 +778,19 @@ def load_circuit(case: Path) -> tuple[dict, list[int], list[Cnot], dict]:
     }
     macro = programs["CNOT"]
     applications = [
-        (item.gadget_name, item.in_indices, item.out_indices)
+        (item.name, [str(target) for target in item.targets])
         for item in macro.body
-        if isinstance(item, GadgetApplication)
+        if isinstance(item, Instruction)
     ]
     expected_applications = [
-        ("PrepareAncilla", [0], [0, 2]),
-        ("Syndrome", [1], [1]),
-        ("MZZ", [0, 2], [0, 2]),
-        ("Syndrome", [1], [1]),
-        ("MXX", [2, 1], [2, 1]),
-        ("Syndrome", [0], [0]),
-        ("MeasureZ", [2], None),
-        ("Syndrome", [0], [0]),
-        ("Syndrome", [1], [1]),
+        ("PrepareXNonFT", ["2"]),
+        ("MZZ", ["0", "2"]),
+        ("Syndrome", ["1"]),
+        ("MXX", ["2", "1"]),
+        ("Syndrome", ["0"]),
+        ("MeasureZ", ["2"]),
+        ("Syndrome", ["0"]),
+        ("Syndrome", ["1"]),
     ]
     corrections = [
         (item.readout_offset, item.paulis, item.wire)
@@ -627,18 +827,18 @@ def load_circuit(case: Path) -> tuple[dict, list[int], list[Cnot], dict]:
             if len(wires) != 2 or epochs[wires[0]] != epochs[wires[1]]:
                 raise ValueError("CNOT inputs are not aligned")
             epoch = epochs[wires[0]]
-            if (epoch - 1) % 4:
-                raise ValueError("CNOT does not begin on a four-block layer")
-            gates.append(Cnot((epoch - 1) // 4, *wires))
+            if (epoch - 1) % 3:
+                raise ValueError("CNOT does not begin on a three-block layer")
+            gates.append(Cnot((epoch - 1) // 3, *wires))
             for wire in wires:
-                epochs[wire] += 4
+                epochs[wire] += 3
         elif item.name in ("Syndrome", "MeasureX", "MeasureZ"):
             if len(wires) != 1:
                 raise ValueError("unexpected single-block instruction")
             epochs[wires[0]] += 1
         else:
             raise ValueError(f"unsupported logical operation: {item.name}")
-    if epochs != [4 * layers + 2] * width or -1 in preparations:
+    if epochs != [3 * layers + 2] * width or -1 in preparations:
         raise ValueError("logical blocks do not finish in the recorded final epoch")
     expected = [
         Cnot(layer, control, control + 1)
@@ -666,26 +866,24 @@ def verify_expansion(
         definition = types[gadget.gtype]
         inputs = [ports[peer.gid][peer.port] for peer in gadget.connectors]
         epoch = configuration["epochs"][str(gadget.gid)]
-        if definition.name.startswith(("PrepareZ", "PrepareX")):
+        if re.fullmatch(r"Prepare[XZ][01]", definition.name):
             bit = preparations[preparation_index]
             if definition.name != f"Prepare{configuration['basis']}{bit}":
                 raise ValueError("expanded preparation differs from the source")
             outputs = [("data", preparation_index)]
             preparation_index += 1
-        elif definition.name == "PrepareAncilla":
-            if len(inputs) != 1 or inputs[0][0] != "data":
-                raise ValueError("ancilla preparation has the wrong data input")
-            outputs = [inputs[0], ("ancilla", gadget.gid)]
-            ancillas[gadget.gid] = {"control": inputs[0][1], "begin_epoch": epoch}
+        elif definition.name == "PrepareXNonFT":
+            if inputs:
+                raise ValueError("ancilla preparation must not have data inputs")
+            outputs = [("ancilla", gadget.gid)]
+            ancillas[gadget.gid] = {"begin_epoch": epoch}
         elif definition.name == "MZZ":
             if len(inputs) != 2 or inputs[0][0] != "data" or inputs[1][0] != "ancilla":
                 raise ValueError("MZZ is not between a control and its ancilla")
             ancilla = ancillas[inputs[1][1]]
-            if (
-                inputs[0][1] != ancilla["control"]
-                or epoch != ancilla["begin_epoch"] + 1
-            ):
+            if epoch != ancilla["begin_epoch"] + 1:
                 raise ValueError("MZZ has incorrect connectivity or timing")
+            ancilla["control"] = inputs[0][1]
             ancilla["mzz"] = gadget.gid
             outputs = inputs
         elif definition.name == "MXX":
@@ -722,7 +920,7 @@ def verify_expansion(
                 raise ValueError("unexpected remote Pauli correction")
             observed_corrections[remote[0].gid, inputs[0][1]] += 1
     expanded = sorted(
-        Cnot((item["begin_epoch"] - 2) // 4, item["control"], item["target"])
+        Cnot((item["begin_epoch"] - 1) // 3, item["control"], item["target"])
         for item in ancillas.values()
     )
     expected_corrections: Counter[tuple[int, int]] = Counter()
@@ -742,6 +940,6 @@ def verify_expansion(
         "temporary_ancillas": len(ancillas),
         "remote_pauli_dependencies": sum(observed_corrections.values()),
         "final_data_readouts": len(final_data),
-        "epochs": 4 * configuration["layers"] + 2,
+        "epochs": 3 * configuration["layers"] + 2,
         "source_and_expanded_wiring_agree": True,
     }

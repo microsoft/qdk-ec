@@ -7,7 +7,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- NUMA-local decoder execution pools (`"pools"` in the decoder configuration)
+  and the opt-in `compiled-window` coordinator for finite static programs.
+- An automatic thread plan derived from the allowed CPU topology (NUMA nodes,
+  heterogeneous core capacities, last-level caches, SMT siblings), printed by
+  `deq-runtime-cli thread-plan`. Decoder `"pools": "auto"`, the compiled-window
+  `worker_threads`, `cpus`, and `wait` defaults, and pools for compiled-window
+  decoders without a pool configuration use it.
+- Spinning compiled-window workers and owner (`wait`), and decoder pool
+  `idle_spin_us`, avoiding OS wakeup and CPU idle-state exit latency.
+- The compiled-window coordinator streams a timed static program larger than
+  memory from its `program` configuration, planning it within `lookahead`
+  gadgets on every reset with memory bounded by the lookahead and decoding
+  backlog, and streams each finished frame's readouts to a subscriber. The
+  static controller without `filepath` forwards inputs and resets to it, and
+  the `static-stream` simulator replays offline `b8` samples at the program's
+  timing, timing each readout on arrival and judging `ASSERT_EQ` metadata.
+- `Readouts.latest_input_gid` reports the latest gadget whose measurements a
+  readout depends on (compiled-window coordinators only).
+- `generate_large_jit.py --static` writes the compact static library of a long
+  brickwall, `--use-3aux`/`--noise measurement` select pairwise-measurement
+  extraction and measurement-only noise, and `fast_replay.py` replays fast-DEM
+  shots through the compiled-window coordinator.
+- Keyword-only `@METADATA(key1=data1, key2=data2)` source annotations with nested objects, arrays,
+  booleans and null, preserved in JIT/static artifacts. PROGRAM calls and REPEAT
+  blocks can supply inherited instance annotations.
+- PROGRAM-local `@START(at=..., duration=...)` and `@DELAY(...)` scheduling.
+  Timed programs preserve source references while emitting gadgets and Stim
+  measurements in stable completion-time order.
+- Generic JSON-compatible metadata on model definitions, instances, and nested
+  records for custom tooling.
+- Simulator-owned `timing` gadget metadata and `simulate ler --strict-timing`
+  with single-batch `--trace` output.
+- `deq sample --fast-dem --b8 OUTPUT` (also `deq_runtime.sample_jit` and
+  `deq-runtime-cli sample-jit`) streams physical measurement samples of a
+  `.deq.jit` program (or `.deq` source) to a Stim `b8` file without a circuit
+  simulator, in memory independent of the program length. Errors come from the JIT error rows; logical readouts take
+  their `ASSERT_EQ` values or are random, so incorrect assertions yield
+  unphysical samples.
+- `--fixed-gauge` (`sample_jit(fixed_gauge=True)`) sets free measurements and
+  unasserted readouts to 0 without changing the sampled errors, and a `.gz`
+  `--b8` name compresses samples (about 31× for fixed-gauge 3aux samples);
+  the `static-stream` simulator reads `.gz` samples. Gauge bits now use their own random
+  stream, so seeded random-gauge samples differ from earlier builds.
+- `deq sample --b8 OUTPUT` writes Stim-sampled shots to a Stim `b8` file
+  instead of printing hex strings.
+- `deq simulate timing LIBRARY.deq.jit SAMPLES.b8` (jit-static
+  `samples_filepath`) decodes the fixed set of shots in such a file, replaying
+  them at their PROGRAM completion times (`--untimed` delivers them as fast as
+  possible) and reporting each shot's lateness. It streams the program and
+  samples from disk with bounded memory in one runtime process and judges
+  logical errors by the library's assertions.
+- `.deq.jit` files may be gzip-compressed (including concatenated members);
+  `sample --fast-dem`, `simulate timing`, the JIT controller, and the
+  JIT-static simulator detect gzip from the file contents. Gzip support
+  requires the default `simulator` feature; without it, plain files still work
+  and gzip input is rejected.
+- `.deq.jit` metadata for sampling: error rows of one exclusive fault
+  (`PAULI_CHANNEL_1/2` targets, `E`/`ELSE_CORRELATED_ERROR` chains) are linked
+  through `metadata["co"]`, and each gadget completing an `ASSERT_EQ` stores
+  the reduced parity in `metadata["assertions"]`.
+
 ### Changed
+- The Python parser treats decorator names as opaque and retains decorators on
+  corrections. Dangling decorators now uniformly raise `ValueError` rather than
+  being warned about and discarded; DEQ consumers own semantic placement checks.
+- Static simulation uses the standard controller RPC interface in all modes.
+  Measurement-free gadgets are ready for decoding without a timed completion
+  signal; coordinators continue to enforce their data dependencies.
+- Decorator numeric literals use one exact decimal representation, independent
+  of decorator names. Consumers own integer/float conversion and range checks.
+- **Breaking:** Check plugins receive parser-native argument values, including
+  `Decimal` numbers inside nested containers. Plugins own numeric conversion and
+  option validation; the registry no longer restricts numbers to signed 64-bit
+  integers or binary64 floats.
+- The JIT controller reads only gadget and port types from its `filepath`,
+  leaving the program undecoded.
+- Prepare noiseless CSS reference samples through Pauli-frame propagation
+  instead of a global tableau. Fresh physical samples retain the original noise
+  and measurement order; other circuits retain Stim's reference construction.
 - **Breaking:** PROGRAM subprogram interfaces require explicit `INPUT` and
   `OUTPUT` declarations. Omitted declarations mean zero ports; boundary wires
   are no longer inferred. Port order follows declaration order.
@@ -17,6 +96,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   symplectic system sparsely, the Heisenberg walk applies whole instructions,
   `merge` resolves checks and effects through precomputed tables, and program
   expansion and merging pause cyclic garbage collection while they build.
+
+### Fixed
+- Wake strict-timing input waiters before their deadline and use a bounded
+  cooperative precision window, avoiding deadline-time wake-up overhead.
+- Stream PROGRAM Stim exports to disk instead of retaining whole-circuit text
+  during simulation. Parse native input once without copying ordinary circuits
+  into preselection blocks.
+- Isolate static compilation in a fresh process so its native allocator memory
+  is reclaimed before physical sampling starts.
+- Keep generated Stim identity comments ASCII so they do not double the storage
+  of otherwise ASCII circuit strings.
 
 ## [0.8.0] - 2026-11-10
 

@@ -1,5 +1,7 @@
 use super::*;
 use crate::bin;
+use crate::controller::static_controller::StaticController;
+use crate::coordinator::{CoordinatorClient, DynCoordinator, MockCoordinator};
 use crate::server::{LocalServer, ServerConfigs};
 use crate::util::BitVector;
 use clap::Parser;
@@ -52,10 +54,12 @@ async fn client(measured: bool, delay_ns: u64) -> (StaticDecoderClient, Arc<Loca
         StaticDecoderClient {
             client: None,
             endpoint,
+            local: None,
             schedule: if measured {
-                vec![DelayBatch {
+                vec![DeliveryBatch {
                     cumulative_count: 1,
-                    delay_ns,
+                    completion: Duration::from_nanos(delay_ns),
+                    completed_gadgets: None,
                 }]
             } else {
                 vec![]
@@ -64,6 +68,55 @@ async fn client(measured: bool, delay_ns: u64) -> (StaticDecoderClient, Arc<Loca
         },
         server,
     )
+}
+
+async fn local_client(measured: bool, completion: Duration) -> StaticDecoderClient {
+    let library = bin::Library {
+        gadget_types: vec![
+            bin::GadgetType {
+                gtype: 1,
+                measurements: vec![bin::gadget_type::Measurement::default(); usize::from(measured)],
+                ..Default::default()
+            },
+            bin::GadgetType {
+                gtype: 2,
+                ..Default::default()
+            },
+        ],
+        program: (1..=2)
+            .map(|gid| bin::Instruction {
+                create: Some(bin::instruction::Create::Gadget(bin::Gadget {
+                    gid,
+                    gtype: gid,
+                    metadata: crate::simulator::program_timing::timing_metadata(
+                        0,
+                        u64::try_from((completion * u32::try_from(gid).unwrap()).as_nanos()).unwrap(),
+                    ),
+                    ..Default::default()
+                })),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), library.encode_to_vec()).unwrap();
+    let controller = Arc::new(StaticController::new(serde_json::json!({"filepath": file.path()})));
+    controller
+        .start(CoordinatorClient::Local(DynCoordinator::Mock(MockCoordinator::new())))
+        .await;
+    StaticDecoderClient {
+        client: None,
+        endpoint: tonic::transport::Endpoint::from_static("http://127.0.0.1:1"),
+        local: Some(controller),
+        schedule: (1..=2)
+            .map(|index| DeliveryBatch {
+                cumulative_count: usize::from(measured),
+                completion: completion * u32::try_from(index).unwrap(),
+                completed_gadgets: Some(index),
+            })
+            .collect(),
+        last_latency_secs: 0.0,
+    }
 }
 
 fn sample(measured: bool) -> ErrorSet {
@@ -75,6 +128,46 @@ fn sample(measured: bool) -> ErrorSet {
         },
         loss_mask: None,
         errors: vec![],
+    }
+}
+
+#[test]
+fn equal_deadlines_share_delivery_without_losing_empty_gadget_boundaries() {
+    let timing = crate::simulator::program_timing::ProgramTiming {
+        cumulative_measurements: vec![0, 1, 1, 3],
+        completions: vec![
+            Duration::ZERO,
+            Duration::from_nanos(10),
+            Duration::from_nanos(10),
+            Duration::from_nanos(20),
+        ],
+    };
+    let batches = DeliveryBatch::from_program(&timing);
+    assert_eq!(
+        batches
+            .iter()
+            .map(|batch| (batch.cumulative_count, batch.completion, batch.completed_gadgets))
+            .collect::<Vec<_>>(),
+        vec![
+            (0, Duration::ZERO, Some(1)),
+            (1, Duration::from_nanos(10), Some(3)),
+            (3, Duration::from_nanos(20), Some(4)),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn coalesced_delivery_returns_every_gadget_in_program_order() {
+    let mut client = local_client(true, Duration::ZERO).await;
+    client.schedule = DeliveryBatch::from_program(&crate::simulator::program_timing::ProgramTiming {
+        cumulative_measurements: vec![1, 1],
+        completions: vec![Duration::ZERO; 2],
+    });
+    client.initialize().await.unwrap();
+    for _ in 0..2 {
+        let readouts = client.decode(&sample(true)).await.unwrap();
+        assert_eq!(readouts.iter().map(|readout| readout.gid).collect::<Vec<_>>(), vec![1, 2]);
+        client.reset().await.unwrap();
     }
 }
 
@@ -196,6 +289,7 @@ async fn standard_rpc_accepts_readouts_larger_than_the_default_message_limit() {
     let mut client = StaticDecoderClient {
         client: None,
         endpoint,
+        local: None,
         schedule: vec![],
         last_latency_secs: 0.0,
     };
@@ -204,4 +298,50 @@ async fn standard_rpc_accepts_readouts_larger_than_the_default_message_limit() {
     assert_eq!(readouts[0].readouts.as_ref().unwrap().data.len(), BYTES);
     stop.send(()).unwrap();
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn timed_local_static_waits_for_terminal_gadgets_on_each_shot() {
+    for measured in [false, true] {
+        let mut client = local_client(measured, Duration::from_millis(10)).await;
+        client.initialize().await.unwrap();
+        for _ in 0..2 {
+            let origin = Instant::now();
+            let readouts = client.decode_at(&sample(measured), origin).await.unwrap();
+            assert_eq!(readouts.len(), 2);
+            assert!(origin.elapsed() >= Duration::from_millis(20));
+            client.reset().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_static_simulator_derives_timing_from_the_binary_program() {
+    for measured in [false, true] {
+        let client = local_client(measured, Duration::from_millis(10)).await;
+        let controller = client.local.unwrap();
+        let circuit = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            circuit.path(),
+            format!(
+                "#!rhai\n# fn is_logical_error(shot, readouts, measurements) {{ false }}\n{}",
+                if measured { "M[tag] 0\n" } else { "" }
+            ),
+        )
+        .unwrap();
+        let simulator = StaticSimulator::new(serde_json::json!({
+            "filepath": circuit.path(), "shots": 2, "errors": 0, "strict_timing": true, "seed": 42,
+        }));
+        let (shutdown, receiver) = tokio::sync::oneshot::channel();
+        let origin = Instant::now();
+        simulator
+            .start_with_controller(
+                tonic::transport::Endpoint::from_static("http://127.0.0.1:1"),
+                shutdown,
+                controller,
+            )
+            .await;
+        receiver.await.unwrap();
+        assert!(origin.elapsed() >= Duration::from_millis(40));
+    }
 }
