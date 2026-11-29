@@ -162,6 +162,33 @@ class _LerResult:
             else 0.0
         )
 
+    def add_batch(self, batch_result: dict[str, int | float]) -> None:
+        batch_shots = int(batch_result.get("shots", 0))
+        self.shots += batch_shots
+        self.logical_errors += int(batch_result.get("logical_errors", 0))
+        self.failed_shots += int(batch_result.get("failed_shots", 0))
+        self.retries += int(batch_result.get("retries", 0))
+        self.decode_time_total += float(batch_result.get("decode_time_per_shot", 0.0)) * batch_shots
+
+
+def _print_ler_report(result: _LerResult, trace_path: str | None = None) -> None:
+    print("\n=== Simulation Results ===")
+    print(f"  Shots:          {result.shots}")
+    print(f"  Logical errors: {result.logical_errors}")
+    print(f"  Failed shots:   {result.failed_shots}")
+    if result.retries > 0:
+        total = result.retries + result.shots
+        pct = 100.0 * result.retries / max(total, 1)
+        print(f"  Retries:        {result.retries} ({pct:.2f}%)")
+    if result.shots > 0:
+        if result.retained_shots:
+            print(f"  Error rate:     {result.error_rate:.6e}")
+        else:
+            print("  Error rate:     unavailable (no successful shots)")
+        print(f"  Avg decode:     {result.decode_time_total / result.shots:.6e} s/shot")
+    if trace_path is not None:
+        print(f"  Simulator trace: {trace_path}")
+
 
 @arguably.command
 def simulate__ler(
@@ -299,6 +326,11 @@ def simulate__ler(
             raise ValueError(
                 "gap decoder configuration must not contain 'parallel'; "
                 "set the shared thread pool size in --decoder-config"
+            )
+        if "pools" in gap_config:
+            raise ValueError(
+                "gap decoder configuration must not contain 'pools'; "
+                "configure shared pools in --decoder-config"
             )
     simulation_loss_config = (
         QdkLossConfig.from_json(simulation_loss_model)
@@ -531,14 +563,7 @@ def simulate__ler(
                             f"batch {batch_id} did not produce its simulator trace"
                         )
 
-                    batch_shots = int(batch_result.get("shots", 0))
-                    batch_errors = int(batch_result.get("logical_errors", 0))
-                    result.shots += batch_shots
-                    result.logical_errors += batch_errors
-                    result.failed_shots += int(batch_result.get("failed_shots", 0))
-                    result.retries += int(batch_result.get("retries", 0))
-                    dt = float(batch_result.get("decode_time_per_shot", 0.0))
-                    result.decode_time_total += dt * batch_shots
+                    result.add_batch(batch_result)
 
                     pbar.n = min(result.logical_errors, errors)
                     rate_str = (
@@ -565,26 +590,7 @@ def simulate__ler(
                 result.shots,
             )
 
-        # --- Report ---
-        print("\n=== Simulation Results ===")
-        print(f"  Shots:          {result.shots}")
-        print(f"  Logical errors: {result.logical_errors}")
-        print(f"  Failed shots:   {result.failed_shots}")
-        if result.retries > 0:
-            total = result.retries + result.shots
-            pct = 100.0 * result.retries / max(total, 1)
-            print(f"  Retries:        {result.retries} ({pct:.2f}%)")
-        if result.shots > 0:
-            if result.retained_shots:
-                print(f"  Error rate:     {result.error_rate:.6e}")
-            else:
-                print("  Error rate:     unavailable (no successful shots)")
-            avg_time = (
-                result.decode_time_total / result.shots if result.shots > 0 else 0.0
-            )
-            print(f"  Avg decode:     {avg_time:.6e} s/shot")
-        if merged_trace_path is not None:
-            print(f"  Simulator trace: {merged_trace_path}")
+        _print_ler_report(result, merged_trace_path)
     finally:
         if simulator_trace_output is not None:
             for batch_id in range(next_batch_id):
@@ -620,6 +626,89 @@ def _resolve_jit_loss_config(jit_library, requested_name: str | None):
     return stored_config
 
 
+@arguably.command
+def simulate__timing(
+    jit: str,
+    samples: str,
+    *,
+    shots: int = 0,
+    decoder: str = "mwpm",
+    decoder_config: str | None = None,
+    coordinator: str = "window",
+    coordinator_config: str | None = None,
+    untimed: bool = False,
+    registration_lead_seconds: float | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    debug_dir: str | None = None,
+) -> None:
+    """
+    Decode a fixed set of offline samples in real time and report lateness.
+
+    Unlike ``simulate ler``, which samples as many shots as needed to reach
+    a number of logical errors, this decodes exactly the shots in
+    ``samples``, written beforehand by ``deq sample --fast-dem``. The
+    runtime simulator only replays them: one runtime process streams the
+    program embedded in ``jit`` and the samples from disk, registering
+    gadgets ``--registration-lead-seconds`` early and delivering each at its
+    PROGRAM completion time, so neither has to fit in memory. Each shot
+    reports how late its decoded batches were relative to their scheduled
+    completion. A shot is a logical error when a decoded readout parity
+    differs from its ``ASSERT_EQ`` value stored in the library.
+
+    Example::
+
+        deq sample circuit.deq.jit --fast-dem --b8 samples.b8 --shots 10 --seed 1
+        deq simulate timing circuit.deq.jit samples.b8 \\
+            --registration-lead-seconds 0.14 --decoder-config '{"parallel": 24}'
+
+    Args:
+        jit: .deq.jit library with an embedded, timed program.
+        samples: uncompressed Stim b8 file from ``deq sample --fast-dem``
+            for this library.
+        shots: number of shots to decode; 0 decodes every shot in the file.
+        decoder: decoder to use.
+        decoder_config: JSON decoder configuration.
+        coordinator: coordinator type.
+        coordinator_config: JSON coordinator configuration.
+        untimed: deliver each gadget as soon as it is read instead of at its
+            PROGRAM completion time.
+        registration_lead_seconds: register gadgets this many seconds
+            before their completion.
+        timeout: maximum wall time of the runtime process, in seconds.
+        debug_dir: directory for the runtime log; a temporary one by default.
+    """
+    import tempfile
+
+    if shots < 0:
+        raise ValueError("shots must be non-negative")
+    if samples.endswith(".gz"):
+        raise ValueError("samples must be uncompressed: the runtime seeks to each shot")
+    if registration_lead_seconds is not None and untimed:
+        raise ValueError("registration lead requires timed delivery")
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = debug_dir or temporary
+        os.makedirs(directory, exist_ok=True)
+        log = os.path.join(directory, "runtime_output.txt")
+        if os.path.exists(log):
+            os.remove(log)
+        batch_result = _run_batch(
+            "", "", jit, shots, 0, decoder, decoder_config, coordinator,
+            coordinator_config, None, directory, simulator="jit-static",
+            strict_timing=not untimed,
+            registration_lead_seconds=registration_lead_seconds,
+            timeout=timeout, samples_path=samples,
+        )
+        with open(log, encoding="utf-8") as file:
+            for line in file:
+                if line.startswith("[stream]"):
+                    print(line.rstrip())
+    result = _LerResult()
+    result.add_batch(batch_result)
+    _print_ler_report(result)
+    if result.shots < shots:
+        raise ValueError(f"{samples} holds {result.shots} shots, fewer than the requested {shots}")
+
+
 def _run_batch(
     bin_path: str,
     stim_path: str,
@@ -641,8 +730,13 @@ def _run_batch(
     strict_timing: bool = False,
     trace: str | None = None,
     registration_lead_seconds: float | None = None,
+    samples_path: str | None = None,
 ) -> dict[str, int | float]:
-    """Spawn one deq_runtime server process for a batch of shots."""
+    """Spawn one deq_runtime server process for a batch of shots.
+
+    With ``samples_path``, the jit-static simulator streams the program and
+    the samples written by ``deq sample --fast-dem`` instead of sampling ``stim_path``.
+    """
     coordinator_config = _configure_loss_imputation(
         coordinator,
         coordinator_config,
@@ -661,6 +755,11 @@ def _run_batch(
         simulator_config["seed"] = seed
     if simulator_trace_output is not None:
         simulator_config["simulator_trace_output"] = simulator_trace_output
+    if samples_path is not None:
+        if simulator != "jit-static":
+            raise ValueError("streamed samples require the jit-static simulator")
+        del simulator_config["filepath"]
+        simulator_config["samples_filepath"] = samples_path
     if simulator == "jit-static":
         simulator_config["jit_library_filepath"] = jit_path
         controller_name = "jit"

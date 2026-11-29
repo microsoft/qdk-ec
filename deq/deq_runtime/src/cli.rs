@@ -46,7 +46,8 @@ enum Commands {
     SampleJit {
         /// the .deq.jit library with an embedded program
         input: std::path::PathBuf,
-        /// the output file; each shot is padded to a whole byte
+        /// the output file; each shot is padded to a whole byte; a `.gz` name
+        /// gzip-compresses it
         output: std::path::PathBuf,
         /// random seed; drawn from the OS when omitted
         #[clap(long)]
@@ -54,13 +55,38 @@ enum Commands {
         /// number of shots
         #[clap(long, default_value_t = 1)]
         shots: u64,
+        /// set measurements and readouts left free by the checks and assertions
+        /// to 0 instead of random bits, which makes samples efficiently compressible
+        #[clap(long)]
+        fixed_gauge: bool,
     },
+    /// Print the detected CPU topology and the default thread placement as JSON
+    ///
+    /// The `decoder_config` and `coordinator_config` objects can be edited and
+    /// passed to `server --decoder-config` and `--coordinator-config`; the
+    /// environment variables apply to the server process.
+    ThreadPlan,
     /// Run the standard decoder test suite against a user-provided decoder
     #[cfg(feature = "python")]
     Test {
         #[clap(subcommand)]
         command: TestCommands,
     },
+}
+
+/// Peak resident memory of this process, from `/proc/self/status` on Linux.
+#[cfg(feature = "simulator")]
+fn peak_rss_gib() -> Option<f64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kib: f64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kib / f64::from(1 << 20))
 }
 
 #[cfg(feature = "python")]
@@ -91,10 +117,15 @@ impl Cli {
                 output,
                 seed,
                 shots,
+                fixed_gauge,
             } => {
                 use rand::Rng;
                 let seed = seed.unwrap_or_else(|| rand::rng().next_u64());
-                let options = crate::jit::sampler::JitSampleOptions { seed, shots };
+                let options = crate::jit::sampler::JitSampleOptions {
+                    seed,
+                    shots,
+                    fixed_gauge,
+                };
                 match crate::jit::sampler::sample_jit_file(&input, &output, &options) {
                     Ok(summary) => println!("{}", summary.to_json(seed)),
                     Err(error) => {
@@ -103,6 +134,13 @@ impl Cli {
                     }
                 }
             }
+            Commands::ThreadPlan => match thread_plan_json() {
+                Ok(text) => println!("{text}"),
+                Err(error) => {
+                    eprintln!("cannot detect the CPU topology: {error}");
+                    std::process::exit(1);
+                }
+            },
             #[cfg(feature = "python")]
             Commands::Test { command } => {
                 command.run().await;

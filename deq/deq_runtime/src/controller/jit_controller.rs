@@ -126,9 +126,10 @@ impl JitController {
 
     pub fn new(config: serde_json::Value) -> Arc<Self> {
         let config: JitControllerConfig = serde_json::from_value(config).unwrap();
+        // Only the types are needed; skipping the program keeps huge programs out of memory.
         let library: crate::jit::JitLibrary = if let Some(filepath) = config.filepath.as_ref() {
-            let data = std::fs::read(filepath).unwrap();
-            prost::Message::decode(&mut data.as_slice()).unwrap()
+            crate::jit::sampler::read_library_types(filepath)
+                .unwrap_or_else(|error| panic!("failed to load JIT library '{filepath}': {error}"))
         } else {
             crate::jit::JitLibrary::default()
         };

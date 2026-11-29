@@ -740,7 +740,7 @@ def link_exclusive_errors(
     ``co`` set to the index of the next member in ``errors``, so following
     the links from the first member visits the whole group in order. Rows
     without the key are independent. The links only guide physical sampling
-    (``deq sample-jit``); decoders and tools may drop them, but must not keep
+    (``deq sample --fast-dem``); decoders and tools may drop them, but must not keep
     them after reordering or merging rows.
     """
     members: dict[int, list[int]] = {}

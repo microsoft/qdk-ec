@@ -8,6 +8,7 @@ bytes; the higher-level wrapper in `deq.runtime` adds typed conversions on
 top.
 """
 
+import os
 from typing import Optional
 
 
@@ -209,6 +210,37 @@ class Runtime:
     async def shutdown(self) -> None:
         """Shut down the optional gRPC server and wait for it to finish."""
         ...
+
+
+def sample_jit(
+    jit_path: str | os.PathLike[str],
+    output_path: str | os.PathLike[str],
+    *,
+    seed: Optional[int] = None,
+    shots: int = 1,
+    fixed_gauge: bool = False,
+) -> dict[str, int]:
+    """Stream physical measurement samples of a ``.deq.jit`` program to a file.
+
+    The program is read and the samples are written incrementally, so memory
+    does not grow with the program. ``jit_path`` may be gzip-compressed. Errors are drawn from the gadgets' JIT
+    error rows (rows linked by ``metadata["co"]`` are mutually exclusive), and
+    measurement values are solved from the sampled check flips. Logical
+    readouts take the values fixed by the program's ``ASSERT_EQ`` statements
+    and are uniform random otherwise, so an incorrect assertion produces
+    unphysical samples. The output uses Stim's ``b8`` format: measurements in
+    program order, LSB first, each shot padded to a whole byte.
+
+    With ``fixed_gauge``, measurements and readouts left free by the checks
+    and assertions are 0 instead of random; the sampled errors of a seed are
+    unchanged. An ``output_path`` ending in ``.gz`` is gzip-compressed.
+
+    Returns ``seed``, ``shots``, ``gadgets_per_shot``,
+    ``measurements_per_shot``, ``readouts_per_shot``, ``errors`` (sampled
+    error events over all shots), ``bytes_written`` (uncompressed), and
+    ``stored_bytes`` (the output file's size).
+    """
+    ...
 
 
 class Sampler:
