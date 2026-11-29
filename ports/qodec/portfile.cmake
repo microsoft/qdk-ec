@@ -8,7 +8,8 @@ endif()
 vcpkg_from_git(
     OUT_SOURCE_PATH SOURCE_PATH
     URL "https://github.com/microsoft/qdk-ec.git"
-    REF e3a31e17651668c74f27942dd6f11c0b1b7246c9
+    REF 4f487cc5c3bd1eb1a228a9f5d2d922338ce7140c
+    FETCH_REF apaetz/qodec-vcpkg
     HEAD_REF apaetz/qodec-vcpkg
 )
 
