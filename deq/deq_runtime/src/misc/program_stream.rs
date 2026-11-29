@@ -1,6 +1,6 @@
 //! Sequential reading of a static `deq.bin` library too large to decode at once.
 
-use crate::bin;
+use crate::bin::{self, Library};
 use prost::Message;
 use std::io::Read;
 use std::path::Path;
@@ -17,10 +17,14 @@ pub struct ProgramStream {
     pub error_types: Vec<bin::ErrorModelType>,
 }
 
-fn keep_field(field: u64) -> bool {
+fn keep_field(field: u32) -> bool {
     matches!(
         field,
-        LIBRARY_GADGET_TYPES | LIBRARY_PORT_TYPES | LIBRARY_CHECK_TYPES | LIBRARY_ERROR_TYPES | LIBRARY_PROGRAM
+        Library::GADGET_TYPES_FIELD
+            | Library::PORT_TYPES_FIELD
+            | Library::CHECK_MODEL_TYPES_FIELD
+            | Library::ERROR_MODEL_TYPES_FIELD
+            | Library::PROGRAM_FIELD
     )
 }
 
@@ -44,15 +48,17 @@ impl ProgramStream {
             let data = stream.buffer.as_slice();
             let decode_error = |error: prost::DecodeError| error.to_string();
             match field {
-                LIBRARY_GADGET_TYPES => stream.gadget_types.push(bin::GadgetType::decode(data).map_err(decode_error)?),
-                LIBRARY_PORT_TYPES => stream.port_types.push(bin::PortType::decode(data).map_err(decode_error)?),
-                LIBRARY_CHECK_TYPES => stream
+                Library::GADGET_TYPES_FIELD => {
+                    stream.gadget_types.push(bin::GadgetType::decode(data).map_err(decode_error)?)
+                }
+                Library::PORT_TYPES_FIELD => stream.port_types.push(bin::PortType::decode(data).map_err(decode_error)?),
+                Library::CHECK_MODEL_TYPES_FIELD => stream
                     .check_types
                     .push(bin::CheckModelType::decode(data).map_err(decode_error)?),
-                LIBRARY_ERROR_TYPES => stream
+                Library::ERROR_MODEL_TYPES_FIELD => stream
                     .error_types
                     .push(bin::ErrorModelType::decode(data).map_err(decode_error)?),
-                LIBRARY_PROGRAM => {
+                Library::PROGRAM_FIELD => {
                     stream.pending = true;
                     break;
                 }
@@ -62,7 +68,7 @@ impl ProgramStream {
         Ok(stream)
     }
 
-    fn field(&mut self) -> Result<Option<u64>, String> {
+    fn field(&mut self) -> Result<Option<u32>, String> {
         crate::jit::sampler::read_field(&mut self.reader, &mut self.buffer, keep_field).map_err(|error| error.to_string())
     }
 
@@ -75,8 +81,13 @@ impl ProgramStream {
             if !std::mem::take(&mut self.pending) {
                 match self.field()? {
                     None => return Ok(None),
-                    Some(LIBRARY_PROGRAM) => {}
-                    Some(LIBRARY_GADGET_TYPES | LIBRARY_PORT_TYPES | LIBRARY_CHECK_TYPES | LIBRARY_ERROR_TYPES) => {
+                    Some(Library::PROGRAM_FIELD) => {}
+                    Some(
+                        Library::GADGET_TYPES_FIELD
+                        | Library::PORT_TYPES_FIELD
+                        | Library::CHECK_MODEL_TYPES_FIELD
+                        | Library::ERROR_MODEL_TYPES_FIELD,
+                    ) => {
                         return Err("types must precede the program in a streamed library".into());
                     }
                     Some(_) => continue,

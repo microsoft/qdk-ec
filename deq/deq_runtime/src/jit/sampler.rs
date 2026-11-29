@@ -33,6 +33,7 @@
 //! program order, eight per byte with the first measurement in the least
 //! significant bit, padded to a whole byte per shot.
 
+use crate::jit::JitLibrary;
 use crate::{bin, jit, util};
 use hashbrown::HashMap;
 use prost::Message;
@@ -349,7 +350,6 @@ pub struct JitProgramStream<R: Read> {
     pending: bool,
 }
 
-
 impl<R: Read> JitProgramStream<R> {
     /// Read the library header up to the first program entry.
     ///
@@ -366,11 +366,11 @@ impl<R: Read> JitProgramStream<R> {
         };
         while let Some(field) = stream.read_field()? {
             match field {
-                LIBRARY_GADGET_TYPES => stream
+                JitLibrary::GADGET_TYPES_FIELD => stream
                     .gadget_types
                     .push(jit::JitGadgetType::decode(stream.buffer.as_slice())?),
-                LIBRARY_PORT_TYPES => stream.port_types.push(jit::JitPortType::decode(stream.buffer.as_slice())?),
-                LIBRARY_PROGRAM => {
+                JitLibrary::PORT_TYPES_FIELD => stream.port_types.push(jit::JitPortType::decode(stream.buffer.as_slice())?),
+                JitLibrary::PROGRAM_FIELD => {
                     stream.pending = true;
                     break;
                 }
@@ -391,8 +391,8 @@ impl<R: Read> JitProgramStream<R> {
         }
         while let Some(field) = self.read_field()? {
             match field {
-                LIBRARY_PROGRAM => return Ok(Some(&self.buffer)),
-                LIBRARY_GADGET_TYPES | LIBRARY_PORT_TYPES => {
+                JitLibrary::PROGRAM_FIELD => return Ok(Some(&self.buffer)),
+                JitLibrary::GADGET_TYPES_FIELD | JitLibrary::PORT_TYPES_FIELD => {
                     return invalid("JitLibrary gadget or port types must precede the program for streaming");
                 }
                 _ => {}
@@ -402,9 +402,12 @@ impl<R: Read> JitProgramStream<R> {
     }
 
     /// Read one top-level field; length-delimited payloads of interest land in `buffer`.
-    fn read_field(&mut self) -> Result<Option<u64>> {
+    fn read_field(&mut self) -> Result<Option<u32>> {
         read_field(&mut self.reader, &mut self.buffer, |field| {
-            matches!(field, LIBRARY_GADGET_TYPES | LIBRARY_PORT_TYPES | LIBRARY_PROGRAM)
+            matches!(
+                field,
+                JitLibrary::GADGET_TYPES_FIELD | JitLibrary::PORT_TYPES_FIELD | JitLibrary::PROGRAM_FIELD
+            )
         })
     }
 }
@@ -414,11 +417,12 @@ impl<R: Read> JitProgramStream<R> {
 ///
 /// # Errors
 /// Returns an error for truncated input or an unsupported wire type.
-pub(crate) fn read_field(reader: &mut impl Read, buffer: &mut Vec<u8>, keep: impl Fn(u64) -> bool) -> Result<Option<u64>> {
+pub(crate) fn read_field(reader: &mut impl Read, buffer: &mut Vec<u8>, keep: impl Fn(u32) -> bool) -> Result<Option<u32>> {
     let Some(key) = read_varint(reader)? else {
         return Ok(None);
     };
-    let (field, wire_type) = (key >> 3, key & 7);
+    let field = u32::try_from(key >> 3).map_err(|_| JitSampleError::Invalid("protobuf field number exceeds u32".into()))?;
+    let wire_type = key & 7;
     match wire_type {
         0 => {
             read_varint(reader)?.ok_or_else(truncated)?;
