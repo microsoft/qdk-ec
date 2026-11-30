@@ -34,13 +34,42 @@ codegen-units = 1
 ]=])
 endif()
 
-# vcpkg replaces PATH on Windows, dropping rustup's default bin directory.
-find_program(CARGO cargo PATHS "$ENV{USERPROFILE}/.cargo/bin" REQUIRED)
+# Triplet variables let consumers select a specific Rust toolchain, Cargo
+# configuration (for example, a registry mirror), and Rust flags. Because they
+# live in the triplet, they are part of vcpkg's package ABI hash.
+#   QODEC_CARGO         Path to the cargo executable.
+#   QODEC_RUSTC         Path to the rustc executable; defaults to the rustc next
+#                       to QODEC_CARGO when present.
+#   QODEC_CARGO_CONFIG  List of Cargo config files or key=value overrides.
+#   QODEC_RUSTFLAGS     Rust flags; defaults to a portable x86-64 baseline.
+if(QODEC_CARGO)
+    set(CARGO "${QODEC_CARGO}")
+else()
+    # vcpkg replaces PATH on Windows, dropping rustup's default bin directory.
+    find_program(CARGO cargo PATHS "$ENV{USERPROFILE}/.cargo/bin" REQUIRED)
+endif()
+if(QODEC_RUSTC)
+    set(ENV{RUSTC} "${QODEC_RUSTC}")
+elseif(QODEC_CARGO)
+    get_filename_component(cargo_dir "${QODEC_CARGO}" DIRECTORY)
+    if(EXISTS "${cargo_dir}/rustc${VCPKG_HOST_EXECUTABLE_SUFFIX}")
+        set(ENV{RUSTC} "${cargo_dir}/rustc${VCPKG_HOST_EXECUTABLE_SUFFIX}")
+    endif()
+endif()
+set(cargo_config_args "")
+foreach(config IN LISTS QODEC_CARGO_CONFIG)
+    list(APPEND cargo_config_args --config "${config}")
+endforeach()
+if(NOT DEFINED QODEC_RUSTFLAGS)
+    set(QODEC_RUSTFLAGS "-Ctarget-cpu=x86-64")
+endif()
+
 set(ENV{CARGO_TARGET_DIR} "${CURRENT_BUILDTREES_DIR}/cargo")
 set(ENV{CARGO_PROFILE_RELEASE_DEBUG} false)
-set(ENV{RUSTFLAGS} "")
+set(ENV{RUSTFLAGS} "${QODEC_RUSTFLAGS}")
 vcpkg_execute_required_process(
-    COMMAND "${CARGO}" rustc --manifest-path "${SOURCE_PATH}/qodec/bindings/c/Cargo.toml"
+    COMMAND "${CARGO}" ${cargo_config_args} rustc
+        --manifest-path "${SOURCE_PATH}/qodec/bindings/c/Cargo.toml"
         --release --lib -- --crate-type staticlib
     WORKING_DIRECTORY "${SOURCE_PATH}/qodec"
     LOGNAME cargo-${TARGET_TRIPLET}
