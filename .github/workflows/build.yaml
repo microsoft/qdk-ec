@@ -454,7 +454,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: microsoft/vcpkg
-          ref: b0c77e2772b3e8a87abadd3adfa51115953791db
+          ref: 9eec002df1cd109f8f104cd966a763daf9751489 # 2026.10.16
           path: vcpkg-src
           persist-credentials: false
 
