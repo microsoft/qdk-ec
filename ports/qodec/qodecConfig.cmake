@@ -7,7 +7,7 @@ if(NOT TARGET qodec::qodec)
             "${_qodec_prefix}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}qodec_c${CMAKE_STATIC_LIBRARY_SUFFIX}"
         INTERFACE_INCLUDE_DIRECTORIES "${_qodec_prefix}/include")
     target_link_libraries(qodec::qodec INTERFACE
-        "$<$<PLATFORM_ID:Windows>:kernel32;ntdll;userenv;ws2_32;dbghelp>"
+        "$<$<PLATFORM_ID:Windows>:kernel32;ntdll;userenv;ws2_32;dbghelp;synchronization>"
         "$<$<PLATFORM_ID:Darwin>:System>"
         "$<$<PLATFORM_ID:Linux>:gcc_s;util;rt;pthread;m;dl>")
 endif()
