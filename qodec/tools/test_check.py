@@ -225,7 +225,7 @@ class CheckRunnerTests(unittest.TestCase):
     def test_supported_scopes(self):
         self.assertEqual(
             set(checks.SCOPES),
-            {"rust", "python", "docs", "coverage", "examples", "packaging", "cmake", "all"},
+            {"rust", "python", "docs", "coverage", "examples", "packaging", "all"},
         )
 
     def test_all_includes_all_gates_once(self):

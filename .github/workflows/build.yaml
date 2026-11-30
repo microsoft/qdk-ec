@@ -430,17 +430,32 @@ jobs:
         if: matrix.full
         run: python qodec/tools/check.py packaging
 
-  qodec-cmake:
-    name: qodec CMake package - ${{ matrix.os }}
+  qodec-vcpkg:
+    name: qodec vcpkg - ${{ matrix.triplet }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15-intel]
+        include:
+          - { triplet: x64-linux, os: ubuntu-latest }
+          - { triplet: x64-windows, os: windows-latest }
+          - { triplet: x64-osx, os: macos-15-intel }
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/vcpkg-src
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microsoft/vcpkg
+          ref: b0c77e2772b3e8a87abadd3adfa51115953791db
+          path: vcpkg-src
           persist-credentials: false
 
       - name: Install Rust toolchain
@@ -448,9 +463,31 @@ jobs:
         with:
           toolchain: stable
 
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.12"
+      - name: Bootstrap vcpkg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\vcpkg-src\bootstrap-vcpkg.bat -disableMetrics
 
-      - name: qodec CMake package gates
-        run: python qodec/tools/check.py cmake
+      - name: Bootstrap vcpkg
+        if: runner.os != 'Windows'
+        run: ./vcpkg-src/bootstrap-vcpkg.sh -disableMetrics
+
+      - name: Install qodec through the source port
+        run: |
+          vcpkg="$VCPKG_ROOT/vcpkg"
+          if [[ "$RUNNER_OS" == Windows ]]; then vcpkg="$vcpkg.exe"; fi
+          "$vcpkg" install "qodec:${{ matrix.triplet }}" \
+            --overlay-ports="$GITHUB_WORKSPACE/ports" \
+            --x-install-root="$RUNNER_TEMP/installed"
+
+      - name: Build and test C and C++ consumers
+        run: |
+          build="$RUNNER_TEMP/qodec-consumer"
+          cmake -S qodec/bindings/c/tests/cmake-consumer -B "$build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET="${{ matrix.triplet }}" \
+            -DVCPKG_INSTALLED_DIR="$RUNNER_TEMP/installed" \
+            -DVCPKG_MANIFEST_MODE=OFF
+          cmake --build "$build" --config Release
+          ctest --test-dir "$build" -C Release --output-on-failure
