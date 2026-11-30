@@ -10,7 +10,8 @@ vcpkg_from_git(OUT_SOURCE_PATH SOURCE_PATH
     URL https://github.com/microsoft/qdk-ec.git
     REF 3ff00c7d6200a652523791a8945cd47e16fb9050)
 
-find_program(CARGO cargo REQUIRED)
+# vcpkg replaces PATH on Windows, dropping rustup's default bin directory.
+find_program(CARGO cargo PATHS "$ENV{USERPROFILE}/.cargo/bin" REQUIRED)
 set(ENV{CARGO_TARGET_DIR} "${CURRENT_BUILDTREES_DIR}/cargo")
 set(ENV{CARGO_PROFILE_RELEASE_DEBUG} false)
 set(ENV{RUSTFLAGS} "")

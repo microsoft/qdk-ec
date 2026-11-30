@@ -52,7 +52,8 @@ Windows/MSVC, and macOS.
 ### CMake package and vcpkg
 
 The vcpkg port builds the static library from source with Cargo. Install a
-current stable Rust toolchain and add it to `PATH`; Cargo downloads the Rust
+current stable Rust toolchain and add it to `PATH`. On Windows, vcpkg ignores the
+user `PATH`, so use rustup's default `%USERPROFILE%\.cargo\bin`. Cargo downloads the Rust
 dependencies during the build. The port supports native x64 Linux, Windows/MSVC,
 and macOS builds. It does not cross-compile, and `x64-windows-static` is
 unsupported because Rust uses the dynamic C runtime.
