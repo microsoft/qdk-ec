@@ -109,7 +109,6 @@ the consuming project's `vcpkg.json`:
       {
         "kind": "git",
         "repository": "https://github.com/microsoft/qdk-ec",
-        "reference": "apaetz/qodec-vcpkg",
         "baseline": "<registry-commit-sha>",
         "packages": ["qodec"]
       }
@@ -118,8 +117,8 @@ the consuming project's `vcpkg.json`:
 }
 ```
 
-The baseline is the commit containing the port's version metadata. Pin it to
-the registry revision you want to use.
+Omitting `reference` makes vcpkg use `HEAD`, the repository's default branch.
+Set `baseline` to a commit on `main` containing the port's version metadata.
 
 After changing the port, regenerate the Git registry metadata from the qdk-ec
 root. Stage the port first so vcpkg can record its tree:
