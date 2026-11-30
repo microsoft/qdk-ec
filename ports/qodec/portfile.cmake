@@ -2,7 +2,13 @@ set(VCPKG_BUILD_TYPE release)
 set(VCPKG_POLICY_MISMATCHED_NUMBER_OF_BINARIES enabled)
 vcpkg_check_linkage(ONLY_STATIC_LIBRARY)
 
-if(NOT VCPKG_TARGET_ARCHITECTURE STREQUAL "x64" OR NOT TARGET_TRIPLET STREQUAL HOST_TRIPLET)
+# Custom triplets may differ from the host triplet in name only, so compare the
+# platform rather than the triplet name.
+if(NOT VCPKG_TARGET_ARCHITECTURE STREQUAL "x64"
+   OR NOT HOST_TRIPLET MATCHES "^x64-"
+   OR (VCPKG_TARGET_IS_WINDOWS AND NOT VCPKG_HOST_IS_WINDOWS)
+   OR (VCPKG_TARGET_IS_LINUX AND NOT VCPKG_HOST_IS_LINUX)
+   OR (VCPKG_TARGET_IS_OSX AND NOT VCPKG_HOST_IS_OSX))
     message(FATAL_ERROR "qodec supports native x64 builds only")
 endif()
 
