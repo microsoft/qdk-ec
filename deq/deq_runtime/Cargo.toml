@@ -138,6 +138,8 @@ libc = "0.2"
 
 [build-dependencies]
 tonic-prost-build = "0.14.2"
+prost = "0.14.1"
+prost-types = "0.14.1"
 cxx-build = "1.0"
 
 [dev-dependencies]

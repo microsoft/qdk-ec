@@ -1,4 +1,5 @@
 include!("proto/deq.jit.rs");
+include!("proto/deq.jit.fields.rs");
 
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]

@@ -28,6 +28,7 @@ pub use crate::signal_checker::SIGNAL_CHECKER;
 #[allow(clippy::large_enum_variant)]
 pub mod bin {
     include!("proto/deq.bin.rs");
+    include!("proto/deq.bin.fields.rs");
 
     impl Gadget {
         /// Yields connector predecessors, followed by remote conditional-readout predecessors.
@@ -46,6 +47,7 @@ pub mod bin {
 }
 pub mod util {
     include!("proto/deq.util.rs");
+    include!("proto/deq.util.fields.rs");
 }
 
 #[cfg(feature = "python_binding")]

@@ -15,6 +15,7 @@ use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
 
 include!("proto/deq.server.rs");
+include!("proto/deq.server.fields.rs");
 
 #[derive(Parser, Clone, Debug)]
 pub struct ServerConfigs {
@@ -70,6 +71,10 @@ pub struct ServerConfigs {
         help = simulator::SimulatorType::config_help()
     )]
     pub simulator_config: serde_json::Value,
+    /// Let the simulator reach the controller through its gRPC service instead
+    /// of in process; timed boundaries and streamed readouts then are unavailable
+    #[clap(long, default_value_t = false)]
+    pub simulator_use_remote_client: bool,
     #[clap(long)]
     pub trace: Option<String>,
 }
@@ -81,11 +86,45 @@ fn validate_gap_decoder_config(config: serde_json::Value) -> Result<serde_json::
                 .into(),
         );
     }
+    if config.get("pools").is_some() {
+        return Err(
+            "gap decoder configuration must not contain 'pools'; configure the shared pools in decoder-config".into(),
+        );
+    }
     Ok(config)
 }
 
 impl ServerConfigs {
-    pub async fn run(self) {
+    /// Check that the selected services can work together and fill in the
+    /// defaults their combination implies: compiled-window decoders that support
+    /// pools and have neither `pools` nor `parallel` use `"pools": "auto"`.
+    ///
+    /// # Errors
+    /// Returns a description of the first incompatible combination.
+    pub fn validate(&mut self) -> Result<(), String> {
+        if self.coordinator == coordinator::CoordinatorType::CompiledWindow {
+            if self.controller != controller::ControllerType::Static || self.controller_use_remote_client {
+                return Err("compiled-window requires the local static controller".into());
+            }
+            if self.decoder.supports_pools()
+                && let Some(object) = self.decoder_config.as_object_mut()
+                && !object.contains_key("pools")
+                && !object.contains_key("parallel")
+            {
+                object.insert("pools".into(), json!("auto"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Start the configured services.
+    ///
+    /// # Panics
+    /// Panics if [`Self::validate`] rejects the configuration or a service cannot start.
+    pub async fn run(mut self) {
+        if let Err(error) = self.validate() {
+            panic!("invalid server configuration: {error}");
+        }
         let addr: core::net::SocketAddr = self.addr.parse().unwrap();
         let mut server = tonic::transport::Server::builder();
         let tcp_nodelay = true; // enabled by default
@@ -111,7 +150,10 @@ impl ServerConfigs {
 
         if let Some(trace_file) = self.trace.as_ref() {
             #[cfg(feature = "cli")]
-            crate::misc::fastrace::set_reporter(FileReporter::new(trace_file), Config::default());
+            crate::misc::fastrace::set_reporter(
+                FileReporter::new(trace_file),
+                Config::default().report_interval(std::time::Duration::from_millis(10)),
+            );
             #[cfg(not(feature = "cli"))]
             eprintln!("warning: --trace requires the 'fastrace' feature; ignoring trace_file={trace_file}");
         }
@@ -142,14 +184,19 @@ impl ServerConfigs {
         let (tx, rx) = oneshot::channel::<()>();
         // lastly, create the simulator and start it. the simulator acts as a client to the services
         let simulator = self.simulator.create(self.simulator_config);
-        let simulator_task = tokio::spawn(async move { simulator.start(endpoint, tx).await });
+        let controller_client = if self.simulator_use_remote_client {
+            controller::ControllerClient::remote(endpoint)
+        } else {
+            controller::ControllerClient::Local(controller)
+        };
+        let simulator_task = tokio::spawn(simulator.start(controller_client, tx));
 
         // serve the gRPC requests
         router.serve_with_incoming_shutdown(incoming, rx.map(drop)).await.unwrap();
 
         let simulator_result = simulator_task.await;
         #[cfg(feature = "cli")]
-        fastrace::flush();
+        crate::misc::fastrace::flush();
         simulator_result.expect("simulator task failed");
     }
 
@@ -163,7 +210,7 @@ impl ServerConfigs {
             Some(
                 self.gap_decoder
                     .unwrap_or(self.decoder)
-                    .create_with_thread_pool(gap_config, hard.thread_pool().cloned()),
+                    .create_with_execution(gap_config, hard.execution()),
             )
         };
         (hard, gap)
@@ -173,7 +220,15 @@ impl ServerConfigs {
     /// a network address. The `controller_use_remote_client` flag is ignored;
     /// in-process callers have no reason to pay gRPC overhead. Use
     /// [`LocalServer::bind_grpc`] to optionally expose a network endpoint on top.
-    pub async fn build_local(self) -> Arc<LocalServer> {
+    ///
+    /// # Panics
+    /// Panics if [`Self::validate`] rejects the configuration or its workers
+    /// cannot start.
+    pub async fn build_local(mut self) -> Arc<LocalServer> {
+        self.controller_use_remote_client = false;
+        if let Err(error) = self.validate() {
+            panic!("invalid server configuration: {error}");
+        }
         let (decoder, gap_decoder) = self.create_decoders();
         let coordinator = self
             .coordinator
@@ -478,6 +533,36 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn locality_hard_and_gap_decoders_share_one_capacity_budget() {
+        let cpu = unsafe { libc::sched_getcpu() };
+        assert!(cpu >= 0);
+        let pools = serde_json::json!({"pools": [{"cpus": cpu.to_string()}]}).to_string();
+        let config = ServerConfigs::try_parse_from([
+            "server",
+            "--decoder",
+            "relay-bp",
+            "--decoder-config",
+            &pools,
+            "--gap-decoder",
+            "relay-bp-f32",
+        ])
+        .unwrap();
+        let (hard, gap) = config.create_decoders();
+        let gap = gap.unwrap();
+        let Some(decoder::DecoderExecution::Locality(hard_pool)) = hard.execution() else {
+            panic!("expected locality executor");
+        };
+        let Some(decoder::DecoderExecution::Locality(gap_pool)) = gap.execution() else {
+            panic!("expected locality executor");
+        };
+        assert!(Arc::ptr_eq(&hard_pool, &gap_pool));
+        assert_eq!(hard.execution_capacity(), Some(1));
+        assert_eq!(gap.execution_capacity(), Some(1));
+        assert!(validate_gap_decoder_config(serde_json::json!({"pools": []})).is_err());
+    }
+
     #[test]
     fn decoder_cli_accepts_short_and_legacy_names() {
         let names = [
@@ -648,5 +733,48 @@ mod tests {
             panic!("expected mock gap decoder")
         };
         assert!(!Arc::ptr_eq(&hard, &gap));
+    }
+
+    #[test]
+    fn compiled_window_requires_the_local_static_controller() {
+        let parse = |extra: &[&str]| {
+            let mut arguments = vec!["server", "--coordinator", "compiled-window"];
+            arguments.extend_from_slice(extra);
+            ServerConfigs::try_parse_from(arguments).unwrap()
+        };
+        assert!(parse(&["--controller", "static"]).validate().is_ok());
+        assert!(parse(&[]).validate().is_err());
+        assert!(parse(&["--controller", "jit"]).validate().is_err());
+        assert!(
+            parse(&["--controller", "static", "--controller-use-remote-client"])
+                .validate()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn compiled_window_defaults_poolable_decoders_to_automatic_pools() {
+        let validated = |arguments: &[&str]| {
+            let mut config = ServerConfigs::try_parse_from(arguments).unwrap();
+            config.validate().unwrap();
+            config.decoder_config
+        };
+        let compiled = ["server", "--coordinator", "compiled-window", "--controller", "static"];
+        let with = |extra: &[&'static str]| [compiled.as_slice(), extra].concat();
+        assert_eq!(
+            validated(&with(&["--decoder", "black-box-relay-bp"])),
+            json!({"pools": "auto"})
+        );
+        assert_eq!(
+            validated(&with(&[
+                "--decoder",
+                "black-box-relay-bp",
+                "--decoder-config",
+                "{\"parallel\":2}"
+            ])),
+            json!({"parallel": 2})
+        );
+        assert_eq!(validated(&with(&["--decoder", "mock"])), json!({}));
+        assert_eq!(validated(&["server", "--decoder", "black-box-relay-bp"]), json!({}));
     }
 }
