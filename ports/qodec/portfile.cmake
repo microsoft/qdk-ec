@@ -33,6 +33,8 @@ lto = true
 codegen-units = 1
 ]=])
 endif()
+configure_file("${CMAKE_CURRENT_LIST_DIR}/Cargo.lock"
+    "${SOURCE_PATH}/qodec/Cargo.lock" COPYONLY)
 
 # Triplet variables let consumers select a specific Rust toolchain, Cargo
 # configuration (for example, a registry mirror), and Rust flags. Because they
@@ -69,7 +71,7 @@ set(ENV{CARGO_PROFILE_RELEASE_DEBUG} false)
 set(ENV{RUSTFLAGS} "${QODEC_RUSTFLAGS}")
 vcpkg_execute_required_process(
     COMMAND "${CARGO}" ${cargo_config_args} rustc
-        --manifest-path "${SOURCE_PATH}/qodec/bindings/c/Cargo.toml"
+        --locked --manifest-path "${SOURCE_PATH}/qodec/bindings/c/Cargo.toml"
         --release --lib -- --crate-type staticlib
     WORKING_DIRECTORY "${SOURCE_PATH}/qodec"
     LOGNAME cargo-${TARGET_TRIPLET}
