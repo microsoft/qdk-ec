@@ -907,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "deq-runtime"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "async-task",
  "binar 0.1.9 (registry+https://github.com/rust-lang/crates.io-index)",
@@ -2394,7 +2394,7 @@ dependencies = [
 
 [[package]]
 name = "paulimer"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "binar 0.1.9",
  "criterion",
@@ -2417,7 +2417,7 @@ dependencies = [
 
 [[package]]
 name = "paulimer-bindings"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "binar 0.1.9",
  "derive_more",
@@ -2430,7 +2430,7 @@ dependencies = [
 
 [[package]]
 name = "pauliverse"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "binar 0.1.9",
  "criterion",
@@ -2893,7 +2893,7 @@ dependencies = [
 
 [[package]]
 name = "qodec"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "derive_more",
  "jsonschema",
@@ -2907,7 +2907,7 @@ dependencies = [
 
 [[package]]
 name = "qodec-c"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "qodec",
  "serde_json",
@@ -2916,7 +2916,7 @@ dependencies = [
 
 [[package]]
 name = "qodec-python"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "derive_more",
  "pyo3",
