@@ -127,10 +127,6 @@ mod inner {
                 ..Default::default()
             });
         }
-
-        pub(crate) fn cancel(&mut self) {
-            self.record = None;
-        }
     }
 
     impl Drop for LatencySpan {
@@ -612,6 +608,7 @@ impl<W: std::io::Write> std::io::Write for LimitedWriter<W> {
     }
 }
 
+#[cfg(any(feature = "cli", feature = "simulator"))]
 pub(crate) fn latency_only() -> bool {
     static LATENCY_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *LATENCY_ONLY.get_or_init(|| match std::env::var_os("DEQ_TRACE_MODE") {
@@ -622,6 +619,7 @@ pub(crate) fn latency_only() -> bool {
     })
 }
 
+#[cfg(feature = "cli")]
 pub(crate) fn system_diagnostics_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     latency_only()

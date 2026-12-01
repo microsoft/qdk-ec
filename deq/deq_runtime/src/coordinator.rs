@@ -30,8 +30,9 @@ pub enum CoordinatorType {
     Monolithic,
     /// window decoding
     Window,
-    /// Streaming compiled dataflow for static programs, without loss or forced-gap scoring.
-    CompiledWindow,
+    /// Block-window dataflow for programs of decoding blocks, without loss or
+    /// forced-gap scoring.
+    Block,
 }
 
 impl crate::controller::ParseByName for CoordinatorType {
@@ -40,13 +41,13 @@ impl crate::controller::ParseByName for CoordinatorType {
             "naive" => Some(Self::Naive),
             "monolithic" => Some(Self::Monolithic),
             "window" => Some(Self::Window),
-            "compiled-window" => Some(Self::CompiledWindow),
+            "block" => Some(Self::Block),
             _ => None,
         }
     }
 
     fn variant_names() -> Vec<&'static str> {
-        vec!["naive", "monolithic", "window", "compiled-window"]
+        vec!["naive", "monolithic", "window", "block"]
     }
 }
 
@@ -59,8 +60,8 @@ pub use monolithic_coordinator::MonolithicCoordinator;
 pub mod window_coordinator;
 pub use window_coordinator::WindowCoordinator;
 
-pub mod compiled_window;
-pub use compiled_window::CompiledWindowCoordinator;
+pub mod block_coordinator;
+pub use block_coordinator::BlockCoordinator;
 
 pub mod mock_coordinator;
 pub use mock_coordinator::MockCoordinator;
@@ -77,6 +78,55 @@ pub mod loss_handler;
 pub use loss_handler::{EnvelopeReweightPolicy, LossHandler, LossStrategy, ReweightScale};
 
 mod forced_gap_handler;
+
+/// The readouts of a `DecodeBatch` call, one message per gadget.
+pub type ReadoutStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Readouts, Status>> + Send + 'static>>;
+
+/// `ExecuteBatch` for coordinators without native batching: execute each instruction in order.
+///
+/// # Errors
+/// Returns the first instruction's error; the instructions before it remain executed.
+pub(crate) async fn execute_each<C: coordinator_server::Coordinator>(
+    coordinator: &C,
+    batch: InstructionBatch,
+) -> Result<tonic::Response<ExecuteBatchResponse>, Status> {
+    let mut ids = Vec::with_capacity(batch.instructions.len());
+    for instruction in batch.instructions {
+        ids.push(coordinator.execute(Request::new(instruction)).await?.into_inner().id);
+    }
+    Ok(tonic::Response::new(ExecuteBatchResponse { ids }))
+}
+
+/// `DecodeBatch` for coordinators without native batching: decode each gadget
+/// concurrently with `decode`, streaming readouts in completion order.
+///
+/// The decodes outlive the call, so they hold the coordinator's own `Arc`,
+/// recovered from `this`. They run as the stream is polled.
+///
+/// # Errors
+/// Fails if the coordinator was not shared through its `into_shared`; each
+/// gadget's error is otherwise sent in its place.
+pub(crate) fn decode_each<C, F>(
+    this: &std::sync::Weak<C>,
+    batch: OutcomesBatch,
+    decode: impl Fn(Arc<C>, Outcomes) -> F,
+) -> Result<tonic::Response<ReadoutStream>, Status>
+where
+    F: std::future::Future<Output = Result<tonic::Response<Readouts>, Status>> + Send + 'static,
+{
+    let coordinator = this
+        .upgrade()
+        .ok_or_else(|| Status::failed_precondition("DecodeBatch needs a coordinator created through into_shared"))?;
+    let readouts = batch
+        .outcomes
+        .into_iter()
+        .map(|outcomes| {
+            let decoding = decode(Arc::clone(&coordinator), outcomes);
+            async move { decoding.await.map(tonic::Response::into_inner) }
+        })
+        .collect::<futures_util::stream::FuturesUnordered<_>>();
+    Ok(tonic::Response::new(Box::pin(readouts)))
+}
 
 /// Latches the first seed for a shot and rejects later differences.
 /// `None` means no call yet; `Some(None)` latches an absent seed.
@@ -152,7 +202,7 @@ impl CoordinatorType {
     /// `None` reuses the hard decoder; the naive coordinator does not score gaps.
     ///
     /// # Panics
-    /// Panics if configuration is invalid or a compiled coordinator is given a gap decoder.
+    /// Panics if configuration is invalid or a block coordinator is given a gap decoder.
     #[must_use]
     pub fn create_with_gap_decoder(
         &self,
@@ -161,18 +211,19 @@ impl CoordinatorType {
         gap_decoder: Option<DynDecoder>,
     ) -> DynCoordinator {
         match self {
-            Self::Naive => DynCoordinator::Naive(Arc::new(NaiveCoordinator::new(config))),
-            Self::Monolithic => DynCoordinator::Monolithic(Arc::new(MonolithicCoordinator::with_gap_decoder(
-                config,
-                decoder,
-                gap_decoder,
-            ))),
+            Self::Naive => DynCoordinator::Naive(NaiveCoordinator::new(config).into_shared()),
+            Self::Monolithic => DynCoordinator::Monolithic(
+                MonolithicCoordinator::with_gap_decoder(config, decoder, gap_decoder).into_shared(),
+            ),
             Self::Window => {
-                DynCoordinator::Window(Arc::new(WindowCoordinator::with_gap_decoder(config, decoder, gap_decoder)))
+                DynCoordinator::Window(WindowCoordinator::with_gap_decoder(config, decoder, gap_decoder).into_shared())
             }
-            Self::CompiledWindow => {
-                assert!(gap_decoder.is_none(), "compiled-window does not support a forced-gap decoder");
-                DynCoordinator::CompiledWindow(Arc::new(CompiledWindowCoordinator::new(config, decoder)))
+            Self::Block => {
+                assert!(
+                    gap_decoder.is_none(),
+                    "block coordinator does not support a forced-gap decoder"
+                );
+                DynCoordinator::Block(Arc::new(BlockCoordinator::new(config, decoder)))
             }
         }
     }
@@ -182,7 +233,7 @@ impl CoordinatorType {
         help_message::<naive_coordinator::NaiveCoordinatorConfig>("NaiveCoordinatorConfig:")
             + &*help_message::<monolithic_coordinator::MonolithicCoordinatorConfig>("MonolithicCoordinatorConfig:")
             + &*help_message::<window_coordinator::WindowCoordinatorConfig>("WindowCoordinatorConfig:")
-            + &*help_message::<compiled_window::CompiledWindowConfig>("CompiledWindowConfig:")
+            + &*help_message::<block_coordinator::BlockCoordinatorConfig>("BlockCoordinatorConfig:")
     }
 
     #[cfg(not(feature = "cli"))]
@@ -197,18 +248,18 @@ pub enum DynCoordinator {
     Naive(Arc<NaiveCoordinator>),
     Monolithic(Arc<MonolithicCoordinator>),
     Window(Arc<WindowCoordinator>),
-    CompiledWindow(Arc<CompiledWindowCoordinator>),
+    Block(Arc<BlockCoordinator>),
     Mock(Arc<MockCoordinator>),
 }
 
 impl DynCoordinator {
-    pub fn inner(&self) -> Arc<dyn coordinator_server::Coordinator> {
+    pub fn inner(&self) -> Arc<dyn coordinator_server::Coordinator<DecodeBatchStream = ReadoutStream>> {
         match self {
             DynCoordinator::None => panic!("DynCoordinator::None has no inner coordinator"),
             DynCoordinator::Naive(v) => v.clone(),
             DynCoordinator::Monolithic(v) => v.clone(),
             DynCoordinator::Window(v) => v.clone(),
-            DynCoordinator::CompiledWindow(v) => v.clone(),
+            DynCoordinator::Block(v) => v.clone(),
             DynCoordinator::Mock(v) => v.clone(),
         }
     }
@@ -226,7 +277,7 @@ impl DynCoordinator {
             DynCoordinator::Naive(c) => Self::add_service_by(router, c),
             DynCoordinator::Monolithic(c) => Self::add_service_by(router, c),
             DynCoordinator::Window(c) => Self::add_service_by(router, c),
-            DynCoordinator::CompiledWindow(c) => Self::add_service_by(router, c),
+            DynCoordinator::Block(c) => Self::add_service_by(router, c),
             DynCoordinator::Mock(c) => Self::add_service_by(router, c),
         }
     }
@@ -242,7 +293,7 @@ impl DynCoordinator {
             DynCoordinator::Naive(_) => {}
             DynCoordinator::Monolithic(c) => c.cancel_pending().await,
             DynCoordinator::Window(c) => c.cancel_pending().await,
-            DynCoordinator::CompiledWindow(c) => c.cancel_pending().await,
+            DynCoordinator::Block(c) => c.cancel_pending().await,
             DynCoordinator::Mock(_) => {}
         }
     }
@@ -341,6 +392,50 @@ impl CoordinatorClient {
         })
         .map(|v| v.into_inner())
     }
+
+    /// Execute `instructions` in order and return their IDs.
+    ///
+    /// # Errors
+    /// Returns the coordinator's status for the first rejected instruction.
+    pub async fn execute_batch(&self, instructions: Vec<crate::bin::Instruction>) -> Result<Vec<u64>, Status> {
+        let request = Request::new(InstructionBatch { instructions });
+        (match self {
+            #[cfg(feature = "cli")]
+            CoordinatorClient::Remote(client) => client.clone().execute_batch(request).await,
+            CoordinatorClient::Local(local) => local.inner().execute_batch(request).await,
+        })
+        .map(|response| response.into_inner().ids)
+    }
+
+    /// Decode several gadgets through `DecodeBatch`, streaming each gadget's
+    /// readouts as it finishes.
+    ///
+    /// The call proceeds as far as it can without waiting: a local
+    /// coordinator receives the measurements before this returns, while a
+    /// remote response pending on the network completes as the stream is
+    /// polled. Errors arrive in the stream.
+    pub async fn decode_batch(&self, outcomes: Vec<Outcomes>) -> ReadoutStream {
+        use futures_util::TryStreamExt as _;
+        let client = self.clone();
+        let mut call = Box::pin(async move {
+            let request = Request::new(OutcomesBatch { outcomes });
+            match client {
+                #[cfg(feature = "cli")]
+                CoordinatorClient::Remote(mut client) => client
+                    .decode_batch(request)
+                    .await
+                    .map(|response| -> ReadoutStream { Box::pin(response.into_inner()) }),
+                CoordinatorClient::Local(local) => {
+                    local.inner().decode_batch(request).await.map(tonic::Response::into_inner)
+                }
+            }
+        });
+        match tokio::task::unconstrained(futures_util::future::poll_immediate(&mut call)).await {
+            Some(Ok(readouts)) => readouts,
+            Some(Err(status)) => Box::pin(futures_util::stream::once(std::future::ready(Err(status)))),
+            None => Box::pin(futures_util::stream::once(call).try_flatten()),
+        }
+    }
 }
 
 #[cfg(any(feature = "cli", feature = "simulator"))]
@@ -371,3 +466,7 @@ impl Readouts {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/coordinator_test.rs"]
+mod tests;

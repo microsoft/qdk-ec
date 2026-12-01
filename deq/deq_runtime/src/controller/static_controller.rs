@@ -1,10 +1,22 @@
+//! The controller of a static program: it executes the program in every shot
+//! and splits each batch of measurements into its gadgets' decode requests.
+//!
+//! The program streams to the coordinator through `ExecuteBatch` ahead of the
+//! measurements, as far as the coordinator accepts it; each gadget is decoded
+//! only after its instructions were accepted. Measurements are decoded through
+//! `DecodeBatch`, and the readouts of a shot are returned with its last batch
+//! or, for a local subscriber, handed over as `DecodeBatch` responses.
+
 use crate::bin;
-use crate::coordinator;
-use crate::coordinator::{CoordinatorClient, ResetRequest};
+use crate::coordinator::{self, CoordinatorClient, ResetRequest};
+#[cfg(feature = "cli")]
 use crate::misc::bit_vector;
 use crate::misc::fastrace::{Span, SpanContext};
 use crate::util::BitVector;
+use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
 #[cfg(feature = "cli")]
 use structdoc::StructDoc;
@@ -21,6 +33,9 @@ include!("../proto/deq.controller.static_controller.fields.rs");
 
 const DECODE_TASK_BATCH_SIZE: usize = 16;
 
+/// Maximum program instructions per `ExecuteBatch` call.
+const EXECUTE_BATCH_SIZE: usize = 1024;
+
 fn default_decode_task_batch_size() -> usize {
     DECODE_TASK_BATCH_SIZE
 }
@@ -29,17 +44,21 @@ fn default_decode_task_batch_size() -> usize {
 #[cfg_attr(feature = "cli", derive(StructDoc))]
 #[serde(deny_unknown_fields)]
 pub struct StaticControllerConfig {
-    /// the filepath to the binary protobuf file, see `proto/coordinator.proto`;
-    /// omit it when a compiled-window coordinator streams its own `program`,
-    /// and the controller only forwards inputs and resets
+    /// the static library (`.deq.bin`, optionally gzip-compressed), see `proto/deq_bin.proto`
+    pub filepath: String,
+    /// Read the program from `filepath` in every shot rather than holding it in
+    /// memory, for programs too large for it. Instructions are then executed in
+    /// file order, so each gadget's check and error models must follow it as
+    /// closely as the coordinator requires, as `generate_large_jit.py --static`
+    /// writes them; a library held in memory is reordered that way.
     #[serde(default)]
-    pub filepath: Option<String>,
+    pub stream_program: bool,
     #[serde(default)]
     pub reset_library: bool,
     #[serde(default)]
     pub reset_decoder_service: bool,
-    /// Maximum pending gadget futures per Tokio task (default 16); must be positive.
-    /// One gives each gadget its own task.
+    /// Maximum gadgets per `DecodeBatch` call and its Tokio task (default 16);
+    /// must be positive. One gives each gadget its own task.
     ///
     /// Each completed gadget's readouts are awaited through an in-process
     /// coordinator call that mostly waits for its window to commit; a wide
@@ -47,102 +66,277 @@ pub struct StaticControllerConfig {
     /// Tokio task creation and scheduling, at the cost of polling a group
     /// together. 16 was the best size measured with the window coordinator on a
     /// 120-core host; larger groups were slower, partly because `try_join_all`
-    /// adds a scheduling layer above 30 children. It applies only to coordinators
-    /// decoding per gadget, not to the compiled-window coordinator.
+    /// added a scheduling layer above 30 children.
     #[serde(default = "default_decode_task_batch_size")]
     pub decode_task_batch_size: usize,
 }
 
 pub struct StaticController {
     pub config: StaticControllerConfig,
-    pub library: crate::bin::Library,
+    /// The library: its types, and unless the program is streamed, its program
+    /// in execution order, each gadget followed by its check and error models.
+    pub library: Arc<bin::Library>,
+    /// Measurements of each gadget type.
+    measurements: Arc<HashMap<u64, u32>>,
     coordinator: RwLock<Option<CoordinatorClient>>,
-    /// immutable information about the library
     #[cfg_attr(not(feature = "cli"), allow(dead_code))]
-    info: Arc<StaticControllerInfo>,
-    /// mutable state during runtime
-    #[cfg_attr(not(feature = "cli"), allow(dead_code))]
-    state: Arc<Mutex<StaticControllerState>>,
+    state: Arc<Mutex<Shot>>,
 }
 
-struct StaticControllerState {
-    /// the next gid to be instantiated
+/// The program instructions the coordinator has accepted in this shot.
+#[derive(Default)]
+struct Executed {
+    state: std::sync::Mutex<ExecutedState>,
+    progress: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+#[cfg_attr(not(feature = "cli"), allow(dead_code))]
+struct ExecutedState {
+    /// Measurement counts of the accepted gadgets not yet decoded, in program order.
+    measurements: VecDeque<u32>,
+    gadgets: usize,
+    total_measurements: usize,
+    /// Accepted measurement-free gadgets not yet seen by the decoding path.
+    free: Vec<usize>,
+    /// `Ok` once the whole program was accepted, or the error that stopped it.
+    end: Option<Result<(), Status>>,
+}
+
+impl Executed {
+    fn accept(&self, counts: &[u32]) {
+        let mut state = self.state.lock().unwrap();
+        for &count in counts {
+            if count == 0 {
+                let index = state.gadgets;
+                state.free.push(index);
+            }
+            state.gadgets += 1;
+            state.total_measurements += count as usize;
+            state.measurements.push_back(count);
+        }
+        drop(state);
+        self.progress.notify_waiters();
+    }
+
+    fn end(&self, result: Result<(), Status>) {
+        self.state.lock().unwrap().end.get_or_insert(result);
+        self.progress.notify_waiters();
+    }
+
+    fn error(&self) -> Option<Status> {
+        match &self.state.lock().unwrap().end {
+            Some(Err(status)) => Some(status.clone()),
+            _ => None,
+        }
+    }
+
+    /// Wait until `ready` holds or the whole program was accepted.
+    ///
+    /// # Errors
+    /// Returns the error that stopped the program first.
+    #[cfg_attr(not(feature = "cli"), allow(dead_code))]
+    async fn wait(&self, ready: impl Fn(&ExecutedState) -> bool) -> Result<(), Status> {
+        loop {
+            let notified = self.progress.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.state.lock().unwrap();
+                if ready(&state) {
+                    return Ok(());
+                }
+                match &state.end {
+                    Some(Ok(())) => return Ok(()),
+                    Some(Err(status)) => return Err(status.clone()),
+                    None => {}
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+/// The decoding state of one shot.
+#[cfg_attr(not(feature = "cli"), allow(dead_code))]
+struct Shot {
+    executed: Arc<Executed>,
+    streamer: Option<tokio::task::JoinHandle<()>>,
+    /// The next gadget, in program order, to decode once its measurements arrive.
     next_index: usize,
-    /// the list of gids instantiated
-    gid_vec: Vec<u64>,
-    /// accumulated measurement outcomes received
+    /// Measurement-free gadgets below this were decoded ahead of their turn.
+    released: usize,
+    /// Received measurements of the gadgets from `next_index` on.
     outcomes: BitVector,
-    /// Accumulated per-measurement loss flags, kept in lockstep with `outcomes`.
+    /// Loss flags in lockstep with `outcomes`, if the shot's first batch had them.
     loss_mask: Option<BitVector>,
+    /// Measurements before `outcomes`, all decoded.
+    decoded_measurements: usize,
     /// Seed selected by the first request in a shot. The outer option records whether
     /// that request arrived; the inner option preserves an absent seed.
     decoder_seed: Option<Option<u64>>,
-    /// background decode tasks for streaming mode (dispatched but not yet awaited)
-    pending_decodes: JoinSet<Result<Vec<(usize, coordinator::Readouts)>, Status>>,
-    /// readouts collected from completed background decode tasks
-    pending_readouts: Vec<Option<coordinator::Readouts>>,
+    /// Background readout collection, by gadget group.
+    pending_decodes: JoinSet<Result<Vec<coordinator::Readouts>, Status>>,
+    /// Readouts collected for the shot's last batch, by gadget.
+    readouts: Vec<Option<coordinator::Readouts>>,
+    #[cfg(feature = "cli")]
+    subscriber: Option<std::sync::mpsc::Sender<coordinator::ReadoutStream>>,
 }
 
-struct StaticControllerInfo {
-    /// the accumulated number of measurements, helpful to determine if sufficient
-    /// number of measurements outcome bits have been received
-    accumulated_measurements: Vec<usize>,
-    /// the number of measurements in total
-    total_measurements: usize,
-    #[cfg_attr(not(feature = "cli"), allow(dead_code))]
-    measurement_free_indices: Vec<usize>,
+impl Shot {
+    fn new(executed: Arc<Executed>, streamer: Option<tokio::task::JoinHandle<()>>) -> Self {
+        Self {
+            executed,
+            streamer,
+            next_index: 0,
+            released: 0,
+            outcomes: BitVector::default(),
+            loss_mask: None,
+            decoded_measurements: 0,
+            decoder_seed: None,
+            pending_decodes: JoinSet::new(),
+            readouts: Vec::new(),
+            #[cfg(feature = "cli")]
+            subscriber: None,
+        }
+    }
 }
 
-impl StaticControllerInfo {
-    pub fn new(library: &bin::Library) -> Self {
-        let mut accumulated_measurements: Vec<usize> = vec![];
-        let mut total_measurements: usize = 0;
-        let mut measurement_free_indices = Vec::new();
-        for instruction in library.program.iter() {
-            if let bin::instruction::Create::Gadget(gadget) = instruction.create.as_ref().unwrap() {
-                let gadget_type = library.gadget_types.iter().find(|gt| gt.gtype == gadget.gtype).unwrap();
-                if gadget_type.measurements.is_empty() {
-                    measurement_free_indices.push(accumulated_measurements.len());
-                }
-                total_measurements += gadget_type.measurements.len();
-                accumulated_measurements.push(total_measurements);
+/// Where each shot reads its program from.
+enum ProgramSource {
+    Memory(Arc<bin::Library>),
+    File(PathBuf),
+}
+
+/// A shot's program, in `ExecuteBatch` calls of at most [`EXECUTE_BATCH_SIZE`]
+/// instructions; the last one is flagged.
+enum Batches {
+    Memory { library: Arc<bin::Library>, next: usize },
+    File(tokio::sync::mpsc::Receiver<Result<(Vec<bin::Instruction>, bool), String>>),
+}
+
+impl Batches {
+    fn open(source: ProgramSource) -> Self {
+        match source {
+            ProgramSource::Memory(library) => Self::Memory { library, next: 0 },
+            ProgramSource::File(path) => {
+                let (sender, receiver) = tokio::sync::mpsc::channel(4);
+                tokio::task::spawn_blocking(move || {
+                    let read = || -> Result<(), String> {
+                        let mut stream = crate::misc::program_stream::ProgramStream::open(&path)?;
+                        loop {
+                            let mut batch = Vec::with_capacity(EXECUTE_BATCH_SIZE);
+                            let mut last = false;
+                            while batch.len() < EXECUTE_BATCH_SIZE {
+                                let Some(create) = stream.next_instruction()? else {
+                                    last = true;
+                                    break;
+                                };
+                                batch.push(bin::Instruction { create: Some(create) });
+                            }
+                            if sender.blocking_send(Ok((batch, last))).is_err() || last {
+                                return Ok(());
+                            }
+                        }
+                    };
+                    if let Err(error) = read() {
+                        let _ = sender.blocking_send(Err(error));
+                    }
+                });
+                Self::File(receiver)
             }
         }
-        Self {
-            accumulated_measurements,
-            total_measurements,
-            measurement_free_indices,
+    }
+
+    async fn next(&mut self) -> Result<(Vec<bin::Instruction>, bool), Status> {
+        match self {
+            Self::Memory { library, next } => {
+                let end = (*next + EXECUTE_BATCH_SIZE).min(library.program.len());
+                let batch = library.program[*next..end].to_vec();
+                *next = end;
+                Ok((batch, end == library.program.len()))
+            }
+            Self::File(receiver) => receiver
+                .recv()
+                .await
+                .ok_or_else(|| Status::internal("the program reader stopped"))?
+                .map_err(Status::invalid_argument),
+        }
+    }
+}
+
+/// The ID of a static program instruction, counting gadgets in `gadgets`.
+///
+/// Static programs carry every ID, and gadget IDs count gadgets in program
+/// order, which decode requests rely on.
+fn instruction_id(instruction: &bin::Instruction, gadgets: &mut u64) -> Result<u64, Status> {
+    use bin::instruction::Create;
+    let id = match instruction
+        .create
+        .as_ref()
+        .ok_or_else(|| Status::invalid_argument("empty program instruction"))?
+    {
+        Create::Gadget(gadget) => {
+            *gadgets += 1;
+            if gadget.gid != *gadgets {
+                return Err(Status::invalid_argument(format!(
+                    "static programs number gadgets in program order, but gadget {} is at position {gadgets}",
+                    gadget.gid
+                )));
+            }
+            gadget.gid
+        }
+        Create::CheckModel(model) => model.cid,
+        Create::ErrorModel(model) => model.eid,
+    };
+    if id == 0 {
+        return Err(Status::invalid_argument("static program instructions must carry their IDs"));
+    }
+    Ok(id)
+}
+
         }
     }
 }
 
 impl StaticController {
+    /// Load the configured library.
+    ///
+    /// # Panics
+    /// Panics on an invalid configuration, including a zero
+    /// `decode_task_batch_size`, or a library that cannot be read.
     pub fn new(config: serde_json::Value) -> Self {
         let _span = Span::root("static_library_load", SpanContext::random());
         let config: StaticControllerConfig = serde_json::from_value(config).unwrap();
-        let library: bin::Library = config.filepath.as_ref().map_or_else(bin::Library::default, |path| {
-            let data = std::fs::read(path).unwrap();
-            prost::Message::decode(&mut data.as_slice()).unwrap()
-        });
-        let info = Arc::new(StaticControllerInfo::new(&library));
-        let state = StaticControllerState {
-            next_index: 0,
-            gid_vec: Vec::with_capacity(info.accumulated_measurements.len()),
-            outcomes: BitVector {
-                size: 0,
-                data: Vec::with_capacity(bit_vector::bit_vector_len(u64::try_from(info.total_measurements).unwrap())),
-            },
-            loss_mask: None,
-            decoder_seed: None,
-            pending_decodes: JoinSet::new(),
-            pending_readouts: Vec::new(),
+        assert!(config.decode_task_batch_size > 0, "decode_task_batch_size must be positive");
+        let path = PathBuf::from(&config.filepath);
+        let library = if config.stream_program {
+            let stream = crate::misc::program_stream::ProgramStream::open(&path).unwrap();
+            bin::Library {
+                gadget_types: stream.gadget_types,
+                port_types: stream.port_types,
+                check_model_types: stream.check_types,
+                error_model_types: stream.error_types,
+                ..Default::default()
+            }
+        } else {
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut crate::jit::sampler::open_jit_file(&path).unwrap(), &mut data).unwrap();
+            let mut library: bin::Library = prost::Message::decode(data.as_slice()).unwrap();
+            library.program = execution_order(std::mem::take(&mut library.program)).unwrap();
+            library
         };
+        let measurements = library
+            .gadget_types
+            .iter()
+            .map(|kind| (kind.gtype, u32::try_from(kind.measurements.len()).unwrap()))
+            .collect();
         Self {
             config,
-            library,
+            library: Arc::new(library),
+            measurements: Arc::new(measurements),
             coordinator: RwLock::new(None),
-            info,
-            state: Arc::new(Mutex::new(state)),
+            state: Arc::new(Mutex::new(Shot::new(Arc::default(), None))),
         }
     }
 
@@ -153,10 +347,25 @@ impl StaticController {
         router.add_service(service)
     }
 
-    pub async fn start(self: &Arc<Self>, mut client: CoordinatorClient) {
+    /// Load the library's types into the coordinator and start the first shot.
+    ///
+    /// # Panics
+    /// Panics if the coordinator rejects the library or the program.
+    pub async fn start(self: &Arc<Self>, client: CoordinatorClient) {
         let mut coordinator = self.coordinator.write().await;
-        client.load_library(self.library.clone()).await.unwrap();
-        self.reset_and_instantiate_all(&mut client).await;
+        let library = &self.library;
+        client
+            .load_library(bin::Library {
+                description: library.description.clone(),
+                gadget_types: library.gadget_types.clone(),
+                port_types: library.port_types.clone(),
+                check_model_types: library.check_model_types.clone(),
+                error_model_types: library.error_model_types.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        self.start_shot(&client).await.unwrap();
         coordinator.replace(client);
     }
 
@@ -169,8 +378,18 @@ impl StaticController {
         self.coordinator.read().await.clone().unwrap()
     }
 
-    async fn reset_and_instantiate_all(&self, coordinator: &mut CoordinatorClient) {
+    /// Reset the coordinator and stream the program into it again.
+    ///
+    /// Returns once the whole program was accepted or the coordinator holds
+    /// back a batch; the rest streams while the shot is decoded.
+    async fn start_shot(&self, coordinator: &CoordinatorClient) -> Result<(), Status> {
         let _span = Span::root("static_program_load", SpanContext::random());
+        let mut shot = self.state.lock().await;
+        if let Some(streamer) = shot.streamer.take() {
+            streamer.abort();
+            let _ = streamer.await;
+        }
+        shot.pending_decodes.shutdown().await;
         // since a static program should never change, we reset the coordinator to a minimum extent
         coordinator
             .reset(ResetRequest {
@@ -178,56 +397,24 @@ impl StaticController {
                 reset_decoder_service: self.config.reset_decoder_service,
                 ..Default::default()
             })
-            .await
-            .unwrap();
-        self.state.lock().await.pending_decodes.shutdown().await;
-        let mut gid_vec: Vec<u64> = vec![];
-        let mut cid_vec: Vec<u64> = vec![];
-        for instruction in self.library.program.iter() {
-            match instruction.clone().create.unwrap() {
-                bin::instruction::Create::Gadget(mut gadget) => {
-                    for connector in gadget.connectors.iter_mut() {
-                        connector.gid = gid_vec[(connector.gid as usize) - 1];
-                    }
-                    let gid = coordinator
-                        .execute(bin::Instruction {
-                            create: Some(bin::instruction::Create::Gadget(gadget)),
-                        })
-                        .await
-                        .unwrap()
-                        .id;
-                    gid_vec.push(gid);
-                }
-                bin::instruction::Create::CheckModel(mut check_model) => {
-                    check_model.gid = gid_vec[(check_model.gid as usize) - 1];
-                    let cid = coordinator
-                        .execute(bin::Instruction {
-                            create: Some(bin::instruction::Create::CheckModel(check_model)),
-                        })
-                        .await
-                        .unwrap()
-                        .id;
-                    cid_vec.push(cid);
-                }
-                bin::instruction::Create::ErrorModel(mut error_model) => {
-                    error_model.cid = cid_vec[(error_model.cid as usize) - 1];
-                    let _eid = coordinator
-                        .execute(bin::Instruction {
-                            create: Some(bin::instruction::Create::ErrorModel(error_model)),
-                        })
-                        .await
-                        .unwrap()
-                        .id;
-                }
-            }
-        }
-        let mut state = self.state.lock().await;
-        state.next_index = 0;
-        state.gid_vec = gid_vec;
-        state.outcomes.clear();
-        state.loss_mask = None;
-        state.decoder_seed = None;
-        state.pending_readouts = vec![None; state.gid_vec.len()];
+            .await?;
+        let source = if self.config.stream_program {
+            ProgramSource::File(PathBuf::from(&self.config.filepath))
+        } else {
+            ProgramSource::Memory(Arc::clone(&self.library))
+        };
+        let executed = Arc::new(Executed::default());
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let streamer = tokio::spawn(stream_program(
+            coordinator.clone(),
+            source,
+            Arc::clone(&self.measurements),
+            Arc::clone(&executed),
+            ready,
+        ));
+        *shot = Shot::new(Arc::clone(&executed), Some(streamer));
+        let _ = started.await;
+        executed.error().map_or(Ok(()), Err)
     }
 }
 
@@ -246,6 +433,51 @@ impl static_controller_server::StaticController for StaticController {
         &self,
         request: Request<coordinator::Outcomes>,
     ) -> std::result::Result<Response<BatchReadouts>, Status> {
+        self.decode_gadgets_through(request, None).await
+    }
+
+    async fn reset(&self, _request: Request<()>) -> std::result::Result<Response<()>, Status> {
+        let coordinator = self.wait_until_library_loaded().await;
+        self.start_shot(&coordinator).await?;
+        Ok(Response::new(()))
+    }
+}
+
+/// Collect a group's readouts.
+#[cfg(feature = "cli")]
+async fn collect_readouts(
+    readouts: impl futures_util::Stream<Item = Result<coordinator::Readouts, Status>>,
+) -> Result<Vec<coordinator::Readouts>, Status> {
+    use futures_util::TryStreamExt as _;
+    readouts.try_collect().await
+}
+
+#[cfg(feature = "cli")]
+impl Shot {
+    /// Keep a gadget's readouts for the shot's last batch.
+    fn deliver(&mut self, readouts: Result<coordinator::Readouts, Status>) -> Result<(), Status> {
+        let readouts = readouts?;
+        let index = usize::try_from(readouts.gid)
+            .ok()
+            .and_then(|gid| gid.checked_sub(1))
+            .ok_or_else(|| Status::internal("the coordinator returned readouts of gadget 0"))?;
+        if self.readouts.len() <= index {
+            self.readouts.resize(index + 1, None);
+        }
+        self.readouts[index] = Some(readouts);
+        Ok(())
+    }
+
+    fn collect(
+        &mut self,
+        joined: Result<Result<Vec<coordinator::Readouts>, Status>, tokio::task::JoinError>,
+    ) -> Result<(), Status> {
+        for readouts in joined.map_err(|error| Status::internal(format!("join error: {error}")))?? {
+            self.deliver(Ok(readouts))?;
+        }
+        Ok(())
+    }
+
         let request = request.into_inner();
         let coordinator = self.wait_until_library_loaded().await;
 

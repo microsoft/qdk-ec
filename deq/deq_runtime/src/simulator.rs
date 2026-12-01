@@ -22,10 +22,10 @@ pub enum SimulatorType {
     JitStatic,
     /// a simulator that drives TableauSimulator with retry-from-BEGIN semantics
     Preselect,
-    /// a simulator that replays offline `b8` samples of a static program read
-    /// by a compiled-window coordinator from its `program`, at the program's timing,
-    /// measuring readout latency on arrival; needs the static controller
-    /// without `filepath`
+    /// a simulator that replays offline `b8` samples of a static program at
+    /// its timing, measuring each readout's latency on arrival from its
+    /// gadget's scheduled completion; needs the local static controller,
+    /// typically streaming its program (`stream_program`)
     StaticStream,
     /// a simulator that draws each shot's measurements from a user-supplied
     /// Python sampler (e.g. wrapping ``qdk.stim.run``); loss outcomes

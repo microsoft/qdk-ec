@@ -96,15 +96,19 @@ fn validate_gap_decoder_config(config: serde_json::Value) -> Result<serde_json::
 
 impl ServerConfigs {
     /// Check that the selected services can work together and fill in the
-    /// defaults their combination implies: compiled-window decoders with neither
+    /// defaults their combination implies: block coordinator decoders with neither
     /// `pools` nor `parallel` use `"pools": "auto"`.
     ///
     /// # Errors
     /// Returns a description of the first incompatible combination.
     pub fn validate(&mut self) -> Result<(), String> {
-        if self.coordinator == coordinator::CoordinatorType::CompiledWindow {
-            if self.controller != controller::ControllerType::Static || self.controller_use_remote_client {
-                return Err("compiled-window requires the local static controller".into());
+        if self.coordinator == coordinator::CoordinatorType::Block {
+            if self.controller == controller::ControllerType::Jit {
+                return Err(
+                    "block coordinator types are immutable, but the JIT controller loads and unloads \
+                            generated types and attaches terminal error models"
+                        .into(),
+                );
             }
             if let Some(object) = self.decoder_config.as_object_mut()
                 && !object.contains_key("pools")
@@ -741,31 +745,31 @@ mod tests {
     }
 
     #[test]
-    fn compiled_window_requires_the_local_static_controller() {
+    fn block_coordinators_accept_any_client_but_the_jit_controller() {
         let parse = |extra: &[&str]| {
-            let mut arguments = vec!["server", "--coordinator", "compiled-window"];
+            let mut arguments = vec!["server", "--coordinator", "block"];
             arguments.extend_from_slice(extra);
             ServerConfigs::try_parse_from(arguments).unwrap()
         };
         assert!(parse(&["--controller", "static"]).validate().is_ok());
-        assert!(parse(&[]).validate().is_err());
+        assert!(parse(&[]).validate().is_ok());
         assert!(parse(&["--controller", "jit"]).validate().is_err());
         assert!(
             parse(&["--controller", "static", "--controller-use-remote-client"])
                 .validate()
-                .is_err()
+                .is_ok()
         );
     }
 
     #[test]
-    fn compiled_window_defaults_decoders_to_automatic_pools() {
+    fn block_coordinator_decoders_default_to_automatic_pools() {
         let validated = |arguments: &[&str]| {
             let mut config = ServerConfigs::try_parse_from(arguments).unwrap();
             config.validate().unwrap();
             config.decoder_config
         };
-        let compiled = ["server", "--coordinator", "compiled-window", "--controller", "static"];
-        let with = |extra: &[&'static str]| [compiled.as_slice(), extra].concat();
+        let block = ["server", "--coordinator", "block", "--controller", "static"];
+        let with = |extra: &[&'static str]| [block.as_slice(), extra].concat();
         assert_eq!(
             validated(&with(&["--decoder", "black-box-relay-bp"])),
             json!({"pools": "auto"})

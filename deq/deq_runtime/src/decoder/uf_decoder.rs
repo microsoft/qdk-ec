@@ -1,10 +1,8 @@
 //! Union-find graph decoder backed by Fusion Blossom.
 
+use crate::decoder::backend::{DecodeError, DecodeRequest, DecoderFactory, DecoderInstance, ExecutorConfig};
 use crate::decoder::blackbox_decoder::{DecodingHypergraph, ParityFactor};
 use crate::decoder::mwpm_decoder::{MwpmDecoderConfig, MwpmDecoderInstance, default_max_half_weight};
-use crate::decoder::thread_pooling::{
-    DecodeError, DecodeRequest, DecoderFactory, DecoderInstance, ThreadPoolingConfig, ThreadPoolingDecoder,
-};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 #[cfg(feature = "cli")]
@@ -15,7 +13,7 @@ use structdoc::StructDoc;
 #[serde(deny_unknown_fields)]
 pub struct UfDecoderConfig {
     #[serde(flatten)]
-    pub thread_pooling_config: ThreadPoolingConfig,
+    pub executor: ExecutorConfig,
     /// largest half-weight used when scaling probability log-odds
     #[serde(default = "default_max_half_weight")]
     pub max_half_weight: u32,
@@ -24,7 +22,7 @@ pub struct UfDecoderConfig {
 impl UfDecoderConfig {
     fn into_mwpm_config(self) -> MwpmDecoderConfig {
         MwpmDecoderConfig {
-            thread_pooling_config: self.thread_pooling_config,
+            executor: self.executor,
             max_half_weight: self.max_half_weight,
             max_tree_size: Some(0),
         }
@@ -65,8 +63,6 @@ impl DecoderInstance for UfDecoderInstance {
     }
 }
 
-pub type UfDecoder = ThreadPoolingDecoder<UfDecoderInstance>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,7 +76,7 @@ mod tests {
         .unwrap();
         let config = config.into_mwpm_config();
 
-        assert_eq!(config.thread_pooling_config.parallel, 3);
+        assert_eq!(config.executor.parallel, 3);
         assert_eq!(config.max_half_weight, 700);
         assert_eq!(config.max_tree_size, Some(0));
     }

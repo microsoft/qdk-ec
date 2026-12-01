@@ -33,6 +33,18 @@ impl ExecuteResponse {
     pub const ID_FIELD: u32 = 1;
 }
 #[allow(dead_code)]
+impl InstructionBatch {
+    pub const INSTRUCTIONS_FIELD: u32 = 1;
+}
+#[allow(dead_code)]
+impl ExecuteBatchResponse {
+    pub const IDS_FIELD: u32 = 1;
+}
+#[allow(dead_code)]
+impl OutcomesBatch {
+    pub const OUTCOMES_FIELD: u32 = 1;
+}
+#[allow(dead_code)]
 impl Outcomes {
     pub const GID_FIELD: u32 = 1;
     pub const OUTCOMES_FIELD: u32 = 2;
@@ -49,5 +61,4 @@ impl Readouts {
     pub const CORRECTION_COUNT_FIELD: u32 = 5;
     pub const CORRECTION_WEIGHT_FIELD: u32 = 6;
     pub const FRAME_PROBABILITIES_FIELD: u32 = 7;
-    pub const LATEST_INPUT_GID_FIELD: u32 = 8;
 }

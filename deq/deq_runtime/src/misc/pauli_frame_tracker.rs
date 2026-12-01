@@ -22,7 +22,7 @@
 use crate::misc::bit_vector::{bit_vector_to_binar_bitvec, get_bit};
 use crate::misc::frame_matrix::{FrameMatrix, FrameMatrixCache};
 use crate::{bin, util};
-use binar::{BitVec, BitwiseMut, BitwisePairMut};
+use binar::{BitVec, BitwisePairMut};
 use hashbrown::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -54,7 +54,7 @@ pub struct PauliFrameGadget {
     /// after the decoder has committed the errors; note that we still allow
     /// user to update this field, which will trigger an update of the error
     /// corrected readouts of this gadget and/or future gadgets
-    decoded: Option<DecodedFrame>,
+    decoded: Option<PauliFrame>,
 
     /// input observable to output observable
     pub(crate) correction_propagation: Arc<FrameMatrix>,
@@ -85,36 +85,6 @@ pub struct PauliFrame {
     readouts: BitVec,
     /// the value of output observables
     residual: BitVec,
-}
-
-enum DecodedFrame {
-    Dense(PauliFrame),
-    Sparse {
-        residual_flips: Vec<usize>,
-        readout_flips: Vec<usize>,
-    },
-}
-
-impl DecodedFrame {
-    fn apply(&self, residual: &mut BitVec, readouts: &mut BitVec) {
-        match self {
-            Self::Dense(frame) => {
-                residual.bitxor_assign(&frame.residual);
-                readouts.bitxor_assign(&frame.readouts);
-            }
-            Self::Sparse {
-                residual_flips,
-                readout_flips,
-            } => {
-                for &index in residual_flips {
-                    residual.negate_index(index);
-                }
-                for &index in readout_flips {
-                    readouts.negate_index(index);
-                }
-            }
-        }
-    }
 }
 
 pub(crate) struct PreparedRawFrame {
@@ -427,41 +397,16 @@ impl PauliFrameTracker {
     }
 
     pub fn load_correction(&mut self, gid: u64, residual: BitVec, readout_flips: BitVec) -> HashMap<u64, util::BitVector> {
-        self.load_frame_correction(
-            gid,
-            DecodedFrame::Dense(PauliFrame {
-                residual,
-                readouts: readout_flips,
-            }),
-        )
-    }
-
-    pub(crate) fn load_sparse_correction(
-        &mut self,
-        gid: u64,
-        residual_flips: Vec<usize>,
-        readout_flips: Vec<usize>,
-    ) -> HashMap<u64, util::BitVector> {
-        let gadget = &self.gadgets[&gid];
-        assert!(residual_flips.iter().all(|&index| index < gadget.num_output_observables()));
-        assert!(readout_flips.iter().all(|&index| index < gadget.num_readouts()));
-        self.load_frame_correction(
-            gid,
-            DecodedFrame::Sparse {
-                residual_flips,
-                readout_flips,
-            },
-        )
-    }
-
-    fn load_frame_correction(&mut self, gid: u64, correction: DecodedFrame) -> HashMap<u64, util::BitVector> {
         let gadget = self.gadgets.get_mut(&gid).unwrap();
         assert!(!gadget.finalized, "cannot correct a finalized frame");
         debug_assert!(
             gadget.raw_frame.raw.lock().unwrap().is_some(),
             "raw readouts must be loaded first for gid={gid}"
         );
-        gadget.decoded = Some(correction);
+        gadget.decoded = Some(PauliFrame {
+            residual,
+            readouts: readout_flips,
+        });
         let mut updates = HashMap::new();
         self.propagate_from(gid, &mut updates);
         updates
@@ -517,7 +462,8 @@ impl PauliFrameTracker {
         let mut readouts = raw.readouts.clone();
         drop(raw_frame);
         let decoded = gadget.decoded.as_ref().unwrap();
-        decoded.apply(&mut residual, &mut readouts);
+        readouts.bitxor_assign(&decoded.readouts);
+        residual.bitxor_assign(&decoded.residual);
         gadget.readout_propagation.xor_into(&mut readouts, &input_observables);
         gadget.logical_correction.xor_into(&mut residual, &readouts);
         // apply remote conditional correction if present
@@ -652,38 +598,6 @@ mod tests {
             readout_flips.assign_index(index, true);
         }
         tracker.load_correction(gid, residual, readout_flips)
-    }
-
-    #[test]
-    fn sparse_frame_corrections_match_dense_updates_with_duplicate_and_boundary_flips() {
-        let mut kind = build_gadget_type(0, 33, 65);
-        append_bit(kind.correction_propagation.as_mut().unwrap(), 0, 0);
-        append_bit(kind.readout_propagation.as_mut().unwrap(), 64, 0);
-        append_bit(kind.logical_correction.as_mut().unwrap(), 65, 64);
-        append_bit(kind.logical_correction.as_mut().unwrap(), 0, 0);
-        let prepare = || {
-            let mut tracker = PauliFrameTracker::new();
-            tracker.add_gadget(1, &kind, None, &build_port_types(), &[]);
-            let raw: Vec<_> = (0..65).map(|index| index % 7 < 3).collect();
-            tracker.load_raw(1, &raw, &BitVector::default());
-            tracker
-        };
-        for (residual, readouts) in [(vec![], vec![]), (vec![0, 1, 63, 64, 65, 1], vec![0, 1, 63, 64, 1])] {
-            let mut dense = prepare();
-            let mut dense_residual = BitVec::zeros(66);
-            let mut dense_readouts = BitVec::zeros(65);
-            for &index in &residual {
-                dense_residual.negate_index(index);
-            }
-            for &index in &readouts {
-                dense_readouts.negate_index(index);
-            }
-            let expected = dense.load_correction(1, dense_residual, dense_readouts);
-            let mut sparse = prepare();
-            let actual = sparse.load_sparse_correction(1, residual, readouts);
-            assert_eq!(actual, expected);
-            assert_eq!(sparse.gadgets[&1].frame, dense.gadgets[&1].frame);
-        }
     }
 
     #[test]

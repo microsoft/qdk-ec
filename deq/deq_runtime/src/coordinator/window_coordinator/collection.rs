@@ -249,7 +249,7 @@ impl WindowCoordinator {
     /// Graph locks are released before type retirement acquires library locks.
     async fn collect_garbage_pass(&self) -> Result<(), Status> {
         self.collect_gadget_state().await?;
-        self.collect_unused_types().await;
+        self.collect_unused_types().await?;
         Ok(())
     }
 
@@ -312,11 +312,11 @@ impl WindowCoordinator {
 
     /// Fulfil pending type unloads only when no live model or terminal fallback references them.
     /// Unload backend handles and evict dependent graph caches before removing the declarations.
-    pub(super) async fn collect_unused_types(&self) {
+    pub(super) async fn collect_unused_types(&self) -> Result<(), Status> {
         {
             let unload = self.pending_type_unloads.lock().await;
             if unload.ctype.is_empty() && unload.etype.is_empty() {
-                return;
+                return Ok(());
             }
         }
         let mut check_types = self.check_model_types.write().await;
@@ -335,7 +335,7 @@ impl WindowCoordinator {
         let retired_checks: HashSet<_> = unload.ctype.iter().copied().filter(|id| !live_checks.contains(id)).collect();
         let retired_errors: HashSet<_> = unload.etype.iter().copied().filter(|id| !live_errors.contains(id)).collect();
         if retired_checks.is_empty() && retired_errors.is_empty() {
-            return;
+            return Ok(());
         }
         let uses_retired_type = |key: &DecoderCacheKey| {
             key.relative_program.local_gadgets.iter().any(|gadget| {
@@ -364,7 +364,7 @@ impl WindowCoordinator {
         // Live models pin types until their windows finish. Unload before removing
         // cache entries so cancellation cannot orphan backend handles.
         if !retired_handles.is_empty() {
-            self.decoder.unload_hypergraphs(&retired_handles).await;
+            self.decoder.unload_hypergraphs(&retired_handles).await?;
         }
         loaded.retain(|key, _| !uses_retired_type(key));
         self.persistent_prepared_windows
@@ -399,5 +399,6 @@ impl WindowCoordinator {
                 false
             }
         });
+        Ok(())
     }
 }

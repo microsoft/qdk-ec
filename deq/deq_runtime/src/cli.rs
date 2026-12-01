@@ -187,15 +187,15 @@ pub async fn execute_in_cli<'a>(iter: impl Iterator<Item = &'a String> + Clone, 
 /// # Errors
 /// Fails when the topology cannot be detected.
 pub fn thread_plan_json() -> std::io::Result<String> {
-    use crate::coordinator::compiled_window::CompiledWindowConfig;
+    use crate::coordinator::block_coordinator::BlockCoordinatorConfig;
     use crate::misc::topology::{Topology, format_cpus};
     let topology = Topology::detect()?;
     let plan = topology.plan();
     let frontend = format_cpus(&plan.frontend_cpus);
-    let coordinator_config = CompiledWindowConfig {
-        worker_threads: plan.compiled_worker_threads,
+    let coordinator_config = BlockCoordinatorConfig {
+        worker_threads: plan.block_worker_threads,
         cpus: frontend.clone(),
-        ..CompiledWindowConfig::default()
+        ..BlockCoordinatorConfig::default()
     };
     let document = serde_json::json!({
         "topology": topology,
