@@ -30,9 +30,9 @@ def steps_for(scope: str, python: str, *, coverage_toolchain: str | None = None)
     package_args = ("-p", "qodec", "-p", "qodec-python", "-p", "qodec-c")
     rust = [
         Step(("cargo", "fmt", *package_args, "--", "--check")),
-        Step(("cargo", "clippy", *package_args, "--all-targets", "--all-features", "--", "-D", "clippy::pedantic")),
-        Step(("cargo", "build", "-p", "qodec-c")),
-        Step(("cargo", "test", *package_args, "--all-features")),
+        Step(("cargo", "clippy", "--locked", *package_args, "--all-targets", "--all-features", "--", "-D", "clippy::pedantic")),
+        Step(("cargo", "build", "--locked", "-p", "qodec-c")),
+        Step(("cargo", "test", "--locked", *package_args, "--all-features")),
     ]
     import_check = (
         "import pathlib, qodec, sys; "
@@ -49,13 +49,13 @@ def steps_for(scope: str, python: str, *, coverage_toolchain: str | None = None)
         Step((python, "-m", "pytest", "-q"), BINDINGS),
     ]
     docs = [
-        Step(("cargo", "doc", *package_args, "--no-deps"), extra_env={"RUSTDOCFLAGS": "-D warnings"}),
+        Step(("cargo", "doc", "--locked", *package_args, "--no-deps"), extra_env={"RUSTDOCFLAGS": "-D warnings"}),
         Step((python, "-m", "sphinx", "-W", "--keep-going", "-b", "html", "bindings/python/docs", "target/python-docs/html")),
         Step((python, "-m", "sphinx", "-W", "--keep-going", "-b", "doctest", "bindings/python/docs", "target/python-docs/doctest")),
         Step((python, "bindings/python/docs/test_docs.py")),
     ]
     coverage_prefix = ("rustup", "run", coverage_toolchain) if coverage_toolchain else ()
-    coverage = [Step((*coverage_prefix, "cargo", "llvm-cov", "-p", "qodec", "--summary-only", "--fail-under-lines", "88"))]
+    coverage = [Step((*coverage_prefix, "cargo", "llvm-cov", "--locked", "-p", "qodec", "--summary-only", "--fail-under-lines", "88"))]
     examples = [Step((python, "-m", "pytest", "examples/tests", "-q"))]
     packaging = [Step((python, "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py"))]
     groups = {

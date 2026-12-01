@@ -24,7 +24,9 @@ Scopes are `rust`, `python`, `docs`, `coverage`, `examples`, `packaging`, and
 `all`. The Python scope rebuilds the extension, verifies the import location,
 then runs mypy, stubtest, and pytest. Use it before `docs` when the installed
 extension needs rebuilding.
-Rust and rustdoc commands select only `qodec`, `qodec-python`, and `qodec-c`.
+qodec has its own Cargo workspace and `Cargo.lock`; Rust and rustdoc commands
+run from the qodec directory and select only `qodec`, `qodec-python`, and
+`qodec-c`.
 Clippy uses the parent's `-D clippy::pedantic` policy. The C library is built
 before its tests. Coverage selects only the Rust core, with an 88% line floor.
 `examples` audits every retained example with `qdk.ec.audit`, allowing only the

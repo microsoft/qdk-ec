@@ -28,8 +28,8 @@ This project follows Rust best practices:
 
 - All code must pass `cargo clippy-all`
 - Code must be formatted with `cargo fmt`
-- Commit `Cargo.lock` changes with the manifest changes that cause them; CI's
-  Clippy step runs with `--locked` and fails on a stale lockfile
+- Commit `qodec/Cargo.lock` changes with the qodec manifest changes that cause
+  them; qodec's CI commands run with `--locked` and fail on a stale lockfile
 - New features should include tests
 - Public APIs should be documented
 - Performance-critical code should include benchmarks where appropriate

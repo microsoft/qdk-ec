@@ -197,6 +197,11 @@ class CheckRunnerTests(unittest.TestCase):
         job = pipeline["stages"][0]["jobs"][0]["${{ each platform in parameters.platforms }}"][0]
         command = next(step["script"] for step in job["steps"] if step.get("script", "").startswith("cargo test --workspace"))
         self.assertIn("--timings", shlex.split(command))
+        qodec_command = next(
+            step["script"] for step in job["steps"]
+            if step.get("script", "").startswith("cargo test --locked --manifest-path qodec/Cargo.toml")
+        )
+        self.assertIn("--timings", shlex.split(qodec_command))
         artifacts = job["templateContext"]["outputs"]
         timings = next(artifact for artifact in artifacts if artifact["artifactName"] == "${{ platform.name }}-rust-timings")
         self.assertEqual(timings["output"], "pipelineArtifact")
@@ -238,19 +243,20 @@ class CheckRunnerTests(unittest.TestCase):
         commands = [step.command for step in checks.steps_for("rust", sys.executable)]
         self.assertEqual(commands, [
             ("cargo", "fmt", *package_args, "--", "--check"),
-            ("cargo", "clippy", *package_args, "--all-targets", "--all-features", "--", "-D", "clippy::pedantic"),
-            ("cargo", "build", "-p", "qodec-c"),
-            ("cargo", "test", *package_args, "--all-features"),
+            ("cargo", "clippy", "--locked", *package_args, "--all-targets", "--all-features", "--", "-D", "clippy::pedantic"),
+            ("cargo", "build", "--locked", "-p", "qodec-c"),
+            ("cargo", "test", "--locked", *package_args, "--all-features"),
         ])
+        self.assertTrue(all(step.cwd == checks.ROOT for step in checks.steps_for("rust", sys.executable)))
 
     def test_documentation_and_coverage_exclude_sibling_packages(self):
         rustdoc = checks.steps_for("docs", sys.executable)[0]
         self.assertEqual(rustdoc.command, (
-            "cargo", "doc", "-p", "qodec", "-p", "qodec-python", "-p", "qodec-c", "--no-deps",
+            "cargo", "doc", "--locked", "-p", "qodec", "-p", "qodec-python", "-p", "qodec-c", "--no-deps",
         ))
         self.assertEqual(rustdoc.extra_env, {"RUSTDOCFLAGS": "-D warnings"})
         self.assertEqual(checks.steps_for("coverage", sys.executable), [
-            checks.Step(("cargo", "llvm-cov", "-p", "qodec", "--summary-only", "--fail-under-lines", "88")),
+            checks.Step(("cargo", "llvm-cov", "--locked", "-p", "qodec", "--summary-only", "--fail-under-lines", "88")),
         ])
 
     def test_environment_does_not_mutate_parent(self):

@@ -1,6 +1,8 @@
 debug/
 target/
 
+Cargo.lock
+!/qodec/Cargo.lock
 **/*.rs.bk
 
 .vscode

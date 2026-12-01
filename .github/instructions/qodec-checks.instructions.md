@@ -7,11 +7,11 @@ description: 'Use before qodec builds, tests, lint, type checking, stubtest, cov
 [The parent build workflow](../workflows/build.yaml) runs qodec's
 verification job on Python 3.11 and 3.12, with coverage, language docs, and
 packaging checked on the 3.12 leg. These gates invoke
-[tools/check.py](../../qodec/tools/check.py). The parent's cross-platform workspace
-tests also cover qodec's Rust crates and build the C library first.
-GitHub and Azure shared Rust test commands use the workspace's `ci-test`
-profile (release settings with LTO off and 16 codegen units), including the C and
-reference-plugin prebuilds. GitHub runs Rust tests and Python binding tests in
+[tools/check.py](../../qodec/tools/check.py). The parent's cross-platform workspace tests also cover qodec's Rust crates,
+which are in a separate Cargo workspace under `qodec/`. GitHub and Azure shared
+Rust test commands use the workspace's `ci-test` profile (release settings with
+LTO off and 16 codegen units), including the C and reference-plugin prebuilds.
+GitHub runs Rust tests and Python binding tests in
 separate three-platform jobs; both use this profile. The Rust test job excludes
 Python binding crates, whose checks run in the Python or qodec-specific job. The
 Linux-only `lint` job uses this profile for Clippy and benchmark builds. Wheel
@@ -122,18 +122,21 @@ run is not evidence that the examples passed audit.
 
 ## Full Pre-merge Gates
 
-All qodec gates must pass before merge. Run the Rust commands from the qdk-ec
-repository root; package selection must not include sibling crates:
+All qodec gates must pass before merge. Run the Rust commands from the `qodec/`
+directory; its own `Cargo.lock` keeps dependency resolution separate from the
+repository workspace:
 
 ```bash
-cargo fmt -p qodec -p qodec-python -p qodec-c -- --check
-cargo clippy -p qodec -p qodec-python -p qodec-c --all-targets --all-features -- -D clippy::pedantic
-cargo build -p qodec-c
-cargo test -p qodec -p qodec-python -p qodec-c --all-features
+cargo fmt --workspace -- --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D clippy::pedantic
+cargo build --locked -p qodec-c
+cargo test --locked --workspace --exclude qodec-python --all-features
 ```
 
-Keep all three packages selected. Build the C staticlib before its Linux smoke
-tests, using the same profile and target as the tests. The Rust ABI and generated
+Run formatting and Clippy across all three crates. The Python binding has no
+Rust test target; its behavior is covered by the Python checks below. Build the
+C static library before its Linux smoke tests, using the same profile and target
+as the tests. The Rust ABI and generated
 [header](../../qodec/bindings/c/include/qodec.h) checks run on all CI platforms;
 compiled C callers are qualified only on Linux. Python runtime behavior is
 tested through `pytest`, not the Rust suite.
@@ -156,7 +159,7 @@ aliases; do not suppress all runtime members missing from stubs.
 From the qodec directory, with the Python docs dependencies installed:
 
 ```bash
-RUSTDOCFLAGS="-D warnings" cargo doc -p qodec -p qodec-python -p qodec-c --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --locked -p qodec -p qodec-python -p qodec-c --no-deps
 python -m sphinx -W --keep-going -b html bindings/python/docs target/python-docs/html
 python -m sphinx -W --keep-going -b doctest bindings/python/docs target/python-docs/doctest
 python bindings/python/docs/test_docs.py
@@ -164,10 +167,10 @@ python bindings/python/docs/test_docs.py
 
 ### Coverage
 
-From the qdk-ec repository root, enforce the core-only CI line-coverage floor:
+From the qodec workspace root, enforce the core-only CI line-coverage floor:
 
 ```bash
-cargo llvm-cov -p qodec --summary-only --fail-under-lines 88
+cargo llvm-cov --locked -p qodec --summary-only --fail-under-lines 88
 ```
 
 Use an LLVM-backed compiler. The Microsoft UTC backend ignores

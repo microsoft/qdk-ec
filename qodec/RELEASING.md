@@ -41,10 +41,12 @@ bash qodec/bindings/c/regenerate.sh
 qodec is pre-1.0: each `0.x` minor may break the API or on-disk format. Use a
 patch release only for compatible changes. Consumers should pin an exact version.
 
-Install the version driver with `cargo install cargo-release --locked`. From
-the qdk-ec repository root, preview the next bump before executing it:
+Install the version driver with `cargo install cargo-release --locked`. Run the
+commands from the qodec workspace root to update only the three qodec crates.
+Preview the next bump before executing it:
 
 ```bash
+cd qodec
 cargo release version minor -p qodec -p qodec-python -p qodec-c
 cargo release version minor -p qodec -p qodec-python -p qodec-c --execute
 ```
@@ -92,8 +94,8 @@ network access to download Rust dependencies from crates.io. The port supports
 native x64 Linux, macOS, and Windows/MSVC with the dynamic C runtime; it does
 not cross-compile.
 
-The port pins qdk-ec source and builds with the workspace `Cargo.lock` using
-`--locked`. To update qodec, set `REF` in
+The port pins qdk-ec source and builds with the qodec workspace's
+`Cargo.lock` using `--locked`. To update qodec, set `REF` in
 [portfile.cmake](../ports/qodec/portfile.cmake) to a source commit containing
 the updated lockfile, then update `version` in
 [vcpkg.json](../ports/qodec/vcpkg.json) to match. For a port-only change,
