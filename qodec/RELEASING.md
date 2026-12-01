@@ -92,11 +92,12 @@ network access to download Rust dependencies from crates.io. The port supports
 native x64 Linux, macOS, and Windows/MSVC with the dynamic C runtime; it does
 not cross-compile.
 
-The port pins qdk-ec source, but the workspace does not commit `Cargo.lock`, so
-Cargo resolves compatible dependency versions at build time. To update qodec,
-set `REF` in [portfile.cmake](../ports/qodec/portfile.cmake) to the source
-commit and update `version` in [vcpkg.json](../ports/qodec/vcpkg.json) to match.
-For a port-only change, increase `port-version` instead.
+The port pins qdk-ec source and builds with the workspace `Cargo.lock` using
+`--locked`. To update qodec, set `REF` in
+[portfile.cmake](../ports/qodec/portfile.cmake) to a source commit containing
+the updated lockfile, then update `version` in
+[vcpkg.json](../ports/qodec/vcpkg.json) to match. For a port-only change,
+increase `port-version` instead.
 
 The repository acts as a vcpkg Git registry. Add the package and registry to
 the consuming project's `vcpkg.json`:

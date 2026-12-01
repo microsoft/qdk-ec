@@ -14,27 +14,7 @@ endif()
 
 vcpkg_from_git(OUT_SOURCE_PATH SOURCE_PATH
     URL https://github.com/microsoft/qdk-ec.git
-    REF 3ff00c7d6200a652523791a8945cd47e16fb9050)
-
-# Build qodec in its own workspace so unrelated qdk-ec crates do not affect
-# dependency resolution, and so the repository's development Cargo settings
-# do not apply to a cacheable library.
-file(REMOVE_RECURSE "${SOURCE_PATH}/.cargo")
-file(READ "${SOURCE_PATH}/qodec/Cargo.toml" qodec_manifest)
-if(NOT qodec_manifest MATCHES "\n\\[workspace\\]")
-    file(APPEND "${SOURCE_PATH}/qodec/Cargo.toml" [=[
-
-[workspace]
-members = ["bindings/c"]
-resolver = "2"
-
-[profile.release]
-lto = true
-codegen-units = 1
-]=])
-endif()
-configure_file("${CMAKE_CURRENT_LIST_DIR}/Cargo.lock"
-    "${SOURCE_PATH}/qodec/Cargo.lock" COPYONLY)
+    REF d2abd04962ff514242f5e7effcd22e444d77e307)
 
 # Triplet variables let consumers select a specific Rust toolchain, Cargo
 # configuration (for example, a registry mirror), and Rust flags. Because they
@@ -52,28 +32,26 @@ else()
 endif()
 if(QODEC_RUSTC)
     set(ENV{RUSTC} "${QODEC_RUSTC}")
-elseif(QODEC_CARGO)
-    get_filename_component(cargo_dir "${QODEC_CARGO}" DIRECTORY)
-    if(EXISTS "${cargo_dir}/rustc${VCPKG_HOST_EXECUTABLE_SUFFIX}")
-        set(ENV{RUSTC} "${cargo_dir}/rustc${VCPKG_HOST_EXECUTABLE_SUFFIX}")
-    endif()
+else()
+    unset(ENV{RUSTC})
 endif()
 set(cargo_config_args "")
 foreach(config IN LISTS QODEC_CARGO_CONFIG)
     list(APPEND cargo_config_args --config "${config}")
 endforeach()
-if(NOT DEFINED QODEC_RUSTFLAGS)
-    set(QODEC_RUSTFLAGS "-Ctarget-cpu=x86-64")
+if(DEFINED QODEC_RUSTFLAGS)
+    set(ENV{RUSTFLAGS} "${QODEC_RUSTFLAGS}")
+else()
+    unset(ENV{RUSTFLAGS})
 endif()
 
 set(ENV{CARGO_TARGET_DIR} "${CURRENT_BUILDTREES_DIR}/cargo")
 set(ENV{CARGO_PROFILE_RELEASE_DEBUG} false)
-set(ENV{RUSTFLAGS} "${QODEC_RUSTFLAGS}")
 vcpkg_execute_required_process(
     COMMAND "${CARGO}" ${cargo_config_args} rustc
         --locked --manifest-path "${SOURCE_PATH}/qodec/bindings/c/Cargo.toml"
         --release --lib -- --crate-type staticlib
-    WORKING_DIRECTORY "${SOURCE_PATH}/qodec"
+    WORKING_DIRECTORY "${CURRENT_BUILDTREES_DIR}"
     LOGNAME cargo-${TARGET_TRIPLET}
 )
 

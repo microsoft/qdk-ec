@@ -94,9 +94,9 @@ custom triplet. Changing them changes vcpkg's package ABI hash.
 | Variable | Meaning |
 |---|---|
 | `QODEC_CARGO` | Path to `cargo`. |
-| `QODEC_RUSTC` | Path to `rustc`; defaults to the `rustc` next to `QODEC_CARGO`. |
+| `QODEC_RUSTC` | Optional path to `rustc` for the selected toolchain. |
 | `QODEC_CARGO_CONFIG` | List of Cargo `--config` files or `key=value` overrides. |
-| `QODEC_RUSTFLAGS` | Rust flags; defaults to `-Ctarget-cpu=x86-64`. |
+| `QODEC_RUSTFLAGS` | Optional Rust flags; Cargo's portable target defaults apply otherwise. |
 
 Keep credentials out of triplets and Cargo config files; use Cargo's
 credential providers instead.
