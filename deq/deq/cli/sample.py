@@ -40,7 +40,7 @@ import deq.proto.deq_jit_pb2 as jit_pb
 from deq.noise import strip_noise as _strip_noise_text
 from deq.cli.interpret import interpret_measurements
 from deq.cli.jit import transpile, compile_, jit_compile_program_to_file
-from deq.cli.sample_backends import Simulator, compile_sampler
+from deq.sampler import Simulator, compile_sampler
 from deq.cli.util import bits_to_hex, load_deq_files
 from deq.circuit.body_validation import is_private
 from deqagram import GadgetDefinition
