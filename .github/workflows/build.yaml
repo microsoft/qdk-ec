@@ -349,8 +349,8 @@ jobs:
 
       - name: Check clippy
         run: |
-          cargo clippy --profile ci-test --workspace --exclude deq-runtime --all-targets --all-features -- -D clippy::pedantic
-          cargo clippy --profile ci-test --package deq-runtime --all-targets --features "$DEQ_RUNTIME_TEST_FEATURES" -- -D warnings
+          cargo clippy --locked --profile ci-test --workspace --exclude deq-runtime --all-targets --all-features -- -D clippy::pedantic
+          cargo clippy --locked --profile ci-test --package deq-runtime --all-targets --features "$DEQ_RUNTIME_TEST_FEATURES" -- -D warnings
 
       - name: Build benchmarks
         run: |
