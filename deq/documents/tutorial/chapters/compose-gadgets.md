@@ -62,7 +62,8 @@ there is no standalone private runtime gadget type to call.
 
 Annotation preserves the private source definitions and marker for inspection
 and round trips. Generated JIT metadata retains only their names for clear
-program-call diagnostics. Rebuild older JIT libraries after changing visibility.
+program-call diagnostics. Rebuild JIT libraries whenever you change a definition's
+visibility.
 
 Only the private helper's input-isolation warning is deferred. Invalid
 measurement references, port ordering, and other structural errors are still

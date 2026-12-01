@@ -56,6 +56,8 @@ from deq.proto import deq_bin_pb2 as _bin_pb
 from deq.proto import deq_jit_pb2 as _jit_pb
 from deq.proto import simulator_pb2 as _sim_pb
 from deq.proto import util_pb2 as _util_pb
+from deq.sampler import split_sample
+from deq.sampler._shots import split_bit_vector as _split_bit_vector
 
 # Re-export raw Rust pyclasses for callers that want to bypass the wrapper.
 RawRuntime = deq_runtime.Runtime
@@ -83,37 +85,6 @@ def _normalize_config(value: _ConfigLike) -> Optional[str]:
     if value is None or isinstance(value, str):
         return value
     return json.dumps(value)
-
-
-def _split_bit_vector(
-    bit_vector: _util_pb.BitVector,
-    partition: List[int],
-) -> List[_util_pb.BitVector]:
-    """Slice a ``BitVector`` into chunks sized by ``partition``.
-
-    Matches the runtime's MSB-first packing — bit ``i`` of the input lives
-    in byte ``i // 8`` at bit position ``7 - (i % 8)`` — so each returned
-    chunk is byte-identical to the per-gadget ``BitVector``s the
-    coordinator's ``decode`` expects.
-    """
-    total = sum(partition)
-    if total != bit_vector.size:
-        raise ValueError(
-            f"BitVector size {bit_vector.size} does not match partition "
-            f"sum {total}; check that the BitVector came from this sampler"
-        )
-    data = bit_vector.data
-    chunks: List[_util_pb.BitVector] = []
-    offset = 0
-    for count in partition:
-        chunk_bytes = bytearray((count + 7) // 8)
-        for i in range(count):
-            source_index = offset + i
-            if (data[source_index >> 3] >> (7 - (source_index & 7))) & 1:
-                chunk_bytes[i >> 3] |= 1 << (7 - (i & 7))
-        chunks.append(_util_pb.BitVector(size=count, data=bytes(chunk_bytes)))
-        offset += count
-    return chunks
 
 
 # ── Coordinator wrapper ─────────────────────────────────────────────────────
@@ -537,11 +508,7 @@ class Sampler:
                 # decoded the coordinator refuses to decode it again.
                 await jit.reset()
                 await jit.batch_execute(instructions)
-                chunks = sampler.split_outcomes(shot.outcomes)
-                readouts = await jit.batch_decode([
-                    coord_pb.Outcomes(gid=instr.gadget.gid, outcomes=chunk)
-                    for instr, chunk in zip(instructions, chunks)
-                ])
+                readouts = await jit.batch_decode(sampler.split_sample(shot))
 
     Sampling is synchronous and CPU-bound; the call releases the GIL while
     the background thread produces the next batch.
@@ -715,6 +682,18 @@ class Sampler:
         """
         return _split_bit_vector(outcomes, self._partition)
 
+    def split_sample(self, shot: _sim_pb.ShotSample) -> List[_coord_pb.Outcomes]:
+        """Build decoder requests for a shot, preserving its optional loss mask.
+
+        Unlike :meth:`split_outcomes`, this carries both the measurement bits
+        and their reliability flags into ``decode`` or ``batch_decode``.
+        """
+        return split_sample(
+            shot,
+            self._partition,
+            [instruction.gadget.gid for instruction in self._instructions],
+        )
+
     @overload
     def sample(self, num_shots: int, *, raw: bool = False) -> List[_sim_pb.ShotSample]: ...
 
@@ -734,9 +713,9 @@ class Sampler:
         bytes instead.
 
         Each ``ShotSample`` carries the flat physical-measurement record
-        in its ``outcomes`` field. Use :meth:`split_outcomes` (with
-        :attr:`partition`) to slice it into per-gadget chunks suitable
-        for ``coordinator.decode`` / ``jit_controller.decode``.
+        in its ``outcomes`` field and optional loss flags in ``loss_mask``.
+        Use :meth:`split_sample` to build per-gadget requests for
+        ``coordinator.decode`` / ``jit_controller.decode`` without losing flags.
         """
         blobs = self._raw.sample(num_shots)
         if raw:

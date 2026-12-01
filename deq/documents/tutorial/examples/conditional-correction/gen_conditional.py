@@ -4,10 +4,10 @@ Runs the CLI commands referenced in ``conditional-correction.md`` so
 that breaking changes are caught by ``make tutorial``:
 
 * transpile + annotate every variant ``.deq`` file
-  (``01_teleport_repropagate.deq``,
+  (``01_teleport_action.deq``,
   ``02_teleport_compose_conditional.deq``,
   ``03_teleport_program_conditional.deq``);
-* extract per-block snippets (``TeleportRepropagate``,
+* extract per-block snippets (``TeleportAction``,
   ``TeleportConditional``, ``MeasureBell``, the PROGRAM bodies) so
   the chapter can highlight one block at a time;
 * run ``deq sample`` on the COMPOSE-level CONDITIONAL memory program
@@ -40,7 +40,7 @@ print("Transpiling + annotating variant .deq files...")
 
 VARIANTS: list[tuple[str, str]] = [
     # (filename, program-or-None)
-    ("01_teleport_repropagate.deq", "TeleportRepropagateMemoryZ"),
+    ("01_teleport_action.deq", "TeleportActionMemoryZ"),
     ("02_teleport_compose_conditional.deq", "TeleportConditionalMemoryZ"),
     ("03_teleport_program_conditional.deq", "TeleportProgramConditionalMemoryZ"),
 ]
@@ -82,9 +82,9 @@ write_snippet(
 )
 
 with open(
-    os.path.join(THIS_DIR, "01_teleport_repropagate.deq"), encoding="utf-8"
+    os.path.join(THIS_DIR, "01_teleport_action.deq"), encoding="utf-8"
 ) as f:
-    repropagate_text = f.read()
+    action_text = f.read()
 with open(
     os.path.join(THIS_DIR, "02_teleport_compose_conditional.deq"), encoding="utf-8"
 ) as f:
@@ -95,8 +95,8 @@ with open(
     program_cond_text = f.read()
 
 write_snippet(
-    os.path.join(THIS_DIR, "snippet_teleport_repropagate.deq"),
-    extract_block(repropagate_text, "COMPOSE", "TeleportRepropagate"),
+    os.path.join(THIS_DIR, "snippet_teleport_action.deq"),
+    extract_block(action_text, "COMPOSE", "TeleportAction"),
 )
 write_snippet(
     os.path.join(THIS_DIR, "snippet_teleport_conditional.deq"),

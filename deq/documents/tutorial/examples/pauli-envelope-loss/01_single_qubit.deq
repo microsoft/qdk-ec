@@ -1,9 +1,11 @@
 GADGET SingleQubitLoss {
+    R 0
     LOSS_ERROR(0.1) 0
     H 0
     M 0
     READOUT rec[-1]
 } ACTION {
+    R 0
     H 0
     M 0
 }

@@ -10,9 +10,15 @@ feedback loop: execute a gadget, stream its measurements into the decoder, and
 request an error-corrected logical readout to choose the next instruction. The
 remaining logical circuit need not be known. You declare the gadgets and their
 noise in `.deq`; DEQ builds their decoding models without hand-written decoder
-graphs or gadget-specific decoding code. The only thing
-user needs to supply is the adaptive control
-flow, with a simple interface to the decoding system.
+graphs or gadget-specific decoding code. The author supplies the logical
+propagation rules and adaptive control flow through the decoding interface.
+
+Logical `ACTION` verification is currently Clifford-only. A gadget containing
+non-Clifford instructions must omit `ACTION`; supply its required propagation
+rules explicitly with `PROPAGATE`. The same restriction applies to an outer
+`COMPOSE ACTION` containing such gadgets. These manual rules are not a proof of
+the intended logical channel, and the decoder's conservative dephasing model
+does not provide that proof either.
 
 The non-Clifford simulator used here limits the size of the encoded experiments
 we can run, so the interactive demonstration uses a trivial `[[1,1,1]]` code.
@@ -30,8 +36,8 @@ encoded rotations and the limits of what these demonstrations establish.
 Prepare a qubit in $|+\rangle$ and measure X. Without noise, the result is always
 zero, representing the $+1$ eigenvalue. Now insert a T gate:
 
-[Baseline and one-T source gadgets](../examples/non-clifford/rotations.deq#L1-L10)
-<!-- deq-highlight-begin: ../examples/non-clifford/rotations.deq#L1-L10 -->
+[Baseline and one-T source gadgets](../examples/non-clifford/snippet_baseline.deq)
+<!-- deq-highlight-begin: ../examples/non-clifford/snippet_baseline.deq -->
 ```deq
 GADGET Baseline {
     RX 0
@@ -44,12 +50,15 @@ GADGET OneT {
     MX 0
 }
 ```
-<!-- deq-highlight-end: ../examples/non-clifford/rotations.deq#L1-L10 -->
+<!-- deq-highlight-end: ../examples/non-clifford/snippet_baseline.deq -->
+
+These self-contained gadgets expose no logical ports or readouts, so we omit
+ACTION and inspect their measurement checks directly.
 
 Running `deq annotate rotations.deq` shows which checks DEQ found:
 
-[Annotated Baseline and OneT gadgets](../examples/non-clifford/rotations.annotated.deq#L1-L26)
-<!-- deq-highlight-begin: ../examples/non-clifford/rotations.annotated.deq#L1-L26 -->
+[Annotated Baseline and OneT gadgets](../examples/non-clifford/snippet_baseline_annotated.deq)
+<!-- deq-highlight-begin: ../examples/non-clifford/snippet_baseline_annotated.deq -->
 ```deq
 @GTYPE(1)
 @CHECKS("manual", verify=0)
@@ -78,7 +87,7 @@ GADGET OneT {
     # errors: 0
 }
 ```
-<!-- deq-highlight-end: ../examples/non-clifford/rotations.annotated.deq#L1-L26 -->
+<!-- deq-highlight-end: ../examples/non-clifford/snippet_baseline_annotated.deq -->
 
 In `Baseline`, DEQ discovers `CHECK M0`: a noiseless measurement must be zero.
 In `OneT`, the probability of one is
@@ -89,8 +98,8 @@ That randomness is part of the intended operation, not evidence of an error.
 DEQ therefore does not turn this measurement into a check. By contrast,
 preparing and measuring in the Z basis preserves a check:
 
-[Z-basis T source gadget](../examples/non-clifford/rotations.deq#L49-L53)
-<!-- deq-highlight-begin: ../examples/non-clifford/rotations.deq#L49-L53 -->
+[Z-basis T source gadget](../examples/non-clifford/snippet_z_basis.deq)
+<!-- deq-highlight-begin: ../examples/non-clifford/snippet_z_basis.deq -->
 ```deq
 GADGET OneTInZBasis {
     RZ 0
@@ -98,13 +107,13 @@ GADGET OneTInZBasis {
     MZ 0
 }
 ```
-<!-- deq-highlight-end: ../examples/non-clifford/rotations.deq#L49-L53 -->
+<!-- deq-highlight-end: ../examples/non-clifford/snippet_z_basis.deq -->
 
 `RZ 0` prepares $|0\rangle$, which T leaves unchanged, so `MZ 0` always returns
 zero without noise. The generated annotation retains `CHECK M0`:
 
-[Annotated Z-basis T gadget](../examples/non-clifford/rotations.annotated.deq#L93-L106)
-<!-- deq-highlight-begin: ../examples/non-clifford/rotations.annotated.deq#L93-L106 -->
+[Annotated Z-basis T gadget](../examples/non-clifford/snippet_z_basis_annotated.deq)
+<!-- deq-highlight-begin: ../examples/non-clifford/snippet_z_basis_annotated.deq -->
 ```deq
 @GTYPE(6)
 @CHECKS("manual", verify=0)
@@ -121,7 +130,7 @@ GADGET OneTInZBasis {
     # errors: 0
 }
 ```
-<!-- deq-highlight-end: ../examples/non-clifford/rotations.annotated.deq#L93-L106 -->
+<!-- deq-highlight-end: ../examples/non-clifford/snippet_z_basis_annotated.deq -->
 
 DEQ also accepts rotations such as `R_Z(0.25)`, which is T up to global phase.
 Angles are measured in **half-turns**: `0.25` means $\pi/4$. Use a `rad` suffix
@@ -147,8 +156,8 @@ Declared noise is modeled separately.
 
 ### Why Can Four T Gates Lose a Check?
 
-[Four-T source gadget](../examples/non-clifford/rotations.deq#L12-L18)
-<!-- deq-highlight-begin: ../examples/non-clifford/rotations.deq#L12-L18 -->
+[Four-T source gadget](../examples/non-clifford/snippet_four_t.deq)
+<!-- deq-highlight-begin: ../examples/non-clifford/snippet_four_t.deq -->
 ```deq
 GADGET FourTAuto {
     RX 0
@@ -158,7 +167,7 @@ GADGET FourTAuto {
     MX 0
 }
 ```
-<!-- deq-highlight-end: ../examples/non-clifford/rotations.deq#L12-L18 -->
+<!-- deq-highlight-end: ../examples/non-clifford/snippet_four_t.deq -->
 
 Since $T^4=Z$, the noiseless X measurement is always **one**. But DEQ analyzes
 the four rotations independently, so it does not recover this cancellation.
@@ -182,8 +191,8 @@ A joint rotation preserves joint checks that its single-qubit factors would
 not preserve separately. Here $X_0X_1$ commutes with $Z_0Z_1$, so DEQ retains
 `CHECK M0`:
 
-[Joint-rotation source gadget](../examples/non-clifford/rotations.deq#L37-L43)
-<!-- deq-highlight-begin: ../examples/non-clifford/rotations.deq#L37-L43 -->
+[Joint-rotation source gadget](../examples/non-clifford/snippet_joint_rotation.deq)
+<!-- deq-highlight-begin: ../examples/non-clifford/snippet_joint_rotation.deq -->
 ```deq
 GADGET JointRotation {
     RX 0 1
@@ -191,9 +200,8 @@ GADGET JointRotation {
     MPP X0*X1
     READOUT M0
 }
-
 ```
-<!-- deq-highlight-end: ../examples/non-clifford/rotations.deq#L37-L43 -->
+<!-- deq-highlight-end: ../examples/non-clifford/snippet_joint_rotation.deq -->
 
 The analysis uses one choice for the whole product: identity or $Z_0Z_1$.
 It does not choose Z errors independently on the two qubits. In DEQ syntax,
@@ -210,7 +218,7 @@ cd deq/documents/tutorial/examples/non-clifford
 deq annotate rotations.deq
 deq simulate ler rotations.deq \
   --program FourTExperiment --simulator qdk \
-  --decoder black-box-tesseract --shots 100 --errors 100 \
+  --decoder tesseract --shots 100 --errors 100 \
   --batch-size 100 --jobs 1 --seed 42
 ```
 
@@ -256,23 +264,25 @@ Clifford couplings, resource measurements, and virtual Pauli corrections.
 Each injection has three separate stages. For a Z-axis T injection, first
 prepare the magic state on resource qubit `1`, without touching data qubit `0`:
 
-[Prepare the T resource](../examples/non-clifford/interactive_t.deq#L43-L48)
-<!-- deq-highlight-begin: ../examples/non-clifford/interactive_t.deq#L43-L48 -->
+[Prepare the T resource](../examples/non-clifford/snippet_prepare_t.deq)
+<!-- deq-highlight-begin: ../examples/non-clifford/snippet_prepare_t.deq -->
 ```deq
 GADGET PrepareTZ {
     RX 1
     R_Z(0.25) 1
     DEPOLARIZE1(${p}) 1
     OUTPUT Trivial 1
+    PROPAGATE OUT0.LX0 FROM
+    PROPAGATE OUT0.LZ0 FROM
 }
 ```
-<!-- deq-highlight-end: ../examples/non-clifford/interactive_t.deq#L43-L48 -->
+<!-- deq-highlight-end: ../examples/non-clifford/snippet_prepare_t.deq -->
 
 Next, couple the data and resource with a Clifford gadget. Both output ports
 remain available:
 
-[Couple data and resource](../examples/non-clifford/interactive_t.deq#L103-L109)
-<!-- deq-highlight-begin: ../examples/non-clifford/interactive_t.deq#L103-L109 -->
+[Couple data and resource](../examples/non-clifford/snippet_couple.deq)
+<!-- deq-highlight-begin: ../examples/non-clifford/snippet_couple.deq -->
 ```deq
 GADGET CoupleZ {
     INPUT Trivial 0
@@ -280,26 +290,41 @@ GADGET CoupleZ {
     CX 0 1
     OUTPUT Trivial 0
     OUTPUT Trivial 1
+} ACTION {
+    INPUT Trivial 0
+    INPUT Trivial 1
+    CX 0 1
+    OUTPUT Trivial 0
+    OUTPUT Trivial 1
 }
 ```
-<!-- deq-highlight-end: ../examples/non-clifford/interactive_t.deq#L103-L109 -->
+<!-- deq-highlight-end: ../examples/non-clifford/snippet_couple.deq -->
 
 Finally, measure the resource and request its decoded logical readout:
 
-[Read the resource](../examples/non-clifford/interactive_t.deq#L119-L123)
-<!-- deq-highlight-begin: ../examples/non-clifford/interactive_t.deq#L119-L123 -->
+[Read the resource](../examples/non-clifford/snippet_read.deq)
+<!-- deq-highlight-begin: ../examples/non-clifford/snippet_read.deq -->
 ```deq
 GADGET ReadZ {
     INPUT Trivial 1
     MZ 1
     READOUT M0
+} ACTION {
+    INPUT Trivial 0
+    MZ 0
 }
 ```
-<!-- deq-highlight-end: ../examples/non-clifford/interactive_t.deq#L119-L123 -->
+<!-- deq-highlight-end: ../examples/non-clifford/snippet_read.deq -->
 
 This separation keeps the non-Clifford preparation out of the data's propagation
-analysis. DEQ infers both X and Z frame propagation through the Clifford
+analysis. The preparation has no `ACTION`. Its two explicit `PROPAGATE` rows
+declare a zero outgoing Pauli frame: no input or measurement-dependent correction
+is needed for this directly prepared resource. This convention is supplied by
+the author, not verified against a non-Clifford logical contract.
+DEQ solves both X and Z frame propagation through the declared Clifford
 coupling and the frame's effect on the measurement.
+The S resources also use explicit rows because they are written with
+parameterized `R_Z` instructions, which follow the non-Clifford analysis path.
 For X-axis injection, the resource preparation adds a Hadamard,
 the CNOT direction is reversed, and the resource is measured in X.
 
@@ -337,7 +362,8 @@ Tesseract, and a JIT/window runtime with `buffer_radius=0, lookahead_radius=0`.
 With both radii zero, each gadget's decoded result can be obtained immediately
 after executing it and submitting its outcomes, without executing future gadgets.
 Each injection prepares a fresh resource state. The final Pauli correction is
-virtual: `CorrectZ` declares `VIRTUAL LZ0`, and `CorrectX` declares `VIRTUAL LX0`.
+virtual: `CorrectZ` declares logical `Z 0` in its `ACTION`, and `CorrectX`
+declares logical `X 0`. Their physical bodies contain only input/output ports.
 DEQ updates the logical Pauli frame; no physical X or Z gate is sent to QDK.
 
 The frame also matters to the adaptive decision. For example, a pending X on
@@ -368,18 +394,14 @@ The tutorial generator checks these predictions with virtual corrections. It
 also runs X- and Z-axis injections followed by their inverses, starting with
 each of the I, X, Y, and Z virtual frames. Across 384 noiseless trials, the
 decoded X, Y, and Z measurements recover the initial logical state. The `Inv`
-resource gadgets support these inverse-injection checks.
-Earlier reference runs with physical Pauli corrections and 2,048 shots per
-component also agreed within sampling uncertainty. These tests cover selected
-input states, not every possible input state.
+resource gadgets support these inverse-injection checks. These tests cover
+selected input states, not every possible input state.
 
 The noisy runs add `DEPOLARIZE1(p)` to each T or S resource; all other operations
-are ideal. In those physical-correction reference runs at $p=0.001$, four
-injections gave 41 errors in 10,000 shots for Z
-rotations and 38 in 10,000 for X rotations, with no failed decodes. Their logical
-error rates were $0.0041\pm0.00064$ and $0.0038\pm0.00062$ (approximate standard
-errors). These results demonstrate working feedback under noise, **not error
-suppression**: this example still has no stabilizer checks.
+are ideal. Use the four-injection experiment to count incorrect final readouts
+and check for failed decodes. Report the shot count with the error rate, since
+finite sampling affects the estimate. This tests feedback under noise,
+**not error suppression**: the example has no stabilizer checks.
 
 ### What Must Be Ready Before Decoding?
 
@@ -437,7 +459,7 @@ For example, run from `deq/`:
 
 ```sh
 deq simulate ler tests/circuit/fixtures/fire_ice_rotations.deq \
-  --program TwoTeleportedSx --simulator qdk --decoder black-box-tesseract \
+  --program TwoTeleportedSx --simulator qdk --decoder tesseract \
   --mako loss_fraction=0 --mako p=0.001 \
   --shots 60000 --errors 50 --batch-size 100 --seed 200144
 ```

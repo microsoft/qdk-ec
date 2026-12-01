@@ -1,7 +1,6 @@
 GADGET Baseline {
     RX 0
     MX 0
-} ACTION {
 }
 
 GADGET OneT {

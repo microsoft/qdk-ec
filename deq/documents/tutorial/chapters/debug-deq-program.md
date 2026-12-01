@@ -55,6 +55,9 @@ GADGET PrepareZ {
     #   weight distribution: { 1:2 }
     # errors: 3
     #   check-weight distribution: { 1:2, 2:1 }
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 @GTYPE(2)
@@ -90,6 +93,9 @@ GADGET Idle {
     #   weight distribution: { 2:2 }
     # errors: 5
     #   check-weight distribution: { 1:2, 2:3 }
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 @GTYPE(3)
@@ -113,6 +119,9 @@ GADGET MeasureZ {
     # unfinished checks: 0
     # errors: 3
     #   check-weight distribution: { 1:2, 2:1 }
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 PROGRAM Simulation {
@@ -338,6 +347,20 @@ sample measurement outcomes from this circuit using `sample`:
 deq sample 03_with_idle.stim --shots 10 --seed 1
 ```
 
+`sample` uses the cross-platform QDK Stim simulator by default. It compiles the
+circuit once and reuses the resulting QIR for all shots. To use Stim's faster
+native sampler on a supported platform, select it explicitly:
+
+```sh
+deq sample 03_with_idle.stim --simulator stim --shots 10 --seed 1
+```
+
+QDK 1.32 handles every gate in the corresponding latest Stim main registry
+natively except `MPAD`, `HERALDED_ERASE`, and `HERALDED_PAULI_CHANNEL_1`. DEQ
+lowers those instructions to equivalent measurement or correlated-error
+circuits. Unknown future instructions fail explicitly; the sampler never
+changes backends silently.
+
 ```
 0x00
 0x00
@@ -356,6 +379,17 @@ Each line is a hex string encoding one shot's measurement outcomes in BitVector 
 (no errors), but shots 4 and 9 show `0x48` (bits 1 and 4 flipped) and shot 5 shows `0xd0`
 (bits 0, 1, and 2 flipped — a multi-error event). You can copy any of these hex strings
 directly into `interpret`.
+
+QDK shots containing loss have a second hex field, for example `0x80 0x40`.
+The first field contains outcome bits; the second flags lost measurements.
+Here bit 0 is one and bit 1 is lost. A zero in a lost slot is only a placeholder,
+not an observed zero. Loss-free output keeps the single-field format above.
+
+Pass the complete record as `--measurements "0x80 0x40"`, or provide the fields
+separately as `--measurements 0x80 --loss-mask 0x40`. Interpretation prints `?`
+for checks and readouts that depend on a lost result. It does not decode or
+perform random imputation; the decoder coordinator owns those policies.
+Similarly, a PRESELECT condition that depends on a lost result cannot pass.
 
 ### Interpreting with `interpret`
 

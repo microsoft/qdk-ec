@@ -6,17 +6,8 @@ for an inner **commit region**, using surrounding **buffer gadgets** as context.
 The buffer is not necessarily committed by the same decode.
 
 This chapter follows a three-qubit repetition code from a short memory circuit
-to a branching circuit with transversal CNOTs. It replaces the former interactive
-window-decoding notebook.
-
-**Figure provenance:** All PNG figures in this chapter were generated with
-**deq version 0.6.0**, using its window trace visualizer and the static plotting
-functions from the
-[original tutorial helpers](https://github.com/microsoft/qdk-ec/blob/725ea1cab22de6064091c8f9cfcc104e86ba8d72/deq/documents/examples/window_decoding_tutorial.py).
-They are saved illustrations, not live widgets. Reading or building this chapter
-does not require the retired visualizer, Node.js, Playwright, or a browser.
-The visualizer's protobuf definitions remain available for processing existing
-files.
+to a branching circuit with transversal CNOTs. Static figures illustrate the
+windows; the command-line examples let you inspect scheduling traces directly.
 
 The figures use a **mock decoder with a 100 ms delay** and all-zero measurement
 outcomes. They illustrate scheduling and window membership, not physical noise
@@ -27,6 +18,9 @@ leadership can vary between runs.
 
 The [example library](../examples/window-decoding/repetition_code.deq) contains
 four gadget types:
+
+Each gadget declares an `ACTION` contract so its intended logical behavior is
+validated independently of the inferred default propagation.
 
 | Gadget | Logical inputs | Logical outputs | Physical measurement bits |
 | --- | ---: | ---: | ---: |
@@ -205,7 +199,7 @@ real decoder rather than the artificial 100 ms delay.
 
 ## A larger, branching circuit
 
-The original notebook also generated a random circuit on eight logical wires,
+For a larger example, consider a circuit on eight logical wires generated
 using 64 random operation choices and seed `42`. Alignment idles, preparations,
 and final measurements bring the resulting circuit to **132 gadgets**, including
 12 CNOTs, over 15 layout clock positions.
@@ -226,7 +220,7 @@ A CNOT couples the decoding context of its wires, so windows are graph regions,
 not simply rectangular slices of a drawing. The fixed seed fixes the generated
 circuit; it does not fix thread scheduling, timestamps, or window leaders.
 
-## Running the examples without the visualizer
+## Running the examples
 
 Install deq using the [tutorial setup](../README.md), then work from
 `deq/documents/tutorial/examples/window-decoding/`.
@@ -269,12 +263,18 @@ To compare batch and streaming submission, compile with
 `--stream-delay 0.15`. The `FreeHop` and `LongChain` programs support the other
 small-circuit experiments above. Stop each server when finished.
 
-Trace files remain protobuf data that external tools can process; there is no
-replacement live renderer in this chapter. The saved figures preserve the
-deq 0.6.0 visualizations without making the retired renderer a documentation
-build dependency.
+Trace files are protobuf data that external tools can process. The chapter's
+saved figures illustrate the scheduling concepts; the client writes a trace
+for your own run.
 
 For actual logical-error-rate studies, sample physical measurements and use a
 real decoder. See the [introductory simulation example](../README.md) and
 [forced-gap post-selection](post-selection.md) for experiments that evaluate
 decoding quality rather than scheduling alone.
+
+### Figure provenance
+
+The PNG figures were generated with deq 0.6.0 and the
+[archived plotting helpers](https://github.com/microsoft/qdk-ec/blob/725ea1cab22de6064091c8f9cfcc104e86ba8d72/deq/documents/examples/window_decoding_tutorial.py).
+They record specific runs, not current timing guarantees. The command-line
+examples do not depend on that plotting software.

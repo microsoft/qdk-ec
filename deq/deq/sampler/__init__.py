@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from enum import Enum
 from typing import Protocol
 
+from deq.sampler._shots import ShotSample, split_sample
 from deq.sampler.qdk import QdkCompiledSampler
 from deq.sampler.stim import StimCompiledSampler
 
@@ -15,8 +16,10 @@ __all__ = [
     "CompiledSampler",
     "QdkCompiledSampler",
     "Simulator",
+    "ShotSample",
     "StimCompiledSampler",
     "compile_sampler",
+    "split_sample",
 ]
 
 
@@ -28,9 +31,13 @@ class Simulator(Enum):
 
 
 class CompiledSampler(Protocol):
-    """Backend-independent compiled sampler returning one measurement row per shot."""
+    """Compiled sampler returning packed outcomes and optional loss flags per shot.
 
-    def sample(self, shots: int) -> Sequence[Sequence[bool]]: ...
+    A set loss flag marks an unreliable outcome, not a measured zero. Loss-aware
+    backends use zero placeholders; the decoder coordinator handles imputation.
+    """
+
+    def sample(self, shots: int) -> Sequence[ShotSample]: ...
 
 
 def compile_sampler(

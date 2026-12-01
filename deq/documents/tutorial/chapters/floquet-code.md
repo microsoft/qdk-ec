@@ -22,7 +22,17 @@ detects every single-qubit error within the code distance.
 The 666 honeycomb code of Hastings and Haah [^1] is the canonical
 example, and the one used throughout this chapter. We work with the
 distance-3 instance on a $3\times 3$ torus (18 qubits, $k = 2$) shipped
-with the deq test fixtures. By the end of the chapter we will have:
+with the deq test fixtures.
+
+Each round declares its input and output code and an
+[`ACTION` contract](language-basics.md#declaring-the-logical-action).
+For the logical bases defined below, `RoundRed` and `RoundBlue` are identity,
+while `RoundGreen` applies `H 0 1; SWAP 0 1`. One three-color cycle exchanges
+the logical qubits and their X/Z axes; two cycles restore them. deq solves the
+syndrome-dependent frame updates and verifies each contract. Annotation exposes
+those updates as `PROPAGATE` rows for inspection.
+
+By the end of the chapter we will have:
 
 1. defined three "instantaneous stabilizer codes" (one per colour);
 2. written one gadget per round and read off, from the transpiler's
@@ -138,8 +148,8 @@ CODE HoneycombR [[18,2]] {
 <!-- deq-highlight-begin: ../examples/floquet/snippet_code_green.deq -->
 ```deq
 CODE HoneycombG [[18,2]] {
-    LOGICAL Y1*Y3*Y6*Y7 X1*X2*X3*X4*Z6*Z11
-    LOGICAL Y0*Y1*Y6*Y9 X1*X2*X7*X8
+    LOGICAL Y1*Y3*Y6*Y7 X3*X4*X7*X8*Z6*Z11
+    LOGICAL Y0*Y3*Y7*Y9 X1*X2*X7*X8
     STABILIZER Y0*Y5 Y2*Y1 Y4*Y3 Y6*Y11 Y8*Y7 Y10*Y9 Y12*Y17 Y14*Y13 Y16*Y15
     STABILIZER X0*X5*X9*X10*X13*X14 X1*X2*X6*X11*X15*X16 X3*X4*X7*X8*X12*X17
     STABILIZER Y0*Y1*Y6*Y7*Y12*Y13 Y2*Y3*Y8*Y9*Y14*Y15 Y4*Y5*Y10*Y11*Y16*Y17
@@ -175,6 +185,33 @@ A few things to notice:
   transpiler later compute the per-round Pauli-frame correction. We
   return to this in §5.
 
+### A Logical Basis That Makes the Action Visible
+
+There are two different freedoms here. Multiplying an operator by a stabilizer
+changes its physical representative but not its logical meaning. Choosing a
+different symplectic logical basis changes which encoded operators we call
+$\bar X_0,\bar Z_0,\bar X_1,\bar Z_1$.
+
+For example, from any two-qubit logical basis we can construct another valid
+basis using
+
+$$
+\bar X'_0=\bar X_0,\qquad
+\bar Z'_0=\bar Z_0\bar Z_1,\qquad
+\bar X'_1=\bar X_0\bar X_1,\qquad
+\bar Z'_1=\bar Z_1.
+$$
+
+This has the algebraic form of `CX 1 0`, but choosing these operators as
+coordinates does not apply an extra physical gate. It changes how we describe
+the logical action between code boundaries.
+
+The `HoneycombG` declarations above are chosen so that the following
+`RoundBlue` has identity action. In these coordinates, `RoundGreen` has the
+simple action `H 0 1; SWAP 0 1`. The code declarations and ACTION contracts must
+be considered together: changing the logical basis can change the circuit
+needed to express the same physical round.
+
 ---
 
 ## 3. One Gadget per Round
@@ -182,11 +219,11 @@ A few things to notice:
 Each round of the schedule maps one ISG to the next. We define three
 gadgets, one per colour transition:
 
-| Gadget       | Input ISG | Edge measured | Output ISG |
-| ------------ | --------- | ------------- | ---------- |
-| `RoundRed`   | Blue      | $XX$          | Red        |
-| `RoundGreen` | Red       | $YY$          | Green      |
-| `RoundBlue`  | Green     | $ZZ$          | Blue       |
+| Gadget       | Input ISG | Edge measured | Output ISG | Corrected logical action |
+| ------------ | --------- | ------------- | ---------- | ------------------------ |
+| `RoundRed`   | Blue      | $XX$          | Red        | Identity |
+| `RoundGreen` | Red       | $YY$          | Green      | `H 0 1; SWAP 0 1` |
+| `RoundBlue`  | Green     | $ZZ$          | Blue       | Identity |
 
 The body of each gadget is short: one round of single-qubit depolarising
 noise, one `MPP` measuring the nine edges of the new colour, and an
@@ -220,6 +257,9 @@ GADGET RoundRed {
     CHECK rec[-3] rec[-30]
     CHECK rec[-2] rec[-29]
     CHECK rec[-1] rec[-28]
+} ACTION {
+    INPUT HoneycombB 0 1
+    OUTPUT HoneycombR 0 1
 }
 ```
 <!-- deq-highlight-end: ../examples/floquet/snippet_round_red.deq -->
@@ -273,6 +313,11 @@ GADGET RoundGreen {
     # Z12*Z13*Z14*Z15*Z16*Z17 = X12*X13 * X14*X15 * Y12*Y17 * Y14*Y13 * Y16*Y15
     CHECK rec[-1] rec[-39] rec[-38] rec[-37] rec[-21] rec[-20] rec[-19] FLIP
     CHECK rec[-28] rec[-39] rec[-38] rec[-37] rec[-21] rec[-20] rec[-19] FLIP
+} ACTION {
+    INPUT HoneycombR 0 1
+    H 0 1
+    SWAP 0 1
+    OUTPUT HoneycombG 0 1
 }
 ```
 <!-- deq-highlight-end: ../examples/floquet/snippet_round_green.deq -->
@@ -305,19 +350,65 @@ GADGET RoundBlue {
     CHECK rec[-3] rec[-30]
     CHECK rec[-2] rec[-29]
     CHECK rec[-1] rec[-28]
+} ACTION {
+    INPUT HoneycombG 0 1
+    OUTPUT HoneycombB 0 1
 }
 ```
 <!-- deq-highlight-end: ../examples/floquet/snippet_round_blue.deq -->
 
 ---
 
-## 4. Composing Two Cycles
+## 4. Three Rounds Restore the Code; Six Restore Logical Identity
 
-A single `RoundRed` &rarr; `RoundGreen` &rarr; `RoundBlue` triple is
-not yet a complete experiment: the $X$-loop, $Y$-loop, and $Z$-loop
-does not have a logical idenity action. Two full
-$R \to G \to B$ cycles is the smallest schedule that produces a logical
-identity gadget.
+After `RoundRed` &rarr; `RoundGreen` &rarr; `RoundBlue`, the stabilizer
+code is blue again. That does **not** mean the logical operation is identity.
+With the same blue logical basis at both ends, the corrected action is
+
+$$
+U_3=\operatorname{SWAP}_{01}(H\otimes H).
+$$
+
+The four logical Pauli generators transform as follows:
+
+| Input operator | Image after three rounds | Image after six rounds |
+| -------------- | ------------------------ | ---------------------- |
+| $\bar X_0$ | $\bar Z_1$ | $\bar X_0$ |
+| $\bar Z_0$ | $\bar X_1$ | $\bar Z_0$ |
+| $\bar X_1$ | $\bar Z_0$ | $\bar X_1$ |
+| $\bar Z_1$ | $\bar X_0$ | $\bar Z_1$ |
+
+[`HalfSyndrome`: one three-round cycle](../examples/floquet/snippet_half_syndrome.deq)
+<!-- deq-highlight-begin: ../examples/floquet/snippet_half_syndrome.deq -->
+```deq
+COMPOSE HalfSyndrome {
+    INPUT HoneycombB 0
+    REPEAT 1 {
+        RoundRed 0
+        RoundGreen 0
+        RoundBlue 0
+    }
+    OUTPUT HoneycombB 0
+}
+```
+<!-- deq-highlight-end: ../examples/floquet/snippet_half_syndrome.deq -->
+
+The SWAP commutes with applying H to both qubits, and both operations square
+to identity. Consequently,
+
+$$
+U_6=U_3^2
+=\operatorname{SWAP}_{01}^{\,2}(H\otimes H)^2
+=I.
+$$
+
+Thus this schedule has a three-round **stabilizer-code period** and a
+six-round **logical-identity period**, after the measurement-dependent Pauli
+frame corrections. Changing an intermediate green basis can move logical
+gates between the round descriptions, but cannot remove the full-cycle
+H–SWAP while the blue input and output bases remain fixed. Renaming the blue
+logical operators after each cycle would hide that operation in the labels,
+not make the fixed-basis channel identity.
 
 [`Syndrome` compose block](../examples/floquet/snippet_syndrome.deq)
 <!-- deq-highlight-begin: ../examples/floquet/snippet_syndrome.deq -->
@@ -396,7 +487,7 @@ GADGET RoundRed {
     CHECK OUT0.S16 IN0.S16
     CHECK OUT0.S17 IN0.S17
     PROPAGATE OUT0.LZ0 FROM IN0.LZ0
-    PROPAGATE OUT0.LX0 FROM IN0.LX0 IN0.DS1 IN0.DS7
+    PROPAGATE OUT0.LX0 FROM IN0.LX0 IN0.DS4 IN0.DS13 M1 M4 M7 FLIP
     PROPAGATE OUT0.LZ1 FROM IN0.LZ1 M6 M7
     PROPAGATE OUT0.LX1 FROM IN0.LX1 IN0.DS3
 
@@ -406,6 +497,9 @@ GADGET RoundRed {
     # unfinished checks: 18
     #   weight distribution: { 2:15, 7:3 }
     # errors: 0
+} ACTION {
+    INPUT HoneycombB 0 1
+    OUTPUT HoneycombR 0 1
 }
 ```
 <!-- deq-highlight-end: ../examples/floquet/snippet_round_red_annotated.deq -->
@@ -450,10 +544,10 @@ The following is the propagation after two full cycles:
 ```deq
 GADGET Syndrome {
     # other entries omitted
-    PROPAGATE OUT0.LZ0 FROM IN0.LZ0 IN0.DS10 M3 M4 M7 M10 M13 M19 M21 M25 M30 M31 M34 M39 M40 M44 M52 M53 FLIP
-    PROPAGATE OUT0.LX0 FROM IN0.LX0 IN0.DS1 IN0.DS7 M0 M7 M9 M10 M14 M19 M23 M25 M27 M34 M36 M37 M41 M50
-    PROPAGATE OUT0.LZ1 FROM IN0.LZ1 IN0.DS9 M0 M7 M9 M10 M14 M19 M23 M25 M27 M34 M37 M43 M45 M46 FLIP
-    PROPAGATE OUT0.LX1 FROM IN0.LX1 IN0.DS1 IN0.DS3 IN0.DS4 IN0.DS7 M3 M4 M7 M10 M13 M19 M21 M25 M30 M31 M34 M37 M40 M49
+    PROPAGATE OUT0.LZ0 FROM IN0.LZ0 IN0.DS16 M3 M4 M7 M10 M13 M19 M21 M25 M32 M34 M37 M39 M41 M46 M48 M52 FLIP
+    PROPAGATE OUT0.LX0 FROM IN0.LX0 IN0.DS4 IN0.DS13 IN0.DS15 M2 M3 M5 M9 M10 M11 M13 M14 M16 M17 M18 M21 M26 M28 M29 M33 M35 M36 M37 M38 M39 M42 M47 M49 M50 M51 FLIP
+    PROPAGATE OUT0.LZ1 FROM IN0.LZ1 IN0.DS1 IN0.DS4 IN0.DS7 IN0.DS10 IN0.DS16 M0 M1 M4 M6 M7 M8 M12 M15 M20 M23 M24 M29 M31 M36 M38 M43 M45 M46 FLIP
+    PROPAGATE OUT0.LX1 FROM IN0.LX1 IN0.DS1 IN0.DS3 IN0.DS4 IN0.DS7 IN0.DS10 IN0.DS16 M3 M4 M7 M10 M13 M19 M21 M25 M32 M34 M41 M44 M46 M48 M49 M53
 }
 ```
 <!-- deq-highlight-end: ../examples/floquet/snippet_syndrome_propagate.deq -->
@@ -482,6 +576,9 @@ GADGET PrepareBlue {
     MPP(${p}) Y0*Y1*Y6*Y7*Y12*Y13 Y2*Y3*Y8*Y9*Y14*Y15 Y4*Y5*Y10*Y11*Y16*Y17
     MPP(${p}) Z0*Z1*Z2*Z3*Z4*Z5 Z6*Z7*Z8*Z9*Z10*Z11 Z12*Z13*Z14*Z15*Z16*Z17
     OUTPUT HoneycombB 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17
+} ACTION {
+    R 0 1
+    OUTPUT HoneycombB 0 1
 }
 ```
 <!-- deq-highlight-end: ../examples/floquet/snippet_prepare_blue.deq -->
@@ -494,6 +591,9 @@ GADGET MeasureBlue {
     M(${p}) 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17
     READOUT rec[-18] rec[-17] rec[-16] rec[-9]
     READOUT rec[-17] rec[-16] rec[-15] rec[-11]
+} ACTION {
+    INPUT HoneycombB 0 1
+    M 0 1
 }
 ```
 <!-- deq-highlight-end: ../examples/floquet/snippet_measure_blue.deq -->
@@ -535,6 +635,80 @@ different from $0$ for either of the two readouts. The
 explicit `REPEAT 2 { ... }` &mdash; and is provided in the source for
 cross-reference.
 
+### Observe H–SWAP on an Asymmetric Input
+
+The source also provides `MeasureBlueX`, which reads the two blue logical X
+operators:
+
+[`MeasureBlueX`](../examples/floquet/snippet_measure_blue_x.deq)
+<!-- deq-highlight-begin: ../examples/floquet/snippet_measure_blue_x.deq -->
+```deq
+GADGET MeasureBlueX {
+    INPUT HoneycombB 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17
+    MX(${p}) 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17
+    READOUT rec[-9] rec[-7] rec[-4] rec[-2]
+    READOUT rec[-18] rec[-16] rec[-5] rec[-3]
+} ACTION {
+    INPUT HoneycombB 0 1
+    MX 0 1
+}
+```
+<!-- deq-highlight-end: ../examples/floquet/snippet_measure_blue_x.deq -->
+
+Prepare decoded logical $\lvert 10\rangle$ rather than $\lvert 00\rangle$ so
+the swap is observable as well as the basis change. After three rounds,
+
+$$
+\lvert 10\rangle
+\xrightarrow{H\otimes H}\lvert -+\rangle
+\xrightarrow{\operatorname{SWAP}}\lvert +-\rangle.
+$$
+
+The X-basis readouts must therefore be `(0, 1)`. After six rounds the state
+returns to $\lvert 10\rangle$, with Z-basis readouts `(1, 0)`.
+The `VIRTUAL X0 0` instruction below prepares the asymmetric logical state
+in the Pauli frame; the assertions check decoded, not raw, outcomes.
+
+[`ThreeRoundAction`](../examples/floquet/snippet_three_round_action.deq)
+<!-- deq-highlight-begin: ../examples/floquet/snippet_three_round_action.deq -->
+```deq
+PROGRAM ThreeRoundAction {
+    PrepareBlue 0
+    VIRTUAL X0 0
+    HalfSyndrome 0
+    MeasureBlueX 0
+    ASSERT_EQ rec[-2] 0
+    ASSERT_EQ rec[-1] 1
+}
+```
+<!-- deq-highlight-end: ../examples/floquet/snippet_three_round_action.deq -->
+
+[`SixRoundIdentity`](../examples/floquet/snippet_six_round_identity.deq)
+<!-- deq-highlight-begin: ../examples/floquet/snippet_six_round_identity.deq -->
+```deq
+PROGRAM SixRoundIdentity {
+    PrepareBlue 0
+    VIRTUAL X0 0
+    Syndrome 0
+    MeasureBlue 0
+    ASSERT_EQ rec[-2] 1
+    ASSERT_EQ rec[-1] 0
+}
+```
+<!-- deq-highlight-end: ../examples/floquet/snippet_six_round_identity.deq -->
+
+From the example directory, run the noiseless demonstrations with:
+
+```bash
+deq simulate ler floquet.deq --program ThreeRoundAction --mako p=0 \
+    --simulator qdk --shots 64 --batch-size 64 --jobs 1
+deq simulate ler floquet.deq --program SixRoundIdentity --mako p=0 \
+    --simulator qdk --shots 64 --batch-size 64 --jobs 1
+```
+
+Both programs should report zero logical errors: the three-round program
+expects H–SWAP, while the six-round program expects identity.
+
 ---
 
 ## 7. Sanity Check: Transpile and Inspect
@@ -565,8 +739,8 @@ deq transpile floquet.deq --program MemoryDirect --skip-mako-warning
 ```
 
 The output is a self-contained protobuf describing 3 port types
-(`HoneycombR/G/B`), 7 gadget types (`RoundRed`, `RoundGreen`,
-`RoundBlue`, `PrepareBlue`, `MeasureBlue`, plus the `Syndrome` and
+(`HoneycombR/G/B`), 8 gadget types (`RoundRed`, `RoundGreen`,
+`RoundBlue`, `PrepareBlue`, `MeasureBlue`, `MeasureBlueX`, plus the `Syndrome` and
 `HalfSyndrome` `COMPOSE` blocks expanded into `GADGET`s), and 8 program
 instructions (`PrepareBlue`, `REPEAT 2 { RoundRed; RoundGreen;
 RoundBlue }` = 6 inlined gadget calls, `MeasureBlue`, and the two
@@ -592,7 +766,7 @@ This is the same command used in §8 below:
 ```bash
 deq simulate ler floquet.deq \
     --program MemoryDirect \
-    --decoder black-box-relay-bp \
+    --decoder relay-bp \
     --coordinator monolithic \
     --shots 10000000 \
     --errors 100 \
@@ -613,20 +787,23 @@ deq simulate ler floquet.deq \
 | --------------------------- | ------------------------------- | ------------------------------------------- |
 | Number of `CODE` blocks     | 1 (the code stays put)          | 3 (one ISG per colour)                      |
 | Logical operators per round | the same Pauli string in/out    | different supports, different Pauli strings |
+| Return to the same code | usually logical identity for a memory round | three rounds give H–SWAP; six give identity in the fixed blue basis |
 | `@CHECKS` mode              | `auto` works                    | **`manual`** &mdash; better structure       |
 | Pauli-frame propagation     | pass through                    | depends on **physical measurements**        |
 | Annotated `PROPAGATE` form  | `OUT0.LZ0 FROM IN0.LZ0`         | `OUT0.LZ1 FROM IN0.LZ1 IN<p>.DS<i> M<i> FLIP` |
 
-The conceptual jump is captured in two lines:
+The conceptual jump is captured in three points:
 
-1. The code **does not exist as a fixed logical basis**. It exists only as
-   the trajectory of a measurement schedule.
-2. Reading the logical observable at the end requires **reading both
+1. The instantaneous stabilizer code and physical logical representatives
+   evolve along the measurement schedule.
+2. Returning to the same stabilizers need not return the same logical state.
+   The choice of intermediate bases can clarify this action, not erase it.
+3. Reading the logical observable at the end requires **reading both
    the syndrome record and a small set of historical physical
    measurement outcomes**, exactly as enumerated by the
    `PROPAGATE ... M<i>` rows of the annotated gadgets.
 
-Both points are absorbed entirely by the deq transpiler. From the
+The declared actions and their Pauli-frame corrections are handled by the deq transpiler. From the
 perspective of the deq runtime, a Floquet code is no more exotic than
 any other library &mdash; it just happens to have non-trivial
 `correction_propagation` and `physical_correction` matrices on every gadget instance.

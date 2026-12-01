@@ -1,28 +1,25 @@
 # Conditional Pauli Corrections: the `CONDITIONAL` Statement
 
-The [`@REPROPAGATE` chapter](compose-repropagate.md) showed one way to handle a
-`COMPOSE` block whose logical output depends on a mid-circuit measurement: switch the
-propagation strategy from matrix composition of sub-gadgets to circuit-flow analysis
-on the inlined body, so the natural Heisenberg propagation through the inlined
-circuit derives the measurement-conditioned Pauli frame for free.
-
-`CONDITIONAL` is the second way: instead of relying on circuit flow to derive the
-correction, you **write it down as a logical-level statement** inside the `COMPOSE`
-(or `PROGRAM`) body:
+A decoded measurement can determine which logical Pauli correction a protocol
+needs. `CONDITIONAL` expresses that correction explicitly as a Pauli-frame
+update inside a `COMPOSE` or `PROGRAM` body:
 
 ```
 CONDITIONAL rec[-2] Z0 2   # apply logical Z on wire 2 if logical readout rec[-2] = 1
 ```
 
-The transpiler injects a synthesized empty identity gadget that carries the
-correction, and the merge() canonicalizer folds the readout's measurement set into
-the affected output observable's measurement deps — giving the same final
-`correction_propagation` / `physical_correction` matrices as the `@REPROPAGATE`
-pathway.
+Here `rec[-2]` refers to a decoded logical readout, and `Z0 2` selects logical
+qubit 0 of code-block wire 2. The correction updates the Pauli frame; it does
+not add a physical Z gate.
+
+Alternatively, an [`ACTION` contract](compose-repropagate.md) describes the
+intended operation and lets deq solve for the necessary frame updates. The
+explicit-correction examples in this chapter omit an outer action so that you
+can inspect and control those updates directly.
 
 This chapter walks through Bell-pair logical teleportation — the canonical
 measurement-based logical operation — and shows three equivalent ways to express
-its Pauli frame correction: `@REPROPAGATE`, COMPOSE-level `CONDITIONAL`, and
+its Pauli frame correction: composite `ACTION`, COMPOSE-level `CONDITIONAL`, and
 PROGRAM-level `CONDITIONAL`.  We then quantify each variant against physical noise
 to show that the choice is purely about *how the correction is expressed in source*;
 the runtime behavior is identical.
@@ -74,6 +71,12 @@ COMPOSE PrepareBell {
     TransversalCNOT 0 1
     OUTPUT SurfaceCode 0
     OUTPUT SurfaceCode 1
+} ACTION {
+    RX 0
+    R 1
+    CX 0 1
+    OUTPUT SurfaceCode 0
+    OUTPUT SurfaceCode 1
 }
 ```
 <!-- deq-highlight-end: ../examples/conditional-correction/snippet_prepare_bell.deq -->
@@ -87,6 +90,12 @@ COMPOSE MeasureBell {
     TransversalCNOT 0 1
     MeasureX 0
     MeasureZ 1
+} ACTION {
+    INPUT SurfaceCode 0
+    INPUT SurfaceCode 1
+    CX 0 1
+    MX 0
+    M 1
 }
 ```
 <!-- deq-highlight-end: ../examples/conditional-correction/snippet_measure_bell.deq -->
@@ -108,40 +117,35 @@ in the same way you would invoke a hand-written GADGET.  This lets each teleport
 variant express the *whole* logical operation in five lines while the underlying
 Bell-pair mechanics live once in the shared library.
 
-### Variant 1 — `@REPROPAGATE`: let the natural Heisenberg derive the correction
+### Variant 1 — ACTION: declare logical identity and the two Bell readouts
 
-The transversal CNOT in `MeasureBell` already propagates the input Pauli operators
-through to the measurement record — `LZ` of the input gets folded into the wire-1
-`MeasureZ` outcome, and `LX` gets folded into the wire-0 `MeasureX` outcome.  The
-`@REPROPAGATE` decorator tells the compose builder to rebuild the propagation matrix
-from the inlined flat circuit instead of matrix-composing the sub-gadgets'
-propagation matrices.  The natural circuit flow then automatically encodes
-"output = input XOR (some measurement outcomes)", and no explicit CONDITIONAL needs to
-be written.
+The composite contract requests logical identity on the data and two independent fair
+classical outcomes. `REPEAT 2 { R 1 MX 1 }` specifies those Bell readouts on an
+unused auxiliary; it adds no physical operations. deq derives the required
+Pauli corrections from the whole implementation and checks the joint channel.
 
-[`TeleportRepropagate` via `@REPROPAGATE`](../examples/conditional-correction/snippet_teleport_repropagate.deq)
-<!-- deq-highlight-begin: ../examples/conditional-correction/snippet_teleport_repropagate.deq -->
+[`TeleportAction` with its joint-channel contract](../examples/conditional-correction/snippet_teleport_action.deq)
+<!-- deq-highlight-begin: ../examples/conditional-correction/snippet_teleport_action.deq -->
 ```deq
-@REPROPAGATE
-COMPOSE TeleportRepropagate {
+COMPOSE TeleportAction {
     INPUT SurfaceCode 0
     PrepareBell 1 2
     MeasureBell 0 1
     OUTPUT SurfaceCode 2
+} ACTION {
+    INPUT SurfaceCode 0
+    REPEAT 2 { R 1 MX 1 }
+    OUTPUT SurfaceCode 0
 }
 ```
-<!-- deq-highlight-end: ../examples/conditional-correction/snippet_teleport_repropagate.deq -->
+<!-- deq-highlight-end: ../examples/conditional-correction/snippet_teleport_action.deq -->
 
-This is the most compact form — the user just writes the COMPOSE body and
-decorates it.  But `@REPROPAGATE` cannot resolve a more fundamental issue with
-measurement-based logical operations: **the same physical circuit realizes many
-inequivalent logical actions**, and deq deliberately refuses to guess which one
-the user wants.  `CONDITIONAL` (and its cousin `VIRTUAL`) are how the user
-*picks* one such reading.  The lattice-surgery joint-$\bar Z$ merge `MZZ` in
-[`tests/circuit/surface_code/lattice_surgery_d3.deq`](../../../tests/circuit/surface_code/lattice_surgery_d3.deq) is
-the canonical example — see the [lattice-surgery chapter](lattice-surgery.md)
-for the full walkthrough of the ambiguity and how `CONDITIONAL` and
-hand-written `PROPAGATE` rows resolve it.
+This declares the intended operation rather than asking the transpiler to
+choose one. All child readouts remain available in the same order. Their
+correlations must match the action; matching counts alone is insufficient.
+The same principle distinguishes the lattice-surgery joint measurement `MZZ`
+from measure-and-reset, as shown in the
+[lattice-surgery chapter](lattice-surgery.md#declare-the-operation-with-action).
 
 ### Variant 2 — COMPOSE-level `CONDITIONAL`
 
@@ -217,19 +221,18 @@ distinction.
 
 ## How the three variants compare
 
-| Aspect                                | `@REPROPAGATE` (Variant 1)                                  | COMPOSE-level `CONDITIONAL` (Variant 2) | PROGRAM-level `CONDITIONAL` (Variant 3) |
+| Aspect                                | `ACTION` (Variant 1)                                  | COMPOSE-level `CONDITIONAL` (Variant 2) | PROGRAM-level `CONDITIONAL` (Variant 3) |
 | ------------------------------------- | ----------------------------------------------------------- | --------------------------------------- | --------------------------------------- |
-| Where the correction is declared      | Implicit — derived from circuit flow                        | Inside the `COMPOSE` body                | Inside the `PROGRAM` body                |
-| Lines of code in the user-facing block | Smallest (no CONDITIONAL needed)                          | Two `CONDITIONAL` statements              | Two `CONDITIONAL` statements             |
+| Where the correction is declared      | Synthesized against an explicit joint-channel contract      | Inside the `COMPOSE` body                | Inside the `PROGRAM` body                |
+| Source declaration | Quantum identity plus two random readouts                          | Two `CONDITIONAL` statements              | Two `CONDITIONAL` statements             |
 | Does the user name physical qubits?  | No                                                          | No                                        | No                                       |
 | Reusable as a sub-gadget?             | Yes, via the wrapping COMPOSE                                | Yes, via the wrapping COMPOSE             | No — lives at the top of the program     |
-| Requires a transversal-gate path     | **Yes** — the inlined body must carry the measured Pauli operator to the output qubits | No                                  | No                                       |
-| Where the absorption happens          | Flat-circuit Heisenberg on the inlined body                  | `merge()` step 9 absorption pass         | Not absorbed offline — runtime dispatches the conditional per invocation |
-| Final `correction_propagation` matrix | Folded at transpile time (matches COMPOSE-level)             | Folded at transpile time                  | Unfolded — handled at runtime instead    |
+| Verification | Full corrected quantum/classical channel must match | Explicit frame update is preserved | Explicit frame update is executed |
+| Where the correction is resolved | Whole-circuit synthesis | `merge()` absorption | Runtime dispatch |
 
 All three produce a COMPOSE or PROGRAM that acts as logical identity on the teleported
 state once the runtime applies the frame correction.  Variants 1 and 2 are merged
-offline into byte-identical `correction_propagation` matrices, while Variant 3 keeps
+offline into verified/equivalent decoding behavior, while Variant 3 keeps
 the conditional as a runtime instruction; the *logical-level* end-to-end behavior is
 the same across all three.
 
@@ -253,13 +256,13 @@ basis:
 #     CONDITIONAL rec[-2] Z0 2   # if m_XX = 1, apply Z to output patch
 #     CONDITIONAL rec[-1] X0 2   # if m_ZZ = 1, apply X to output patch
 #
-# No ``@REPROPAGATE`` decorator is needed.  The transpiler injects a
+# No outer ACTION is needed for this explicit-correction variant. The transpiler injects a
 # synthesized identity gadget carrying a
 # ``remote_conditional_correction`` modifier for each statement; the
 # canonicalizer folds the readout's measurement set into the affected
 # output observable's measurement deps, yielding the same
 # ``correction_propagation`` / ``physical_correction`` matrices as
-# ``TeleportRepropagate``.
+# ``TeleportAction``.
 
 IMPORT "00_teleportation_library.deq"
 
@@ -394,76 +397,44 @@ scaling for the rotated $d=3$ surface code under SI1000:
 
 At $p \approx 10^{-3}$ we are close to the SI1000 threshold and the protection is
 weak; halving the noise to $5 \times 10^{-4}$ already brings the LER below physical;
-by $10^{-4}$ the gap is over an order of magnitude.  The three CONDITIONAL variants
-(`@REPROPAGATE`, COMPOSE-level, PROGRAM-level) produce byte-identical merge()-
-absorbed matrices, so they share the same LER curve.
+by $10^{-4}$ the gap is over an order of magnitude. The ACTION, COMPOSE-level
+CONDITIONAL, and PROGRAM-level CONDITIONAL variants implement equivalent
+decoding problems for this teleportation protocol.
 
 ---
 
 ## Where `CONDITIONAL` isn't enough
 
-`CONDITIONAL` (in either its COMPOSE or PROGRAM form) is the right tool whenever
-the byproduct is a *per-port* logical Pauli that the framework can derive from an
-existing readout — every measurement-based teleport in this chapter fits that
-mould.  Some measurement-based operations exceed even CONDITIONAL's reach: the
-byproduct spans more than one output port at once, or the same physical body
-admits several distinct logical actions and the framework's per-port flow solver
-picks the wrong one.  The [lattice-surgery chapter](lattice-surgery.md) works
-through the canonical example — a joint-$\bar Z$ merge that needs `CONDITIONAL`
-to pin the "honest joint measurement" reading *and* two hand-written `PROPAGATE`
-rows to hand-declare the joint-$\bar X$ preservation the per-port solver misses
-— and then shows how to restructure the merge so the resulting fault-tolerance
-is genuinely below-threshold at $d = 3$.
+Explicit corrections require the author to derive the intended byproducts.
+When the same physical body admits different logical interpretations, it is
+clearer to state the intended channel directly. The
+[lattice-surgery ACTION example](lattice-surgery.md#declare-the-operation-with-action)
+declares a joint-Z measurement, rather than maintaining manual propagation
+rows to distinguish it from measure-and-reset.
 
 ---
 
-## When to reach for `CONDITIONAL` vs. `@REPROPAGATE`
+## When to Use CONDITIONAL or ACTION
 
-The two features overlap for any operation where the correction can be expressed
-either as natural Heisenberg flow or as an explicit logical Pauli statement.  When
-both work, they produce byte-identical merge()-absorbed matrices, so the choice is
-a matter of *which form reads more clearly in source*.
+Use `ACTION` when the whole logical operation is known and you want deq to
+find and verify its corrections. Use `CONDITIONAL` when the correction itself
+is part of the program or protocol you want to write explicitly.
 
-| Property                                                 | `@REPROPAGATE` is the better fit                           | `CONDITIONAL` is the better fit                               |
-| -------------------------------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------- |
-| The correction comes from a transversal gate's Heisenberg propagation | ✓                                                          | works, but the user has to spell it out explicitly             |
-| The correction comes from a measurement that has no transversal Heisenberg path in the inlined body | ✗ (the flow solver silently omits the row, giving a wrong `correction_propagation`; adding a `CONDITIONAL` to compensate is itself rejected) | ✓ (synthesizes the identity gadget) |
-| You want the COMPOSE body to read like a textbook protocol (Bell prep, measure, correct) | works, but the correction is invisible in source            | ✓ (CONDITIONAL spells out the correction)                      |
-| You want the absolute minimum number of source lines     | ✓ (no explicit correction)                                  | one extra line per CONDITIONAL                                  |
-| You don't yet know whether the correction is a real classical Pauli or a Heisenberg-flow artifact | ✗ (transpiler decides for you)                              | ✓ (explicit declaration)                                       |
+| Requirement | Choose |
+| ----------- | ------ |
+| State the whole quantum/classical channel and verify it | `COMPOSE ... ACTION { ... }` |
+| Spell out a Pauli update using an earlier decoded result | `CONDITIONAL` |
+| Choose later operations interactively from decoded results | PROGRAM-level or runtime control |
+| Preserve child propagation and an abstract noise model unchanged | Plain `COMPOSE` |
 
-A reliable diagnostic recipe when you are unsure which to use:
+These approaches can implement the same channel without choosing identical
+matrix representatives. Annotation shows the resulting formulas, and
+end-to-end tests compare the decoded behavior.
 
-1. Write the `COMPOSE` block first, **without** any decorator and without
-   `CONDITIONAL`.
-2. Run `deq annotate` and read the resulting `PROPAGATE OUT*.L*0` rows: for each
-   output logical operator, does the right-hand side (the XOR of input columns
-   and measurement bits) match what you intended the operation to do?  The
-   annotator always produces *some* rows — the default matrix-composition
-   strategy picks one self-consistent logical action out of the many that the
-   physical body admits, and it may not be the one you had in mind.
-3. If every row matches your intent, the default matrix-composition strategy
-   happened to pick the reading you wanted — you are done.
-4. If some row differs from your intent, decide which mechanism to reach for:
-
-   * If your intended row *can* be derived from a measurement the inlined body
-     already carries through via transversal-Heisenberg flow (the
-     transversal-CNOT case), add `@REPROPAGATE` and re-run — the flow analysis
-     on the flat inlined body will find the row for you.
-   * If your intended row is the result of a *classical* Pauli the circuit
-     never applies physically (it lives only in the decoder's frame), spell it
-     out with a `CONDITIONAL rec[-k] <pauli> <wire>` statement at the COMPOSE
-     level (or the PROGRAM level if you don't want a wrapping COMPOSE).
-
-`@REPROPAGATE` and `CONDITIONAL` are **mutually exclusive within one
-COMPOSE**: `deq annotate` rejects a `@REPROPAGATE` COMPOSE that (transitively,
-through any sub-COMPOSE or sub-GADGET) contains a `CONDITIONAL` statement,
-because the flat-circuit Heisenberg re-derivation cannot reconstruct a frame
-flip that lives only in the decoder's classical Pauli record.  If a single
-operation genuinely needs *both* a flow-derived correction and a
-classical-frame correction, drop `@REPROPAGATE` and express every row via
-`CONDITIONAL` — the merge-based composition path handles the combined case
-uniformly.
+An outer action is authoritative for the composite boundary. Child actions
+remain checked, but their frame choices are not fixed constraints on the outer
+synthesis. Existing readout dependencies, including those introduced by
+conditional corrections, remain part of the readout stream.
 
 ---
 
@@ -472,15 +443,15 @@ uniformly.
 | Concept                                                | Purpose                                                                                                              |
 | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- |
 | Pauli frame correction in measurement-based logical operations | A bit derived from mid-circuit measurements that must be applied to a downstream logical observable           |
-| `@REPROPAGATE`                                         | Let the inlined-body Heisenberg propagation derive the correction implicitly                                          |
+| `COMPOSE ... ACTION { ... }`                           | Declare the full logical channel and synthesize verified corrections                                                |
 | `CONDITIONAL rec[-k] <paulis> <wire>` in `COMPOSE`     | Logical-level intent; wraps a sub-gadget that exposes the readout, no physical-qubit names at the call site         |
 | `CONDITIONAL rec[-k] <paulis> <wire>` in `PROGRAM`     | Same expression inline in the program body, no wrapping COMPOSE needed                                                |
 | What changes in the merged matrices                    | The conditional readout's measurement set is folded into the affected logical row of `correction_propagation` / `physical_correction` |
 | What stays the same                                    | The readout itself is preserved — the decoder needs it to apply the frame correction at runtime                       |
-| When you reach for `CONDITIONAL`                       | When you want the correction visible in source, or when no transversal-Heisenberg path exists for `@REPROPAGATE` to derive |
+| When you reach for `CONDITIONAL`                       | When you want the correction visible in source or controlled at program level |
 | LER at $d = 3$, $p = 10^{-4}$                          | Bell-pair teleport gets $\approx 7 \times 10^{-6}$ — over an order of magnitude below physical                        |
 
 Related chapters:
 
 - [Lattice Surgery: The Joint-$\bar Z$ Measurement](lattice-surgery.md) — the follow-on chapter where a joint-parity merge forces `CONDITIONAL` *and* hand-written `PROPAGATE` rows, and where restructuring the merge into single-SE-round GADGETs is what recovers fault tolerance.
-- [`@REPROPAGATE`](compose-repropagate.md) — the flow-based alternative for corrections with a transversal-Heisenberg path.
+- [Composite ACTION](compose-repropagate.md) — verified quantum and classical contracts without changing the child readout interface.

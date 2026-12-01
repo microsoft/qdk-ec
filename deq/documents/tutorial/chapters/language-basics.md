@@ -1,38 +1,47 @@
 # deq Language Basics
 
 The deq language is a domain-specific language (DSL) for defining quantum error correction
-codes, logical gadgets, and logical programs. Its key promise: **you describe the physical
-circuit, and the system automatically derives the decoding hypergraph** — no manual check
-(detector) annotation required.
+codes, logical gadgets, and logical programs. Its key promise: **you declare the logical
+action and its physical circuit, and deq derives the detector checks, classical
+Pauli-frame corrections, and decoding hypergraph**.
 
-If you've used [Stim](https://github.com/quantumlib/Stim), you know that constructing a
-detector error model requires manually annotating every `DETECTOR` in the circuit — a task
-that demands deep understanding of stabilizer propagation, round boundaries, and check
-structure. The deq language eliminates this burden entirely. You write small physical
-gadgets using Stim-compatible circuit syntax, and the JIT transpiler automatically derives
-checks and analyzes error effects via Clifford simulation — all offline, so the expensive
-stabilizer propagation never needs to happen at runtime.
+If you've used [Stim](https://github.com/quantumlib/Stim) to build custom QEC
+circuits, two recurring tasks will be familiar: finding the measurement parities
+to annotate as `DETECTOR`s, and working out the measurement-dependent Pauli
+corrections that make a gadget implement the intended logical operation.
+Both require careful bookkeeping of stabilizer propagation, round boundaries,
+and measurement records. Maintaining that bookkeeping becomes harder as circuits
+grow or their schedules and logical operations change.
 
-> **Note on Stim's automatic detector discovery:**
-> Recent versions of Stim include experimental detector-finding features
-> (`stim.Circuit.missing_detectors`). However, Stim's own documentation explicitly warns:
-> *"It's not recommended to use this method to solve for the detectors of a circuit. The
-> returned detectors are not guaranteed to be stable across versions, and aren't optimized
-> to be 'good' (e.g. form a low weight basis or be matchable if possible)."*
->
-> This limitation is fundamental: Stim only allows describing **global circuits**, so once
-> the circuit involves multiple syndrome extraction rounds, the auto-generated checks span
-> the full 3D spacetime volume — producing an unstructured decoding hypergraph that is
-> extremely difficult to optimize globally.
->
-> deq addresses this by letting users define **small gadgets** (each consisting of a single
-> syndrome extraction round) and then compose them together. The COMPOSE mechanism invokes
-> the [JIT compiler](jit-basics.md) to expand checks: since the finished checks and
-> unfinished checks are structurally identical across multiple syndrome extraction rounds,
-> the generated checks are **always well-structured by construction** — no global
-> optimization needed. Although the JIT compiler was originally designed for runtime stream
-> decoding, it turns out to be equally valuable for offline processing: it guarantees time-invariant check
-> structure for any number of rounds as long as one round of check structure is defined.
+deq automates both tasks for Clifford gadgets:
+
+1. **Detector discovery.** Declare the input and output codes and write the
+   physical circuit. deq derives the checks and analyzes which faults flip them.
+2. **Classical Pauli-frame corrections.** Declare the intended logical operation
+   in an [`ACTION` block](#declaring-the-logical-action). deq finds compatible
+   frame-update equations and verifies the corrected logical channel, including
+   its readouts. If no compatible correction exists, compilation reports an error.
+
+You specify the operation you want, rather than deriving and maintaining its
+detector parities and byproduct-correction formulas by hand.
+
+A **check** is a parity of measurement results with a known value in the absence
+of noise. A deviation from that value is a syndrome bit that helps the decoder
+locate errors. deq derives these checks from a gadget's physical circuit and its
+declared input and output codes, then determines which faults can flip them.
+
+Physical instructions use familiar Stim-compatible syntax. Start with small
+gadgets, such as preparation, one syndrome-extraction round, and measurement.
+The physical Clifford analysis runs offline for each gadget. The
+[JIT compiler](jit-basics.md) connects their decoding models as the logical
+program is assembled.
+
+For repeated syndrome extraction, use `COMPOSE` to connect per-round gadgets.
+This preserves the round boundaries in the decoding model and reuses the same
+gadget definitions in both offline compilation and runtime stream decoding.
+Large logical programs can therefore be assembled from verified building blocks,
+without manually reconstructing their detector annotations and frame corrections
+for every circuit.
 
 This chapter walks through the language from the simplest example to the full feature set.
 
@@ -103,12 +112,18 @@ CODE RepetitionCode [[3,1,1]] {
 GADGET PrepareZ {
     R 0 1 2
     OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET MeasureZ {
     INPUT RepetitionCode 0 1 2
     M 0 1 2
     READOUT rec[-3] rec[-2] rec[-1]
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 PROGRAM Simulation {
@@ -136,7 +151,9 @@ implementation details. It tells the transpiler what stabilizers to track at por
 
 ## Your First Gadgets: PrepareZ and MeasureZ
 
-A `GADGET` defines the physical circuit for a logical operation. The circuit syntax is
+A `GADGET` pairs a physical circuit with an `ACTION` describing the logical operation.
+The transpiler finds propagation rules satisfying that action or reports a mismatch.
+The physical circuit syntax is
 **Stim-compatible** — if you have existing Stim circuits, you can paste them directly into
 a `GADGET` block.
 
@@ -150,6 +167,9 @@ The file shown above contains both gadgets and a program. Let's break down each 
 GADGET PrepareZ {
     R 0 1 2
     OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 ```
 <!-- deq-highlight-end: ../examples/language/snippet_prepare.deq -->
@@ -159,6 +179,7 @@ GADGET PrepareZ {
 | `GADGET PrepareZ {`           | Declares a gadget named `PrepareZ`                                                                                                                                 |
 | `R 0 1 2`                     | Reset qubits 0, 1, 2 to $\lvert 0 \rangle$ (Stim instruction)                                                                                                      |
 | `OUTPUT RepetitionCode 0 1 2` | Declares an output port of type `RepetitionCode`, mapping physical qubits 0, 1, 2 to the code's logical qubits. This is how the gadget "exports" the encoded state |
+| `ACTION { RZ 0 OUTPUT RepetitionCode 0 }` | Declares preparation of logical $\lvert 0 \rangle$; the action uses one logical qubit rather than three physical qubits |
 
 PrepareZ has **no input ports** (it creates a fresh state) and **no measurements** (reset
 is not a measurement). It has one output port.
@@ -172,6 +193,9 @@ GADGET MeasureZ {
     INPUT RepetitionCode 0 1 2
     M 0 1 2
     READOUT rec[-3] rec[-2] rec[-1]
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 ```
 <!-- deq-highlight-end: ../examples/language/snippet_measure.deq -->
@@ -181,6 +205,7 @@ GADGET MeasureZ {
 | `INPUT RepetitionCode 0 1 2`      | Declares an input port: the gadget receives an encoded state on physical qubits 0, 1, 2                                                |
 | `M 0 1 2`                         | Measure all 3 data qubits (Stim instruction)                                                                                           |
 | `READOUT rec[-3] rec[-2] rec[-1]` | Defines a logical readout as the XOR of the 3 most recent measurements. `rec[-k]` references the $k$-th most recent measurement record |
+| `ACTION { INPUT RepetitionCode 0 MZ 0 }` | Declares a destructive logical Z measurement; its outcome is bound to the physical `READOUT` |
 
 MeasureZ has **one input port** and **no output ports** (the encoded state is consumed by
 measurement).
@@ -299,6 +324,234 @@ to write a single `DETECTOR` annotation.
 
 ---
 
+## Declaring the Logical Action
+
+The physical circuit alone does not always determine which logical operation
+you intend. Measurements can leave several valid Pauli-frame conventions,
+and absorbing a measurement result can turn a measurement into a
+measure-and-reset operation. State-preparation signs matter too: preparing
+logical `|1>` is not the same contract as preparing `|0>`.
+
+Write the logical contract after the physical body:
+
+```deq
+GADGET PrepareOne {
+    R 0 1 2
+    X 0 1 2
+    OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    R 0
+    X 0
+    OUTPUT RepetitionCode 0
+}
+```
+
+**What if we remove `X 0 1 2` from the physical body?** Surprisingly, this
+gadget still prepares logical $|1\rangle_L$ as specified by its ACTION.
+The physical register is then $|000\rangle$, not $|111\rangle$, but deq
+supplies a logical X correction in the **Pauli frame**. The frame records a
+correction to account for when propagating the logical state and interpreting
+later measurements; it does not insert a physical X gate.
+
+All four combinations are valid. Keeping the resets and output declarations
+above, and assuming no noise:
+
+| Physical `X 0 1 2` | ACTION `X 0` | Physical state | Output Pauli frame | Corrected logical state |
+| --- | --- | --- | --- | --- |
+| Absent | Absent | $\lvert000\rangle$ | Identity | $\lvert0\rangle_L$ |
+| Absent | Present | $\lvert000\rangle$ | Logical X | $\lvert1\rangle_L$ |
+| Present | Absent | $\lvert111\rangle$ | Logical X | $\lvert0\rangle_L$ |
+| Present | Present | $\lvert111\rangle$ | Identity | $\lvert1\rangle_L$ |
+
+Thus **ACTION selects the logical state; the physical circuit determines which
+frame correction is needed**. A raw Z measurement distinguishes $|000\rangle$
+from $|111\rangle$, but the frame-corrected logical Z readout is determined by
+the ACTION: zero without its `X 0`, one with it.
+
+This works because the two preparations differ by a logical Pauli. ACTION
+cannot turn an arbitrary physical circuit into any requested operation: if no
+compatible Pauli-frame correction exists, deq rejects the contract.
+
+The gadget body describes physical qubits. The action describes logical
+qubits: an `INPUT` or `OUTPUT` of a `[[n,k]]` code takes **k indices** in
+`ACTION`, rather than the physical body's n indices. Port codes and their
+order must match the corresponding physical ports. Input indices must be
+disjoint across input ports, as must output indices across output ports.
+An identity action contains only its input and output ports; preparation has
+no input, and destructive measurement has no output.
+
+Use ideal Clifford gates, resets, measurements, measurement-controlled Pauli
+gates, and `REPEAT` in the action. Each measurement result in the action
+corresponds, in order, to one physical `READOUT` declaration. Internal syndrome
+measurements need no counterpart in `ACTION`.
+
+For example, the lattice-surgery merge ends with:
+
+```deq
+} ACTION {
+    INPUT SurfaceCode 0
+    INPUT SurfaceCode 1
+    MZZ 0 1
+    OUTPUT SurfaceCode 0
+    OUTPUT SurfaceCode 1
+}
+```
+
+Its physical body supplies one `READOUT` for the joint parity. The action
+explicitly says to **retain the measured branch**, not reset its parity.
+
+deq synthesizes input-frame propagation, measurement-dependent output
+corrections, and constant sign corrections, including readout signs. It then
+compares the corrected joint channel with the declaration, including the
+output stabilizers and correlations between readouts. Both decode and
+simulation views must satisfy the contract. An incompatible circuit raises
+an error naming the gadget instead of silently adopting another action.
+Pauli differences can be realized virtually; a missing logical Hadamard, for
+example, cannot be repaired by a Pauli frame.
+
+`deq annotate` retains an authored `ACTION` and emits active `PROPAGATE`
+statements for its chosen frame formulas. Recompiling checks that those
+specific rows satisfy the action, rather than choosing new rows. This also
+keeps the annotation's explicit error metadata in the same frame convention.
+Without an authored action, annotation emits propagation but does not invent
+an `ACTION` declaration. Noise injection modifies only the physical body.
+
+### Choosing or Inferring a Readout
+
+The action can invert a logical measurement without changing the physical
+measurement or hand-writing a sign correction. For example, `M !0` in the
+action asks for the inverted logical Z result. If the physical body says
+`M 0; READOUT M0`, deq preserves `M0` and adds the required virtual sign flip.
+Annotation emits that correction as executable `READOUT M0 FLIP`, not only
+as a comment.
+
+Use `READOUT AUTO` when you want deq to find the physical measurement parity:
+
+[Inferred, inverted logical X measurement](../examples/language/06_auto_readout.deq)
+<!-- deq-highlight-begin: ../examples/language/06_auto_readout.deq -->
+```deq
+CODE RepetitionCode [[3,1,1]] {
+    LOGICAL X0*X1*X2 Z0
+    STABILIZER Z0*Z1 Z1*Z2
+}
+
+GADGET PreparePlus {
+    R 0 1 2
+    H 0
+    CX 0 1 0 2
+    OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    RX 0
+    OUTPUT RepetitionCode 0
+}
+
+GADGET MeasureInvertedX {
+    INPUT RepetitionCode 0 1 2
+    MX 0 1 2
+    READOUT AUTO
+} ACTION {
+    INPUT RepetitionCode 0
+    MX !0
+}
+
+PROGRAM Simulation {
+    PreparePlus 0
+    MeasureInvertedX 0
+    ASSERT_EQ rec[-1] 1
+}
+```
+<!-- deq-highlight-end: ../examples/language/06_auto_readout.deq -->
+
+For this code, the logical X observable is `X0*X1*X2`. The resolved equation is
+`READOUT M0 M1 M2 FLIP`: the three physical X measurements are XORed, then
+inverted as requested. `Simulation` prepares logical `|+>` and therefore
+expects decoded result 1.
+
+| Declaration | Meaning with ACTION |
+| ----------- | ------------------- |
+| `READOUT M0 M2` | Keep this physical parity and any authored frame terms; only the constant sign may be corrected |
+| `READOUT AUTO` | Infer the physical parity, input-frame terms, and sign |
+| `READOUT _` | Explicit constant-zero parity; `_ FLIP` specifies one |
+| No `READOUT` declaration | No exported result; the tool does not invent an output slot |
+
+Declarations correspond to action measurements in order. Explicit and automatic
+readouts can be mixed; `AUTO` requires an action and cannot be combined with
+targets or `FLIP`. `_` is a known empty parity, not a request for inference.
+Each declaration still creates exactly one readout.
+
+Inference checks the joint channel, including correlations and available
+randomness. Two copies of one random bit cannot implement two independent
+random readouts. If there is no compatible solution, compilation reports the
+gadget and automatic readout slots. Multiple valid parities may exist; selection
+is deterministic but is not guaranteed to minimize weight or optimize decoding.
+An independent fair bit and its inversion describe the same ideal channel, so
+an action alone need not select a unique raw-bit labeling.
+
+`deq annotate` replaces every `AUTO` with a concrete executable equation and
+retains `ACTION`. Recompilation validates that chosen parity instead of inferring
+another one. Noise and loss effects are computed using the resolved equations.
+`COMPOSE` retains the children's resolved readout stream in the same order;
+an outer action does not silently replace those parities.
+
+This inference currently supports the Clifford verification path, including
+accepted `PRESELECT` branches. Non-Clifford automatic readouts are rejected
+explicitly rather than approximated by a dephased circuit.
+
+### Pinning Propagation While Keeping the Logical Contract
+
+You may supply some or all of a gadget's `PROPAGATE` rows alongside `ACTION`:
+
+```deq
+GADGET Idle {
+    INPUT RepetitionCode 0 1 2
+    OUTPUT RepetitionCode 0 1 2
+    PROPAGATE OUT0.LZ0 FROM IN0.LZ0
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
+}
+```
+
+The supplied row is fixed; deq solves the other logical row. If every row is
+supplied, deq validates that particular implementation against the action.
+Rows may include input frames, input destabilizers, physical measurement bits,
+decoded `R<i>` readouts, and `FLIP`.
+
+The check is semantic, not textual equality with the solver's preferred
+answer. Adding a valid check parity can produce a different formula for the
+same ideal channel. Multiple fixed rows must be jointly consistent, including
+their signs and readout correlations. Incompatible rows produce an error
+naming the gadget and declarations, not a silent override.
+
+Do not combine `ACTION` with gadget-level `VIRTUAL` or `CONDITIONAL`
+shortcuts; put explicit corrections in the logical action or use constrained
+`PROPAGATE` rows. Without `ACTION`, the existing override behavior remains.
+
+A plain `COMPOSE` preserves the child matrices.
+An outer `COMPOSE ... ACTION { ... }` instead specifies and verifies the whole
+logical channel, including every child readout in its original order.
+Children may have their own actions. Auxiliary measurements can describe
+independent or correlated classical results without hiding any readouts; see
+[Logical Actions for COMPOSE](compose-repropagate.md).
+Clifford `PRESELECT` factories are checked on their
+accepted branches; an impossible noiseless selection is rejected.
+`ACTION` currently requires Clifford circuits. Non-Clifford instructions in
+either the physical implementation or the action are rejected, including
+input-free preparations and non-Clifford children of a `COMPOSE ACTION`.
+Omit `ACTION` for these gadgets and supply the required `PROPAGATE` rules
+explicitly. Those rules are author-specified, not verified logical contracts.
+Parameterized rotation instructions use the non-Clifford analysis path even
+at Clifford-valued angles; use the corresponding Clifford gate, such as `S`,
+when an `ACTION` contract is wanted.
+The [non-Clifford chapter](non-clifford-gates.md) demonstrates manual resource
+frames, verified Clifford couplings, and adaptive corrections.
+
+`ACTION` is optional: without it, deq infers a default frame convention or uses
+explicit propagation rules. Declare it for Clifford gadgets when you want the
+compiler to verify the intended logical operation.
+
+---
+
 ## Adding Noise
 
 To see how the transpiler analyzes error effects, add `X_ERROR` instructions to the
@@ -320,12 +573,18 @@ GADGET PrepareZ {
     R 0 1 2
     X_ERROR(0.01) 0 1 2
     OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET MeasureZ {
     INPUT RepetitionCode 0 1 2
     M(0.01) 0 1 2
     READOUT rec[-3] rec[-2] rec[-1]
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 PROGRAM Simulation {
@@ -410,6 +669,9 @@ GADGET PrepareZ {
     R 0 1 2
     X_ERROR(0.01) 0 1 2
     OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET Idle {
@@ -420,12 +682,18 @@ GADGET Idle {
     CX 2 1 4 3
     M(0.01) 1 3  # measurement error
     OUTPUT RepetitionCode 0 2 4
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET MeasureZ {
     INPUT RepetitionCode 0 1 2
     M(0.01) 0 1 2
     READOUT rec[-3] rec[-2] rec[-1]
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 PROGRAM Simulation {
@@ -450,6 +718,9 @@ GADGET Idle {
     CX 2 1 4 3
     M(0.01) 1 3  # measurement error
     OUTPUT RepetitionCode 0 2 4
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 ```
 <!-- deq-highlight-end: ../examples/language/snippet_idle.deq -->
@@ -637,6 +908,9 @@ GADGET Idle {
     # unfinished checks: record output stabilizer = current measurement
     CHECK rec[-2] rec[-4]
     CHECK rec[-1] rec[-3]
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 ```
 <!-- deq-highlight-end: ../examples/language/manual_idle.deq -->
@@ -678,14 +952,18 @@ CODE Trivial [[1,1,1]] {
 GADGET PrepareOne {
     R 0
     X 0
-    M !0
+    M 0
     CHECK rec[-1] FLIP
+    OUTPUT Trivial 0
+} ACTION {
+    RZ 0
+    X 0
     OUTPUT Trivial 0
 }
 ```
 <!-- deq-highlight-end: ../examples/language/flip_check.deq -->
 
-The `M !0` instruction negates the measurement result, so its noiseless value is 1. The
+The `R 0` followed by `X 0` prepares $\lvert 1\rangle$, so `M 0` has noiseless value 1. The
 `CHECK rec[-1] FLIP` declares that this measurement is expected to be 1, not 0. Without
 `FLIP`, the transpiler would reject this manual check.
 
@@ -728,7 +1006,7 @@ deq transpile 03_with_idle.deq \
 
 # Step 2: Run the decoder server with simulation
 deq server \
-    --decoder black-box-relay-bp \
+    --decoder relay-bp \
     --coordinator window \
     --coordinator-config '{"buffer_radius":3}' \
     --controller jit \

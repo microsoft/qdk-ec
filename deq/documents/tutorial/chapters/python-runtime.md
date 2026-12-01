@@ -76,7 +76,7 @@ The constructor mirrors the `deq server` CLI:
 from deq.runtime import Runtime
 
 runtime = Runtime(
-    decoder="black-box-relay-bp",                 # decoder algorithm
+    decoder="relay-bp",                 # decoder algorithm
     decoder_config={"num_sets": 100},             # decoder-specific config
     coordinator="monolithic",                     # coordinator type
     coordinator_config=None,                      # coordinator-specific config
@@ -124,7 +124,7 @@ async def main() -> None:
     bin_library = static_jit_compiler(jit_library)
 
     async with Runtime(
-        decoder="black-box-relay-bp",
+        decoder="relay-bp",
         coordinator="monolithic",
     ) as runtime:
         print(repr(runtime))
@@ -192,7 +192,7 @@ To enable it, pass `controller="jit"`:
 
 ```python
 runtime = Runtime(
-    decoder="black-box-relay-bp",
+    decoder="relay-bp",
     coordinator="monolithic",
     controller="jit",
 )
@@ -241,7 +241,7 @@ type the JIT controller's `load_library` accepts.
 
 ```python
 async with Runtime(
-    decoder="black-box-relay-bp",
+    decoder="relay-bp",
     coordinator="monolithic",
     controller="jit",
 ) as runtime:
@@ -252,7 +252,7 @@ async with Runtime(
 We pick the monolithic coordinator because it decodes a connected subgraph
 as a whole, which is closer to how production decoding actually works (the
 `window` coordinator from the [intro chapter's](../README.md) LER
-simulation behaves similarly with a sliding window). `black-box-relay-bp`
+simulation behaves similarly with a sliding window). `relay-bp`
 is the same relay-BP decoder the [intro chapter](../README.md) LER
 simulation uses, with its built-in defaults — no `decoder_config` needed.
 
@@ -457,7 +457,7 @@ shape of the demonstration is:
 
 ```python
 async with Runtime(
-    decoder="black-box-relay-bp",
+    decoder="relay-bp",
     coordinator="window",
     coordinator_config={"buffer_radius": 1, "lookahead_radius": 0},
     controller="jit",
@@ -560,7 +560,7 @@ terminal models do not reduce that distance requirement.
 Direct coordinator callers must distinguish a missing error model from an
 intentionally empty one. `CheckModel.error_model_count` defaults to `1`; set it
 to `0` for an error-free check model, or to the required count for multiple
-attachments. Missing full models now block decoding cancellably before window
+attachments. Missing full models block decoding cancellably before window
 reservation unless a valid terminal fallback is available. Monolithic decoding
 always requires the declared full-model count before an outcome submission can
 trigger component decoding. Both coordinators reject extra attachments and
@@ -581,7 +581,7 @@ so ``idle3`` is the open frontier — and submits outcomes for all four:
 
 ```python
 async with Runtime(
-    decoder="black-box-relay-bp",
+    decoder="relay-bp",
     coordinator="window",
     coordinator_config={"buffer_radius": 1, "lookahead_radius": 0},
     controller="jit",
@@ -669,10 +669,14 @@ messages, one per shot. Each carries:
 
 - `outcomes: util_pb2.BitVector` — the physical measurement outcomes
   in order, packed into bytes.
+- Optional `loss_mask: util_pb2.BitVector` — one flag per measurement. A set
+  flag marks an unreliable outcome placeholder. Stim-native samplers omit it;
+  loss-aware QDK samplers use the same `ShotSample` representation.
 
 Pass `raw=True` to skip the proto parse and get a `list[bytes]` instead —
-handy when you're forwarding the shots to a socket or to
-`runtime.coordinator.raw.decode(...)` without ever needing the typed view.
+useful for storage or transport. These are serialized `ShotSample` messages,
+not decoder requests: decoding requires per-gadget `Outcomes` messages with
+gadget IDs. Use the loss-preserving splitter below to construct them.
 
 The sampler also exposes:
 
@@ -688,19 +692,35 @@ The sampler also exposes:
   `instructions` order. The shape the runtime uses to slice each shot's
   flat `outcomes` record.
 - `sampler.split_outcomes(bv)` — slices a flat `BitVector` into per-gadget
-  chunks (byte-identical to what `decode` expects).
+  chunks. This low-level helper handles only the supplied vector.
+- `sampler.split_sample(shot)` — produces decoder-ready `Outcomes` messages,
+  carrying both outcome bits and optional loss flags for every gadget.
 - `sampler.circuit` — the transpiled Stim circuit string. Exposed
   for inspection / debugging.
 
 For in-memory ``.deq`` source text (no file on disk), use
 `Sampler.from_source(deq_source, program=...)`.
 
+Constructing the sampler compiles the physical program using only port and
+measurement/readout-count metadata. It does not validate `ACTION`, resolve
+`READOUT AUTO`, or construct decoder error/loss models. Those steps run lazily
+when you first access `sampler.library`; an invalid logical contract raises
+there even if raw sampling succeeds. CLI `transpile` and `annotate` also use
+the full, contract-checking build.
+
+Raw program export preserves authored noise, including `LOSS_ERROR`. Choose a
+loss-capable path such as `deq simulate ler --simulator qdk`, or the
+[`deq.sampler` QDK backend](../../../README.md#sampling-circuits-from-python),
+for circuits using loss instructions. The standalone `Sampler` backends described here are
+Stim-based; they do not gain loss support by dropping those instructions.
+Omitting decoder analysis is not an instruction to remove physical loss.
+
 ### Per-gadget decoding
 
-`sampler.split_outcomes(shot.outcomes)` returns one `BitVector`
-per gadget (in `sampler.instructions` order), each byte-identical to what
-`decode` expects — same MSB-first `BitVector` layout the rest of the
-runtime uses. The natural pairing is the JIT controller, because
+`sampler.split_sample(shot)` returns one `Outcomes` message per gadget in
+`sampler.instructions` order, with its gadget ID, measurement bits, and any loss
+mask. This avoids dropping loss information when partitioning a shot.
+The natural pairing is the JIT controller, because
 `sampler.instructions` are already `JitInstruction`s ready for
 `batch_execute`, and `batch_decode` handles the streaming-pipeline
 requirement the [previous section](#decoding-is-streaming-not-call-and-return)
@@ -709,14 +729,13 @@ before it commits any of them — `batch_decode` submits them all
 together):
 
 ```python
-from deq.proto import coordinator_pb2 as coord_pb
 from deq.runtime import Runtime, Sampler
 
 sampler = Sampler("program.deq", program="Simulation", seed=42)
 instructions = list(sampler.instructions)
 
 async with Runtime(
-    decoder="black-box-relay-bp",
+    decoder="relay-bp",
     coordinator="monolithic",
     controller="jit",
 ) as runtime:
@@ -727,11 +746,7 @@ async with Runtime(
         await jit.reset()
         await jit.batch_execute(instructions)
 
-        chunks = sampler.split_outcomes(shot.outcomes)
-        readouts = await jit.batch_decode([
-            coord_pb.Outcomes(gid=instr.gadget.gid, outcomes=chunk)
-            for instr, chunk in zip(instructions, chunks)
-        ])
+        readouts = await jit.batch_decode(sampler.split_sample(shot))
 ```
 
 If you'd rather drive the coordinator directly: it has no
@@ -804,7 +819,7 @@ controller, or the `deq` CLI talking over loopback. One call enables it:
 
 ```python
 async with Runtime(
-    decoder="black-box-relay-bp",
+    decoder="relay-bp",
     coordinator="monolithic",
     controller="jit",
 ) as runtime:
@@ -856,7 +871,7 @@ from deq.runtime import RawRuntime, Runtime
 
 # Typed (the common case)
 async with Runtime(
-    decoder="black-box-relay-bp", coordinator="monolithic", controller="jit"
+    decoder="relay-bp", coordinator="monolithic", controller="jit"
 ) as runtime:
     await runtime.jit_controller.load_library(my_library_proto)
 
@@ -868,7 +883,7 @@ async with Runtime(
 # of the Rust pyclass; it does NOT support `async with`, so call
 # `shutdown()` explicitly when you're done.
 runtime_raw = RawRuntime(
-    decoder="black-box-relay-bp", coordinator="monolithic", controller="jit"
+    decoder="relay-bp", coordinator="monolithic", controller="jit"
 )
 try:
     await runtime_raw.jit_controller.load_library(my_library_bytes)

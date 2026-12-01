@@ -19,9 +19,9 @@ We will walk through:
 
 ## When to reach for the Python bridge
 
-deq ships built-in `BlackBox*` decoders written directly in Rust (e.g.
-`black-box-relay-bp`, `black-box-tesseract`). Those are the right choice in
-production: each `decode()` call stays inside one process and avoids the GIL.
+deq ships native decoders such as `relay-bp` and `tesseract`. Use these when an
+existing backend meets your needs: they avoid invoking a Python decoder and
+acquiring the GIL for each `decode()` call.
 
 The Python bridge is the right choice when:
 

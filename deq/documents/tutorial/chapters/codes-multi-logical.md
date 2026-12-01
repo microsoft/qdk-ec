@@ -221,7 +221,7 @@ deq transpile multi-logical.deq \
 
 # simulate with RelayBP decoder (100,000 shots)
 deq server \
-    --decoder black-box-relay-bp \
+    --decoder relay-bp \
     --coordinator monolithic \
     --controller jit \
     --controller-config '{"filepath":"multi-logical.deq.jit"}' \

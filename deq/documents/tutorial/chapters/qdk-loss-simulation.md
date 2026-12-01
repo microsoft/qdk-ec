@@ -101,6 +101,7 @@ The stored configuration remains structured rather than becoming a JSON string:
 
 ```json
 {
+  "loss_enabled": true,
   "loss_strategy": {
     "cx": "SKIP",
     "cy": "SKIP",
@@ -109,6 +110,14 @@ The stored configuration remains structured rather than becoming a JSON string:
   }
 }
 ```
+
+`loss_enabled` records whether loss was explicitly enabled for export.
+`--loss-model none` stores `false` and omits `LOSS_ERROR` from the companion
+circuit. A program-only build does not select a decoder loss model and leaves
+this field absent; its physical loss instructions are preserved. In particular,
+missing per-gadget loss metadata or an empty set of QDK gate-policy overrides
+does not mean that the source circuit is loss-free. Export omits physical loss
+only when `loss_enabled` is explicitly `false`.
 
 **Scope of the trapped-ion preset.**  This is an effective gate-level model, not
 a claim that a physical MS pulse intrinsically applies $S^{\dagger}$ when an ion
@@ -152,7 +161,7 @@ the bit used to construct the syndrome. Imputation is not the loss decoder. It
 is an orthogonal syndrome policy that applies whether loss information is
 ignored, converted into edge reweights, or handed to a loss-aware decoder.
 
-deq now compiles each selected platform model into a Pauli-envelope generator
+deq compiles each selected platform model into a Pauli-envelope generator
 DAG and supports both ordinary-decoder reweighting and structured loss handoff.
 The complete compiler and backend model, including small runnable examples and
 the paper's four-CX chain, is covered in
@@ -173,14 +182,14 @@ This chapter walks through:
    the baseline by **3+ orders of magnitude** even at modest loss
    rates.
 2. **What's in the `.deq`**: how `LOSS_ERROR(p)` shows up in a gadget
-   body and what the one-line "replenish" addition does.
-3. **How loss flows through deq today**: from the QDK output, through
+   body and how the teleportation replenishment block works.
+3. **How loss flows through deq**: from the QDK output, through
    the Rust runtime's `PythonSampler` (which forwards the loss
    positions as a `loss_mask` bitvector alongside the placeholder
    outcomes), into the controller, and finally to the coordinator —
    which applies its configurable **loss-random-imputation** policy
    before computing the syndrome the decoder sees.
-4. **Where loss info lives today** and pointers to follow-up chapters.
+4. **Where loss information is stored** and pointers to follow-up chapters.
 
 ---
 
@@ -199,9 +208,9 @@ boolean knob, `replenish`:
   the syndrome.
 - **Loss-aware (`replenish=True`)**: at cycle end, teleport each
   data qubit `q` onto a fresh buddy `f`.  Textbook teleportation is
-  `R f; CX q → f; MX q; CZ rec[-1] f`. The example omits the final
-  correction because it reads out only in Z, where that phase correction
-  cannot change the result. In this case,
+  `R f; CX q → f; MX q; CZ rec[-1] f`. The example's identity ACTION
+  makes deq supply the conditional Z correction in the Pauli frame, so the
+  physical circuit needs no final `CZ` gate. In the Z-basis memory experiment,
   loss becomes a one-cycle random bit-flip the decoder attributes
   to `X_ERROR`, and code distance still achieves sub-threshold
   scaling.
@@ -210,7 +219,7 @@ boolean knob, `replenish`:
 sweeps both variants for each `(d, p_loss)` point, transpiles via
 `deq transpile`, then drives `python -m deq.runtime server`
 with `--simulator python` (the QDK adapter) and `--decoder
-black-box-relay-bp` (a real decoder).  It captures `Logical errors: K/N`
+relay-bp` (a real decoder).  It captures `Logical errors: K/N`
 from each run, accumulates, and plots:
 
 ```sh
@@ -247,15 +256,18 @@ Two observations:
 
 ### Caveats
 
-The omitted conditional `Z` correction is **safe only for a Z-basis
-memory experiment**.  For an arbitrary logical state (X-basis prep,
-mid-circuit logical rotations, anything where the Pauli frame
-matters), the missing classical-feedforward `CZ rec[-1] q` would
-leave a real phase error. QDK and deq now accept record-controlled Pauli
-gates. If the controlling measurement is loss, QDK skips the gate and deq's
-loss analysis adds the corresponding event-conditioned Pauli generator to the
-target. An arbitrary-state protocol should therefore include the correction;
-this Z-basis-only example omits it solely because it is observationally inert.
+The identity ACTION verifies the ideal logical teleportation, including its
+measurement-dependent Z-frame correction. The plotted experiment, however,
+prepares and measures only in the Z basis. It does not by itself test the
+phase component of the frame or demonstrate protection against arbitrary
+Pauli noise. Add X-basis preparation and readout when testing the phase
+behavior, and choose a code and noise model appropriate to the desired
+protection.
+
+A controller may instead implement a physical record-controlled Pauli, such as
+`CZ rec[-1] q`. If that controlling measurement reports loss, QDK skips the
+gate and deq's loss analysis adds the corresponding event-conditioned Pauli
+generator to the target.
 
 ---
 
@@ -294,18 +306,19 @@ GADGET Syndrome {
     # Z-eigenstate to the buddy.  The data state now lives on
     # ``fresh``, so we just declare the OUTPUT port on the
     # ``fresh`` slots — the deq compiler wires those physicals into
-    # the next ``Syndrome``'s INPUT with no extra gates.  The would-be
-    # conditional Z corrections are omitted: see the header comment
-    # for why this is safe in a Z-basis memory experiment.
+    # the next ``Syndrome``'s INPUT with no extra gates. ACTION supplies
+    # the conditional Z corrections in the Pauli frame.
 % for q, f in zip(data, fresh):
     R ${f}
     CX ${q} ${f}
     MX ${q}
-    # CZ rec[-1] ${f}  # omitted, see header comment
 % endfor
 % endif
 
     OUTPUT Rep ${" ".join(str(q) for q in (fresh if replenish else data))}
+} ACTION {
+    INPUT Rep 0
+    OUTPUT Rep 0
 }
 ```
 <!-- deq-highlight-end: ../examples/loss-simulation/snippet_syndrome.deq -->
@@ -364,7 +377,10 @@ GADGET PrepareOne {
     X ${" ".join(str(q) for q in data)}
     X_ERROR(${p}) ${" ".join(str(q) for q in data)}
     OUTPUT Rep ${" ".join(str(q) for q in data)}
-    VIRTUAL LX0  # added so that this is indeed outputing the logical |1> state
+} ACTION {
+    RZ 0
+    X 0
+    OUTPUT Rep 0
 }
 ```
 <!-- deq-highlight-end: ../examples/loss-simulation/snippet_prepareone.deq -->
@@ -431,18 +447,17 @@ own circuits or adapters:
 - deq narrows the simulator seed to QDK's unsigned 32-bit range and passes
   `seed + batch_index` to successive `run_qir` refills. With the supported QDK
   version, equal seeds and batching produce the same sampled shots.
-- QDK's Stim parser does **not** yet accept the compact `M(p) <q>`
-  noisy-measurement syntax or `MPP`. Use `X_ERROR(p) <q>; M <q>` for
-  noisy measurement. Record-controlled Paulis such as `CX rec[-1] <q>`
-  are supported; a loss-valued control skips the Pauli.
+- QDK accepts noisy measurements such as `M(p) <q>`, Pauli-product measurements
+  (`MPP`), and record-controlled Paulis such as `CX rec[-1] <q>`.
+  A loss-valued control skips the Pauli.
 
 ---
 
-## Where the loss information lives today
+## Where loss information is stored
 
 | Layer                                          | Carries loss info? | Form                                      |
 | ---------------------------------------------- | ------------------ | ----------------------------------------- |
-| `qdk.stim.run` output                          | yes                | `Result.Loss` enum value                  |
+| QDK `run_qir` output                          | yes                | `Result.Loss` enum value                  |
 | `qdk_sampler.py` shot string                   | yes                | `'-'` character                           |
 | `ErrorSet.loss_mask` (Rust)                    | yes                | `Option<BitVector>`                       |
 | `ShotSample.loss_mask` (proto)                 | yes                | `optional BitVector` proto field          |

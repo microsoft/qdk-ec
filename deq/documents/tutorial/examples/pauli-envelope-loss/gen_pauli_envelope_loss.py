@@ -10,11 +10,13 @@ asserts the metadata fragments explained by the chapter. Do not edit generated
 """
 
 from pathlib import Path
+import sys
 
 from deq.cli.annotate import annotate
 
-
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+from snippet_utils import extract_block, write_snippet
 
 EXAMPLES: tuple[tuple[str, str, str, tuple[str, ...], int, int], ...] = (
     (
@@ -63,7 +65,7 @@ EXAMPLES: tuple[tuple[str, str, str, tuple[str, ...], int, int], ...] = (
         "neutral-atom",
         ("L1  # L0", "L2  # L1", "L3  # L2", "L4  # L3", "M0  # L4"),
         5,
-        15,
+        16,
     ),
     (
         "05_backend_contract.deq",
@@ -93,6 +95,12 @@ def main() -> None:
             loss_model=loss_model,
         )
         rendered = output.read_text(encoding="utf-8")
+        if source_name == "03_cross_gadget.deq":
+            for name in ("Start", "Finish"):
+                write_snippet(
+                    str(HERE / f"snippet_cross_{name.lower()}.deq"),
+                    extract_block(rendered, "GADGET", name),
+                )
         missing = [
             fragment for fragment in expected_fragments if fragment not in rendered
         ]
