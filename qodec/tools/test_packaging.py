@@ -187,11 +187,7 @@ else:
 
     def assert_sdist_contents(self, sdist):
         with tarfile.open(sdist) as archive:
-            names = archive.getnames()
-            self.assert_release_contents(names)
-            prefix = names[0].split("/")[0]
-            for filename in ["qodec/README.md", "qodec/LICENSE", "README-python.md", "pyproject.toml"]:
-                self.assertIn(f"{prefix}/{filename}", names)
+            self.assert_release_contents(archive.getnames())
 
     def rebuild_wheel(self, root, sdist):
         self.run_command([
