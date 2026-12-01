@@ -57,10 +57,11 @@ pub struct BlockCoordinatorConfig {
     /// affinity), or a CPU list such as `"0-7"`. With at least two more CPUs
     /// than workers and owner, the planner gets the remainder.
     pub cpus: String,
-    /// How idle workers and the dataflow owner wait: `"spin"` polls on their
-    /// CPUs, avoiding OS wakeup and CPU idle-state exit latency; `"park"`
-    /// sleeps; `"auto"` spins only when pinned to enough CPUs for every worker
-    /// and the owner.
-    pub wait: String,
+    /// Microseconds idle workers and the dataflow owner poll for work before
+    /// sleeping, as decoder pools' `idle_spin_us` (0 sleeps at once). Polling
+    /// avoids OS wakeup and CPU idle-state exit latency but uses the CPU.
+    /// Unset polls for [`DEDICATED_IDLE_SPIN_US`] when pinned to enough CPUs
+    /// for every worker and the owner, and sleeps at once otherwise.
+    pub idle_spin_us: Option<u64>,
     /// Reject programs exceeding this number of distinct decoder templates.
     pub max_templates: usize,

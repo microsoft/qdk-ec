@@ -23,6 +23,10 @@ use std::sync::Arc;
 use structdoc::StructDoc;
 #[cfg(feature = "cli")]
 use tokio::sync::oneshot::Sender;
+
+/// Replaying offline samples while streaming a `.deq.jit` program (`samples_filepath`).
+#[cfg(feature = "cli")]
+mod replay;
 #[cfg(feature = "cli")]
 use tokio::sync::watch;
 
@@ -96,7 +100,7 @@ impl JitStaticSimulator {
             return Self {
                 config,
                 rng: DeterministicRng::seed_from_u64(seed),
-                sampler: Box::new(StreamedSamples),
+                sampler: Box::new(crate::simulator::common::StreamedSamples),
                 jit_library: jit::JitLibrary::default(),
                 delay_schedule: vec![],
                 embedded_rhai_script: None,
@@ -157,13 +161,13 @@ impl JitStaticSimulator {
                 .transpose()
                 .expect("invalid registration lead")
                 .unwrap_or_default();
-            let config = super::jit_sample_stream::StreamConfig {
+            let config = replay::StreamConfig {
                 jit_library_filepath: self.config.jit_library_filepath.clone(),
                 samples_filepath,
                 registration_lead: lead,
                 common: self.config.common.clone(),
             };
-            super::jit_sample_stream::run(config, controller, shutdown).await;
+            replay::run(config, controller, shutdown).await;
             return;
         }
         let rhai_engine = crate::simulator::rhai_assert::RhaiAssertEngine::build(
@@ -198,27 +202,6 @@ impl JitStaticSimulator {
             &rhai_engine,
         )
         .await;
-    }
-}
-
-/// Placeholder sampler: streamed samples are read by the streaming client.
-struct StreamedSamples;
-
-impl Sampler for StreamedSamples {
-    fn sample(&self, _rng: &mut DeterministicRng) -> crate::simulator::common::ErrorSet {
-        panic!("streamed samples are read by the streaming JIT client")
-    }
-    fn sample_single_error(&self, _index: usize) -> crate::simulator::common::ErrorSet {
-        panic!("streamed samples do not support single-error iteration")
-    }
-    fn count_single_error(&self) -> usize {
-        panic!("streamed samples do not support single-error iteration")
-    }
-    fn readouts_match(&self, _actual: &crate::util::BitVector, _expected: &crate::util::BitVector) -> bool {
-        true
-    }
-    fn error_tag(&self, _marginal_index: usize, _error_index: usize) -> &str {
-        ""
     }
 }
 

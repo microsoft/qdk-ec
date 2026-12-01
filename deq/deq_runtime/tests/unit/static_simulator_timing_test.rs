@@ -64,6 +64,7 @@ async fn client(measured: bool, delay_ns: u64) -> (StaticDecoderClient, Arc<Loca
             } else {
                 vec![]
             },
+            lead: Duration::ZERO,
             last_latency_secs: 0.0,
         },
         server,
@@ -71,7 +72,7 @@ async fn client(measured: bool, delay_ns: u64) -> (StaticDecoderClient, Arc<Loca
     )
 }
 
-async fn local_client(measured: bool, completion: Duration) -> StaticDecoderClient {
+async fn local_client(measured: bool, completion: Duration) -> (StaticDecoderClient, Arc<MockCoordinator>) {
     let library = bin::Library {
         gadget_types: vec![
             bin::GadgetType {
@@ -102,10 +103,11 @@ async fn local_client(measured: bool, completion: Duration) -> StaticDecoderClie
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), library.encode_to_vec()).unwrap();
     let controller = Arc::new(StaticController::new(serde_json::json!({"filepath": file.path()})));
+    let mock = MockCoordinator::new();
     controller
-        .start(CoordinatorClient::Local(DynCoordinator::Mock(MockCoordinator::new())))
+        .start(CoordinatorClient::Local(DynCoordinator::Mock(Arc::clone(&mock))))
         .await;
-    StaticDecoderClient {
+    let client = StaticDecoderClient {
         client: StaticClient::Local(controller),
         schedule: (1..=2)
             .map(|index| DeliveryBatch {
@@ -114,8 +116,10 @@ async fn local_client(measured: bool, completion: Duration) -> StaticDecoderClie
                 completed_gadgets: Some(index),
             })
             .collect(),
+        lead: Duration::ZERO,
         last_latency_secs: 0.0,
-    }
+    };
+    (client, mock)
 }
 
 fn sample(measured: bool) -> ErrorSet {
@@ -157,7 +161,7 @@ fn equal_deadlines_share_delivery_without_losing_empty_gadget_boundaries() {
 
 #[tokio::test]
 async fn coalesced_delivery_returns_every_gadget_in_program_order() {
-    let mut client = local_client(true, Duration::ZERO).await;
+    let (mut client, _) = local_client(true, Duration::ZERO).await;
     client.schedule = DeliveryBatch::from_program(&crate::simulator::program_timing::ProgramTiming {
         cumulative_measurements: vec![1, 1],
         completions: vec![Duration::ZERO; 2],
@@ -291,6 +295,7 @@ async fn standard_rpc_accepts_readouts_larger_than_the_default_message_limit() {
     let mut client = StaticDecoderClient {
         client: ControllerClient::remote(endpoint).static_controller().await.unwrap(),
         schedule: vec![],
+        lead: Duration::ZERO,
         last_latency_secs: 0.0,
     };
     client.initialize().await.unwrap();
@@ -303,7 +308,7 @@ async fn standard_rpc_accepts_readouts_larger_than_the_default_message_limit() {
 #[tokio::test]
 async fn timed_local_static_waits_for_terminal_gadgets_on_each_shot() {
     for measured in [false, true] {
-        let mut client = local_client(measured, Duration::from_millis(10)).await;
+        let (mut client, _) = local_client(measured, Duration::from_millis(10)).await;
         client.initialize().await.unwrap();
         for _ in 0..2 {
             let origin = Instant::now();
@@ -318,7 +323,7 @@ async fn timed_local_static_waits_for_terminal_gadgets_on_each_shot() {
 #[tokio::test]
 async fn native_static_simulator_derives_timing_from_the_binary_program() {
     for measured in [false, true] {
-        let client = local_client(measured, Duration::from_millis(10)).await;
+        let (client, _) = local_client(measured, Duration::from_millis(10)).await;
         let controller = Arc::clone(client.client.local().unwrap());
         let circuit = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
@@ -339,5 +344,19 @@ async fn native_static_simulator_derives_timing_from_the_binary_program() {
             .await;
         receiver.await.unwrap();
         assert!(origin.elapsed() >= Duration::from_millis(40));
+    }
+}
+
+#[tokio::test]
+async fn a_registration_lead_executes_each_gadget_before_its_delivery() {
+    let block = Duration::from_millis(200);
+    for (lead, executed_between_deliveries) in [(Duration::ZERO, 1), (block, 2)] {
+        let (mut client, mock) = local_client(true, block).await;
+        client.lead = lead;
+        let decoding = tokio::spawn(async move { client.decode_at(&sample(true), Instant::now()).await });
+        // Between the first delivery (one block) and the second (two blocks).
+        tokio::time::sleep(block * 3 / 2).await;
+        assert_eq!(mock.state.read().await.gadgets.len(), executed_between_deliveries);
+        decoding.await.unwrap().unwrap();
     }
 }

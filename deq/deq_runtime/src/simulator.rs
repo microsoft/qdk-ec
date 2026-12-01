@@ -16,17 +16,14 @@ pub enum SimulatorType {
     /// do not run simulator
     None,
     /// a monolithic simulator that samples from a discrete distribution and run
-    /// the logical error rate and decoding time evaluation
+    /// the logical error rate and decoding time evaluation, or replays offline
+    /// `b8` samples of a static program too large for memory
+    /// (`samples_filepath`)
     Static,
     /// a simulator that uses the JIT controller to execute programs before sampling
     JitStatic,
     /// a simulator that drives TableauSimulator with retry-from-BEGIN semantics
     Preselect,
-    /// a simulator that replays offline `b8` samples of a static program at
-    /// its timing, measuring each readout's latency on arrival from its
-    /// gadget's scheduled completion; needs the local static controller,
-    /// typically streaming its program (`stream_program`)
-    StaticStream,
     /// a simulator that draws each shot's measurements from a user-supplied
     /// Python sampler (e.g. wrapping ``qdk.stim.run``); loss outcomes
     /// returned as ``-`` are marked for the coordinator's random XOR policy.
@@ -35,8 +32,6 @@ pub enum SimulatorType {
 }
 
 pub mod common;
-#[cfg(all(feature = "simulator", feature = "cli"))]
-pub mod jit_sample_stream;
 #[cfg(feature = "simulator")]
 pub mod jit_static_simulator;
 #[cfg(feature = "simulator")]
@@ -53,12 +48,8 @@ pub mod python_simulator;
 pub mod rhai_assert;
 #[cfg(feature = "simulator")]
 pub mod static_simulator;
-#[cfg(all(feature = "simulator", feature = "cli"))]
-pub mod static_stream_simulator;
 #[cfg(feature = "simulator")]
 pub mod stim_delays;
-#[cfg(feature = "simulator")]
-mod stim_reference;
 #[cfg(feature = "simulator")]
 pub mod tableau_preselect_sampler;
 #[cfg(feature = "simulator")]
@@ -69,8 +60,6 @@ pub use preselect_simulator::PreselectSimulator;
 pub use python_simulator::PythonSimulator;
 #[cfg(feature = "simulator")]
 pub use static_simulator::StaticSimulator;
-#[cfg(all(feature = "simulator", feature = "cli"))]
-pub use static_stream_simulator::StaticStreamSimulator;
 
 #[allow(dead_code)]
 /// use Xoshiro256StarStar for deterministic random number generator
@@ -110,17 +99,10 @@ impl SimulatorType {
             Self::JitStatic => DynSimulator::JitStatic(Box::new(JitStaticSimulator::new(config))),
             #[cfg(feature = "simulator")]
             Self::Preselect => DynSimulator::Preselect(Box::new(PreselectSimulator::new(config))),
-            #[cfg(all(feature = "simulator", feature = "cli"))]
-            Self::StaticStream => DynSimulator::StaticStream(Box::new(StaticStreamSimulator::new(config))),
-            #[cfg(all(feature = "simulator", not(feature = "cli")))]
-            Self::StaticStream => {
-                let _ = config;
-                panic!("the static-stream simulator requires the `cli` feature")
-            }
             #[cfg(all(feature = "simulator", feature = "python"))]
             Self::Python => DynSimulator::Python(Box::new(PythonSimulator::new(config))),
             #[cfg(not(feature = "simulator"))]
-            Self::Static | Self::JitStatic | Self::Preselect | Self::StaticStream => {
+            Self::Static | Self::JitStatic | Self::Preselect => {
                 let _ = config;
                 panic!("simulator requires the `simulator` feature; rebuild with `--features simulator`")
             }
@@ -138,7 +120,6 @@ impl SimulatorType {
             help_message::<static_simulator::StaticSimulatorConfig>("StaticSimulatorConfig:")
                 + &*help_message::<jit_static_simulator::JitStaticSimulatorConfig>("JitStaticSimulatorConfig:")
                 + &*help_message::<preselect_simulator::PreselectSimulatorConfig>("PreselectSimulatorConfig:")
-                + &*help_message::<static_stream_simulator::StaticStreamSimulatorConfig>("StaticStreamSimulatorConfig:")
                 + &*python_help
         }
         #[cfg(not(feature = "simulator"))]
@@ -159,8 +140,6 @@ pub enum DynSimulator {
     JitStatic(Box<JitStaticSimulator>),
     #[cfg(feature = "simulator")]
     Preselect(Box<PreselectSimulator>),
-    #[cfg(all(feature = "simulator", feature = "cli"))]
-    StaticStream(Box<StaticStreamSimulator>),
     #[cfg(all(feature = "simulator", feature = "python"))]
     Python(Box<PythonSimulator>),
 }
@@ -180,8 +159,6 @@ impl DynSimulator {
             DynSimulator::JitStatic(simulator) => simulator.start(controller, shutdown_signal).await,
             #[cfg(feature = "simulator")]
             DynSimulator::Preselect(simulator) => simulator.start(controller, shutdown_signal).await,
-            #[cfg(all(feature = "simulator", feature = "cli"))]
-            DynSimulator::StaticStream(simulator) => simulator.start(controller, shutdown_signal).await,
             #[cfg(all(feature = "simulator", feature = "python"))]
             DynSimulator::Python(simulator) => simulator.start(controller, shutdown_signal).await,
         }

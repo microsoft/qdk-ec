@@ -316,8 +316,10 @@ def simulate__ler(
         raise ValueError("timed simulation currently supports static and jit-static")
     if trace is not None and (jobs != 1 or batch_size < shots):
         raise ValueError("--trace requires --jobs 1 and --batch-size at least --shots")
-    if registration_lead_seconds is not None and (not strict_timing or simulator != "jit-static"):
-        raise ValueError("registration lead requires strict-timing jit-static")
+    if registration_lead_seconds is not None and (
+        not strict_timing or simulator not in ("static", "jit-static")
+    ):
+        raise ValueError("registration lead requires strict-timing static or jit-static")
     if gap_decoder_config is not None:
         gap_config = json.loads(gap_decoder_config)
         if not isinstance(gap_config, dict):
@@ -663,8 +665,8 @@ def simulate__timing(
 
     Args:
         jit: .deq.jit library with an embedded, timed program.
-        samples: uncompressed Stim b8 file from ``deq sample --fast-dem``
-            for this library.
+        samples: Stim b8 file (or FIFO) from ``deq sample --fast-dem`` for
+            this library; a ``.gz`` name is decompressed.
         shots: number of shots to decode; 0 decodes every shot in the file.
         decoder: decoder to use.
         decoder_config: JSON decoder configuration.
@@ -681,8 +683,6 @@ def simulate__timing(
 
     if shots < 0:
         raise ValueError("shots must be non-negative")
-    if samples.endswith(".gz"):
-        raise ValueError("samples must be uncompressed: the runtime seeks to each shot")
     if registration_lead_seconds is not None and untimed:
         raise ValueError("registration lead requires timed delivery")
     with tempfile.TemporaryDirectory() as temporary:
