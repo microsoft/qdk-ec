@@ -3,7 +3,7 @@
 import re
 
 from .common import INSTRUCTION_RE
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import (
     MEASUREMENT_INSTRUCTIONS,
     NOISE_INSTRUCTIONS_ALL,
 )

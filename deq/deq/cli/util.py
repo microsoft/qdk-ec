@@ -5,11 +5,33 @@ import inspect
 import types
 import json
 from enum import Enum
+from collections.abc import Sequence
+from pathlib import Path
+from deqagram import DeqFile
 from google.protobuf.json_format import MessageToDict
 import deq.proto.deq_bin_pb2 as pb
 
 # pylint: disable=no-member
 #   no-member: protobuf generated classes do not have members detected by pylint
+
+
+def load_deq_files(
+    paths: Sequence[str | Path],
+    *,
+    mako: list[str] | None = None,
+    skip_mako_warning: bool = False,
+) -> DeqFile:
+    """Load CLI sources with shared import deduplication and Mako validation."""
+    from deq.circuit.mako_support import parse_mako_vars
+    from deq.circuit.parser import render_and_parse_files
+
+    if not paths:
+        raise ValueError("at least one .deq file is required")
+    return render_and_parse_files(
+        paths,
+        mako_defs=parse_mako_vars(mako) if mako else None,
+        skip_mako_warning=skip_mako_warning,
+    )
 
 
 def kwargs_of_qs(qs: str) -> dict[str, str]:

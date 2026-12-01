@@ -6,7 +6,7 @@ blank lines, and indentation are preserved exactly.
 
 import re
 
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import (
     ANNOTATION_INSTRUCTIONS,
     NOISE_INSTRUCTIONS_ALL,
     NON_CLIFFORD_THREE_QUBIT_GATES,

@@ -41,11 +41,11 @@ from deq.noise import strip_noise as _strip_noise_text
 from deq.cli.interpret import interpret_measurements
 from deq.cli.jit import transpile, compile_, jit_compile_program_to_file
 from deq.cli.sample_backends import Simulator, compile_sampler
-from deq.cli.util import bits_to_hex
+from deq.cli.util import bits_to_hex, load_deq_files
 from deq.circuit.body_validation import is_private
 from deqagram import GadgetDefinition
 from deq.defaults import DEFAULT_MAX_PRESELECT_ATTEMPTS
-from deq.transpiler.stim_constants import instruction_num_measurements
+from deq.transpiler.circuits.metadata import instruction_num_measurements
 
 _require_target_pattern = re.compile(r"(!?)rec\[-(\d+)\]")
 _repeat_pattern = re.compile(r"REPEAT\s+(\d+)\s*\{")
@@ -237,15 +237,9 @@ def _compile_deq_to_stim_and_bin(
                     "--loss-model cannot be combined with --jit; "
                     "the loss model is already compiled into the JIT library"
                 )
-            if not deq_files:
-                raise ValueError("at least one .deq file is required")
-            from deq.circuit.mako_support import parse_mako_vars
-            from deq.circuit.parser import render_and_parse_files
-
-            mako_vars = parse_mako_vars(mako) if mako else None
-            merged = render_and_parse_files(
-                list(deq_files),
-                mako_defs=mako_vars,
+            merged = load_deq_files(
+                deq_files,
+                mako=mako,
                 skip_mako_warning=skip_mako_warning,
             )
 

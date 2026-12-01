@@ -49,11 +49,10 @@ This module provides:
 """
 
 from dataclasses import dataclass
-from typing import Iterator, Literal, Sequence, cast
+from typing import Iterator, Literal, Sequence
 
-from binar import BitMatrix, BitVector, EchelonForm, null_space
-from paulimer import Circuit as PaulimerCircuit
-from paulimer import SparsePauli, UnitaryOpcode, action_of
+from binar import BitMatrix, BitVector, EchelonForm
+from paulimer import SparsePauli
 
 import deq.proto.deq_bin_pb2 as pb
 import deq.proto.deq_jit_pb2 as jit_pb
@@ -76,12 +75,11 @@ from deqagram import (
     ReadoutTargetItem,
     VirtualLogicalStatement,
 )
-from deq.transpiler.circuit_lowering import (
-    DecomposedBody,
+from deq.transpiler.circuits.lowering import (
     build_decomposed_body,
     flatten_body,
 )
-from deq.transpiler.fault_propagation import (
+from deq.transpiler.circuits.faults import (
     ErrorProjectionContext,
     MechanismFlips,
     build_error_projection_context,
@@ -89,6 +87,7 @@ from deq.transpiler.fault_propagation import (
     build_port_paulis,
     propagate_pauli_mechanisms,
 )
+from deq.transpiler.actions.flows import circuit_flows, project_flows
 from deq.spec.common import bitmatrix_from_sparse
 from deq.transpiler.jit_transpiler import (
     Check,
@@ -96,7 +95,7 @@ from deq.transpiler.jit_transpiler import (
     resolve_measurement_ref_global,
     select_stabilizer_generators,
 )
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import (
     CorrelatedErrorChain,
     NOISE_INSTRUCTIONS,
     NOISE_INSTRUCTIONS_ALL,
@@ -104,11 +103,10 @@ from deq.transpiler.stim_constants import (
     instruction_num_measurements,
     pauli_pair_as_sparse,
     pauli_product_as_sparse,
-    sparse_pauli_to_symplectic,
     pauli_terms_as_sparse,
     single_pauli_as_sparse,
 )
-from deq.transpiler.stim_constants import qubit_indices as _qubit_indices
+from deq.transpiler.circuits.metadata import qubit_indices as _qubit_indices
 
 # ---------------------------------------------------------------------------
 # Helpers

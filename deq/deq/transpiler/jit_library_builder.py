@@ -80,19 +80,20 @@ from deq.transpiler.loss.transpiler import transpile_inferred_loss_model
 from deq.transpiler.loss.api import LossModel
 from deq.transpiler.loss.model_neutral_atom import NeutralAtomLossModel
 from deq.transpiler.loss.model_none import NoLossModel
-from deq.transpiler.logical_action import automatic_readouts, synthesize_action
+from deq.transpiler.actions.validation import automatic_readouts, synthesize_action
 from deq.transpiler.loss.syntax import transpile_declared_loss_model
 
 from deq.spec.common import bitmatrix_from_sparse
-from deq.transpiler.code_validation import validate_code
-from deq.transpiler.stim_constants import qubit_indices as _qubit_indices
-from deq.transpiler.stim_constants import (
+from deq.circuit.parser import DefinitionIndex
+from deq.transpiler.code_validation import validate_code, validate_gadget_ports
+from deq.transpiler.circuits.metadata import qubit_indices as _qubit_indices
+from deq.transpiler.circuits.metadata import (
     PASSTHROUGH_NOISE_INSTRUCTIONS,
     NON_CLIFFORD_INSTRUCTIONS,
     is_loss_instruction,
     instruction_num_measurements,
 )
-from deq.transpiler.stim_gate_registry import GateData, gate_data, split_pauli_targets
+from deq.transpiler.circuits.gates import GateData, gate_data, split_pauli_targets
 
 
 @dataclass(frozen=True)
@@ -430,15 +431,10 @@ def _build_library_scaffold(qfile: DeqFile) -> _LibraryScaffold:
     are honoured for both, and unpinned definitions auto-assign from the
     smallest available id.
     """
-    codes: list[CodeDefinition] = [
-        d for d in qfile.definitions if isinstance(d, CodeDefinition)
-    ]
-    gadgets: list[GadgetDefinition] = [
-        d for d in qfile.definitions if isinstance(d, GadgetDefinition)
-    ]
-    composes: list[ComposeDefinition] = [
-        d for d in qfile.definitions if isinstance(d, ComposeDefinition)
-    ]
+    definitions = DefinitionIndex.from_file(qfile)
+    codes = list(definitions.codes.values())
+    gadgets = list(definitions.gadgets.values())
+    composes = list(definitions.composes.values())
 
     for code in codes:
         validate_code(code)
@@ -454,8 +450,8 @@ def _build_library_scaffold(qfile: DeqFile) -> _LibraryScaffold:
         definition.name for definition in [*gadgets, *composes]
         if is_private(definition.decorators)
     )
-    code_by_name = {code.name: code for code in codes}
-    gadget_by_name = {gadget.name: gadget for gadget in gadgets}
+    code_by_name = definitions.codes
+    gadget_by_name = definitions.gadgets
     compose_so_far: dict[str, ComposeDefinition] = {}
     for compose in composes:
         validate_compose(
@@ -520,10 +516,7 @@ def _build_jit_program_gadget_type(
     actually emits — so a partition derived from ``base.measurements``
     lines up with the bits Stim produces.
     """
-    for port in gadget.input_ports:
-        _validate_port_qubit_count(port, codes, gadget.name, "INPUT")
-    for port in gadget.output_ports:
-        _validate_port_qubit_count(port, codes, gadget.name, "OUTPUT")
+    validate_gadget_ports(gadget, codes)
 
     measurement_count = sum(
         instruction_num_measurements(str(statement))
@@ -683,31 +676,6 @@ def _assign_ids(
 # ---------------------------------------------------------------------------
 
 
-def _validate_port_qubit_count(
-    port: InputPort | OutputPort,
-    codes: dict[str, CodeDefinition],
-    gadget_name: str,
-    kind: str,
-) -> None:
-    """Raise if the port declares a different number of qubits than the code's ``n``."""
-    if port.code_name not in codes:
-        known = sorted(codes)
-        known_str = ", ".join(repr(name) for name in known) if known else "(none)"
-        raise ValueError(
-            f"{kind} port in GADGET {gadget_name!r} references undefined "
-            f"CODE {port.code_name!r}. Known CODE names: {known_str}.\n"
-            f"  Hint: define a 'CODE {port.code_name} [[n,k,d]] {{ ... }}' "
-            f"block, or change the {kind} port to reference an existing code."
-        )
-    code = codes[port.code_name]
-    if len(port.qubit_indices) != code.n:
-        raise ValueError(
-            f"{kind} port '{port.code_name}' in GADGET {gadget_name!r} declares "
-            f"{len(port.qubit_indices)} qubit(s), but code "
-            f"'{code.name}' has n={code.n}"
-        )
-
-
 def _build_jit_port_type(code: CodeDefinition, ptype: int) -> jit_pb.JitPortType:
     observables: list[pb.PortType.Observable] = []
     # Logical observables: LX_i, LZ_i per logical qubit
@@ -762,10 +730,7 @@ def _build_jit_gadget_type(
     input_ports = gadget.input_ports
     output_ports = gadget.output_ports
 
-    for port in input_ports:
-        _validate_port_qubit_count(port, codes, gadget.name, "INPUT")
-    for port in output_ports:
-        _validate_port_qubit_count(port, codes, gadget.name, "OUTPUT")
+    validate_gadget_ports(gadget, codes)
 
     layout = compute_layout(gadget, codes)
     input_virtual_count = layout.input_virtual_count

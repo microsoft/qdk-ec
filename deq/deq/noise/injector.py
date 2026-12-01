@@ -18,7 +18,7 @@ from .common import (
     strip_comment,
     strip_parens,
 )
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import (
     NON_CLIFFORD_PRODUCT_GATES,
     NON_CLIFFORD_THREE_QUBIT_GATES,
     ONE_QUBIT_GATES,
@@ -137,7 +137,7 @@ def inject_noise(text: str, emitter: NoiseEmitter) -> str:
                 f"GADGET block.  {emitter.model_name()} noise injection does "
                 f"not know how to handle this instruction.  If this is a "
                 f"valid Stim gate, please update the gate classification in "
-                f"deq/transpiler/stim_constants.py."
+                f"deq/transpiler/circuits/metadata.py."
             )
 
         targets = extract_targets(after)

@@ -69,7 +69,6 @@ from deq.transpiler.jit_transpiler import (
     select_stabilizer_generators,
 )
 from deq.transpiler.check_plugins import compute_layout, resolve_gadget_checks
-from deq.transpiler.code_validation import validate_code
 from deq.transpiler.compose_builder import (
     _check_basis_from_jit_gadget_type,
     bind_composed_readouts,
@@ -89,11 +88,12 @@ from deq.transpiler.loss.api import LossModel
 from deq.spec.common import bitmatrix_of
 import deq.proto.deq_jit_pb2 as jit_pb
 import deq.proto.util_pb2 as util_pb
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import (
     NOISE_INSTRUCTIONS_ALL,
     NOISY_MEASUREMENT_INSTRUCTIONS,
     instruction_num_measurements,
 )
+from deq.circuit.parser import DefinitionIndex
 
 
 def annotate(qfile: DeqFile, *, loss_model: LossModel | None = None) -> str:
@@ -113,17 +113,10 @@ def annotate(qfile: DeqFile, *, loss_model: LossModel | None = None) -> str:
     Existing visibility decorators are preserved by intent, and measurement
     counts must remain equal between the two views.
     """
-    codes: dict[str, CodeDefinition] = {
-        d.name: d for d in qfile.definitions if isinstance(d, CodeDefinition)
-    }
-    for code in codes.values():
-        validate_code(code)
-    gadget_defs: dict[str, GadgetDefinition] = {
-        d.name: d for d in qfile.definitions if isinstance(d, GadgetDefinition)
-    }
-    compose_defs: dict[str, ComposeDefinition] = {
-        d.name: d for d in qfile.definitions if isinstance(d, ComposeDefinition)
-    }
+    definitions = DefinitionIndex.from_file(qfile)
+    codes = definitions.codes
+    gadget_defs = definitions.gadgets
+    compose_defs = definitions.composes
 
     # Always build the JIT library to get stable gtype/ptype assignments
     # and to render COMPOSE definitions as GADGET blocks.

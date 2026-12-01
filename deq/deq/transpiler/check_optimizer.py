@@ -112,7 +112,7 @@ def optimize_checks(
     # For each unfinished row that still has weight > (2, 0), build
     # the finished donor space as int bitmasks and RREF-reduce the
     # target with its set columns placed first.  This finds the
-    # optimal multi-donor combination in O(n * width) per target.
+    # another multi-donor combination; retain it only when the weight decreases.
     rref_reduce_check_targets(
         unfinished_rows,
         donors=finished_rows,
@@ -265,8 +265,8 @@ def rref_reduce_check_targets(
     For each target with non-OV weight > (2, 0), builds the donor
     space as bitmasks (restricted to non-OV columns), then RREF-reduces
     the target row with its set columns placed first in the pivot
-    ordering.  The result is the minimum-weight representative for that
-    particular column ordering.
+    ordering. Retain the representative only if it improves the weight;
+    this heuristic does not guarantee a minimum-weight representative.
 
     Public API: deterministic — column ordering is fixed by sorted
     iteration over the target's set bits.

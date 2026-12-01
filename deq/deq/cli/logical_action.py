@@ -3,6 +3,7 @@
 from collections.abc import Iterator
 from contextlib import redirect_stdout
 from pathlib import Path
+from textwrap import indent
 import sys
 
 import arguably
@@ -76,5 +77,7 @@ def _actions(
             continue
         yield (
             definition.name,
-            "ACTION {\n" + "".join(f"    {statement}\n" for statement in circuit) + "}",
+            "ACTION {\n"
+            + "".join(indent(str(statement), "    ") + "\n" for statement in circuit)
+            + "}",
         )

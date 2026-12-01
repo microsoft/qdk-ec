@@ -54,7 +54,7 @@ from deq.transpiler.jit_transpiler import (
     is_simulation_only,
     num_frame_columns,
 )
-from deq.transpiler.stim_constants import instruction_num_measurements
+from deq.transpiler.circuits.metadata import instruction_num_measurements
 
 # ---------------------------------------------------------------------------
 # COMPOSE validation
@@ -287,6 +287,42 @@ def _expand_compose_body(
                     _walk(stmt.body)
 
     _walk(body)
+    return inputs, outputs, items
+
+
+def validated_compose_body(
+    compose: ComposeDefinition,
+    *,
+    gadget_definitions: Mapping[str, GadgetDefinition],
+    compose_definitions: Mapping[str, ComposeDefinition],
+) -> tuple[
+    list[InputPort],
+    list[OutputPort],
+    list[GadgetApplication | ConditionalCorrection],
+]:
+    """Expand applications and validate their shared port/wire interface."""
+    validate_compose(
+        compose,
+        gadget_definitions=gadget_definitions,
+        compose_definitions=compose_definitions,
+    )
+    inputs, outputs, items = _expand_compose_body(
+        list(compose.body),
+        gadget_definitions=gadget_definitions,
+        compose_definitions=compose_definitions,
+    )
+    apps = [item for item in items if isinstance(item, GadgetApplication)]
+    _validate_compose_port_types(
+        compose, inputs, apps,
+        gadget_definitions=gadget_definitions,
+        compose_definitions=compose_definitions,
+    )
+    _validate_compose_no_duplicate_port_wires(compose, inputs, outputs)
+    _validate_compose_no_dangling_outputs(
+        compose, inputs, outputs, apps,
+        gadget_definitions=gadget_definitions,
+        compose_definitions=compose_definitions,
+    )
     return inputs, outputs, items
 
 
@@ -751,8 +787,8 @@ def expand_compose_circuit(
         wire_qubits[w] = list(range(off, off + n))
 
     # Persistent wire qubits must remain live across subsequent sub-gadgets.
-    # Scratch ancillas are allocated separately for each application and may
-    # reuse ids once that application's circuit has finished.
+    # Scratch ancillas are fresh for each application: an unreset ancillary
+    # state must not leak from one independently defined gadget into the next.
     next_wire_qubit = total_data
 
     circuit: list[GadgetStatement] = []
@@ -802,11 +838,10 @@ def expand_compose_circuit(
 
         # Non-port qubits → ancilla indices after data qubits.
         all_qs = _collect_qubit_indices_from_stmts(sub_stmts)
-        ancilla_cursor = next_wire_qubit
         for q in sorted(all_qs):
             if q not in qmap:
-                qmap[q] = ancilla_cursor
-                ancilla_cursor += 1
+                qmap[q] = next_wire_qubit
+                next_wire_qubit += 1
 
         # Snapshot the cumulative measurement count at the moment this
         # sub-gadget starts inlining so that every PRESELECT authored
@@ -1289,43 +1324,12 @@ def _build_merge_compose(
 
     The caller is expected to have already run :func:`validate_compose`.
     """
-    inputs, outputs, items = _expand_compose_body(
-        list(compose.body),
+    inputs, outputs, items = validated_compose_body(
+        compose,
         gadget_definitions=gadget_definitions,
         compose_definitions=compose_definitions,
     )
-    # The validators only care about real gadget applications; conditional
-    # corrections sit between gadgets and do not change the wire's port
-    # type or producer/consumer count.
     apps = [it for it in items if isinstance(it, GadgetApplication)]
-
-    # ── Validate port-type compatibility between consecutive gadgets ──
-    _validate_compose_port_types(
-        compose,
-        inputs,
-        apps,
-        gadget_definitions=gadget_definitions,
-        compose_definitions=compose_definitions,
-    )
-
-    # ── Validate that no wire is bound to multiple INPUT or OUTPUT ──
-    # ports.  Duplicate bindings (especially on OUTPUT) collapse in the
-    # set-based dangling-output check below, but cause the Rust JIT
-    # compiler to panic when the second consumer of the same source
-    # port indexes an already-emptied check vector.
-    _validate_compose_no_duplicate_port_wires(compose, inputs, outputs)
-
-    # ── Validate that all live wires are declared as OUTPUT ──
-    # Without this, a dangling wire causes the JIT compiler to block
-    # forever waiting for a consumer of that port.
-    _validate_compose_no_dangling_outputs(
-        compose,
-        inputs,
-        outputs,
-        apps,
-        gadget_definitions=gadget_definitions,
-        compose_definitions=compose_definitions,
-    )
 
     in_ptypes = [ptype_of_code[p.code_name] for p in inputs]
     in_stabs = [len(codes[p.code_name].stabilizers) for p in inputs]
