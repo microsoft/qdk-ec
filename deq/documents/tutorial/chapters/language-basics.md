@@ -222,6 +222,10 @@ all outputs, so it needs no port declarations. Invoke an open subprogram from
 such a closed entry program. See the [CNOT example](decoder-performance.md#what-one-cnot-becomes)
 for a two-input, two-output subprogram with an internal ancilla.
 
+PROGRAM calls can also carry a wall-clock schedule (`@START`, `@DELAY`) and
+custom metadata (`@METADATA`). Most simulations need neither; see
+[timed simulation for decoder speed evaluation](timed-simulation.md).
+
 ### What the Transpiler Produces
 
 Run the JIT transpiler:

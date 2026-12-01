@@ -1,6 +1,114 @@
 //! CPU workers for block dataflow tasks.
 //!
-//! Parked workers sleep between tasks; each wakeup then pays the OS scheduler
-//! and the CPU's idle-state exit latency, which can approach a millisecond on
-//! desktop processors. Spinning workers poll a shared queue on dedicated CPUs
-//! instead, trading those CPUs' idle time for a bounded task handoff.
+//! Idle workers poll the shared queue for `idle_spin`, then sleep until a job
+//! arrives. Polling avoids the OS wakeup and CPU idle-state exit latency of a
+//! sleeping worker, which can approach a millisecond on desktop processors,
+//! but uses the CPU; a zero spin sleeps at once, and sleeping stops an idle
+//! coordinator from burning its CPUs.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+type Job = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+struct Jobs {
+    jobs: VecDeque<Job>,
+    sleeping: usize,
+}
+
+#[derive(Default)]
+struct Queue {
+    jobs: Mutex<Jobs>,
+    /// Jobs queued and not yet reserved, read by polling workers without the lock.
+    queued: AtomicUsize,
+    available: Condvar,
+    stopping: AtomicBool,
+}
+
+impl Queue {
+    /// Reserve a queued job, if any.
+    fn reserve(&self) -> bool {
+        self.queued
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| count.checked_sub(1))
+            .is_ok()
+    }
+}
+
+pub(super) struct Executor {
+    queue: Arc<Queue>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl Executor {
+    /// Start `threads` workers, optionally bound to `cpus`, that poll for
+    /// `idle_spin` before sleeping.
+    ///
+    /// # Errors
+    /// Fails if a worker thread cannot start.
+    pub fn new(threads: usize, cpus: Option<Vec<usize>>, idle_spin: Duration) -> std::io::Result<Self> {
+        let queue = Arc::new(Queue::default());
+        let cpus = Arc::new(cpus);
+        let workers = (0..threads)
+            .map(|index| {
+                let (queue, cpus) = (Arc::clone(&queue), Arc::clone(&cpus));
+                std::thread::Builder::new().name(format!("deq-fast-{index}")).spawn(move || {
+                    if let Some(cpus) = cpus.as_ref() {
+                        crate::misc::topology::bind_current_thread(cpus).expect("cannot bind block worker CPUs");
+                    }
+                    work(&queue, idle_spin);
+                })
+            })
+            .collect::<std::io::Result<_>>()?;
+        Ok(Self { queue, workers })
+    }
+
+    pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        let mut jobs = self.queue.jobs.lock().unwrap();
+        jobs.jobs.push_back(Box::new(job));
+        self.queue.queued.fetch_add(1, Ordering::Release);
+        if jobs.sleeping > 0 {
+            self.queue.available.notify_one();
+        }
+    }
+}
+
+fn work(queue: &Queue, idle_spin: Duration) {
+    while !queue.stopping.load(Ordering::Acquire) {
+        let reserved = queue.reserve()
+            || crate::misc::sync::spin_for(idle_spin, || {
+                if queue.reserve() {
+                    Some(true)
+                } else {
+                    queue.stopping.load(Ordering::Acquire).then_some(false)
+                }
+            }) == Some(true);
+        if reserved {
+            let job = queue.jobs.lock().unwrap().jobs.pop_front().expect("a reserved job is queued");
+            job();
+            continue;
+        }
+        let mut jobs = queue.jobs.lock().unwrap();
+        while queue.queued.load(Ordering::Acquire) == 0 && !queue.stopping.load(Ordering::Acquire) {
+            jobs.sleeping += 1;
+            jobs = queue.available.wait(jobs).unwrap();
+            jobs.sleeping -= 1;
+        }
+    }
+}
+
+impl Drop for Executor {
+    fn drop(&mut self) {
+        {
+            let _jobs = self.queue.jobs.lock().unwrap();
+            self.queue.stopping.store(true, Ordering::Release);
+            self.queue.available.notify_all();
+        }
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
