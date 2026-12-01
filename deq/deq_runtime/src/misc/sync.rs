@@ -5,6 +5,28 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+/// Poll until `poll` returns a value or `duration` passes, spinning between
+/// attempts; `None` once the time is up, after which the caller sleeps.
+///
+/// Spinning avoids the OS wakeup and CPU idle-state exit latency of sleeping,
+/// at the cost of the CPU's idle time, so a bounded spin keeps busy threads
+/// responsive while letting idle ones sleep.
+pub fn spin_for<T>(duration: std::time::Duration, mut poll: impl FnMut() -> Option<T>) -> Option<T> {
+    if duration.is_zero() {
+        return None;
+    }
+    let deadline = std::time::Instant::now().checked_add(duration);
+    loop {
+        if let Some(value) = poll() {
+            return Some(value);
+        }
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return None;
+        }
+        std::hint::spin_loop();
+    }
+}
+
 /// Write-preferring async access with a cheap shared-reader release path.
 ///
 /// Acquisitions retain Tokio's cooperative budget even when no writer is waiting.

@@ -1,7 +1,7 @@
 //! Discover the CPU topology available to this process and derive a default
 //! placement of runtime threads.
 //!
-//! The plan separates latency-critical frontend work (compiled-window CPU
+//! The plan separates latency-critical frontend work (block coordinator CPU
 //! workers, Tokio, input delivery) from decoder workers:
 //!
 //! - With several NUMA nodes, the frontend owns one node and every other node
@@ -46,7 +46,7 @@ pub struct ThreadPlan {
     #[serde(serialize_with = "serialize_cpus")]
     pub frontend_cpus: Vec<usize>,
     pub tokio_worker_threads: usize,
-    pub compiled_worker_threads: usize,
+    pub block_worker_threads: usize,
     pub decoder_pools: Vec<DecoderPoolConfig>,
 }
 
@@ -223,7 +223,7 @@ impl Topology {
         // Workers and the dataflow owner spin; keep two more CPUs for Tokio and input delivery.
         let reserve = (frontend_cpus.len() / 5).max(3);
         ThreadPlan {
-            compiled_worker_threads: frontend_cpus.len().saturating_sub(reserve).max(1),
+            block_worker_threads: frontend_cpus.len().saturating_sub(reserve).max(1),
             frontend_cpus,
             tokio_worker_threads: 2,
             decoder_pools: decoders
