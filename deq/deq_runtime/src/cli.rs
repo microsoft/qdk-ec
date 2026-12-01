@@ -147,15 +147,14 @@ impl TestCommands {
 
 #[cfg(feature = "python")]
 async fn run_python_decoder_test(file: PathBuf, py_config: serde_json::Value) {
+    use crate::decoder::DecoderType;
     use crate::decoder::test_harness::run_standard_suite;
-    use crate::decoder::{DynDecoder, PythonDecoder};
-    use std::sync::Arc;
 
     let config = serde_json::json!({
         "file": file.to_string_lossy(),
         "py_config": py_config,
     });
-    let decoder = DynDecoder::BlackBoxPython(Arc::new(PythonDecoder::new(config)));
+    let decoder = DecoderType::BlackBoxPython.create(config);
     let report = run_standard_suite(&decoder).await;
     for line in report.summary_lines() {
         println!("{line}");
@@ -181,4 +180,29 @@ pub async fn execute_in_cli<'a>(iter: impl Iterator<Item = &'a String> + Clone, 
         println!();
     }
     Cli::parse_from(iter).run().await;
+}
+
+/// The detected topology and its default thread placement.
+///
+/// # Errors
+/// Fails when the topology cannot be detected.
+pub fn thread_plan_json() -> std::io::Result<String> {
+    use crate::coordinator::compiled_window::CompiledWindowConfig;
+    use crate::misc::topology::{Topology, format_cpus};
+    let topology = Topology::detect()?;
+    let plan = topology.plan();
+    let frontend = format_cpus(&plan.frontend_cpus);
+    let coordinator_config = CompiledWindowConfig {
+        worker_threads: plan.compiled_worker_threads,
+        cpus: frontend.clone(),
+        ..CompiledWindowConfig::default()
+    };
+    let document = serde_json::json!({
+        "topology": topology,
+        "frontend_cpus": frontend,
+        "environment": {"TOKIO_WORKER_THREADS": plan.tokio_worker_threads.to_string()},
+        "decoder_config": {"pools": plan.decoder_pools},
+        "coordinator_config": coordinator_config,
+    });
+    Ok(serde_json::to_string_pretty(&document).unwrap())
 }

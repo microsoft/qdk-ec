@@ -130,6 +130,7 @@ use scoring::ForcedGapState;
 
 pub mod trace {
     include!("../proto/deq.coordinator.window_coordinator.rs");
+    include!("../proto/deq.coordinator.window_coordinator.fields.rs");
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -485,10 +486,10 @@ impl WindowCoordinator {
         let forced_gap_state = config.forced_gap.then(|| RwLock::new(ForcedGapState::new()));
         let decoding_slots = Arc::new(Semaphore::new(
             decoder
-                .thread_pool()
-                .or_else(|| gap_decoder.as_ref().and_then(DynDecoder::thread_pool))
-                .map_or(Semaphore::MAX_PERMITS, |pool| {
-                    pool.current_num_threads().saturating_mul(2).min(Semaphore::MAX_PERMITS)
+                .execution_capacity()
+                .or_else(|| gap_decoder.as_ref().and_then(DynDecoder::execution_capacity))
+                .map_or(Semaphore::MAX_PERMITS, |capacity| {
+                    capacity.saturating_mul(2).min(Semaphore::MAX_PERMITS)
                 }),
         ));
         assert!(

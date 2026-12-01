@@ -1,9 +1,12 @@
-//! Mock decoder for testing
+//! Mock decoders for testing
 //!
-//! Records all decoder calls for verification, allowing inspection of
-//! what coordinators send to the decoder at runtime.
+//! [`MockDecoder`] stands in for a whole decoding service: it records every
+//! protocol request so tests can inspect what coordinators send. The `mock`
+//! decoder type is instead a backend, [`MockDecoderInstance`], that returns
+//! empty corrections after a configurable delay on any executor.
 
-use crate::decoder::blackbox_decoder::{self, black_box_decoder_server};
+use crate::decoder::backend::{DecodeError, DecodeRequest, DecoderInstance, ExecutorConfig};
+use crate::decoder::blackbox_decoder::{self, ParityFactor, black_box_decoder_server};
 use crate::decoder::decoder_features::DecoderFeatures;
 use crate::util::BitVector;
 use hashbrown::HashMap;
@@ -16,15 +19,22 @@ use tokio::sync::{Notify, RwLock};
 use tonic::transport::server::Router;
 use tonic::{Request, Response, Status};
 
-/// Configuration for the mock decoder when used from the CLI.
+/// Configuration of the `mock` decoder type.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "cli", derive(StructDoc))]
 #[serde(deny_unknown_fields)]
 pub struct MockDecoderConfig {
-    /// Simulated decode latency in milliseconds (applied per decode call).
+    /// Simulated decode latency in milliseconds, spent on the solving worker.
     #[serde(default)]
     pub decode_delay_ms: u64,
+    /// Where its solvers run.
+    #[serde(flatten)]
+    pub executor: ExecutorConfig,
 }
+
+const MOCK_FEATURES: DecoderFeatures = DecoderFeatures::REWEIGHTS
+    .union(DecoderFeatures::LOSS)
+    .union(DecoderFeatures::SEED);
 
 /// A mock decoder that records all operations for testing.
 pub struct MockDecoder {
@@ -97,7 +107,7 @@ impl MockDecoder {
     }
 
     pub fn new() -> Self {
-        Self::with_features(DecoderFeatures::REWEIGHTS | DecoderFeatures::LOSS | DecoderFeatures::SEED)
+        Self::with_features(MOCK_FEATURES)
     }
 
     pub fn with_features(features: DecoderFeatures) -> Self {
@@ -114,25 +124,6 @@ impl MockDecoder {
 
     pub fn supported_features(&self) -> DecoderFeatures {
         self.features
-    }
-
-    /// Create a MockDecoder from a JSON config value (for CLI use).
-    pub fn from_config(config: serde_json::Value) -> Self {
-        let config: MockDecoderConfig = serde_json::from_value(config).unwrap();
-        let delay = if config.decode_delay_ms > 0 {
-            Some(std::time::Duration::from_millis(config.decode_delay_ms))
-        } else {
-            None
-        };
-        Self {
-            state: RwLock::new(MockDecoderState {
-                next_hid: 1,
-                ..Default::default()
-            }),
-            decode_delay: std::sync::Mutex::new(delay),
-            decode_blocker: std::sync::Mutex::new(None),
-            features: DecoderFeatures::REWEIGHTS | DecoderFeatures::LOSS | DecoderFeatures::SEED,
-        }
     }
 
     #[cfg(feature = "cli")]
@@ -311,4 +302,39 @@ impl black_box_decoder_server::BlackBoxDecoder for MockDecoder {
         }
         Ok(().into())
     }
+}
+
+/// The `mock` decoder type's solver: it occupies its worker for
+/// `decode_delay_ms` and returns an empty correction, recording nothing.
+pub struct MockDecoderInstance {
+    delay: std::time::Duration,
+}
+
+impl DecoderInstance for MockDecoderInstance {
+    fn supported_features(_config: &serde_json::Value) -> DecoderFeatures {
+        MOCK_FEATURES
+    }
+
+    fn validate_hypergraph(
+        _hypergraph: &blackbox_decoder::DecodingHypergraph,
+        config: &serde_json::Value,
+    ) -> Result<(), String> {
+        serde_json::from_value::<MockDecoderConfig>(config.clone())
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
+    fn new(_hypergraph: &blackbox_decoder::DecodingHypergraph, config: &serde_json::Value) -> Self {
+        let config: MockDecoderConfig = serde_json::from_value(config.clone()).unwrap();
+        Self {
+            delay: std::time::Duration::from_millis(config.decode_delay_ms),
+        }
+    }
+
+    fn decode(&mut self, _request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
+        std::thread::sleep(self.delay);
+        Ok(ParityFactor { subgraph: vec![] })
+    }
+
+    fn reset(&mut self) {}
 }

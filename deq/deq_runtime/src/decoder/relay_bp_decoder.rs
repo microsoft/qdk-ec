@@ -1,10 +1,8 @@
 //! Relay-BP decoder backed by the public [`relay-bp`](https://crates.io/crates/relay-bp) crate.
 //!
 
+use crate::decoder::backend::{DecodeError, DecodeRequest, DecoderFactory, DecoderInstance, ExecutorConfig};
 use crate::decoder::blackbox_decoder::{self, ParityFactor};
-use crate::decoder::thread_pooling::{
-    DecodeError, DecodeRequest, DecoderFactory, DecoderInstance, ThreadPoolingConfig, ThreadPoolingDecoder,
-};
 use crate::misc::bit_vector::to_sparse_indices;
 use blackbox_decoder::DecodingHypergraph;
 use core::panic;
@@ -24,9 +22,9 @@ use structdoc::StructDoc;
 #[cfg_attr(feature = "cli", derive(StructDoc))]
 #[serde(deny_unknown_fields)]
 pub struct RelayBPDecoderConfig {
-    /// we want to recognize all the thread pooling config fields
+    /// where its solvers run (`parallel` or `pools`)
     #[serde(flatten)]
-    pub thread_pooling_config: ThreadPoolingConfig,
+    pub executor: ExecutorConfig,
     /// BP decoder parameters
     #[serde(flatten)]
     pub min_sum_decoder_config: SerdeMinSumBPDecoderConfig,
@@ -259,5 +257,3 @@ impl<N: RelayBPDecoderDataType + 'static> DecoderInstance for RelayBPDecoderInst
 
     fn reset(&mut self) {}
 }
-
-pub type RelayBPDecoder<N = f64> = ThreadPoolingDecoder<RelayBPDecoderInstance<N>>;

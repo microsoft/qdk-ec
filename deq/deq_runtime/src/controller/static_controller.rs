@@ -1,8 +1,8 @@
 use crate::bin;
 use crate::coordinator;
 use crate::coordinator::{CoordinatorClient, ResetRequest};
+use crate::misc::bit_vector;
 use crate::misc::fastrace::{Span, SpanContext};
-#[cfg(feature = "cli")]
 use crate::util::BitVector;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -17,17 +17,40 @@ use tonic::transport::server::Router;
 use tonic::{Request, Response};
 
 include!("../proto/deq.controller.static_controller.rs");
+include!("../proto/deq.controller.static_controller.fields.rs");
+
+const DECODE_TASK_BATCH_SIZE: usize = 16;
+
+fn default_decode_task_batch_size() -> usize {
+    DECODE_TASK_BATCH_SIZE
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "cli", derive(StructDoc))]
 #[serde(deny_unknown_fields)]
 pub struct StaticControllerConfig {
-    /// the filepath to the binary protobuf file, see `proto/coordinator.proto`
-    pub filepath: String,
+    /// the filepath to the binary protobuf file, see `proto/coordinator.proto`;
+    /// omit it when a compiled-window coordinator streams its own `program`,
+    /// and the controller only forwards inputs and resets
+    #[serde(default)]
+    pub filepath: Option<String>,
     #[serde(default)]
     pub reset_library: bool,
     #[serde(default)]
     pub reset_decoder_service: bool,
+    /// Maximum pending gadget futures per Tokio task (default 16); must be positive.
+    /// One gives each gadget its own task.
+    ///
+    /// Each completed gadget's readouts are awaited through an in-process
+    /// coordinator call that mostly waits for its window to commit; a wide
+    /// program creates hundreds of these per delivery. Grouping them amortizes
+    /// Tokio task creation and scheduling, at the cost of polling a group
+    /// together. 16 was the best size measured with the window coordinator on a
+    /// 120-core host; larger groups were slower, partly because `try_join_all`
+    /// adds a scheduling layer above 30 children. It applies only to coordinators
+    /// decoding per gadget, not to the compiled-window coordinator.
+    #[serde(default = "default_decode_task_batch_size")]
+    pub decode_task_batch_size: usize,
 }
 
 pub struct StaticController {
@@ -48,14 +71,14 @@ struct StaticControllerState {
     /// the list of gids instantiated
     gid_vec: Vec<u64>,
     /// accumulated measurement outcomes received
-    outcomes: Vec<bool>,
+    outcomes: BitVector,
     /// Accumulated per-measurement loss flags, kept in lockstep with `outcomes`.
-    loss_mask: Option<Vec<bool>>,
+    loss_mask: Option<BitVector>,
     /// Seed selected by the first request in a shot. The outer option records whether
     /// that request arrived; the inner option preserves an absent seed.
     decoder_seed: Option<Option<u64>>,
     /// background decode tasks for streaming mode (dispatched but not yet awaited)
-    pending_decodes: JoinSet<Result<(usize, coordinator::Readouts), Status>>,
+    pending_decodes: JoinSet<Result<Vec<(usize, coordinator::Readouts)>, Status>>,
     /// readouts collected from completed background decode tasks
     pending_readouts: Vec<Option<coordinator::Readouts>>,
 }
@@ -97,14 +120,18 @@ impl StaticController {
     pub fn new(config: serde_json::Value) -> Self {
         let _span = Span::root("static_library_load", SpanContext::random());
         let config: StaticControllerConfig = serde_json::from_value(config).unwrap();
-        // read from file
-        let data = std::fs::read(config.filepath.clone()).unwrap();
-        let library: bin::Library = prost::Message::decode(&mut data.as_slice()).unwrap();
+        let library: bin::Library = config.filepath.as_ref().map_or_else(bin::Library::default, |path| {
+            let data = std::fs::read(path).unwrap();
+            prost::Message::decode(&mut data.as_slice()).unwrap()
+        });
         let info = Arc::new(StaticControllerInfo::new(&library));
         let state = StaticControllerState {
             next_index: 0,
             gid_vec: Vec::with_capacity(info.accumulated_measurements.len()),
-            outcomes: Vec::with_capacity(info.total_measurements),
+            outcomes: BitVector {
+                size: 0,
+                data: Vec::with_capacity(bit_vector::bit_vector_len(u64::try_from(info.total_measurements).unwrap())),
+            },
             loss_mask: None,
             decoder_seed: None,
             pending_decodes: JoinSet::new(),

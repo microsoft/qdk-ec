@@ -26,6 +26,11 @@ pub use static_controller::StaticController;
 pub mod jit_controller;
 pub use jit_controller::JitController;
 
+#[cfg(feature = "cli")]
+pub mod client;
+#[cfg(feature = "cli")]
+pub use client::ControllerClient;
+
 impl ControllerType {
     pub fn create(&self, config: serde_json::Value) -> DynController {
         match self {

@@ -30,7 +30,7 @@ pub enum CoordinatorType {
     Monolithic,
     /// window decoding
     Window,
-    /// Precompiled finite-program dataflow without loss or forced-gap scoring.
+    /// Streaming compiled dataflow for static programs, without loss or forced-gap scoring.
     CompiledWindow,
 }
 
