@@ -408,6 +408,14 @@ fn init_test() {
     assert_eq!(outcome_specific_simulation.outcome_vector().len(), 0);
 }
 
+#[test]
+fn reserve_outcomes_does_not_underflow_when_branch_bit_capacity_exceeds_outcome_capacity() {
+    let mut sim = OutcomeSpecificSimulation::with_zero_samples_and_capacity(1, 64);
+    sim.reserve_outcomes(8, 128);
+    assert!(sim.outcome_capacity() >= 128);
+    assert!(sim.outcome_vector.capacity() >= 128);
+}
+
 pub struct RandomBitIterator {
     rng: rand::rngs::ThreadRng,
 }
