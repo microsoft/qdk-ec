@@ -216,20 +216,17 @@ def test_basic_jit_compile() -> None:
     assert library.program[1] == pb.Instruction(
         check_model=pb.CheckModel(gid=1, ctype=1, cid=1)
     )
-    assert library.program[2] == pb.Instruction(
+    assert library.program[3] == pb.Instruction(
         gadget=pb.Gadget(
             gtype=2, gid=2, connectors=[pb.Gadget.Connector(gid=1, port=0)]
         )
     )
-    assert library.program[3] == pb.Instruction(
+    assert library.program[4] == pb.Instruction(
         check_model=pb.CheckModel(gid=2, ctype=2, cid=2)
     )
-    # error models always come at last for static compilation, because unlike gadgets and
-    # check models, error models are generated asynchronously and can only be safely await
-    # when all the gadgets have been compiled. Note that this doesn't mean in runtime
-    # the error models are generated at last: the runtime system can prompty wait for the
-    # Future to complete and then immediately process the error model.
-    assert library.program[4] == pb.Instruction(
+    # Error models are generated asynchronously, once later gadgets are compiled, but
+    # static compilation places each right after its check model: the execution order.
+    assert library.program[2] == pb.Instruction(
         error_model=pb.ErrorModel(cid=1, etype=1, eid=1)
     )
     assert library.program[5] == pb.Instruction(
