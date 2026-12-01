@@ -19,9 +19,13 @@ tests.
 
 Two complementary techniques drive the computation:
 
-- **Frame propagation** batches injected Paulis through the decomposed circuit,
-    tracking which measurements and output observables they flip. It is used by
-    noise-error projection and implicit readout propagation.
+- **Batched frame propagation**
+  (:func:`~deq.transpiler.circuits.faults.propagate_pauli_mechanisms`)
+  pushes many Paulis through the body in one pass, recording which real
+  measurements each flips.  Used by :func:`compute_noise_errors` (each
+  noise mechanism's footprint) and by
+  :func:`compute_implicit_readout_propagation` (input-port-observable
+  readouts).
 - **Choi construction** (:func:`_compute_pc_logical_via_flows`)
   drives **all** logical-row entries of ``correction_propagation`` and
   ``physical_correction``.  One stabilizer simulation, with reference
@@ -156,6 +160,8 @@ def enumerate_noise_mechanisms(
       is the same independent-error approximation (unlike
       ``DEPOLARIZE1/2``, which are converted exactly).
     - ``I_ERROR`` / ``II_ERROR`` produce no mechanisms.
+    - Loss targets in a correlated instruction are handled by the loss pass;
+        any accompanying Pauli targets still form one ordinary Pauli mechanism.
     """
     name = instr.name.upper()
     if name in PASSTHROUGH_NOISE_INSTRUCTIONS:
@@ -224,7 +230,9 @@ def enumerate_noise_mechanisms(
                 for p2 in ("I", "X", "Y", "Z"):
                     if p1 == "I" and p2 == "I":
                         continue
-                    out.append((pauli_pair_as_sparse(p1, q1, p2, q2, num_qubits), prob))
+                    out.append(
+                        (pauli_pair_as_sparse(p1, q1, p2, q2, num_qubits), prob)
+                    )
         return out
 
     if name == "PAULI_CHANNEL_1":
@@ -274,7 +282,9 @@ def enumerate_noise_mechanisms(
                     continue
                 out.append(
                     (
-                        pauli_pair_as_sparse(label[0], q1, label[1], q2, num_qubits),
+                        pauli_pair_as_sparse(
+                            label[0], q1, label[1], q2, num_qubits
+                        ),
                         prob,
                     )
                 )
@@ -489,7 +499,7 @@ def _compute_pc_logical_via_flows(
             branch_bits.symmetric_difference_update(sign_rows[qubit])
         return branch_bits
 
-    tracked = input_outcomes + measurement_outcomes
+    tracked = [*input_outcomes, *measurement_outcomes]
     dependence_columns = [outcome_rows[outcome] for outcome in tracked]
     dependence_columns += [
         sorted(sign_dependence(combination)) for combination in stabilizing
@@ -799,9 +809,9 @@ def iter_noise_errors_with_origin(
     what the decoder must learn to undo.
     """
     body_flat = flatten_body(list(gadget.body))
-    num_qubits = max(max_qubit_index(list(gadget.body)) + 1, 0)
     real_starts, _total_real = _build_real_meas_start_table(body_flat)
     decomposed = build_decomposed_body(body_flat)
+    num_qubits = decomposed.qubit_count
     orig_to_decomposed = decomposed.body_start_at
 
     output_stabilizer_paulis, frame_column_paulis = build_port_paulis(
@@ -1146,8 +1156,9 @@ def _apply_propagations(
     flow-derived row.
 
     ``PROPAGATE`` is authoritative: the user's declared XOR formula is
-    the ground truth for that output row's cp/pc contributions.  For
-    rows without an explicit ``PROPAGATE``, the flow-derived
+    installed for that output row's cp/pc contributions. If the gadget has
+    an ACTION, these rows constrain the subsequent channel synthesis and audit.
+    For rows without an explicit ``PROPAGATE``, the flow-derived
     (natural-Heisenberg + VIRTUAL + measurement-conditioned CONDITIONAL)
     entries are kept.  Readout terms (``R<k>``) are handled by
     :func:`_build_logical_correction` and never touch cp/pc.
@@ -1223,7 +1234,7 @@ def _build_input_port_paulis(
             destab = sel.destabilizer_paulis[j]
             paulis.append(
                 SparsePauli(
-                    {local_to_global[q]: destab[q] for q in destab.support}
+                    {local_to_global[qubit]: destab[qubit] for qubit in destab.support}
                 )
             )
     return paulis
@@ -1236,9 +1247,7 @@ def compute_correction_propagation(
     input_ports: Sequence[InputPort],
     output_ports: Sequence[OutputPort],
     unfinished_checks: Sequence[tuple[frozenset[int], bool]],
-    finished_checks: Sequence[tuple[frozenset[int], bool]] = (),
     input_virtual_count: int,
-    ov_start: int | None = None,
     propagations: dict[int, ResolvedPropagation] | None = None,
 ) -> tuple[util_pb.BitMatrix, list[tuple[int, int]]]:
     """Compute the ``correction_propagation`` matrix.
@@ -1306,18 +1315,17 @@ def compute_correction_propagation(
                 for row in flipped:
                     entries ^= {(row, constant_col)}
 
-    # ── Compute logical-row pc/cp entries from the body's relations ─
-    # Each output logical observable is expressed as an XOR of
-    # input-column observables and body measurement outcomes.  This
-    # unifies handling of unitary bodies and bodies with internal
-    # measurements.
-    logical_physical, flow_cp_entries, flip_entries = _compute_pc_logical_via_flows(
-        gadget,
-        codes,
-        input_ports=input_ports,
-        output_ports=output_ports,
-        output_layout=output_layout,
-    )
+    # Authored ACTIONs solve the logical rows during contract validation instead.
+    if gadget.action is None:
+        logical_physical, flow_cp_entries, flip_entries = _compute_pc_logical_via_flows(
+            gadget,
+            codes,
+            input_ports=input_ports,
+            output_ports=output_ports,
+            output_layout=output_layout,
+        )
+    else:
+        logical_physical, flow_cp_entries, flip_entries = [], set(), set()
     entries ^= flow_cp_entries
     for row in flip_entries:
         entries ^= {(row, constant_col)}
@@ -1450,8 +1458,8 @@ def compute_implicit_readout_propagation(
         return [set() for _ in readout_measurement_sets]
 
     body_flat = flatten_body(list(gadget.body))
-    num_qubits = max(max_qubit_index(list(gadget.body)) + 1, 0)
     decomposed = build_decomposed_body(body_flat)
+    num_qubits = decomposed.qubit_count
 
     input_paulis = _build_input_port_paulis(input_ports, codes, num_qubits)
 
@@ -1465,3 +1473,55 @@ def compute_implicit_readout_propagation(
             if len(meas_set & flips.flipped_real) % 2 == 1:
                 contributions[row].add(col)
     return contributions
+
+
+def resolved_readout_statements(
+    gadget: GadgetDefinition,
+    codes: dict[str, CodeDefinition],
+    readouts: Sequence[pb.GadgetType.Readout],
+    propagation: util_pb.BitMatrix,
+) -> list[ReadoutStatement]:
+    """Render resolved readout equations without duplicating implicit frame terms."""
+    layout = PortColumnLayout(gadget.input_ports, codes)
+    implicit = compute_implicit_readout_propagation(
+        gadget,
+        codes,
+        input_ports=gadget.input_ports,
+        readout_measurement_sets=[
+            set(readout.measurement_indices) for readout in readouts
+        ],
+    )
+    columns: list[set[int]] = [set() for _ in readouts]
+    for row, column in zip(propagation.i, propagation.j):
+        columns[row].add(column)
+    statements = []
+    for index, readout in enumerate(readouts):
+        targets: list[ReadoutTargetItem] = [
+            PhysicalMeasurementTarget(measurement)
+            for measurement in readout.measurement_indices
+        ]
+        explicit = (columns[index] - {layout.num_columns}) ^ implicit[index]
+        for column in sorted(explicit):
+            if column in layout.logical_columns:
+                observable, is_x = layout.col_to_obs[column]
+                port, logical = layout.obs_to_port[observable]
+                targets.append(
+                    LogicalPauliTarget(
+                        pauli="Z" if is_x else "X",
+                        index=logical,
+                        port_kind="IN",
+                        port_index=port,
+                    )
+                )
+            else:
+                port, stabilizer = layout.generator_map[column]
+                targets.append(
+                    DestabilizerTarget(port_index=port, stab_index=stabilizer)
+                )
+        statements.append(
+            ReadoutStatement(
+                targets=targets,
+                flip=layout.num_columns in columns[index],
+            )
+        )
+    return statements

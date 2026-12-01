@@ -467,7 +467,7 @@ def select_stabilizer_generators(
         decomposition=decomposition,
         destabilizer_paulis=fixed_destabilizers,
     )
-    code._selected_generators = result
+    code._selected_generators = result  # type: ignore[attr-defined]
     return result
 
 
@@ -648,7 +648,7 @@ def merge_checks_with_manual(
     def _fill(matrix: BitMatrix, row_idx: int, check: Check) -> None:
         members, parity = check
         for idx in members:
-            assert 0 <= idx < total_measurements
+            assert idx >= 0 and idx < total_measurements
             matrix[row_idx, idx] = True
         if parity:
             matrix[row_idx, total_measurements] = True
@@ -862,10 +862,15 @@ def derive_checks_auto(
     for stmt in body:
         if isinstance(stmt, InputPort):
             code = codes[stmt.code_name]
-            local_to_global = dict(enumerate(stmt.qubit_indices))
+            local_to_global = {
+                local_qubit: global_qubit
+                for local_qubit, global_qubit in enumerate(stmt.qubit_indices)
+            }
             for stabilizer in code.stabilizers:
                 input_virtual_outcomes.append(
-                    sim.measure(_pauli_product_to_sparse(stabilizer, local_to_global))
+                    sim.measure(
+                        _pauli_product_to_sparse(stabilizer, local_to_global)
+                    )
                 )
 
     outcomes = apply_decomposed_instructions(sim, decomposed.instructions)
@@ -874,10 +879,15 @@ def derive_checks_auto(
     for stmt in body:
         if isinstance(stmt, OutputPort):
             code = codes[stmt.code_name]
-            local_to_global = dict(enumerate(stmt.qubit_indices))
+            local_to_global = {
+                local_qubit: global_qubit
+                for local_qubit, global_qubit in enumerate(stmt.qubit_indices)
+            }
             for stabilizer in code.stabilizers:
                 output_virtual_outcomes.append(
-                    sim.measure(_pauli_product_to_sparse(stabilizer, local_to_global))
+                    sim.measure(
+                        _pauli_product_to_sparse(stabilizer, local_to_global)
+                    )
                 )
 
     sim_outcomes: list[int] = (
@@ -964,9 +974,7 @@ def parse_checks_manual(
         elif isinstance(stmt, CheckStatement):
             # Flush pending instructions to get their measurement count
             if pending_instructions:
-                running += build_decomposed_body(
-                    pending_instructions
-                ).total_measurements
+                running += build_decomposed_body(pending_instructions).total_measurements
                 pending_instructions = []
             running_by_order.append((running, stmt))
         elif isinstance(stmt, Instruction):
@@ -1036,7 +1044,7 @@ def checks_equivalent(
         matrix = BitMatrix.zeros(len(checks), width)
         for row, (members, parity) in enumerate(checks):
             for idx in members:
-                assert 0 <= idx < total_measurements
+                assert idx >= 0 and idx < total_measurements
                 matrix[row, idx] = True
             if parity:
                 matrix[row, total_measurements] = True

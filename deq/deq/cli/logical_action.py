@@ -1,7 +1,6 @@
 """Print equivalent logical circuits as directly copyable ACTION blocks."""
 
 from collections.abc import Iterator
-from contextlib import redirect_stdout
 from pathlib import Path
 from textwrap import indent
 import sys

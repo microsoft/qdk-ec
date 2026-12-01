@@ -137,7 +137,9 @@ def _load_builtin(name: str) -> None:
     mod_name = f"deq.transpiler.check_plugins.{name.replace('-', '_')}"
     try:
         mod = importlib.import_module(mod_name)
-    except ModuleNotFoundError:
+    except ModuleNotFoundError as error:
+        if error.name != mod_name:
+            raise
         return
     func = getattr(mod, "resolve_checks", None)
     if func is not None:

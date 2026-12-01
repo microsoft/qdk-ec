@@ -866,9 +866,7 @@ def _build_jit_gadget_type(
             input_ports=input_ports,
             output_ports=output_ports,
             unfinished_checks=unfinished,
-            finished_checks=finished,
             input_virtual_count=input_virtual_count,
-            ov_start=ov_start,
             propagations=propagations,
         )
     )

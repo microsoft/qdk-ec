@@ -226,7 +226,7 @@ fn readout_auto_and_constant_roundtrip() {
         panic!("expected READOUT");
     };
     assert!(readout.auto);
-    assert!(readout.targets.is_empty());
+    assert_eq!(readout.targets.len(), 0);
     assert!(!readout.flip);
     assert!("GADGET G { READOUT }".parse::<DeqFile>().is_err());
     for readout in ["READOUT AUTO FLIP", "READOUT AUTO M0", "READOUT _ M0"] {

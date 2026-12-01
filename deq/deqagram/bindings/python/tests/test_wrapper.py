@@ -45,6 +45,51 @@ def test_file_shape() -> None:
     assert [d.source_line for d in file.definitions] == [4, 9, 20]
 
 
+def test_readout_auto_is_distinct_from_constant_parity() -> None:
+    gadget = deqagram.parse("GADGET G { READOUT AUTO READOUT _ READOUT _ FLIP }").definitions[0]
+    assert gadget.body == [
+        deqagram.ReadoutStatement(auto=True),
+        deqagram.ReadoutStatement(),
+        deqagram.ReadoutStatement(flip=True),
+    ]
+
+
+def test_action_is_separate_from_physical_body() -> None:
+    gadget = deqagram.parse("""
+GADGET Prep { R 0 1 2 OUTPUT Code 0 1 2 } ACTION {
+    R 0
+    OUTPUT Code 0
+}
+""").definitions[0]
+    assert isinstance(gadget, deqagram.GadgetDefinition)
+    assert len(gadget.body) == 2
+    assert gadget.action is not None
+    assert [str(statement) for statement in gadget.action] == ["R 0", "OUTPUT Code 0"]
+    assert gadget.action[0].source_line == 3
+    assert deqagram.parse("GADGET G {}").definitions[0].action is None
+    assert deqagram.parse("GADGET G {} ACTION {}").definitions[0].action == []
+
+
+def test_compose_action_is_separate_from_applications() -> None:
+    compose = deqagram.parse("""
+COMPOSE C { INPUT Code 0 Move 0 OUTPUT Code 0 } ACTION {
+    INPUT Code 0
+    R 1
+    MX 1
+    OUTPUT Code 0
+}
+""").definitions[0]
+    assert isinstance(compose, deqagram.ComposeDefinition)
+    assert len(compose.body) == 3
+    assert compose.action is not None
+    assert [str(statement) for statement in compose.action] == [
+        "INPUT Code 0", "R 1", "MX 1", "OUTPUT Code 0",
+    ]
+    assert compose.action[0].source_line == 3
+    assert deqagram.parse("COMPOSE C {}").definitions[0].action is None
+    assert deqagram.parse("COMPOSE C {} ACTION {}").definitions[0].action == []
+
+
 def test_code_fields() -> None:
     code = deqagram.parse(_SOURCE).definitions[0]
     assert (code.name, code.n, code.k, code.d) == ("RepetitionCode", 3, 1, 1)
