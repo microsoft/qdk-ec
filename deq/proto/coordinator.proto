@@ -18,9 +18,7 @@ service Coordinator {
   // return the id of the new instruction (which creates an instance of a
   // gadget, a check model or an error model)
   rpc Execute(deq.bin.Instruction) returns (ExecuteResponse);
-  // Execute instructions in order and return their IDs in the same order. A
-  // coordinator may hold the response until it can accept the batch, which
-  // bounds how far a client streams a program ahead of its decoding.
+  // Execute instructions in order and return their IDs in the same order.
   rpc ExecuteBatch(InstructionBatch) returns (ExecuteBatchResponse);
   // input the measurement outcomes of a gadget and return the logical readouts.
   // note that the readouts generally depend on adjacent gadgets' outcomes so

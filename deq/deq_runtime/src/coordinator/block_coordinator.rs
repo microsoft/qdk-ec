@@ -6,8 +6,10 @@
 //! types. Each reset starts a shot whose program arrives through
 //! `ExecuteBatch`, and each gadget's measurements through `Decode` or
 //! `DecodeBatch`, whose response carries the gadget's readouts once its frame
-//! finishes. A full ring holds back `ExecuteBatch`, so a client may stream a
-//! program of any length ahead of its measurements.
+//! finishes. `ExecuteBatch` never waits: a client executes the program shortly
+//! before its measurements, so the program's length does not matter, and a
+//! program running further ahead of decoding than the rings hold fails the
+//! shot.
 //!
 //! Each gadget's window decodes the checks its errors touch: its own block and
 //! the later blocks they reach. It commits only the gadget's own errors.
@@ -26,3 +28,39 @@
 //! serve the JIT controller, which loads and unloads generated types and
 //! attaches terminal error models. Its window policy differs from the window
 //! coordinator's; qualify logical accuracy separately.
+
+use crate::bin;
+use crate::coordinator::{self, coordinator_server::Coordinator};
+use crate::decoder::DynDecoder;
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+#[cfg(feature = "cli")]
+use structdoc::StructDoc;
+use tonic::{Request, Response, Status};
+
+mod executor;
+mod frame;
+mod plan;
+mod runtime;
+mod stream;
+mod tasks;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[cfg_attr(feature = "cli", derive(StructDoc))]
+pub struct BlockCoordinatorConfig {
+    /// CPU workers for syndrome, window and frame computation; 0 selects the
+    /// topology plan's frontend size (see `deq-runtime-cli thread-plan`).
+    pub worker_threads: usize,
+    /// CPUs for those workers, the dataflow owner, and the planner: `"auto"`
+    /// (the topology plan's frontend CPUs), `"inherit"` (the creating thread's
+    /// affinity), or a CPU list such as `"0-7"`. With at least two more CPUs
+    /// than workers and owner, the planner gets the remainder.
+    pub cpus: String,
+    /// How idle workers and the dataflow owner wait: `"spin"` polls on their
+    /// CPUs, avoiding OS wakeup and CPU idle-state exit latency; `"park"`
+    /// sleeps; `"auto"` spins only when pinned to enough CPUs for every worker
+    /// and the owner.
+    pub wait: String,
+    /// Reject programs exceeding this number of distinct decoder templates.
+    pub max_templates: usize,

@@ -12,6 +12,8 @@ use crate::bin;
 use crate::controller::jit_controller::TypeCache;
 use tokio_util::sync::CancellationToken;
 
+/// Compile a static library whose program is in execution order: each gadget
+/// followed by its check model, then that check model's error model.
 pub async fn static_jit_compile(jit_library: JitLibrary) -> bin::Library {
     static_jit_compile_impl(jit_library, false).await
 }
@@ -19,7 +21,8 @@ pub async fn static_jit_compile(jit_library: JitLibrary) -> bin::Library {
 /// Compile a static library with shared check/error types and per-instance bindings.
 ///
 /// Uses the production controller's structural cache keys and avoids materializing
-/// a separate large error-type declaration for every gadget instance.
+/// a separate large error-type declaration for every gadget instance. The
+/// program is in execution order, as for [`static_jit_compile`].
 pub async fn static_jit_compile_compact(jit_library: JitLibrary) -> bin::Library {
     static_jit_compile_impl(jit_library, true).await
 }
@@ -159,6 +162,7 @@ async fn static_jit_compile_impl(mut jit_library: JitLibrary, compact: bool) -> 
 
     // Wait for all error model resolutions
     let error_results = futures_util::future::join_all(error_handles).await;
+    let mut errors = Vec::with_capacity(error_results.len());
     for result in error_results {
         let (error_model_type, mut error_model) = result.unwrap();
         if compact {
@@ -168,12 +172,35 @@ async fn static_jit_compile_impl(mut jit_library: JitLibrary, compact: bool) -> 
                 .error_model_types
                 .push(std::sync::Arc::unwrap_or_clone(error_model_type));
         }
+        errors.push(error_model);
+    }
+    place_error_models(&mut library, errors);
+    library
+}
+
+/// Put each gadget's error model right after its check model, the order in
+/// which static programs are executed. `library.program` holds each gadget
+/// followed by its check model, and `errors` one error model per gadget, in
+/// the same order.
+fn place_error_models(library: &mut bin::Library, errors: Vec<bin::ErrorModel>) {
+    use bin::instruction::Create;
+    let gadgets_and_checks = std::mem::take(&mut library.program);
+    assert_eq!(gadgets_and_checks.len(), 2 * errors.len(), "one error model per gadget");
+    library.program.reserve(gadgets_and_checks.len() + errors.len());
+    let mut errors = errors.into_iter();
+    let mut instructions = gadgets_and_checks.into_iter();
+    while let (Some(gadget), Some(check)) = (instructions.next(), instructions.next()) {
+        let error = errors.next().unwrap();
+        let Some(Create::CheckModel(model)) = &check.create else {
+            unreachable!("each gadget is followed by its check model")
+        };
+        assert_eq!(model.cid, error.cid, "error models follow their gadgets' order");
+        library.program.push(gadget);
+        library.program.push(check);
         library.program.push(bin::Instruction {
-            create: Some(bin::instruction::Create::ErrorModel(error_model)),
+            create: Some(Create::ErrorModel(error)),
         });
     }
-
-    library
 }
 
 fn program_is_dependency_ordered(program: &[JitInstruction]) -> bool {
@@ -218,9 +245,7 @@ async fn static_jit_compile_ordered(
         while let Some(Some(result)) = pending_errors.next().now_or_never() {
             let (definition, mut model) = result.expect("error model export task failed");
             cache_error_type(&mut library, &mut cache, &definition, &mut model);
-            errors.push(bin::Instruction {
-                create: Some(bin::instruction::Create::ErrorModel(model)),
-            });
+            errors.push(model);
         }
         if (index + 1).is_multiple_of(256) {
             compiler.collect_garbage(compiler.gadgets.write().await).await;
@@ -229,12 +254,10 @@ async fn static_jit_compile_ordered(
     while let Some(result) = pending_errors.next().await {
         let (definition, mut model) = result.expect("error model export task failed");
         cache_error_type(&mut library, &mut cache, &definition, &mut model);
-        errors.push(bin::Instruction {
-            create: Some(bin::instruction::Create::ErrorModel(model)),
-        });
+        errors.push(model);
     }
     compiler.collect_garbage(compiler.gadgets.write().await).await;
-    library.program.extend(errors);
+    place_error_models(&mut library, errors);
     library
 }
 
@@ -266,6 +289,7 @@ async fn static_jit_compile_sequential(
         });
     }
     let error_models = futures_util::future::join_all(error_model_futures).await;
+    let mut errors = Vec::with_capacity(error_models.len());
     for (error_model_type, mut error_model) in error_models {
         if compact {
             cache_error_type(&mut library, &mut cache, &error_model_type, &mut error_model);
@@ -274,10 +298,9 @@ async fn static_jit_compile_sequential(
                 .error_model_types
                 .push(std::sync::Arc::unwrap_or_clone(error_model_type));
         }
-        library.program.push(bin::Instruction {
-            create: Some(bin::instruction::Create::ErrorModel(error_model)),
-        });
+        errors.push(error_model);
     }
+    place_error_models(&mut library, errors);
     library
 }
 
@@ -540,7 +563,12 @@ mod tests {
         let compiler = jit_compiler::JitCompiler::new();
         compiler.load_library(source.clone()).await;
         let legacy = jit_compiler::JitCompiler::new();
-        legacy.load_library(source).await;
+        legacy.load_library(source.clone()).await;
+        let parallel = static_jit_compile(JitLibrary {
+            program: program.clone(),
+            ..source
+        })
+        .await;
         let expected = static_jit_compile_sequential(
             legacy,
             program.clone(),
@@ -558,6 +586,20 @@ mod tests {
         .await;
         assert_eq!(actual, expected);
         assert!(compiler.gadgets.read().await.is_empty());
+        for library in [&actual, &parallel] {
+            let mut ids = Vec::new();
+            for instruction in &library.program {
+                ids.push(match instruction.create.as_ref().unwrap() {
+                    bin::instruction::Create::Gadget(gadget) => ("gadget", gadget.gid),
+                    bin::instruction::Create::CheckModel(check) => ("check", check.gid),
+                    bin::instruction::Create::ErrorModel(error) => ("error", error.cid),
+                });
+            }
+            let execution_order: Vec<_> = (1..=600)
+                .flat_map(|gid| [("gadget", gid), ("check", gid), ("error", gid)])
+                .collect();
+            assert_eq!(ids, execution_order);
+        }
     }
 
     #[tokio::test]

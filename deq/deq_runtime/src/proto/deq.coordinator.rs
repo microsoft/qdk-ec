@@ -312,9 +312,7 @@ pub mod coordinator_client {
                 .insert(GrpcMethod::new("deq.coordinator.Coordinator", "Execute"));
             self.inner.unary(req, path, codec).await
         }
-        /// Execute instructions in order and return their IDs in the same order. A
-        /// coordinator may hold the response until it can accept the batch, which
-        /// bounds how far a client streams a program ahead of its decoding.
+        /// Execute instructions in order and return their IDs in the same order.
         pub async fn execute_batch(
             &mut self,
             request: impl tonic::IntoRequest<super::InstructionBatch>,
@@ -471,9 +469,7 @@ pub mod coordinator_server {
             &self,
             request: tonic::Request<super::super::bin::Instruction>,
         ) -> std::result::Result<tonic::Response<super::ExecuteResponse>, tonic::Status>;
-        /// Execute instructions in order and return their IDs in the same order. A
-        /// coordinator may hold the response until it can accept the batch, which
-        /// bounds how far a client streams a program ahead of its decoding.
+        /// Execute instructions in order and return their IDs in the same order.
         async fn execute_batch(
             &self,
             request: tonic::Request<super::InstructionBatch>,

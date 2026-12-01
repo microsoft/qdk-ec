@@ -1,11 +1,25 @@
 //! The controller of a static program: it executes the program in every shot
 //! and splits each batch of measurements into its gadgets' decode requests.
 //!
-//! The program streams to the coordinator through `ExecuteBatch` ahead of the
-//! measurements, as far as the coordinator accepts it; each gadget is decoded
-//! only after its instructions were accepted. Measurements are decoded through
-//! `DecodeBatch`, and the readouts of a shot are returned with its last batch
-//! or, for a local subscriber, handed over as `DecodeBatch` responses.
+//! Static programs are prepared offline, as the static compiler and
+//! `generate_large_jit.py --static` write them, and executed as they are:
+//! - in file order, each gadget followed by its check model, then that check
+//!   model's error model, the order the coordinators expect;
+//! - with every instruction ID, gadgets numbered by their position in the
+//!   program: decode requests address the n-th gadget as `gid = n`.
+//!
+//! Only the gadget IDs, which decoding relies on, and the presence of the
+//! others are checked at runtime; programs relying on the format's automatic
+//! ID assignment are rejected, and the coordinator must keep the IDs. A
+//! misordered program fails in the coordinator.
+//!
+//! The program reaches the coordinator through `ExecuteBatch` only as far as
+//! the client asks. A timed client calls [`StaticController::execute_through`]
+//! a lead time before each gadget's completion; otherwise each batch of
+//! measurements executes the gadgets it completes, so without a lead a gadget
+//! is executed together with its measurements. Measurements are decoded
+//! through `DecodeBatch`, and the readouts of a shot are returned with its last
+//! batch or, for a local subscriber, handed over as `DecodeBatch` responses.
 
 use crate::bin;
 use crate::coordinator::{self, CoordinatorClient, ResetRequest};
@@ -47,10 +61,7 @@ pub struct StaticControllerConfig {
     /// the static library (`.deq.bin`, optionally gzip-compressed), see `proto/deq_bin.proto`
     pub filepath: String,
     /// Read the program from `filepath` in every shot rather than holding it in
-    /// memory, for programs too large for it. Instructions are then executed in
-    /// file order, so each gadget's check and error models must follow it as
-    /// closely as the coordinator requires, as `generate_large_jit.py --static`
-    /// writes them; a library held in memory is reordered that way.
+    /// memory, for programs too large for it.
     #[serde(default)]
     pub stream_program: bool,
     #[serde(default)]
@@ -77,91 +88,17 @@ pub struct StaticController {
     /// in execution order, each gadget followed by its check and error models.
     pub library: Arc<bin::Library>,
     /// Measurements of each gadget type.
+    #[cfg_attr(not(feature = "cli"), allow(dead_code))]
     measurements: Arc<HashMap<u64, u32>>,
     coordinator: RwLock<Option<CoordinatorClient>>,
     #[cfg_attr(not(feature = "cli"), allow(dead_code))]
     state: Arc<Mutex<Shot>>,
 }
 
-/// The program instructions the coordinator has accepted in this shot.
-#[derive(Default)]
-struct Executed {
-    state: std::sync::Mutex<ExecutedState>,
-    progress: tokio::sync::Notify,
-}
-
-#[derive(Default)]
-#[cfg_attr(not(feature = "cli"), allow(dead_code))]
-struct ExecutedState {
-    /// Measurement counts of the accepted gadgets not yet decoded, in program order.
-    measurements: VecDeque<u32>,
-    gadgets: usize,
-    total_measurements: usize,
-    /// Accepted measurement-free gadgets not yet seen by the decoding path.
-    free: Vec<usize>,
-    /// `Ok` once the whole program was accepted, or the error that stopped it.
-    end: Option<Result<(), Status>>,
-}
-
-impl Executed {
-    fn accept(&self, counts: &[u32]) {
-        let mut state = self.state.lock().unwrap();
-        for &count in counts {
-            if count == 0 {
-                let index = state.gadgets;
-                state.free.push(index);
-            }
-            state.gadgets += 1;
-            state.total_measurements += count as usize;
-            state.measurements.push_back(count);
-        }
-        drop(state);
-        self.progress.notify_waiters();
-    }
-
-    fn end(&self, result: Result<(), Status>) {
-        self.state.lock().unwrap().end.get_or_insert(result);
-        self.progress.notify_waiters();
-    }
-
-    fn error(&self) -> Option<Status> {
-        match &self.state.lock().unwrap().end {
-            Some(Err(status)) => Some(status.clone()),
-            _ => None,
-        }
-    }
-
-    /// Wait until `ready` holds or the whole program was accepted.
-    ///
-    /// # Errors
-    /// Returns the error that stopped the program first.
-    #[cfg_attr(not(feature = "cli"), allow(dead_code))]
-    async fn wait(&self, ready: impl Fn(&ExecutedState) -> bool) -> Result<(), Status> {
-        loop {
-            let notified = self.progress.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let state = self.state.lock().unwrap();
-                if ready(&state) {
-                    return Ok(());
-                }
-                match &state.end {
-                    Some(Ok(())) => return Ok(()),
-                    Some(Err(status)) => return Err(status.clone()),
-                    None => {}
-                }
-            }
-            notified.await;
-        }
-    }
-}
-
 /// The decoding state of one shot.
 #[cfg_attr(not(feature = "cli"), allow(dead_code))]
 struct Shot {
-    executed: Arc<Executed>,
-    streamer: Option<tokio::task::JoinHandle<()>>,
+    feed: Feed,
     /// The next gadget, in program order, to decode once its measurements arrive.
     next_index: usize,
     /// Measurement-free gadgets below this were decoded ahead of their turn.
@@ -184,10 +121,9 @@ struct Shot {
 }
 
 impl Shot {
-    fn new(executed: Arc<Executed>, streamer: Option<tokio::task::JoinHandle<()>>) -> Self {
+    fn new(feed: Feed) -> Self {
         Self {
-            executed,
-            streamer,
+            feed,
             next_index: 0,
             released: 0,
             outcomes: BitVector::default(),
@@ -210,11 +146,13 @@ enum ProgramSource {
 
 /// A shot's program, in `ExecuteBatch` calls of at most [`EXECUTE_BATCH_SIZE`]
 /// instructions; the last one is flagged.
+#[cfg_attr(not(feature = "cli"), allow(dead_code))]
 enum Batches {
     Memory { library: Arc<bin::Library>, next: usize },
     File(tokio::sync::mpsc::Receiver<Result<(Vec<bin::Instruction>, bool), String>>),
 }
 
+#[cfg_attr(not(feature = "cli"), allow(dead_code))]
 impl Batches {
     fn open(source: ProgramSource) -> Self {
         match source {
@@ -295,7 +233,114 @@ fn instruction_id(instruction: &bin::Instruction, gadgets: &mut u64) -> Result<u
     Ok(id)
 }
 
+/// The program of a shot, executed only as far as its client asks: through a
+/// gadget boundary, or through the gadgets the received measurements complete.
+#[cfg_attr(not(feature = "cli"), allow(dead_code))]
+struct Feed {
+    batches: Batches,
+    /// Instructions read but not yet executed.
+    read: VecDeque<bin::Instruction>,
+    /// Whether `read` holds the rest of the program.
+    exhausted: bool,
+    /// Gadgets read so far, numbering them.
+    numbered: u64,
+    /// Executed gadgets.
+    gadgets: usize,
+    /// Measurement counts of the executed gadgets not yet decoded, in program order.
+    measurements: VecDeque<u32>,
+    /// Measurements of every executed gadget.
+    total_measurements: usize,
+    /// Executed measurement-free gadgets not yet seen by the decoding path.
+    free: Vec<usize>,
+}
+
+#[cfg_attr(not(feature = "cli"), allow(dead_code))]
+impl Feed {
+    fn open(source: ProgramSource) -> Self {
+        Self {
+            batches: Batches::open(source),
+            read: VecDeque::new(),
+            exhausted: false,
+            numbered: 0,
+            gadgets: 0,
+            measurements: VecDeque::new(),
+            total_measurements: 0,
+            free: Vec::new(),
         }
+    }
+
+    /// Whether the whole program was executed.
+    fn ended(&self) -> bool {
+        self.exhausted && self.read.is_empty()
+    }
+
+    /// The next instruction to execute, reading more of the program if needed.
+    async fn peek(&mut self) -> Result<Option<&bin::Instruction>, Status> {
+        while self.read.is_empty() && !self.exhausted {
+            let (instructions, last) = self.batches.next().await?;
+            self.read.extend(instructions);
+            self.exhausted = last;
+        }
+        Ok(self.read.front())
+    }
+
+    /// Execute gadgets, each with the models following it, while `take`
+    /// accepts the next gadget's measurement count.
+    async fn execute_while(
+        &mut self,
+        coordinator: &CoordinatorClient,
+        measurements: &HashMap<u64, u32>,
+        mut take: impl FnMut(u32) -> bool,
+    ) -> Result<(), Status> {
+        let mut instructions = Vec::new();
+        let mut ids = Vec::new();
+        let mut counts = Vec::new();
+        while let Some(instruction) = self.peek().await? {
+            if let Some(bin::instruction::Create::Gadget(gadget)) = &instruction.create {
+                let count = *measurements
+                    .get(&gadget.gtype)
+                    .ok_or_else(|| Status::invalid_argument(format!("unknown gadget type {}", gadget.gtype)))?;
+                if !take(count) {
+                    break;
+                }
+                counts.push(count);
+            }
+            let instruction = self.read.pop_front().unwrap();
+            ids.push(instruction_id(&instruction, &mut self.numbered)?);
+            instructions.push(instruction);
+            if instructions.len() == EXECUTE_BATCH_SIZE {
+                self.execute(coordinator, &mut instructions, &mut ids, &mut counts).await?;
+            }
+        }
+        self.execute(coordinator, &mut instructions, &mut ids, &mut counts).await
+    }
+
+    async fn execute(
+        &mut self,
+        coordinator: &CoordinatorClient,
+        instructions: &mut Vec<bin::Instruction>,
+        ids: &mut Vec<u64>,
+        counts: &mut Vec<u32>,
+    ) -> Result<(), Status> {
+        if instructions.is_empty() {
+            return Ok(());
+        }
+        let accepted = coordinator.execute_batch(std::mem::take(instructions)).await?;
+        if accepted != *ids {
+            return Err(Status::failed_precondition(
+                "the coordinator changed the program's IDs; static programs keep the IDs of their instructions",
+            ));
+        }
+        ids.clear();
+        for count in counts.drain(..) {
+            if count == 0 {
+                self.free.push(self.gadgets);
+            }
+            self.gadgets += 1;
+            self.total_measurements += count as usize;
+            self.measurements.push_back(count);
+        }
+        Ok(())
     }
 }
 
@@ -322,9 +367,7 @@ impl StaticController {
         } else {
             let mut data = Vec::new();
             std::io::Read::read_to_end(&mut crate::jit::sampler::open_jit_file(&path).unwrap(), &mut data).unwrap();
-            let mut library: bin::Library = prost::Message::decode(data.as_slice()).unwrap();
-            library.program = execution_order(std::mem::take(&mut library.program)).unwrap();
-            library
+            prost::Message::decode(data.as_slice()).unwrap()
         };
         let measurements = library
             .gadget_types
@@ -336,7 +379,9 @@ impl StaticController {
             library: Arc::new(library),
             measurements: Arc::new(measurements),
             coordinator: RwLock::new(None),
-            state: Arc::new(Mutex::new(Shot::new(Arc::default(), None))),
+            state: Arc::new(Mutex::new(Shot::new(Feed::open(ProgramSource::Memory(Arc::new(
+                bin::Library::default(),
+            )))))),
         }
     }
 
@@ -378,17 +423,11 @@ impl StaticController {
         self.coordinator.read().await.clone().unwrap()
     }
 
-    /// Reset the coordinator and stream the program into it again.
-    ///
-    /// Returns once the whole program was accepted or the coordinator holds
-    /// back a batch; the rest streams while the shot is decoded.
+    /// Reset the coordinator and start the shot's program from its beginning;
+    /// nothing is executed before the client asks.
     async fn start_shot(&self, coordinator: &CoordinatorClient) -> Result<(), Status> {
         let _span = Span::root("static_program_load", SpanContext::random());
         let mut shot = self.state.lock().await;
-        if let Some(streamer) = shot.streamer.take() {
-            streamer.abort();
-            let _ = streamer.await;
-        }
         shot.pending_decodes.shutdown().await;
         // since a static program should never change, we reset the coordinator to a minimum extent
         coordinator
@@ -403,18 +442,30 @@ impl StaticController {
         } else {
             ProgramSource::Memory(Arc::clone(&self.library))
         };
-        let executed = Arc::new(Executed::default());
-        let (ready, started) = tokio::sync::oneshot::channel();
-        let streamer = tokio::spawn(stream_program(
-            coordinator.clone(),
-            source,
-            Arc::clone(&self.measurements),
-            Arc::clone(&executed),
-            ready,
-        ));
-        *shot = Shot::new(Arc::clone(&executed), Some(streamer));
-        let _ = started.await;
-        executed.error().map_or(Ok(()), Err)
+        *shot = Shot::new(Feed::open(source));
+        Ok(())
+    }
+
+    /// Execute the program through its first `gadgets` gadgets, each with the
+    /// models following it, unless already executed.
+    ///
+    /// Timed clients call this ahead of the gadgets' measurements; decoding
+    /// executes the gadgets it needs otherwise.
+    ///
+    /// # Errors
+    /// Fails if the coordinator rejects the program.
+    #[cfg(feature = "cli")]
+    pub async fn execute_through(&self, gadgets: usize) -> Result<(), Status> {
+        let coordinator = self.wait_until_library_loaded().await;
+        let mut shot = self.state.lock().await;
+        let executed = shot.feed.gadgets;
+        let mut index = executed;
+        shot.feed
+            .execute_while(&coordinator, &self.measurements, |_| {
+                index += 1;
+                index <= gadgets
+            })
+            .await
     }
 }
 
@@ -478,176 +529,294 @@ impl Shot {
         Ok(())
     }
 
-        let request = request.into_inner();
-        let coordinator = self.wait_until_library_loaded().await;
-
-        let outcomes_bv = request
-            .outcomes
-            .ok_or_else(|| Status::invalid_argument("Outcomes.outcomes is required"))?;
-        crate::misc::validation::validate_outcomes(&outcomes_bv, request.loss_mask.as_ref(), outcomes_bv.size)
-            .map_err(Status::invalid_argument)?;
-        let outcomes = crate::misc::bit_vector::unpack_bits(&outcomes_bv.data, outcomes_bv.size);
-        let loss_bits = request
-            .loss_mask
-            .as_ref()
-            .map(|bv| crate::misc::bit_vector::unpack_bits(&bv.data, bv.size));
-
-        let is_complete;
-        {
-            // getting the lock to compute the decode requests and spawn tasks
-            let mut state = self.state.lock().await;
-
-            if state
-                .outcomes
-                .len()
-                .checked_add(outcomes.len())
-                .is_none_or(|size| size > self.info.total_measurements)
-            {
-                return Err(Status::invalid_argument("too many outcomes"));
+    /// Split the received measurements into the decode requests of every
+    /// executed gadget they complete, up to `limit` gadgets, after each
+    /// executed measurement-free gadget.
+    fn ready_gadgets(&mut self, limit: Option<usize>) -> Vec<coordinator::Outcomes> {
+        let mut ready = Vec::new();
+        let mut offset = 0;
+        let available = usize::try_from(self.outcomes.size).unwrap();
+        for index in std::mem::take(&mut self.feed.free) {
+            if index >= self.next_index {
+                ready.push((index, 0, 0));
             }
-            let is_first_call_of_shot = state.decoder_seed.is_none();
-            crate::coordinator::accept_decoder_seed(&mut state.decoder_seed, request.decoder_seed)?;
-
-            // The Some/None choice for `loss_mask` is locked in by the first
-            // decode call of each shot.  Later calls must match that choice.
-            if is_first_call_of_shot {
-                state.loss_mask = loss_bits.clone();
-            } else {
-                match (state.loss_mask.as_mut(), loss_bits.as_ref()) {
-                    (Some(acc), Some(new)) => acc.extend_from_slice(new),
-                    (None, None) => {}
-                    (Some(_), None) => {
-                        return Err(Status::invalid_argument(
-                            "loss_mask was supplied earlier in this shot; subsequent decode \
-                             calls of the same shot must also supply it",
-                        ));
-                    }
-                    (None, Some(_)) => {
-                        return Err(Status::invalid_argument(
-                            "loss_mask was not supplied in the first decode call of this shot; \
-                             subsequent calls must not supply it either",
-                        ));
-                    }
-                }
-            }
-            state.outcomes.extend_from_slice(&outcomes);
-
-            let mut ready = if is_first_call_of_shot {
-                self.info.measurement_free_indices.clone()
-            } else {
-                vec![]
+            self.released = self.released.max(index + 1);
+        }
+        while self.next_index < limit.unwrap_or(usize::MAX) {
+            let Some(&count) = self.feed.measurements.front() else {
+                break;
             };
-            while state.next_index < self.info.accumulated_measurements.len() {
-                if state.outcomes.len() < self.info.accumulated_measurements[state.next_index] {
-                    break; // insufficient outcomes
-                }
-                let previous = state
-                    .next_index
-                    .checked_sub(1)
-                    .map_or(0, |index| self.info.accumulated_measurements[index]);
-                if self.info.accumulated_measurements[state.next_index] > previous {
-                    ready.push(state.next_index);
-                }
-                state.next_index += 1;
+            let count = count as usize;
+            if count > available - offset {
+                break;
             }
-            let mut eager = true;
-            for dispatch_idx in ready {
-                let gid = state.gid_vec[dispatch_idx];
-                let start = if dispatch_idx == 0 {
-                    0
-                } else {
-                    self.info.accumulated_measurements[dispatch_idx - 1]
-                };
-                let end = self.info.accumulated_measurements[dispatch_idx];
-                let slice: Vec<bool> = if start == end {
-                    vec![]
-                } else {
-                    state.outcomes[start..end].into()
-                };
-                let bit_vector = BitVector {
-                    size: slice.len() as u64,
-                    data: crate::misc::bit_vector::pack_bits(&slice),
-                };
-                let loss_mask_bv = state.loss_mask.as_ref().map(|m| {
-                    let loss_slice: Vec<bool> = if start == end { vec![] } else { m[start..end].into() };
-                    BitVector {
-                        size: loss_slice.len() as u64,
-                        data: crate::misc::bit_vector::pack_bits(&loss_slice),
+            self.feed.measurements.pop_front();
+            if count > 0 || self.next_index >= self.released {
+                ready.push((self.next_index, offset, count));
+            }
+            offset += count;
+            self.next_index += 1;
+        }
+        self.decoded_measurements += offset;
+        let seed = self.decoder_seed.flatten();
+        let window = |source: &BitVector, start: usize, length: usize| {
+            if length == 0 {
+                BitVector::default()
+            } else {
+                bit_vector::slice(source, start, length)
+            }
+        };
+        let requests = ready
+            .into_iter()
+            .map(|(index, start, length)| coordinator::Outcomes {
+                gid: u64::try_from(index + 1).unwrap(),
+                outcomes: Some(window(&self.outcomes, start, length)),
+                modifiers: vec![],
+                loss_mask: self.loss_mask.as_ref().map(|mask| window(mask, start, length)),
+                decoder_seed: seed,
+            })
+            .collect();
+        self.outcomes = window(&self.outcomes, offset, available - offset);
+        if let Some(mask) = &mut self.loss_mask {
+            *mask = window(mask, offset, available - offset);
+        }
+        requests
+    }
+}
+
+#[cfg(feature = "cli")]
+impl StaticController {
+    /// Receive the current shot's `DecodeBatch` responses instead of
+    /// collecting their readouts for the shot's last batch; the receiver ends
+    /// once every gadget was decoded.
+    ///
+    /// A subscriber polling the streams itself receives each readout as the
+    /// coordinator sends it, without a task in between.
+    ///
+    /// # Errors
+    /// Fails after the shot's first batch, or if the shot already has a subscriber.
+    pub async fn subscribe_readouts(&self) -> Result<std::sync::mpsc::Receiver<coordinator::ReadoutStream>, Status> {
+        let mut shot = self.state.lock().await;
+        if shot.subscriber.is_some() || shot.decoder_seed.is_some() {
+            return Err(Status::failed_precondition(
+                "subscribe once per shot, after reset and before its first batch",
+            ));
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        shot.subscriber = Some(sender);
+        Ok(receiver)
+    }
+
+    /// Decode `requests`, collecting their readouts in background tasks.
+    ///
+    /// Requests start one at a time without a waiter-task handoff until one is
+    /// pending; the rest are grouped into background tasks so bulk overflow
+    /// does not serialize ingress.
+    async fn dispatch(
+        &self,
+        coordinator: &CoordinatorClient,
+        shot: &mut Shot,
+        requests: Vec<coordinator::Outcomes>,
+    ) -> Result<(), Status> {
+        use futures_util::StreamExt as _;
+        let batch_size = self.config.decode_task_batch_size;
+        let mut eager = true;
+        let mut group: Vec<coordinator::ReadoutStream> = Vec::new();
+        let mut grouped = Vec::new();
+        let mut group_gid = 0;
+        let spawn = |shot: &mut Shot, group: &mut Vec<coordinator::ReadoutStream>, gid: u64| {
+            let readouts = futures_util::stream::select_all(std::mem::take(group));
+            let collecting = Box::pin(collect_readouts(readouts));
+            shot.pending_decodes
+                .spawn(crate::misc::poll_trace::TracedPolls::new(collecting, gid));
+        };
+        for request in requests {
+            if eager {
+                let gid = request.gid;
+                let mut readouts = coordinator.decode_batch(vec![request]).await;
+                match futures_util::future::poll_immediate(readouts.next()).await {
+                    Some(Some(result)) => {
+                        shot.deliver(result)?;
+                        continue;
                     }
-                });
-                let decoder_seed = state.decoder_seed.flatten();
-
-                let coordinator_clone = coordinator.clone();
-                let mut decoding = Box::pin(async move {
-                    coordinator_clone
-                        .decode(coordinator::Outcomes {
-                            gid,
-                            outcomes: Some(bit_vector),
-                            modifiers: vec![],
-                            loss_mask: loss_mask_bv,
-                            decoder_seed,
-                        })
-                        .await
-                        .map(|readouts| (dispatch_idx, readouts))
-                });
-                // Start one pending request without a waiter-task handoff.
-                // Bulk overflow stays asynchronous instead of serializing ingress.
-                if let Some(result) = if eager {
-                    futures_util::future::poll_immediate(&mut decoding).await
-                } else {
-                    None
-                } {
-                    let (index, readouts) = result?;
-                    state.pending_readouts[index] = Some(readouts);
-                } else {
-                    eager = false;
-                    state.pending_decodes.spawn(decoding);
+                    Some(None) => return Err(Status::internal("the coordinator returned no readouts")),
+                    None => {
+                        eager = false;
+                        group_gid = gid;
+                        group.push(readouts);
+                    }
                 }
+            } else {
+                if group.is_empty() && grouped.is_empty() {
+                    group_gid = request.gid;
+                }
+                grouped.push(request);
             }
-            is_complete = state.next_index == self.info.accumulated_measurements.len();
-
-            // Drain already-completed tasks so the final call has less to join
-            while let Some(res) = state.pending_decodes.try_join_next() {
-                let (idx, readouts) = res.map_err(|e| Status::internal(format!("join error: {}", e)))??;
-                state.pending_readouts[idx] = Some(readouts);
+            if group.len() + grouped.len() == batch_size {
+                group.push(coordinator.decode_batch(std::mem::take(&mut grouped)).await);
+                spawn(shot, &mut group, group_gid);
             }
         }
+        if !grouped.is_empty() {
+            group.push(coordinator.decode_batch(grouped).await);
+        }
+        if !group.is_empty() {
+            spawn(shot, &mut group, group_gid);
+        }
+        Ok(())
+    }
+
+    /// Deliver a batch through an explicit cumulative gadget boundary.
+    ///
+    /// Timed local callers use this boundary to decode the gadgets completed
+    /// by their own deadlines. `None` decodes every gadget the measurements
+    /// complete. Each gadget is decoded once the coordinator accepted it.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "One batch validates its input, then splits and dispatches it under the shot lock."
+    )]
+    pub async fn decode_gadgets_through(
+        &self,
+        request: Request<coordinator::Outcomes>,
+        completed_gadgets: Option<usize>,
+    ) -> Result<Response<BatchReadouts>, Status> {
+        let mut phases = crate::decoder::worker_trace::WorkerTrace::root(
+            "static_batch",
+            crate::misc::fastrace::system_diagnostics_enabled(),
+        );
+        phases.property("completed_gadgets", || format!("{completed_gadgets:?}"));
+        let request = request.into_inner();
+        let coordinator = self.wait_until_library_loaded().await;
+        phases.event("controller_ready");
+        let outcomes = request
+            .outcomes
+            .ok_or_else(|| Status::invalid_argument("Outcomes.outcomes is required"))?;
+        crate::misc::validation::validate_outcomes(&outcomes, request.loss_mask.as_ref(), outcomes.size)
+            .map_err(Status::invalid_argument)?;
+        let loss_bits = request.loss_mask;
+        phases.event("input_validated");
+
+        let mut shot = self.state.lock().await;
+        phases.event("state_acquired");
+        phases.resources("batch_start");
+        phases.property("first_gadget", || shot.next_index.to_string());
+        phases.property("pending_before", || shot.pending_decodes.len().to_string());
+        let received = shot.decoded_measurements + usize::try_from(shot.outcomes.size + outcomes.size).unwrap();
+        if let Some(limit) = completed_gadgets {
+            let mut index = shot.feed.gadgets;
+            shot.feed
+                .execute_while(&coordinator, &self.measurements, |_| {
+                    index += 1;
+                    index <= limit
+                })
+                .await?;
+        } else {
+            let mut total = shot.feed.total_measurements;
+            shot.feed
+                .execute_while(&coordinator, &self.measurements, |count| {
+                    total += count as usize;
+                    total <= received
+                })
+                .await?;
+        }
+        phases.event("program_executed");
+        if shot.feed.ended() && received > shot.feed.total_measurements {
+            return Err(Status::invalid_argument("too many outcomes"));
+        }
+        if let Some(limit) = completed_gadgets {
+            if limit < shot.next_index || limit > shot.feed.gadgets {
+                return Err(Status::invalid_argument("invalid cumulative gadget boundary"));
+            }
+            let through = shot.decoded_measurements
+                + shot
+                    .feed
+                    .measurements
+                    .range(..limit - shot.next_index)
+                    .map(|&count| count as usize)
+                    .sum::<usize>();
+            if through != received {
+                return Err(Status::invalid_argument(
+                    "outcomes do not match the cumulative gadget boundary",
+                ));
+            }
+        }
+        let first_call = shot.decoder_seed.is_none();
+        let mut seed = shot.decoder_seed;
+        coordinator::accept_decoder_seed(&mut seed, request.decoder_seed)?;
+        // The Some/None choice for `loss_mask` is locked in by the first
+        // decode call of each shot.  Later calls must match that choice.
+        match (first_call, shot.loss_mask.is_some(), loss_bits.is_some()) {
+            (true, ..) | (false, true, true) | (false, false, false) => {}
+            (false, true, false) => {
+                return Err(Status::invalid_argument(
+                    "loss_mask was supplied earlier in this shot; subsequent decode \
+                     calls of the same shot must also supply it",
+                ));
+            }
+            (false, false, true) => {
+                return Err(Status::invalid_argument(
+                    "loss_mask was not supplied in the first decode call of this shot; \
+                     subsequent calls must not supply it either",
+                ));
+            }
+        }
+        shot.decoder_seed = seed;
+        let carried = shot.outcomes.size > 0;
+        if carried {
+            bit_vector::append(&mut shot.outcomes, &outcomes);
+        } else {
+            shot.outcomes = outcomes;
+        }
+        if let Some(bits) = loss_bits {
+            match shot.loss_mask.as_mut() {
+                Some(mask) if carried => bit_vector::append(mask, &bits),
+                _ => shot.loss_mask = Some(bits),
+            }
+        }
+        phases.event("outcomes_buffered");
+
+        let requests = shot.ready_gadgets(completed_gadgets);
+        if let Some(subscriber) = &shot.subscriber {
+            let mut requests = requests.into_iter().peekable();
+            while requests.peek().is_some() {
+                let group = requests.by_ref().take(self.config.decode_task_batch_size).collect();
+                subscriber
+                    .send(coordinator.decode_batch(group).await)
+                    .map_err(|_| Status::cancelled("the readout subscriber stopped before the shot ended"))?;
+            }
+        } else {
+            self.dispatch(&coordinator, &mut shot, requests).await?;
+        }
+        let is_complete = shot.feed.ended() && shot.next_index == shot.feed.gadgets;
+        phases.event("dispatched");
+
+        // Drain already-completed tasks so the final call has less to join
+        while let Some(joined) = shot.pending_decodes.try_join_next() {
+            shot.collect(joined)?;
+        }
+        phases.event("drained");
+        phases.resources("batch_end");
+        phases.property("pending_after", || shot.pending_decodes.len().to_string());
 
         if !is_complete {
             // Partial measurement batch: return empty readouts (tasks are running in background)
             return Ok(Response::new(BatchReadouts::default()));
         }
-
-        // All measurements received: wait for remaining pending decode tasks to complete
-        {
-            let mut state = self.state.lock().await;
-            // First, drain all already-completed tasks without blocking
-            while let Some(res) = state.pending_decodes.try_join_next() {
-                let (idx, readouts) = res.map_err(|e| Status::internal(format!("join error: {}", e)))??;
-                state.pending_readouts[idx] = Some(readouts);
-            }
-            // Then await any still-running tasks (typically just the last spawned one)
-            while let Some(res) = state.pending_decodes.join_next().await {
-                let (idx, readouts) = res.map_err(|e| Status::internal(format!("join error: {}", e)))??;
-                state.pending_readouts[idx] = Some(readouts);
-            }
+        while let Some(joined) = shot.pending_decodes.join_next().await {
+            shot.collect(joined)?;
         }
-
-        // Gather all readouts in order
-        let state = self.state.lock().await;
-        let readouts = state
-            .pending_readouts
-            .iter()
-            .cloned()
+        if shot.subscriber.take().is_some() {
+            return Ok(Response::new(BatchReadouts::default()));
+        }
+        let readouts = std::mem::take(&mut shot.readouts);
+        if readouts.len() != shot.next_index {
+            return Err(Status::internal("missing readouts"));
+        }
+        let readouts = readouts
+            .into_iter()
             .map(|readouts| readouts.ok_or_else(|| Status::internal("missing readouts")))
             .collect::<Result<_, _>>()?;
         Ok(Response::new(BatchReadouts { readouts }))
-    }
-
-    async fn reset(&self, _request: Request<()>) -> std::result::Result<Response<()>, Status> {
-        let mut coordinator = self.wait_until_library_loaded().await;
-        self.reset_and_instantiate_all(&mut coordinator).await;
-        Ok(Response::new(()))
     }
 }
 
