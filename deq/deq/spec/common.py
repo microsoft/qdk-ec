@@ -1,6 +1,8 @@
+import gc
 from typing import TypeVar, Generic
 from abc import ABC
-from collections.abc import Hashable, Iterable
+from collections.abc import Hashable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from binar import BitMatrix, BitVector, solve
 import deq.proto.util_pb2 as util_pb
@@ -23,6 +25,23 @@ class NoViolations(ABC):
 
 
 Index = TypeVar("Index", bound=Hashable)
+
+
+@contextmanager
+def gc_paused() -> Iterator[None]:
+    """Pause cyclic garbage collection while building large acyclic structures.
+
+    Expanding or merging a large program allocates millions of small containers
+    that stay alive; every full collection would rescan them all. Usable as a
+    decorator; nesting is safe, and the previous state is restored on exit.
+    """
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 @dataclass
@@ -49,7 +68,7 @@ class Bijection(Generic[Index], NoViolations):
         return Bijection(atob=self.btoa.copy(), btoa=self.atob.copy())
 
 
-@dataclass(frozen=True, kw_only=True, eq=True)
+@dataclass(frozen=True, kw_only=True, eq=True, slots=True)
 class LocalObservableIndex:
     port: int  # port index of the gadget
     observable_index: int  # local observable index of the port
@@ -60,46 +79,46 @@ class LocalObservableIndex:
         )
 
 
-@dataclass(frozen=True, kw_only=True, eq=True)
+@dataclass(frozen=True, kw_only=True, eq=True, slots=True)
 class ObservableIndex:
     gid: int  # gadget id
     port: int  # port index of the gadget
     observable_index: int  # local observable index of the port
 
 
-@dataclass(frozen=True, kw_only=True, eq=True)
+@dataclass(frozen=True, kw_only=True, eq=True, slots=True)
 class MeasurementIndex:
     gid: int  # gadget id
     measurement_index: int  # local measurement index of the gadget
 
 
-@dataclass(frozen=True, kw_only=True, eq=True)
+@dataclass(frozen=True, kw_only=True, eq=True, slots=True)
 class PortIndex:
     gid: int  # gadget id
     port_index: int  # local port index of the gadget
 
 
-@dataclass(frozen=True, kw_only=True, eq=True)
+@dataclass(frozen=True, kw_only=True, eq=True, slots=True)
 class InputPortIndex(PortIndex): ...
 
 
-@dataclass(frozen=True, kw_only=True, eq=True)
+@dataclass(frozen=True, kw_only=True, eq=True, slots=True)
 class OutputPortIndex(PortIndex): ...
 
 
-@dataclass(frozen=True, kw_only=True, eq=True)
+@dataclass(frozen=True, kw_only=True, eq=True, slots=True)
 class ReadoutIndex:
     gid: int  # gadget id
     readout_index: int  # local readout index of the gadget
 
 
-@dataclass(frozen=True, kw_only=True, eq=True)
+@dataclass(frozen=True, kw_only=True, eq=True, slots=True)
 class CheckIndex:
     cid: int  # check model id
     check_index: int  # local check index of the check model
 
 
-@dataclass(frozen=True, kw_only=True, eq=True)
+@dataclass(frozen=True, kw_only=True, eq=True, slots=True)
 class ErrorIndex:
     eid: int  # error model id
     error_index: int  # local error index of the error model

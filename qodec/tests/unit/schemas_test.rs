@@ -6,6 +6,7 @@ mod common;
 
 use super::{Document, ingest_artifacts, load_manifest, parse_bundle_str};
 use jsonschema::Validator;
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -13,14 +14,137 @@ fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn load_schema(filename: &str) -> Validator {
+const ARTIFACT_SCHEMAS: [&str; 6] = [
+    "manifest_schema.json",
+    "layer_schema.json",
+    "instruction_set_schema.json",
+    "instruction_schema.json",
+    "code_definition_schema.json",
+    "gadget_schema.json",
+];
+
+fn read_schema(filename: &str) -> serde_json::Value {
     let path = repo_root().join("schemas").join(filename);
     let raw =
         std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("could not read {}: {error}", path.display()));
-    let schema: serde_json::Value = serde_json::from_str(&raw)
-        .unwrap_or_else(|error| panic!("schema {} is not valid JSON: {error}", path.display()));
-    Validator::new(&schema)
-        .unwrap_or_else(|error| panic!("schema {} is not a valid JSON schema: {error}", path.display()))
+    serde_json::from_str(&raw).unwrap_or_else(|error| panic!("schema {} is not valid JSON: {error}", path.display()))
+}
+
+/// The bundle schema refers to the artifact schemas by relative filename,
+/// which resolves against the validator's default base URI.
+fn load_schema(filename: &str) -> Validator {
+    let resources = ARTIFACT_SCHEMAS.map(|filename| {
+        let resource = jsonschema::Resource::from_contents(read_schema(filename))
+            .unwrap_or_else(|error| panic!("schema {filename} is not a resource: {error}"));
+        (format!("json-schema:///{filename}"), resource)
+    });
+    jsonschema::options()
+        .with_resources(resources.into_iter())
+        .build(&read_schema(filename))
+        .unwrap_or_else(|error| panic!("schema {filename} is not a valid JSON schema: {error}"))
+}
+
+fn load_bundle_schema() -> Validator {
+    load_schema("bundle_schema.json")
+}
+
+fn bundle_documents(content: &str, label: &str) -> Vec<serde_json::Value> {
+    serde_yaml::Deserializer::from_str(content)
+        .map(|document| {
+            let value = serde_yaml::Value::deserialize(document).unwrap_or_else(|error| panic!("{label}: {error}"));
+            yaml_to_json(&value, label)
+        })
+        .collect()
+}
+
+#[test]
+fn instruction_file_entries_and_documents_match_their_schemas() {
+    let instruction = serde_json::json!({"mnemonic": "reset", "description": "", "out": ["qubit"]});
+    let isa = serde_json::json!({
+        "name": "logical", "blocks": {"qubit": 1},
+        "instructions": ["definitions/reset.instruction.yaml", instruction]
+    });
+    let validator = load_schema("instruction_set_schema.json");
+    assert!(validator.is_valid(&isa));
+    let instruction_validator = load_schema("instruction_schema.json");
+    assert!(instruction_validator.is_valid(&instruction));
+    assert!(!instruction_validator.is_valid(&isa));
+    assert!(!instruction_validator.is_valid(&serde_json::json!([instruction])));
+    assert!(!instruction_validator.is_valid(&serde_json::json!("another.instruction.yaml")));
+
+    for entry in [
+        serde_json::json!(""),
+        serde_json::Value::Null,
+        serde_json::json!(17),
+        serde_json::json!([]),
+        serde_json::json!({"file": "reset.instruction.yaml"}),
+    ] {
+        let mut malformed = isa.clone();
+        malformed["instructions"] = serde_json::json!([entry]);
+        assert!(!validator.is_valid(&malformed), "{malformed}");
+    }
+    let envelope = serde_json::json!({"reset.instruction.yaml": instruction});
+    assert!(load_bundle_schema().is_valid(&envelope));
+}
+
+#[test]
+fn layer_file_entries_and_documents_match_their_schemas() {
+    let layer = serde_json::json!({"instruction_set": "isa", "codes": {"qubit": "code"}});
+    let manifest = serde_json::json!({"layers": ["nested/layer.layer.yaml", layer]});
+    assert!(load_schema("manifest_schema.json").is_valid(&manifest));
+    assert!(load_schema("layer_schema.json").is_valid(&layer));
+    assert!(load_bundle_schema().is_valid(&serde_json::json!({"nested/layer.layer.yaml": layer})));
+    assert!(load_bundle_schema().is_valid(&serde_json::json!({"nested/layer.yaml": layer})));
+    assert!(!load_bundle_schema().is_valid(&serde_json::json!({"nested/layer.yaml": {"invalid": true}})));
+    for entry in [
+        serde_json::json!(""),
+        serde_json::Value::Null,
+        serde_json::json!(17),
+        serde_json::json!({}),
+    ] {
+        assert!(!load_schema("manifest_schema.json").is_valid(&serde_json::json!({"layers": [entry]})));
+    }
+}
+
+#[test]
+fn reference_selected_schema_validation_follows_layer_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let manifest = directory.path().join("entry");
+    std::fs::write(&manifest, "layers: [layer]\n").unwrap();
+    std::fs::write(directory.path().join("layer"), "instruction_set: isa\n").unwrap();
+    std::fs::write(
+        directory.path().join("isa"),
+        "name: logical\nblocks: {}\ninstructions: []\n",
+    )
+    .unwrap();
+    let (failures, counts) = validate_referenced_artifacts(&[manifest], &artifact_validators());
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(counts.get("layer"), Some(&1));
+}
+
+#[test]
+fn reference_selected_schema_validation_follows_instruction_files() {
+    let directory = tempfile::tempdir().unwrap();
+    let manifest = directory.path().join("entry");
+    std::fs::write(&manifest, "layers: [{instruction_set: logical}]\n").unwrap();
+    std::fs::write(
+        directory.path().join("logical"),
+        "name: logical\nblocks: {}\ninstructions: [reset]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.path().join("reset"),
+        "mnemonic: reset\ndescription: Loaded fragment.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        directory.path().join("unused.instruction.yaml"),
+        "not: an_instruction\n",
+    )
+    .unwrap();
+    let (failures, counts) = validate_referenced_artifacts(&[manifest], &artifact_validators());
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(counts.get("instruction"), Some(&1));
 }
 
 #[test]
@@ -147,6 +271,7 @@ fn validation_units(path: &Path) -> Vec<ValidationUnit> {
     let mut visit = |relative: &Path, kind: &'static str, document: &Document| {
         let role = match kind {
             "instruction set" => "instruction_set",
+            "instruction" => "instruction",
             "check list" => "checks",
             "readout list" => "readouts",
             "circuit source" => "source",
@@ -430,7 +555,9 @@ fn implements_schema_and_parser_split_at_the_last_hash() {
 fn artifact_validators() -> BTreeMap<&'static str, Validator> {
     [
         ("manifest", "manifest_schema.json"),
+        ("layer", "layer_schema.json"),
         ("instruction_set", "instruction_set_schema.json"),
+        ("instruction", "instruction_schema.json"),
         ("code", "code_definition_schema.json"),
         ("gadget", "gadget_schema.json"),
     ]
@@ -505,7 +632,7 @@ fn examples_match_schemas() {
     );
     let (failures, counts) = validate_referenced_artifacts(&manifests, &validators);
     assert_eq!(counts.get("manifest"), Some(&manifests.len()));
-    for role in validators.keys() {
+    for role in ["manifest", "instruction_set", "code", "gadget"] {
         assert!(
             counts.get(role).is_some_and(|count| *count > 0),
             "no {role} artifacts validated"
@@ -519,6 +646,90 @@ fn examples_match_schemas() {
         failures.join("\n\n")
     );
     println!("Schema-validated referenced artifacts by role: {counts:?}");
+}
+
+#[test]
+fn example_bundles_match_bundle_schema() {
+    let validator = load_bundle_schema();
+    let mut bundles = 0;
+    let mut failures = Vec::new();
+    for path in common::example_manifests() {
+        let content = std::fs::read_to_string(&path).expect("read example");
+        if parse_bundle_str(&content, &path).expect("parse example").is_none() {
+            continue;
+        }
+        bundles += 1;
+        for (index, document) in bundle_documents(&content, &path.display().to_string())
+            .iter()
+            .enumerate()
+        {
+            for error in validator.iter_errors(document) {
+                failures.push(format!(
+                    "{} document {index} at /{}: {error}",
+                    path.display(),
+                    error.instance_path
+                ));
+            }
+        }
+    }
+    assert!(
+        bundles >= 8,
+        "the example corpus is walked, not listed; {bundles} bundles found"
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn bundle_schema_checks_only_conventionally_named_entries() {
+    let validator = load_bundle_schema();
+    let manifest = serde_json::json!({"layers": [{"instruction_set": "top"}, {"instruction_set": "physical"}]});
+    for document in [
+        serde_json::json!({"qodec.yaml": manifest}),
+        serde_json::json!({"catalog/repetition3.qodec.yaml": manifest}),
+        serde_json::json!({"x.gadget.yaml": {"circuit": []}}),
+        serde_json::json!({"protocol": {"not": "a manifest"}}),
+        serde_json::json!({"idle.stim": "M 0"}),
+        serde_json::json!(null),
+    ] {
+        assert!(validator.is_valid(&document), "schema rejected {document}");
+    }
+    for document in [
+        serde_json::json!({"qodec.yaml": {"layer": []}}),
+        serde_json::json!({"x.isa.yaml": {"name": "isa"}}),
+        serde_json::json!({"x.code.yaml": {"name": "code"}}),
+        serde_json::json!({"x.gadget.yaml": {"circuitt": []}}),
+        serde_json::json!({"a.stim": "M 0", "b.stim": "M 1"}),
+        serde_json::json!({}),
+        serde_json::json!("M 0"),
+    ] {
+        assert!(!validator.is_valid(&document), "schema accepted {document}");
+    }
+}
+
+#[test]
+fn bundle_schema_rejects_loadable_bundles_with_misleading_suffixes() {
+    let documents = [
+        serde_json::json!({"protocol": {"layers": [
+            {"instruction_set": "isa.code.yaml", "gadgets": {"idle": "idle.isa.yaml"}},
+            {"instruction_set": "isa.code.yaml"}
+        ]}}),
+        serde_json::json!({"isa.code.yaml": {"name": "draft", "blocks": {}, "instructions": [
+            {"mnemonic": "idle", "description": ""}
+        ]}}),
+        serde_json::json!({"idle.isa.yaml": {"circuit": []}}),
+    ];
+    let bundle = documents
+        .iter()
+        .map(|document| serde_yaml::to_string(document).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n---\n");
+    let directory = tempfile::tempdir().expect("temp dir");
+    let path = directory.path().join("bundle.yaml");
+    std::fs::write(&path, bundle).unwrap();
+    crate::Qodec::load(&path).expect("reference fields, not suffixes, determine artifact types");
+    let validator = load_bundle_schema();
+    let valid: Vec<_> = documents.iter().map(|document| validator.is_valid(document)).collect();
+    assert_eq!(valid, [true, false, false]);
 }
 
 const ROLE_REFERENCE_BUNDLE: &str = concat!(

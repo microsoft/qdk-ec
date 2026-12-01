@@ -57,6 +57,127 @@ COMPOSE Factory { Prepare 0 FilterWrapper 0 OUTPUT C 0 }
 """
 
 
+class TestAssertEqParity:
+    @staticmethod
+    def compile(terms: str):
+        from deq.cli.jit import compile_program_for_jit
+
+        library = jit_pb.JitLibrary()
+        gadget = library.gadget_types.add()
+        gadget.base.name = "Read"
+        gadget.base.gtype = 1
+        gadget.base.readouts.add()
+        program = parse(
+            f"PROGRAM P {{ Read() Read() Read() ASSERT_EQ {terms} }}"
+        ).definitions[0]
+        return compile_program_for_jit(library, program)[1], program
+
+    @pytest.mark.parametrize(
+        "terms,indices,expected",
+        [
+            ("rec[-1] 0", [2], False),
+            ("rec[-1] 1", [2], True),
+            ("rec[-3] rec[-2] rec[-1] 1", [0, 1, 2], True),
+            ("rec[-2] rec[-1]", [1, 2], False),
+            ("rec[-1]", [2], False),
+            ("1 rec[-2] 0 rec[-1] 1", [1, 2], False),
+            ("rec[-1] rec[-1]", [2, 2], False),
+            ("0", [], False),
+            ("1", [], True),
+            ("1 1", [], False),
+        ],
+    )
+    def test_compiled_parity_and_rhai(self, terms, indices, expected):
+        from deq.cli.jit import _render_rhai_assertion_block
+
+        assertions, program = self.compile(terms)
+        assert assertions == [(indices, expected, f"ASSERT_EQ {terms}")]
+        script = _render_rhai_assertion_block(assertions, program)
+        parity = " ^ ".join(f"readouts[{index}]" for index in indices) or "false"
+        expected_bit = "true" if expected else "false"
+        assert f"if ({parity}) != {expected_bit} {{ return true; }}" in script
+        assert f"// ASSERT_EQ {terms}" in script
+
+    @pytest.mark.parametrize("target", ["rec[-0]", "rec[-4]"])
+    def test_rejects_out_of_range_readout(self, target):
+        with pytest.raises(ValueError, match="out of range"):
+            self.compile(f"rec[-1] {target} 0")
+
+    @pytest.mark.parametrize("target", ["2", "!1"])
+    def test_rejects_invalid_value(self, target):
+        with pytest.raises(ValueError, match="literal bits 0 or 1"):
+            self.compile(f"rec[-1] {target}")
+
+    def test_rejects_empty_programmatic_assertion(self):
+        from deq.cli.jit import compile_program_for_jit
+        from deqagram import AssertStatement, ProgramDefinition
+
+        with pytest.raises(ValueError, match="requires at least one value"):
+            compile_program_for_jit(
+                jit_pb.JitLibrary(),
+                ProgramDefinition(name="P", body=[AssertStatement(targets=[])]),
+            )
+
+    def test_repeat_and_subprogram_resolve_each_readout(self):
+        from deq.cli.jit import compile_program_for_jit
+
+        source = parse("""
+            CODE C [[1,1]] { LOGICAL X0 Z0 }
+            GADGET Read { R 0 M 0 READOUT M0 }
+            PROGRAM Sub { Read() ASSERT_EQ rec[-1] rec[-1] 0 }
+            PROGRAM Main {
+                REPEAT 2 { Sub() }
+                ASSERT_EQ rec[-2] rec[-1]
+            }
+        """)
+        subprogram, program = source.definitions[-2:]
+        _, assertions = compile_program_for_jit(
+            build_jit_library(source), program, {"Sub": subprogram, "Main": program}
+        )
+        assert [indices for indices, _, _ in assertions] == [[0, 0], [1, 1], [0, 1]]
+
+    @pytest.mark.parametrize("expected,errors", [(0, 0), (1, 20)])
+    def test_simulator_evaluates_many_body_assertion(self, tmp_path, expected, errors):
+        import re
+        import subprocess
+        import sys
+
+        source = tmp_path / "parity.deq"
+        source.write_text("""
+            GADGET Read {
+                R 0 1 2
+                H 0 1
+                CX 0 2 1 2
+                M 0 1 2
+                READOUT M0
+                READOUT M1
+                READOUT M2
+            }
+        """ + f"""
+            PROGRAM P {{
+                Read()
+                ASSERT_EQ rec[-3] rec[-2] rec[-1] {expected}
+            }}
+        """, encoding="utf8")
+        result = subprocess.run(
+            [
+                sys.executable, "-m", "deq", "simulate", "ler", str(source),
+                "--program", "P", "--shots", "20", "--errors", "100",
+                "--batch-size", "20", "--seed", "42", "--jobs", "1",
+                "--skip-mako-warning",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        shot_count = re.search(r"Shots:\s+(\d+)", result.stdout)
+        error_count = re.search(r"Logical errors:\s+(\d+)", result.stdout)
+        assert shot_count is not None and error_count is not None, result.stdout
+        assert int(shot_count.group(1)) == 20
+        assert int(error_count.group(1)) == errors
+
+
 @pytest.mark.filterwarnings("error::UserWarning")  # turn UserWarnings into errors for these tests
 class TestPrivateGadgets:
     @pytest.mark.parametrize("builder", [build_jit_library, build_jit_program])
@@ -648,6 +769,8 @@ class TestConditionalCorrections:
         assert len(rcc.remote_readouts) == 1
         assert rcc.remote_readouts[0].gid == 3
         assert rcc.remote_readouts[0].readout_index == 0
+        assert instructions[2].gadget.expected_remote_references == 1
+        assert instructions[0].gadget.expected_remote_references == 0
         # X on logical qubit 0 flips the LZ_0 column (row 1).
         assert list(rcc.correction.i) == [1]
         assert list(rcc.correction.j) == [0]
@@ -680,7 +803,7 @@ class TestConditionalCorrections:
     ) -> None:
         """Multiple CONDITIONALs on the same ptype reuse the same identity gtype."""
         before = len(trivial_code_k3_jit_library.gadget_types)
-        parse_jit_program(
+        instructions = parse_jit_program(
             trivial_code_k3_jit_library,
             "PrepareZ OUT(0)\n"
             "PrepareZ OUT(1)\n"
@@ -689,6 +812,7 @@ class TestConditionalCorrections:
             "CONDITIONAL rec[-1] Z0 0\n"
             "MeasureZ IN(0)",
         )
+        assert instructions[2].gadget.expected_remote_references == 2
         after = len(trivial_code_k3_jit_library.gadget_types)
         # Only ONE new gtype should be added even for multiple CONDITIONALs on
         # the same port type.
@@ -874,6 +998,38 @@ class TestRepeatInProgram:
 class TestNestedPrograms:
     """Test sub-program inlining (calling a PROGRAM from another PROGRAM)."""
 
+    @pytest.mark.parametrize("call", ["Outer 5", "Outer IN(5) OUT(5)"])
+    def test_positional_gadgets_in_nested_programs(
+        self, trivial_code_k3_jit_library: jit_pb.JitLibrary, call: str
+    ) -> None:
+        from deqagram import ProgramDefinition
+
+        parsed = parse("""
+PROGRAM Inner {
+    INPUT ThreeQubitCode 0
+    PrepareZ 9
+    MeasureZ 9
+    REPEAT 2 { Idle 0 }
+    OUTPUT ThreeQubitCode 0
+}
+PROGRAM Outer { INPUT ThreeQubitCode 0 Inner 0 OUTPUT ThreeQubitCode 0 }
+""")
+        definitions = {
+            definition.name: definition
+            for definition in parsed.definitions
+            if isinstance(definition, ProgramDefinition)
+        }
+        nested = parse_jit_program(
+            trivial_code_k3_jit_library,
+            f"PrepareZ 5\n{call}\nMeasureZ 5",
+            program_defs=definitions,
+        )
+        inlined = parse_jit_program(
+            trivial_code_k3_jit_library,
+            "PrepareZ 5\nPrepareZ 6\nMeasureZ 6\nIdle 5\nIdle 5\nMeasureZ 5",
+        )
+        assert nested == inlined
+
     def test_sub_program_equivalent_to_inline(
         self, trivial_code_k3_jit_library: jit_pb.JitLibrary
     ) -> None:
@@ -885,6 +1041,7 @@ class TestNestedPrograms:
             "PROGRAM PrepareAndIdle {\n"
             "    PrepareZ OUT(0)\n"
             "    Idle IN(0) OUT(0)\n"
+            "    OUTPUT ThreeQubitCode 0\n"
             "}\n"
         )
         sub_def = [d for d in sub_deq.definitions if isinstance(d, ProgramDefinition)][
@@ -916,6 +1073,7 @@ class TestNestedPrograms:
             "PROGRAM PrepareAndIdle {\n"
             "    PrepareZ OUT(0)\n"
             "    Idle IN(0) OUT(0)\n"
+            "    OUTPUT ThreeQubitCode 0\n"
             "}\n"
         )
         sub_def = [d for d in sub_deq.definitions if isinstance(d, ProgramDefinition)][
@@ -945,6 +1103,7 @@ class TestNestedPrograms:
 
         parsed = parse_deq(
             "PROGRAM IdleAndMeasure {\n"
+            "    INPUT ThreeQubitCode 0\n"
             "    Idle IN(0) OUT(0)\n"
             "    MeasureZ IN(0)\n"
             "}\n"
@@ -964,7 +1123,7 @@ class TestNestedPrograms:
         )
         nested = parse_jit_program(
             trivial_code_k3_jit_library,
-            "Full 0",
+            "Full()",
             program_defs={**defs, "Full": full_def},
         )
 
@@ -981,10 +1140,14 @@ class TestNestedPrograms:
 
         parsed = parse_deq(
             "PROGRAM A {\n"
+            "    INPUT ThreeQubitCode 0\n"
             "    B IN(0) OUT(0)\n"
+            "    OUTPUT ThreeQubitCode 0\n"
             "}\n"
             "PROGRAM B {\n"
+            "    INPUT ThreeQubitCode 0\n"
             "    A IN(0) OUT(0)\n"
+            "    OUTPUT ThreeQubitCode 0\n"
             "}\n"
         )
         defs = {
@@ -1007,6 +1170,7 @@ class TestNestedPrograms:
 
         sub_deq = parse_deq(
             "PROGRAM NeedsInput {\n"
+            "    INPUT ThreeQubitCode 0\n"
             "    Idle IN(0) OUT(0)\n"
             "    MeasureZ IN(0)\n"
             "}\n"
@@ -1029,7 +1193,7 @@ class TestNestedPrograms:
         from deqagram import ProgramDefinition
         from deq.circuit.parser import parse as parse_deq
 
-        sub_deq = parse_deq("PROGRAM HasOutput {\n" "    PrepareZ OUT(0)\n" "}\n")
+        sub_deq = parse_deq("PROGRAM HasOutput {\nPrepareZ 0\nOUTPUT ThreeQubitCode 0\n}\n")
         sub_def = [d for d in sub_deq.definitions if isinstance(d, ProgramDefinition)][
             0
         ]
@@ -1052,6 +1216,7 @@ class TestNestedPrograms:
             "PROGRAM PrepareWithX0 {\n"
             "    PrepareZ OUT(0)\n"
             "    VIRTUAL X0 0\n"
+            "    OUTPUT ThreeQubitCode 0\n"
             "}\n"
         )
         sub_def = [d for d in sub_deq.definitions if isinstance(d, ProgramDefinition)][
@@ -1074,6 +1239,47 @@ class TestNestedPrograms:
         assert list(t1.i) == list(t2.i)
         assert list(t1.j) == list(t2.j)
 
+    @pytest.mark.parametrize("wire", [0, 7])
+    @pytest.mark.parametrize("shortcut", [False, True])
+    def test_sub_program_conditionals_remap_each_call(
+        self, trivial_code_k3_jit_library: jit_pb.JitLibrary, wire: int, shortcut: bool
+    ) -> None:
+        from deqagram import ProgramDefinition
+        from deq.circuit.parser import parse as parse_deq
+
+        parsed = parse_deq(
+            "PROGRAM PrepareAndCorrect {\n"
+            "    PrepareZ OUT(0)\n"
+            "    PrepareZ OUT(1)\n"
+            "    MeasureZ IN(1)\n"
+            "    CONDITIONAL rec[-1] X0 0\n"
+            "    OUTPUT ThreeQubitCode 0\n"
+            "}\n"
+        )
+        subprogram = next(
+            definition
+            for definition in parsed.definitions
+            if isinstance(definition, ProgramDefinition)
+        )
+        nested_library = jit_pb.JitLibrary()
+        nested_library.CopyFrom(trivial_code_k3_jit_library)
+        inlined = parse_jit_program(
+            trivial_code_k3_jit_library,
+            f"PrepareZ {wire}\nPrepareZ {wire+1}\nMeasureZ {wire+1}\nCONDITIONAL rec[-1] X0 {wire}\n"
+            f"PrepareZ {wire+2}\nPrepareZ {wire+3}\nMeasureZ {wire+3}\nCONDITIONAL rec[-1] X0 {wire+2}\n"
+            f"MeasureZ {wire}\nMeasureZ {wire+2}",
+        )
+        calls = "\n".join(
+            f"PrepareAndCorrect {target if shortcut else f'OUT({target})'}"
+            for target in (wire, wire + 2)
+        )
+        nested = parse_jit_program(
+            nested_library,
+            f"{calls}\nMeasureZ {wire}\nMeasureZ {wire+2}",
+            program_defs={"PrepareAndCorrect": subprogram},
+        )
+        assert nested == inlined
+
     def test_end_to_end_compile_with_sub_program(
         self, trivial_code_k3_jit_library: jit_pb.JitLibrary
     ) -> None:
@@ -1085,6 +1291,7 @@ class TestNestedPrograms:
             "PROGRAM PrepareAndIdle {\n"
             "    PrepareZ OUT(0)\n"
             "    Idle IN(0) OUT(0)\n"
+            "    OUTPUT ThreeQubitCode 0\n"
             "}\n"
         )
         sub_def = [d for d in sub_deq.definitions if isinstance(d, ProgramDefinition)][
@@ -1112,6 +1319,86 @@ class TestNestedPrograms:
 # ---------------------------------------------------------------------------
 
 CODE422_DEQ = Path(__file__).resolve().parents[1] / "circuit" / "fixtures" / "code422.deq"
+
+
+@pytest.mark.parametrize("repetitions", [1, 50])
+def test_stim_export_reuses_reset_ancillas_and_preserves_live_outputs(repetitions: int) -> None:
+    import stim
+    from deqagram import GadgetDefinition, ProgramDefinition
+    from deq.cli.jit import compile_program_for_jit, export_program_stim
+    from deq.transpiler.jit_transpiler import flatten_body
+    from deq.transpiler.loss.model_none import NoLossModel
+
+    parsed = parse("""
+CODE C [[1,1,1]] { LOGICAL X0 Z0 }
+GADGET Prepare { R 0 X 0 OUTPUT C 0 }
+GADGET Idle { INPUT C 0 X 1 M 1 OUTPUT C 0 }
+GADGET Measure { INPUT C 0 M 0 READOUT M0 }
+PROGRAM Test {
+    Prepare 0
+    Prepare 1
+    REPEAT 50 { Idle 0 Idle 1 }
+    Measure 0
+    Measure 1
+}
+""".replace("REPEAT 50", f"REPEAT {repetitions}"))
+    library = build_jit_library(parsed, jobs=1, loss_model=NoLossModel())
+    program = next(d for d in parsed.definitions if isinstance(d, ProgramDefinition))
+    compiled, assertions = compile_program_for_jit(library, program)
+    library.program.extend(instruction for instruction, _ in compiled)
+    circuit = stim.Circuit(export_program_stim(
+        library,
+        {d.name: d for d in parsed.definitions if isinstance(d, GadgetDefinition)},
+        {g.base.gtype: g.base.name for g in library.gadget_types},
+        flatten_body, program, [source for _, source in compiled], assertions,
+    ))
+    assert circuit.num_qubits == 3
+    assert circuit.num_measurements == 2 * repetitions + 2
+    measured_qubits = [
+        target.value
+        for instruction in circuit
+        if instruction.name == "M"
+        for target in instruction.targets_copy()
+    ]
+    assert measured_qubits == [2] * (2 * repetitions) + [0, 1]
+    assert circuit.compile_sampler(seed=42).sample(10).all()
+
+
+def test_stim_export_reuses_retired_outputs_but_not_conditional_passthrough() -> None:
+    import stim
+    from deqagram import GadgetDefinition, ProgramDefinition
+    from deq.cli.jit import compile_program_for_jit, export_program_stim
+    from deq.transpiler.jit_transpiler import flatten_body
+    from deq.transpiler.loss.model_none import NoLossModel
+
+    parsed = parse("""
+CODE C [[1,1,1]] { LOGICAL X0 Z0 }
+GADGET PrepareOne { R 0 X 0 OUTPUT C 0 }
+GADGET PrepareZero { I 0 OUTPUT C 0 }
+GADGET Measure { INPUT C 0 M 0 READOUT M0 }
+PROGRAM Test {
+    PrepareOne 0
+    PrepareOne 1
+    Measure 1
+    CONDITIONAL rec[-1] X0 0
+    PrepareZero 2
+    Measure 2
+    Measure 0
+}
+""")
+    library = build_jit_library(parsed, jobs=1, loss_model=NoLossModel())
+    program = next(d for d in parsed.definitions if isinstance(d, ProgramDefinition))
+    compiled, assertions = compile_program_for_jit(library, program)
+    library.program.extend(instruction for instruction, _ in compiled)
+    circuit = stim.Circuit(export_program_stim(
+        library,
+        {d.name: d for d in parsed.definitions if isinstance(d, GadgetDefinition)},
+        {g.base.gtype: g.base.name for g in library.gadget_types},
+        flatten_body, program, [source for _, source in compiled], assertions,
+    ))
+    assert circuit.num_qubits == 2
+    assert circuit.num_measurements == 3
+    assert circuit.compile_sampler(seed=42).sample(10).tolist() == [[True, False, True]] * 10
 
 
 def test_stim_export_remaps_mpp_pauli_targets() -> None:
@@ -1766,9 +2053,11 @@ def _evaluate_assertions_on_sample(
             if readout_affine[idx]:
                 parity ^= 1
             readout_values.append(parity)
-        for abs_index, expected_value, _src in assertions:
+        for readout_indices, expected_value, _src in assertions:
             total += 1
-            actual = readout_values[abs_index]
+            actual = 0
+            for index in readout_indices:
+                actual ^= readout_values[index]
             if actual != (1 if expected_value else 0):
                 failed += 1
     return total, failed

@@ -43,20 +43,15 @@ see the [qodec development guide](qodec/CONTRIBUTING.md).
 
 ## Rust CI Test Profile
 
-GitHub and Azure use `--profile ci-test` for their shared Rust test jobs.
-This profile inherits `release` but disables LTO across the dependency graph,
-so each test executable can link compiled dependencies without repeating their
-link-time code generation. Other release settings are unchanged.
-
-Build shared libraries needed by tests with the same profile:
+GitHub and Azure use `--profile ci-test` for shared Rust tests. Build the required
+libraries with the same profile:
 
 ```bash
 cargo build --profile ci-test -p deq-decoder-reference-plugin -p qodec-c
 cargo test --profile ci-test --workspace --exclude deq-runtime --all-features
 ```
 
-Published wheels still use `--release`. The profile does not change ordinary
-local builds, benchmarks, or qodec's development-profile verification runner.
+Published wheels use `--release`.
 
 ## Native Wheel Build Tools
 
@@ -108,6 +103,26 @@ WASM builds and deq-runtime's Windows ARM64 exclusion are unchanged.
 3. Update documentation as needed
 4. Run `cargo fmt` and `cargo clippy-all` to ensure code quality
 5. Submit a pull request with a clear description of your changes
+
+### Merging
+
+- The author merges their own pull request once it is approved and the
+  required checks pass. An approval means the change may be merged. It does
+  not mean the reviewer will merge it.
+- The latest push must be approved by someone other than the person who
+  pushed it. Approvals are not dismissed by a new push, but pushing after
+  approval requires another approval before merging.
+- If the author lacks write access, a maintainer merges after the author
+  confirms the pull request is ready.
+- A reviewer who wants to merge someone else's pull request should ask the
+  author first.
+- For stacked pull requests, the author merges them in order, from the bottom
+  of the stack up, and updates the remaining ones after each merge.
+- Pull requests are squash-merged, and the pull request title becomes the
+  commit title.
+- Workflows on pull requests from forks may need approval before they run,
+  and again after each push. Anyone with write access can approve them.
+  Review the changes first, because approved runs execute the fork's code.
 
 ## Contributor License Agreement (CLA)
 

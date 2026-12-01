@@ -1,6 +1,6 @@
 [package]
 name = "paulimer"
-version = "0.2.9"
+version = "0.2.10"
 edition = "2024"
 publish = true
 license = "MIT"
@@ -12,7 +12,7 @@ serde = ["dep:serde"]
 schemars = ["dep:schemars"]
 
 [dependencies]
-binar = { path = "../binar", version = "0.1.8" }
+binar = { path = "../binar", version = "0.1.9" }
 rand = "0.10"
 sorted-vec = "0.8"
 sorted-iter = "0.1"
@@ -39,6 +39,7 @@ criterion = { version = "0.5", features = ["html_reports"] }
 proptest = "1.0"
 serde_json = "1.0"
 jsonschema = { version = "0.29" }
+dense-oracle = { path = "../test-utils/dense-oracle" }
 
 [[bench]]
 name = "pauli_benchmark"
@@ -46,4 +47,8 @@ harness = false
 
 [[bench]]
 name = "symplectic_form_benchmark"
+harness = false
+
+[[bench]]
+name = "transvection_benchmark"
 harness = false

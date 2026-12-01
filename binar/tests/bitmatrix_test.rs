@@ -775,6 +775,35 @@ fn random_bitvec(size: usize) -> AlignedBitVec {
 }
 
 #[test]
+fn test_dot_mul_transpose_and_congruence_across_size_thresholds() {
+    for &n in &[4usize, 17, 63, 64, 65, 143, 144, 150] {
+        let a = random_bitmatrix(n, n);
+        let b = random_bitmatrix(n, n);
+        assert_eq!(a.mul_transpose(&b), a.dot(&b.transposed()));
+        assert_eq!(a.congruence(&b), b.dot(&a).dot(&b.transposed()));
+    }
+}
+
+#[test]
+fn dot_and_mul_transpose_ignore_padding_bits() {
+    for columns in [1usize, 63, 64, 65] {
+        let row = AlignedBitVec::ones(columns);
+        let from_rows = AlignedBitMatrix::from_row_iter([row.as_view()].into_iter(), columns);
+        let mut dirty = AlignedBitMatrix::zeros(1, columns);
+        dirty.row_mut(0).assign(&row);
+        let identity = AlignedBitMatrix::identity(columns);
+        let expected_ones = AlignedBitMatrix::ones(1, columns);
+        let mut expected_parity = AlignedBitMatrix::zeros(1, 1);
+        expected_parity.set((0, 0), columns % 2 == 1);
+
+        assert_eq!(from_rows.dot(&identity), expected_ones);
+        assert_eq!(from_rows.mul_transpose(&from_rows), expected_parity);
+        assert_eq!(dirty.dot(&identity), expected_ones);
+        assert_eq!(dirty.mul_transpose(&dirty), expected_parity);
+    }
+}
+
+#[test]
 fn row_stacked_respects_swap_rows() {
     let mut m = AlignedBitMatrix::identity(4);
     m.swap_rows(0, 3);
@@ -800,6 +829,120 @@ fn row_stacked_respects_permute_rows() {
             assert_eq!(stacked.get((r, c)), m.get((r, c)), "mismatch at ({r}, {c})");
         }
     }
+}
+
+#[test]
+fn directly_summed_preserves_unaligned_and_empty_blocks() {
+    let a = AlignedBitMatrix::ones(3, 5);
+    let empty_cols = AlignedBitMatrix::zeros(2, 0);
+    let b = AlignedBitMatrix::identity(67);
+    let sum = directly_summed([&a, &empty_cols, &b]);
+    assert_eq!(sum.shape(), (72, 72));
+    for row in 0..72 {
+        for col in 0..72 {
+            let expected = (row < 3 && col < 5) || (row >= 5 && col >= 5 && row == col);
+            assert_eq!(sum.get((row, col)), expected, "mismatch at ({row}, {col})");
+        }
+    }
+}
+
+#[test]
+fn submatrix_handles_contiguous_unaligned_and_swapped_rows() {
+    let mut matrix = random_bitmatrix(10, 140);
+    matrix.swap_rows(1, 8);
+    let rows = [8, 0, 1, 5];
+    let contig_cols: Vec<usize> = (37..135).collect();
+    let sub = matrix.submatrix(&rows, &contig_cols);
+    for (ri, &r) in rows.iter().enumerate() {
+        for (ci, &c) in contig_cols.iter().enumerate() {
+            assert_eq!(sub.get((ri, ci)), matrix.get((r, c)), "contiguous ({ri}, {ci})");
+        }
+    }
+    let arbitrary_cols = [139, 0, 0, 64, 63];
+    let sub_arbitrary = matrix.submatrix(&rows, &arbitrary_cols);
+    for (ri, &r) in rows.iter().enumerate() {
+        for (ci, &c) in arbitrary_cols.iter().enumerate() {
+            assert_eq!(
+                sub_arbitrary.get((ri, ci)),
+                matrix.get((r, c)),
+                "arbitrary ({ri}, {ci})"
+            );
+        }
+    }
+    assert_eq!(matrix.submatrix(&[], &contig_cols).shape(), (0, contig_cols.len()));
+    assert_eq!(matrix.submatrix(&rows, &[]).shape(), (rows.len(), 0));
+}
+
+#[test]
+fn swap_columns_same_word_cross_word_and_empty() {
+    let mut matrix = random_bitmatrix(6, 130);
+    let original = matrix.clone();
+    matrix.swap_columns(3, 60);
+    matrix.swap_columns(17, 129);
+    matrix.swap_columns(5, 5);
+    for row in 0..6 {
+        for col in 0..130 {
+            let expected_col = match col {
+                3 => 60,
+                60 => 3,
+                17 => 129,
+                129 => 17,
+                other => other,
+            };
+            assert_eq!(
+                matrix.get((row, col)),
+                original.get((row, expected_col)),
+                "mismatch at ({row}, {col})"
+            );
+        }
+    }
+    let mut empty = AlignedBitMatrix::zeros(0, 10);
+    empty.swap_columns(0, 9);
+}
+
+#[test]
+#[should_panic(expected = "assertion")]
+fn swap_columns_panics_on_out_of_bounds_self_swap() {
+    let mut matrix = AlignedBitMatrix::zeros(2, 4);
+    matrix.swap_columns(10, 10);
+}
+
+#[test]
+fn aligned_bitmatrix_from_iter_handles_short_and_long_rows() {
+    let mut trailing_consumed = 0usize;
+    let long_row = (0..135).inspect(|_| trailing_consumed += 1).map(|i| i % 3 == 0);
+    let short_row = [true, false, true].into_iter();
+    let matrix = AlignedBitMatrix::from_iter(
+        [
+            Box::new(long_row) as Box<dyn Iterator<Item = bool>>,
+            Box::new(short_row),
+        ],
+        130,
+    );
+    assert_eq!(trailing_consumed, 135);
+    assert_eq!(matrix.shape(), (2, 130));
+    for col in 0..130 {
+        assert_eq!(matrix.get((0, col)), col % 3 == 0);
+        assert_eq!(matrix.get((1, col)), col == 0 || col == 2);
+    }
+    assert_eq!(
+        AlignedBitMatrix::from_iter(std::iter::empty::<[bool; 0]>(), 64).shape(),
+        (0, 64)
+    );
+    assert_eq!(AlignedBitMatrix::from_iter([[true, false]], 0).shape(), (1, 0));
+
+    let flat = std::cell::RefCell::new([Some(true), None, Some(true), Some(true), None].into_iter());
+    let non_fused_rows = (0..2).map(|_| std::iter::from_fn(|| flat.borrow_mut().next().flatten()));
+    let non_fused_matrix = AlignedBitMatrix::from_iter(non_fused_rows, 4);
+    assert_eq!(non_fused_matrix.shape(), (2, 4));
+    assert_eq!(
+        (0..4).map(|col| non_fused_matrix.get((0, col))).collect::<Vec<_>>(),
+        vec![true, false, false, false]
+    );
+    assert_eq!(
+        (0..4).map(|col| non_fused_matrix.get((1, col))).collect::<Vec<_>>(),
+        vec![true, true, false, false]
+    );
 }
 
 mod bitmatrix_echelon_form_accessors {
@@ -968,4 +1111,92 @@ fn from_sparse_columns_index_out_of_bounds() {
 fn from_sparse_rows_index_out_of_bounds() {
     let rows: Vec<IndexSet> = vec![[5].into_iter().collect()];
     assert!(AlignedBitMatrix::from_sparse_rows(&rows, 1, 3).is_err());
+}
+
+#[test]
+fn random_with_rng_clears_padding_across_word_boundaries() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0x2026_1023);
+    for columns in [1, 4, 63, 64, 65, 127, 128, 129, 192, 256, 320, 384, 448, 511, 512, 513] {
+        let matrix = AlignedBitMatrix::random_with_rng(8, columns, &mut rng);
+        let mut rebuilt = AlignedBitMatrix::zeros(8, columns);
+        for row in 0..8 {
+            assert!(
+                matrix.row(row).support().all(|col| col < columns),
+                "support out of bounds for columns={columns}"
+            );
+            for col in 0..columns {
+                if matrix.get((row, col)) {
+                    rebuilt.set((row, col), true);
+                }
+            }
+            assert_eq!(
+                matrix.row(row).weight(),
+                rebuilt.row(row).weight(),
+                "weight mismatch for columns={columns}"
+            );
+        }
+        assert_eq!(matrix, rebuilt);
+        if columns > BitBlock::BLOCK_BIT_LEN {
+            let first_block_weight: usize = (0..8)
+                .map(|row| {
+                    (0..BitBlock::BLOCK_BIT_LEN)
+                        .filter(|&col| matrix.get((row, col)))
+                        .count()
+                })
+                .sum();
+            assert!(
+                first_block_weight > BitBlock::BLOCK_BIT_LEN,
+                "leading 512-bit block was wiped for columns={columns} (weight={first_block_weight})"
+            );
+        }
+        let mut h1 = DefaultHasher::new();
+        let mut h2 = DefaultHasher::new();
+        matrix.hash(&mut h1);
+        rebuilt.hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish(), "hash mismatch for columns={columns}");
+    }
+}
+
+#[test]
+fn ones_clears_padding_across_word_boundaries() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    for columns in [1, 4, 63, 64, 65, 127, 128, 129, 192, 256, 320, 384, 448, 511, 512, 513] {
+        let matrix = AlignedBitMatrix::ones(4, columns);
+        let mut rebuilt = AlignedBitMatrix::zeros(4, columns);
+        for row in 0..4 {
+            assert_eq!(
+                matrix.row(row).weight(),
+                columns,
+                "weight mismatch for columns={columns}"
+            );
+            assert_eq!(
+                matrix.row(row).support().max(),
+                Some(columns - 1),
+                "max support mismatch for columns={columns}"
+            );
+            for col in 0..columns {
+                assert!(matrix.get((row, col)));
+                rebuilt.set((row, col), true);
+            }
+        }
+        assert_eq!(matrix, rebuilt);
+        let from_rows = AlignedBitMatrix::from_row_iter(
+            (0..4)
+                .map(|_| AlignedBitVec::ones(columns))
+                .collect::<Vec<_>>()
+                .iter()
+                .map(AlignedBitVec::as_view),
+            columns,
+        );
+        assert_eq!(from_rows.row(0).weight(), columns);
+        assert_eq!(from_rows, rebuilt);
+        let mut h1 = DefaultHasher::new();
+        let mut h2 = DefaultHasher::new();
+        matrix.hash(&mut h1);
+        rebuilt.hash(&mut h2);
+        assert_eq!(h1.finish(), h2.finish(), "hash mismatch for columns={columns}");
+    }
 }

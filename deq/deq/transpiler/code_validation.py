@@ -76,7 +76,7 @@ def validate_gadget_ports(
             occupied.update(port.qubit_indices)
 
 
-def _product_pauli(product: PauliProduct) -> SparsePauli:
+def _to_sparse(product: PauliProduct) -> SparsePauli:
     return math.prod(
         (
             _PAULI_CTORS[term.pauli](term.index)
@@ -89,7 +89,7 @@ def _product_pauli(product: PauliProduct) -> SparsePauli:
 
 def _pauli_products_commute(a: PauliProduct, b: PauliProduct) -> bool:
     """Compare products algebraically, reducing repeated indices before comparison."""
-    return _product_pauli(a).commutes_with(_product_pauli(b))
+    return _to_sparse(a).commutes_with(_to_sparse(b))
 
 
 def _code_location(code: CodeDefinition) -> str:
@@ -172,31 +172,32 @@ def validate_code(code: CodeDefinition) -> None:
     _validate_pauli_terms(code)
 
     # 1. Stabilizers commute pairwise.
-    for i, si in enumerate(code.stabilizers):
-        for j in range(i + 1, len(code.stabilizers)):
-            sj = code.stabilizers[j]
-            if not _pauli_products_commute(si, sj):
-                raise ValueError(
-                    f"CODE {code.name}: stabilizers {si} and {sj} " f"do not commute"
-                )
+    stabilizers = [_to_sparse(stab) for stab in code.stabilizers]
+    for i, stabilizer in enumerate(stabilizers):
+        later = stabilizers[i + 1:]
+        if not stabilizer.commutes_with(later):
+            j = i + 1 + stabilizer.indexed_anti_commutators_of(later)[0]
+            raise ValueError(
+                f"CODE {code.name}: stabilizers {code.stabilizers[i]} and "
+                f"{code.stabilizers[j]} do not commute"
+            )
 
-    all_logical_ops: list[tuple[str, PauliProduct]] = []
+    logical_labels: list[str] = []
+    logical_operators: list[SparsePauli] = []
     for idx, logical in enumerate(code.logicals):
-        all_logical_ops.append(
-            (f"logical[{idx}].X ({logical.x_operator})", logical.x_operator)
-        )
-        all_logical_ops.append(
-            (f"logical[{idx}].Z ({logical.z_operator})", logical.z_operator)
-        )
+        logical_labels.append(f"logical[{idx}].X ({logical.x_operator})")
+        logical_operators.append(_to_sparse(logical.x_operator))
+        logical_labels.append(f"logical[{idx}].Z ({logical.z_operator})")
+        logical_operators.append(_to_sparse(logical.z_operator))
 
     # 2. Stabilizers commute with all logical operators.
-    for stab in code.stabilizers:
-        for label, op in all_logical_ops:
-            if not _pauli_products_commute(stab, op):
-                raise ValueError(
-                    f"CODE {code.name}: stabilizer {stab} does not "
-                    f"commute with {label}"
-                )
+    for stab, stabilizer in zip(code.stabilizers, stabilizers):
+        if not stabilizer.commutes_with(logical_operators):
+            first = stabilizer.indexed_anti_commutators_of(logical_operators)[0]
+            raise ValueError(
+                f"CODE {code.name}: stabilizer {stab} does not "
+                f"commute with {logical_labels[first]}"
+            )
 
     # 3. Within each logical qubit, X and Z anticommute.
     for idx, logical in enumerate(code.logicals):

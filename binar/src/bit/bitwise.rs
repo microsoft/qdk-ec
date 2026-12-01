@@ -47,7 +47,9 @@ pub trait Bitwise {
 
     /// Returns a sorted iterator over the indices of all set bits (bits equal to 1).
     ///
-    /// The iterator yields indices in ascending order.
+    /// The iterator yields each index once, in ascending order, excluding storage padding
+    /// outside the logical length. Word-backed storage skips zero words without visiting
+    /// every bit. Use [`IntoBitIterator::iter_bits`] to visit every logical bit instead.
     fn support(&self) -> impl sorted_iter::SortedIterator<Item = usize>;
 
     /// Returns the index of the first set bit, if any.
@@ -89,6 +91,17 @@ pub trait Bitwise {
     /// Returns the underlying words if the bits are stored in aligned [`BitBlock`](crate::BitBlock)s.
     #[inline]
     fn aligned_words(&self) -> Option<&[crate::vec::Word]> {
+        None
+    }
+
+    /// Returns the underlying words and logical bit count if the bits are stored in aligned
+    /// [`BitBlock`](crate::BitBlock)s, including truncated views whose backing storage may contain
+    /// padding beyond the returned bit count.
+    ///
+    /// Defaults to `None` so implementors that override [`aligned_words`](Bitwise::aligned_words)
+    /// without specifying a logical bit count safely fall back to [`support`](Bitwise::support).
+    #[inline]
+    fn aligned_words_with_bit_len(&self) -> Option<(&[crate::vec::Word], usize)> {
         None
     }
 }
@@ -350,12 +363,86 @@ pub trait BitwisePairMut<Other: ?Sized + Bitwise = Self>: Bitwise + BitwiseMut +
     fn bitxor_assign(&mut self, other: &Other);
 
     fn assign_with_offset(&mut self, other: &Other, start_bit: usize, num_bits: usize) {
+        if num_bits == 0 {
+            return;
+        }
+        if let (Some(dst_words), Some(src_words)) = (self.aligned_words_mut(), other.aligned_words()) {
+            let word_bits = crate::vec::Word::BITS as usize;
+            let full_src_words = num_bits / word_bits;
+            let rem_bits = num_bits % word_bits;
+            let dst_word_start = start_bit / word_bits;
+            let bit_shift = start_bit % word_bits;
+
+            if bit_shift == 0 {
+                dst_words[dst_word_start..dst_word_start + full_src_words]
+                    .copy_from_slice(&src_words[..full_src_words]);
+                if rem_bits > 0 {
+                    let mask = (1u64 << rem_bits) - 1;
+                    let target = &mut dst_words[dst_word_start + full_src_words];
+                    *target = (*target & !mask) | (src_words[full_src_words] & mask);
+                }
+            } else {
+                let inv_shift = word_bits - bit_shift;
+                let low_mask = (1u64 << bit_shift) - 1;
+                for w in 0..full_src_words {
+                    let sw = src_words[w];
+                    dst_words[dst_word_start + w] = (dst_words[dst_word_start + w] & low_mask) | (sw << bit_shift);
+                    dst_words[dst_word_start + w + 1] =
+                        (dst_words[dst_word_start + w + 1] & !low_mask) | (sw >> inv_shift);
+                }
+                if rem_bits > 0 {
+                    let rem_mask = (1u64 << rem_bits) - 1;
+                    let sw = src_words[full_src_words] & rem_mask;
+                    let m0 = rem_mask << bit_shift;
+                    let t0 = &mut dst_words[dst_word_start + full_src_words];
+                    *t0 = (*t0 & !m0) | (sw << bit_shift);
+                    if bit_shift + rem_bits > word_bits {
+                        let m1 = rem_mask >> inv_shift;
+                        let t1 = &mut dst_words[dst_word_start + full_src_words + 1];
+                        *t1 = (*t1 & !m1) | (sw >> inv_shift);
+                    }
+                }
+            }
+            return;
+        }
         for bit_index in 0..num_bits {
             self.assign_index(bit_index + start_bit, other.index(bit_index));
         }
     }
 
+    /// Copies `num_bits` from `other`, starting at `start_bit`, to the start of `self`.
+    ///
+    /// Bits after the copied prefix in `self` are unchanged. Types with aligned word
+    /// access use word-level copies; other types use individual bit assignments.
     fn assign_from_interval(&mut self, other: &Other, start_bit: usize, num_bits: usize) {
+        if num_bits == 0 {
+            return;
+        }
+        if let (Some(destination), Some(source)) = (self.aligned_words_mut(), other.aligned_words()) {
+            let word_bits = crate::vec::Word::BITS as usize;
+            let source_start = start_bit / word_bits;
+            let bit_shift = start_bit % word_bits;
+            let full_words = num_bits / word_bits;
+            let remaining_bits = num_bits % word_bits;
+
+            if bit_shift == 0 {
+                destination[..full_words].copy_from_slice(&source[source_start..source_start + full_words]);
+            } else {
+                for (index, word) in destination[..full_words].iter_mut().enumerate() {
+                    *word = (source[source_start + index] >> bit_shift)
+                        | (source[source_start + index + 1] << (word_bits - bit_shift));
+                }
+            }
+            if remaining_bits > 0 {
+                let mut remainder = source[source_start + full_words] >> bit_shift;
+                if bit_shift + remaining_bits > word_bits {
+                    remainder |= source[source_start + full_words + 1] << (word_bits - bit_shift);
+                }
+                let mask = (1u64 << remaining_bits) - 1;
+                destination[full_words] = (destination[full_words] & !mask) | (remainder & mask);
+            }
+            return;
+        }
         for bit_index in 0..num_bits {
             self.assign_index(bit_index, other.index(start_bit + bit_index));
         }

@@ -7,9 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.6.0]
-
-This pre-1.0 release introduces a compatibility boundary for deq and deqagram.
+The next pre-1.0 release introduces a compatibility boundary for deq and deqagram.
 
 ### Added
 - Optional `ACTION { ... }` after a gadget or composition declares its intended logical
@@ -42,6 +40,41 @@ This pre-1.0 release introduces a compatibility boundary for deq and deqagram.
   equivalent circuits without silently falling back to Stim. A backend
   benchmark is available at
   `benchmarks/sample_backends.py`.
+
+### Changed
+- Monolithic decoding reuses error-model hashes across shots. In a 100-round
+  distance-5 surface-code benchmark, MWPM decoded 1,000 shots ~6× faster.
+
+## [0.8.0] - 2026-11-18
+
+### Changed
+- The Rust runtime now has no default features. Enable the CLI and optional
+  decoder backends explicitly; Python wheels retain their full feature set.
+- Compiling and canonicalizing large programs is faster, with
+  byte-identical output. Error rows are projected through per-measurement indices,
+  Pauli conversions visit only non-identity qubits, flow analysis builds its
+  symplectic system sparsely, the Heisenberg walk applies whole instructions,
+  `merge` resolves checks and effects through precomputed tables, and program
+  expansion and merging pause cyclic garbage collection while they build.
+- Simulation avoids redundant compilation and process copies.
+
+### Fixed
+- Relay-BP reports nonconvergence as a backend error instead of returning a
+  correction. Oversized or malformed decoder graphs are rejected before
+  backend construction, including when using thread pooling.
+
+## [0.7.0] - 2026-11-09
+
+### Removed
+- Removed the unmaintained deq visualizer, Python widgets and renderer, and
+  the `render` extra. The window-decoding notebook is now a Markdown tutorial
+  chapter with static figures generated using deq 0.6.0. Visualizer protobuf
+  definitions and fields are retained so existing files can still be processed.
+
+## [0.6.0] - 2026-11-05
+
+### Changed
+- support multiple readouts in a single ASSERT_EQ statement: assert XOR equal
 - deqagram now requires Python 3.10 or newer, matching deq.
 - deqagram's Python API is now `deqagram.parse(text)`, returning deq's model
   dataclasses, which deqagram now owns and exports (`deqagram.Instruction`,

@@ -1,3 +1,4 @@
+use crate::matrix::InversionError;
 use crate::matrix::column::Column;
 use crate::matrix::{
     AlignedBitMatrix, AlignedEchelonForm, SparseConversionError,
@@ -741,6 +742,27 @@ impl BitMatrix {
         }
     }
 
+    /// Computes the inverse of this matrix, or returns an error if it has none.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use binar::BitMatrix;
+    ///
+    /// assert!(BitMatrix::identity(3).try_inverted().is_ok());
+    /// assert!(BitMatrix::zeros(3, 3).try_inverted().is_err());
+    /// assert!(BitMatrix::zeros(2, 3).try_inverted().is_err());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the matrix is not square or not invertible.
+    pub fn try_inverted(&self) -> Result<Self, InversionError> {
+        Ok(Self {
+            aligned: self.aligned.try_inverted()?,
+        })
+    }
+
     /// Swaps two rows in place.
     ///
     /// # Example
@@ -818,6 +840,18 @@ impl BitMatrix {
     pub fn mul_transpose(&self, other: &Self) -> Self {
         Self {
             aligned: self.aligned.mul_transpose(&other.aligned),
+        }
+    }
+
+    /// Compute the congruence transformation `map * self * map^T` over GF(2).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `map.column_count() != self.row_count()` or
+    /// `self.column_count() != map.column_count()`.
+    pub fn congruence(&self, map: &Self) -> Self {
+        Self {
+            aligned: self.aligned.congruence(&map.aligned),
         }
     }
 
