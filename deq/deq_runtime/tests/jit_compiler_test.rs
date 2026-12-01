@@ -923,7 +923,7 @@ async fn test_basic_jit_compile() {
         }
     );
     assert_eq!(
-        library.program[2],
+        library.program[3],
         bin::Instruction {
             create: Some(Create::Gadget(bin::Gadget {
                 gtype: 2,
@@ -934,7 +934,7 @@ async fn test_basic_jit_compile() {
         }
     );
     assert_eq!(
-        library.program[3],
+        library.program[4],
         bin::Instruction {
             create: Some(Create::CheckModel(bin::CheckModel {
                 gid: 2,
@@ -945,7 +945,7 @@ async fn test_basic_jit_compile() {
         }
     );
     assert_eq!(
-        library.program[4],
+        library.program[2],
         bin::Instruction {
             create: Some(Create::ErrorModel(bin::ErrorModel {
                 cid: 1,

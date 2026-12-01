@@ -1,12 +1,29 @@
-//! Tests for thread-pooled decoder lifecycle, protocol handling, and execution capacity.
+//! Tests for the decoder service's lifecycle, protocol handling, and capacity on a Rayon executor.
 
-use crate::decoder::SharedDecodingHypergraph;
+use super::*;
+use crate::decoder::backend::{DecodeError, DecodeRequest, DecoderFactory, DecoderInstance, InstanceBackend};
 use crate::decoder::blackbox_decoder::black_box_decoder_server::BlackBoxDecoder;
 use crate::decoder::blackbox_decoder::{self, DecodingHypergraph, ParityFactor};
-use crate::decoder::thread_pooling::{DecodeError, DecodeRequest, DecoderFactory, DecoderInstance, ThreadPoolingDecoder};
+use crate::decoder::executor::RayonExecutor;
 use crate::util::BitVector;
 use std::sync::Arc;
 use tonic::Request;
+
+fn rayon(decoder: &Decoder) -> &RayonExecutor {
+    let DecoderExecutor::Rayon(executor) = decoder.executor().as_ref() else {
+        panic!("expected a Rayon executor");
+    };
+    executor
+}
+
+async fn idle_solvers(decoder: &Decoder, handle: u64) -> usize {
+    let graph = decoder.loaded.read().await[&handle].source.identity();
+    let key = crate::decoder::executor::CacheKey {
+        decoder: decoder.identity,
+        graph,
+    };
+    rayon(decoder).solvers.lock().unwrap().get(&key).map_or(0, Vec::len)
+}
 
 fn single_edge_hypergraph() -> DecodingHypergraph {
     DecodingHypergraph {
@@ -36,14 +53,14 @@ async fn execution_capacity_defers_construction_and_pooled_instance_checkout() {
         fn reset(&mut self) {}
     }
 
-    let decoder = ThreadPoolingDecoder::<Instance>::new(serde_json::json!({"parallel": 1}));
+    let decoder = Decoder::with_instance::<Instance>(serde_json::json!({"parallel": 1}));
     let hid = decoder
         .load_hypergraph(Request::new(single_edge_hypergraph()))
         .await
         .unwrap()
         .into_inner()
         .hid;
-    let occupied = decoder.work_slots.acquire().await.unwrap();
+    let occupied = rayon(&decoder).work_slots.acquire().await.unwrap();
     let mut loading = Box::pin(decoder.load_hypergraph(Request::new(single_edge_hypergraph())));
     let syndrome = BitVector {
         size: 1,
@@ -63,12 +80,12 @@ async fn execution_capacity_defers_construction_and_pooled_instance_checkout() {
     assert!(loading.as_mut().now_or_never().is_none());
     assert!(temporary.as_mut().now_or_never().is_none());
     assert!(loaded.as_mut().now_or_never().is_none());
-    assert_eq!(*decoder.decoding.borrow(), 3);
+    assert_eq!(*decoder.in_flight().borrow(), 3);
     assert_eq!(CONSTRUCTIONS.load(Ordering::Relaxed), 1);
-    assert_eq!(decoder.loaded.lock().await[&hid].instances.len(), 1);
+    assert_eq!(idle_solvers(&decoder, hid).await, 1);
     drop(loading);
     drop(temporary);
-    assert_eq!(*decoder.decoding.borrow(), 1);
+    assert_eq!(*decoder.in_flight().borrow(), 1);
     let mut resetting = Box::pin(decoder.reset(Request::new(blackbox_decoder::ResetRequest::default())));
     assert!(resetting.as_mut().now_or_never().is_none());
     drop(occupied);
@@ -85,16 +102,18 @@ async fn execution_capacity_defers_construction_and_pooled_instance_checkout() {
         assert_eq!(result.unwrap().into_inner().subgraph, vec![0]);
     }
     assert_eq!(CONSTRUCTIONS.load(Ordering::Relaxed), 1);
-    assert_eq!(decoder.loaded.lock().await[&hid].instances.len(), 1);
-    assert_eq!(decoder.work_slots.available_permits(), 1);
-    assert_eq!(*decoder.decoding.borrow(), 0);
+    assert_eq!(idle_solvers(&decoder, hid).await, 1);
+    assert_eq!(rayon(&decoder).work_slots.available_permits(), 1);
+    assert_eq!(*decoder.in_flight().borrow(), 0);
 }
 
 #[tokio::test]
 async fn unloading_a_graph_preserves_admitted_work_without_restoring_its_pool() {
     use futures_util::FutureExt;
 
-    let decoder = crate::decoder::RelayBPDecoder::<f64>::new(serde_json::json!({"parallel": 1}));
+    let decoder = Decoder::with_instance::<crate::decoder::relay_bp_decoder::RelayBPDecoderInstance<f64>>(
+        serde_json::json!({"parallel": 1}),
+    );
     let mut handles = Vec::new();
     for _ in 0..2 {
         handles.push(
@@ -108,7 +127,7 @@ async fn unloading_a_graph_preserves_admitted_work_without_restoring_its_pool() 
     }
     let (started, ready) = tokio::sync::oneshot::channel();
     let (release, waiting) = std::sync::mpsc::channel();
-    decoder.thread_pool.spawn(move || {
+    rayon(&decoder).pool().spawn(move || {
         started.send(()).unwrap();
         waiting.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     });
@@ -125,11 +144,11 @@ async fn unloading_a_graph_preserves_admitted_work_without_restoring_its_pool() 
     };
     let mut admitted = Box::pin(decoder.decode_loaded(request(handles[0])));
     assert!(admitted.as_mut().now_or_never().is_none());
-    decoder.unload_hypergraphs(&handles[..1]).await;
-    assert!(!decoder.loaded.lock().await.contains_key(&handles[0]));
+    decoder.unload_hypergraphs(&handles[..1]).await.unwrap();
+    assert!(!decoder.loaded.read().await.contains_key(&handles[0]));
     release.send(()).unwrap();
     assert_eq!(admitted.await.unwrap().into_inner().subgraph, vec![0]);
-    assert_eq!(decoder.loaded.lock().await.len(), 1);
+    assert_eq!(decoder.loaded.read().await.len(), 1);
     assert_eq!(
         decoder.decode_loaded(request(handles[0])).await.unwrap_err().code(),
         tonic::Code::NotFound
@@ -157,8 +176,8 @@ async fn same_pool_work_executes_inline_but_foreign_pool_work_does_not() {
         }
         fn reset(&mut self) {}
     }
-    let decoder = Arc::new(ThreadPoolingDecoder::<Instance>::new(serde_json::json!({"parallel": 1})));
-    let pool = Arc::clone(&decoder.thread_pool);
+    let decoder = Arc::new(Decoder::with_instance::<Instance>(serde_json::json!({"parallel": 1})));
+    let pool = Arc::clone(rayon(&decoder).pool());
     let runtime = tokio::runtime::Handle::current();
     let task = crate::misc::pool_executor::spawn(Arc::clone(&pool), runtime.clone(), async move {
         let load = decoder.load_hypergraph(Request::new(single_edge_hypergraph()));
@@ -183,17 +202,17 @@ async fn same_pool_work_executes_inline_but_foreign_pool_work_does_not() {
     });
     tokio::time::timeout(std::time::Duration::from_secs(2), task).await.unwrap();
 
-    let decoder = Arc::new(ThreadPoolingDecoder::<Instance>::new(serde_json::json!({"parallel": 1})));
+    let decoder = Arc::new(Decoder::with_instance::<Instance>(serde_json::json!({"parallel": 1})));
     let (started, ready) = tokio::sync::oneshot::channel();
     let (release, waiting) = std::sync::mpsc::channel();
-    decoder.thread_pool.spawn(move || {
+    rayon(&decoder).pool().spawn(move || {
         started.send(()).unwrap();
         waiting.recv().unwrap();
     });
     ready.await.unwrap();
     let (sent, received) = tokio::sync::oneshot::channel();
     crate::misc::pool_executor::spawn(pool, runtime, async move {
-        decoder.schedule_work(move || {
+        rayon(&decoder).schedule(move || {
             sent.send(()).unwrap();
         });
     })
@@ -219,7 +238,7 @@ async fn live_graph_preparations_have_no_global_eviction_limit() {
         }
         fn reset(&mut self) {}
     }
-    let decoder = ThreadPoolingDecoder::<Instance>::new(serde_json::json!({"parallel": 1}));
+    let decoder = Decoder::with_instance::<Instance>(serde_json::json!({"parallel": 1}));
     let mut graphs = Vec::new();
     let mut preparations = Vec::new();
     for _ in 0..300 {
@@ -236,41 +255,56 @@ async fn live_graph_preparations_have_no_global_eviction_limit() {
             )
             .await
             .unwrap();
-        preparations.push(Arc::downgrade(&graph.prepared::<Instance>(&decoder.original_config).unwrap()));
+        preparations.push(Arc::downgrade(&graph.prepared(decoder.backend().as_ref()).unwrap()));
         graphs.push(graph);
     }
     for (graph, preparation) in graphs.iter().zip(&preparations) {
         assert!(Arc::ptr_eq(
             &preparation.upgrade().expect("live graphs retain their setup"),
-            &graph.prepared::<Instance>(&decoder.original_config).unwrap(),
+            &graph.prepared(decoder.backend().as_ref()).unwrap(),
         ));
     }
     graphs.clear();
     assert!(preparations.iter().all(|preparation| preparation.upgrade().is_none()));
 }
 
-#[test]
-fn shared_graph_rejects_a_different_backend_or_configuration() {
+#[tokio::test]
+async fn shared_graph_serves_only_the_decoder_that_validated_it() {
     struct Instance<const KIND: u64>(u64);
     impl<const KIND: u64> DecoderInstance for Instance<KIND> {
         fn new(_graph: &DecodingHypergraph, config: &serde_json::Value) -> Self {
             Self(KIND + config["offset"].as_u64().unwrap())
         }
         fn decode(&mut self, _request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
-            unreachable!()
+            Ok(ParityFactor {
+                subgraph: vec![self.0 % 2],
+            })
         }
         fn reset(&mut self) {}
     }
-    let graph = SharedDecodingHypergraph::new(single_edge_hypergraph());
-    let first_config = Arc::new(serde_json::json!({"offset": 1}));
-    let second_config = Arc::new(serde_json::json!({"offset": 2}));
-    let first = graph.prepared::<Instance<10>>(&first_config).unwrap();
-    assert_eq!(first.new_instance(&graph.hypergraph, &first_config).unwrap().0, 11);
-    assert!(Arc::ptr_eq(&first, &graph.prepared::<Instance<10>>(&first_config).unwrap()));
-    for error in [
-        graph.prepared::<Instance<10>>(&second_config).err().unwrap(),
-        graph.prepared::<Instance<20>>(&first_config).err().unwrap(),
+    let mut graph = single_edge_hypergraph();
+    graph.hyperedges.push(graph.hyperedges[0].clone());
+    let graph = Arc::new(SharedDecodingHypergraph::new(graph));
+    let syndrome = BitVector {
+        size: 1,
+        data: vec![0x80],
+    };
+    let first = Decoder::with_instance::<Instance<10>>(serde_json::json!({"parallel": 1, "offset": 1}));
+    let correction = first
+        .decode_shared(Arc::clone(&graph), syndrome.clone(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(correction.subgraph, vec![1]);
+    let prepared = graph.prepared(first.backend().as_ref()).unwrap();
+    assert!(Arc::ptr_eq(&prepared, &graph.prepared(first.backend().as_ref()).unwrap()));
+    for other in [
+        Decoder::with_instance::<Instance<10>>(serde_json::json!({"parallel": 1, "offset": 2})),
+        Decoder::with_instance::<Instance<20>>(serde_json::json!({"parallel": 1, "offset": 1})),
     ] {
+        let error = other
+            .decode_shared(Arc::clone(&graph), syndrome.clone(), None, None)
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         assert!(error.message().contains("bound to another decoder"));
     }
@@ -280,12 +314,14 @@ fn shared_graph_rejects_a_different_backend_or_configuration() {
 async fn cancelled_shared_request_retains_its_graph_until_the_worker_finishes() {
     use futures_util::FutureExt;
 
-    let decoder = crate::decoder::RelayBPDecoder::<f64>::new(serde_json::json!({"parallel": 1}));
+    let decoder = Decoder::with_instance::<crate::decoder::relay_bp_decoder::RelayBPDecoderInstance<f64>>(
+        serde_json::json!({"parallel": 1}),
+    );
     let graph = Arc::new(SharedDecodingHypergraph::new(single_edge_hypergraph()));
     let weak_graph = Arc::downgrade(&graph);
     let (started, ready) = tokio::sync::oneshot::channel();
     let (release, waiting) = std::sync::mpsc::channel();
-    decoder.thread_pool.spawn(move || {
+    rayon(&decoder).pool().spawn(move || {
         started.send(()).unwrap();
         waiting.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     });
@@ -349,7 +385,7 @@ async fn shared_graph_validation_reuses_no_backend_instances_and_invalidates_mut
         fn reset(&mut self) {}
     }
 
-    let mut decoder = ThreadPoolingDecoder::<CountingInstance>::new(serde_json::json!({"parallel": 1}));
+    let decoder = Decoder::with_instance::<CountingInstance>(serde_json::json!({"parallel": 1}));
     let mut graph = Arc::new(SharedDecodingHypergraph::new(single_edge_hypergraph()));
     let syndrome = BitVector {
         size: 1,
@@ -374,20 +410,29 @@ async fn shared_graph_validation_reuses_no_backend_instances_and_invalidates_mut
     assert_eq!(VALIDATIONS.load(Ordering::Relaxed), 1);
     assert_eq!(PREPARATIONS.load(Ordering::Relaxed), 1);
     assert_eq!(INSTANCES.load(Ordering::Relaxed), 2);
-    assert!(decoder.loaded.lock().await.is_empty());
+    assert!(decoder.loaded.read().await.is_empty());
     let error = decoder
         .decode_shared(Arc::clone(&graph), BitVector::default(), None, None)
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    Arc::make_mut(&mut decoder.original_config)["reject"] = true.into();
-    let error = decoder
+    let rejecting = Decoder::with_instance::<CountingInstance>(serde_json::json!({"parallel": 1, "reject": true}));
+    let error = rejecting
         .decode_shared(Arc::clone(&graph), syndrome.clone(), None, None)
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    assert!(error.message().contains("bound to another decoder configuration"));
-    Arc::make_mut(&mut decoder.original_config)["reject"] = false.into();
+    assert!(error.message().contains("bound to another decoder"));
+    let error = rejecting
+        .decode_shared(
+            Arc::new(SharedDecodingHypergraph::new(graph.graph().clone())),
+            syndrome.clone(),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.message().contains("rejected by changed configuration"));
     graph = Arc::new(SharedDecodingHypergraph::new(graph.graph().clone()));
     decoder
         .decode_shared(Arc::clone(&graph), syndrome.clone(), None, None)
@@ -413,7 +458,7 @@ async fn shared_graph_validation_reuses_no_backend_instances_and_invalidates_mut
             .decode_shared(Arc::clone(&graph), syndrome.clone(), None, None)
             .await
             .unwrap();
-        let preparation = Arc::downgrade(&graph.prepared::<CountingInstance>(&decoder.original_config).unwrap());
+        let preparation = Arc::downgrade(&graph.prepared(decoder.backend().as_ref()).unwrap());
         drop(graph);
         assert!(preparation.upgrade().is_none());
     }
@@ -447,7 +492,7 @@ async fn shared_preparation_constructs_independent_instances_and_serves_loaded_o
         }
     }
 
-    let decoder = ThreadPoolingDecoder::<Instance>::new(serde_json::json!({"parallel": 2}));
+    let decoder = Decoder::with_instance::<Instance>(serde_json::json!({"parallel": 2}));
     let graph = Arc::new(SharedDecodingHypergraph::new(single_edge_hypergraph()));
     let syndrome = BitVector {
         size: 1,
@@ -461,7 +506,7 @@ async fn shared_preparation_constructs_independent_instances_and_serves_loaded_o
     assert_eq!(second.unwrap().subgraph, vec![0]);
     assert_eq!(PREPARATIONS.load(Ordering::Relaxed), 1);
     assert_eq!(INSTANCES.load(Ordering::Relaxed), 2);
-    assert!(decoder.loaded.lock().await.is_empty());
+    assert!(decoder.loaded.read().await.is_empty());
 
     let hid = decoder
         .load_hypergraph(Request::new(single_edge_hypergraph()))
@@ -469,15 +514,11 @@ async fn shared_preparation_constructs_independent_instances_and_serves_loaded_o
         .unwrap()
         .into_inner()
         .hid;
-    let _reserved = decoder
-        .loaded
-        .lock()
-        .await
-        .get_mut(&hid)
-        .unwrap()
-        .instances
-        .pop_back()
-        .unwrap();
+    let key = crate::decoder::executor::CacheKey {
+        decoder: decoder.identity,
+        graph: decoder.loaded.read().await[&hid].source.identity(),
+    };
+    let _reserved = rayon(&decoder).solvers.lock().unwrap().get_mut(&key).unwrap().pop().unwrap();
     for _ in 0..2 {
         assert_eq!(
             decoder
@@ -495,21 +536,6 @@ async fn shared_preparation_constructs_independent_instances_and_serves_loaded_o
     }
     assert_eq!(PREPARATIONS.load(Ordering::Relaxed), 2);
     assert_eq!(INSTANCES.load(Ordering::Relaxed), 4);
-    let loaded = decoder.loaded.lock().await;
-    let loaded = &loaded[&hid];
-    assert!(matches!(
-        loaded
-            .prepared
-            .new_instance(&Arc::new(loaded.hypergraph.graph().clone()), &decoder.original_config),
-        Err(DecodeError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        loaded.prepared.new_instance(
-            &loaded.hypergraph.hypergraph,
-            &Arc::new(decoder.original_config.as_ref().clone())
-        ),
-        Err(DecodeError::InvalidInput(_))
-    ));
 }
 
 #[tokio::test]
@@ -530,7 +556,7 @@ async fn failed_preparation_is_reused_without_publishing_a_loaded_graph() {
         }
         fn reset(&mut self) {}
     }
-    let decoder = ThreadPoolingDecoder::<Instance>::new(serde_json::json!({"parallel": 1}));
+    let decoder = Decoder::with_instance::<Instance>(serde_json::json!({"parallel": 1}));
     let graph = Arc::new(SharedDecodingHypergraph::new(single_edge_hypergraph()));
     let syndrome = BitVector {
         size: 1,
@@ -550,7 +576,7 @@ async fn failed_preparation_is_reused_without_publishing_a_loaded_graph() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
-    assert!(decoder.loaded.lock().await.is_empty());
+    assert!(decoder.loaded.read().await.is_empty());
     decoder
         .reset(Request::new(blackbox_decoder::ResetRequest {
             reset_hypergraphs: true,
@@ -558,16 +584,16 @@ async fn failed_preparation_is_reused_without_publishing_a_loaded_graph() {
         }))
         .await
         .unwrap();
-    let preparation = Arc::downgrade(&graph.prepared::<Instance>(&decoder.original_config).unwrap());
-    drop(graph);
-    assert!(preparation.upgrade().is_none());
+    let preparations = PREPARATIONS.load(Ordering::Relaxed);
+    assert!(graph.prepared(decoder.backend().as_ref()).is_err());
+    assert_eq!(PREPARATIONS.load(Ordering::Relaxed), preparations);
 }
 
 #[tokio::test]
 async fn reusable_preparation_preserves_corrections_across_backends() {
     async fn check<T: DecoderInstance + Send + 'static>() {
         let config = serde_json::json!({"parallel": 1});
-        let decoder = ThreadPoolingDecoder::<T>::new(config.clone());
+        let decoder = Decoder::with_instance::<T>(config.clone());
         let mut graph = single_edge_hypergraph();
         let mut excluded = graph.hyperedges[0].clone();
         excluded.probability = 0.0;
@@ -595,8 +621,8 @@ async fn reusable_preparation_preserves_corrections_across_backends() {
                 expected
             );
         }
-        assert!(graph.preparation.get().is_some());
-        assert!(decoder.loaded.lock().await.is_empty());
+        assert!(graph.prepared(decoder.backend().as_ref()).is_ok());
+        assert!(decoder.loaded.read().await.is_empty());
     }
     check::<crate::decoder::relay_bp_decoder::RelayBPDecoderInstance<f64>>().await;
     check::<crate::decoder::relay_bp_decoder::RelayBPDecoderInstance<f32>>().await;
@@ -626,9 +652,11 @@ async fn external_decoder_jobs_wake_a_parked_caller_worker() {
                 .build()
                 .unwrap(),
         );
-        let decoder = Arc::new(crate::decoder::RelayBPDecoder::<f64>::with_thread_pool(
-            serde_json::json!({"parallel": 1}),
-            Some(Arc::clone(&pool)),
+        let decoder = Arc::new(Decoder::new(
+            Arc::new(
+                InstanceBackend::<crate::decoder::relay_bp_decoder::RelayBPDecoderInstance<f64>>::new(serde_json::json!({})),
+            ),
+            Arc::new(DecoderExecutor::Rayon(RayonExecutor::with_pool(Arc::clone(&pool)))),
         ));
         let request = runtime.spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -733,10 +761,8 @@ mod cancellation_trace_tests {
         let (release, receiver) = mpsc::channel();
         STARTED.set(tokio::sync::Notify::new()).unwrap();
         RELEASED.set(std::sync::Mutex::new(receiver)).unwrap();
-        let decoder = Arc::new(ThreadPoolingDecoder::<BlockingInstance>::new(
-            serde_json::json!({"parallel": 1}),
-        ));
-        let mut pending = decoder.pending_decodes();
+        let decoder = Arc::new(Decoder::with_instance::<BlockingInstance>(serde_json::json!({"parallel": 1})));
+        let mut pending = decoder.in_flight();
         let hypergraph = single_edge_hypergraph();
         let handle = decoder
             .load_hypergraph(Request::new(hypergraph.clone()))
@@ -785,13 +811,13 @@ mod cancellation_trace_tests {
             request.abort();
             assert!(request.await.unwrap_err().is_cancelled());
             assert_eq!(*pending.borrow(), 1);
-            assert_eq!(decoder.work_slots.available_permits(), 0);
+            assert_eq!(rayon(&decoder).work_slots.available_permits(), 0);
             release.send(()).unwrap();
             tokio::time::timeout(Duration::from_secs(5), pending.wait_for(|count| *count == 0))
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(decoder.work_slots.available_permits(), 1);
+            assert_eq!(rayon(&decoder).work_slots.available_permits(), 1);
             if !loaded {
                 fastrace::flush();
                 assert_worker_trace(&records.lock(), context.trace_id);

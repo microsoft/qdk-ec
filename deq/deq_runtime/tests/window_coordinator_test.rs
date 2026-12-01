@@ -25,12 +25,11 @@ const DEADLOCK_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(30
 
 #[tokio::test]
 async fn a_newly_connected_gadget_cannot_commit_before_its_checks_are_bound() {
-    let coordinator = Arc::new(WindowCoordinator::new(
+    let coordinator = WindowCoordinator::new(
         serde_json::json!({"buffer_radius": 1, "lookahead_radius": 0, "persistent_decoder": false}),
-        DynDecoder::BlackBoxRelayBP(Arc::new(deq_runtime::decoder::RelayBPDecoder::new(
-            serde_json::json!({"parallel": 1}),
-        ))),
-    ));
+        deq_runtime::decoder::DecoderType::BlackBoxRelayBP.create(serde_json::json!({"parallel": 1})),
+    )
+    .into_shared();
     coordinator.load_library(Request::new(make_test_library())).await.unwrap();
     exec_gadget(&coordinator, make_gadget(1, 1, vec![])).await;
     exec_check_model(&coordinator, make_check_model(1, 1, 1)).await;
@@ -72,7 +71,7 @@ async fn window_capacity_bounds_ready_work_and_cancels_waiters() {
         DynDecoder::Mock(mock.clone()),
     );
     coordinator.decoding_slots = Arc::new(tokio::sync::Semaphore::new(1));
-    let coordinator = Arc::new(coordinator);
+    let coordinator = coordinator.into_shared();
     coordinator.load_library(Request::new(make_test_library())).await.unwrap();
     for gid in 1..=2 {
         exec_gadget(&coordinator, make_gadget(gid, 1, vec![])).await;
@@ -124,7 +123,7 @@ async fn waiting_for_future_measurements_does_not_occupy_window_capacity() {
         DynDecoder::Mock(make_mock_decoder()),
     );
     coordinator.decoding_slots = Arc::new(tokio::sync::Semaphore::new(1));
-    let coordinator = Arc::new(coordinator);
+    let coordinator = coordinator.into_shared();
     coordinator.load_library(Request::new(make_test_library())).await.unwrap();
     exec_gadget(&coordinator, make_gadget(1, 1, vec![])).await;
     exec_check_model(&coordinator, make_check_model(1, 1, 1)).await;
@@ -192,10 +191,11 @@ async fn declared_error_model_readiness_and_cancellation() {
     for expected in [0, 1, 2] {
         let mock = make_mock_decoder();
         mock.set_response(vec![0x80], vec![0]).await;
-        let coordinator = Arc::new(WindowCoordinator::new(
+        let coordinator = WindowCoordinator::new(
             serde_json::json!({"buffer_radius": 0, "persistent_decoder": false}),
             DynDecoder::Mock(mock.clone()),
-        ));
+        )
+        .into_shared();
         let mut library = make_test_library();
         library.gadget_types[0].readouts = vec![bin::gadget_type::Readout {
             measurement_indices: vec![0],
@@ -473,10 +473,11 @@ async fn terminal_boundary_model_preserves_indices_and_prefers_full_model() {
 #[tokio::test]
 async fn terminal_model_waits_for_interior_but_not_boundary_buffer() {
     let mock = make_mock_decoder();
-    let coordinator = Arc::new(WindowCoordinator::new(
+    let coordinator = WindowCoordinator::new(
         serde_json::json!({"buffer_radius": 1, "lookahead_radius": 0, "persistent_decoder": false}),
         DynDecoder::Mock(mock.clone()),
-    ));
+    )
+    .into_shared();
     let mut library = make_test_library();
     let buffer_model = library.error_model_types.iter_mut().find(|model| model.etype == 4).unwrap();
     buffer_model
@@ -557,10 +558,10 @@ async fn terminal_and_full_boundary_models_keep_only_local_commit_errors() {
             for terminal_only in [false, true] {
                 let mock = make_mock_decoder();
                 mock.set_response(vec![0x80], vec![0]).await;
-                let coordinator = Arc::new(WindowCoordinator::new(
+                let coordinator = WindowCoordinator::new(
                     serde_json::json!({"buffer_radius": 0, "persistent_decoder": persistent_decoder, "merge_hyperedges": false}),
                     DynDecoder::Mock(mock.clone()),
-                ));
+                ).into_shared();
                 let mut library = make_test_library();
                 library.gadget_types[0].readouts = vec![bin::gadget_type::Readout::default()];
                 library.gadget_types[0].readout_propagation.as_mut().unwrap().rows = 1;
@@ -1306,7 +1307,10 @@ async fn reset_waits_for_in_flight_window_decode() {
     assert_eq!(reset_error.code(), tonic::Code::Unavailable);
 
     decode_blocker.release();
-    assert_eq!(decoding.await.unwrap().unwrap_err().code(), tonic::Code::Cancelled);
+    decoding
+        .await
+        .unwrap()
+        .expect("reset waits for the in-flight decode to finish");
     resetting.await.unwrap();
     let reopened_error = Coordinator::execute(coord.as_ref(), Request::new(bin::Instruction::default()))
         .await
@@ -2052,14 +2056,12 @@ async fn test_forced_gap_buffer_radius_zero_returns_terminal_probability() {
 #[cfg(feature = "tesseract")]
 #[tokio::test]
 async fn radius_zero_parallel_decode_does_not_borrow_uncommitted_boundary_errors() {
-    use deq_runtime::decoder::TesseractDecoder;
-
     for absolute in [false, true] {
         for persistent in [false, true] {
             for strategy in ["lazy", "eager"] {
                 let decoder =
-                    DynDecoder::BlackBoxTesseract(Arc::new(TesseractDecoder::new(serde_json::json!({"parallel": 1}))));
-                let coordinator = Arc::new(WindowCoordinator::new(
+                    deq_runtime::decoder::DecoderType::BlackBoxTesseract.create(serde_json::json!({"parallel": 1}));
+                let coordinator = WindowCoordinator::new(
                     serde_json::json!({
                         "buffer_radius": 0,
                         "window_parallelism": "fully_parallel",
@@ -2069,7 +2071,8 @@ async fn radius_zero_parallel_decode_does_not_borrow_uncommitted_boundary_errors
                         "assert_parity_factor": true,
                     }),
                     decoder,
-                ));
+                )
+                .into_shared();
                 let mut library = make_test_library();
                 let source = library.error_model_types.iter_mut().find(|model| model.etype == 1).unwrap();
                 source.remote_check_models = vec![bin::error_model_type::RemoteCheckModel {
@@ -2182,7 +2185,7 @@ async fn correction_statistics_include_empty_readout_responses_and_reset() {
         for decoder_reweighting in ["auto", "disabled"] {
             let mock = make_mock_decoder();
             mock.set_response(vec![0x80], vec![0]).await;
-            let coordinator = Arc::new(WindowCoordinator::new(
+            let coordinator = WindowCoordinator::new(
                 serde_json::json!({
                     "buffer_radius": 0,
                     "decoder_reweighting": decoder_reweighting,
@@ -2190,7 +2193,8 @@ async fn correction_statistics_include_empty_readout_responses_and_reset() {
                     "assert_parity_factor": true,
                 }),
                 DynDecoder::Mock(Arc::clone(&mock)),
-            ));
+            )
+            .into_shared();
             Coordinator::load_library(coordinator.as_ref(), Request::new(make_test_library()))
                 .await
                 .unwrap();
@@ -2310,7 +2314,7 @@ async fn forced_gap_changes_only_commit_region_errors() {
         for merge_hyperedges in [false, true] {
             for strategy in ["eager", "lazy"] {
                 let mock = make_mock_decoder();
-                let coordinator = Arc::new(WindowCoordinator::new(
+                let coordinator = WindowCoordinator::new(
                     serde_json::json!({
                         "buffer_radius": 1,
                         "lookahead_radius": 0,
@@ -2320,7 +2324,8 @@ async fn forced_gap_changes_only_commit_region_errors() {
                         "merge_hyperedges": merge_hyperedges,
                     }),
                     DynDecoder::Mock(Arc::clone(&mock)),
-                ));
+                )
+                .into_shared();
                 Coordinator::load_library(coordinator.as_ref(), Request::new(forced_gap_commit_and_buffer_library()))
                     .await
                     .unwrap();
@@ -2446,14 +2451,15 @@ async fn forced_gap_search_failure_reaches_window_caller() {
 #[tokio::test]
 async fn eager_forced_gap_does_not_hold_the_commit_region_open() {
     let mock = make_mock_decoder();
-    let coordinator = Arc::new(WindowCoordinator::new(
+    let coordinator = WindowCoordinator::new(
         serde_json::json!({
             "buffer_radius": 0,
             "forced_gap": true,
             "forced_gap_strategy": "eager",
         }),
         DynDecoder::Mock(Arc::clone(&mock)),
-    ));
+    )
+    .into_shared();
     Coordinator::load_library(coordinator.as_ref(), Request::new(forced_gap_terminal_library()))
         .await
         .unwrap();

@@ -3,7 +3,6 @@
 use crate::bin;
 use crate::controller::jit_controller::JitController;
 use crate::coordinator::{CoordinatorClient, DynCoordinator, Outcomes, WindowCoordinator};
-use crate::decoder::{DynDecoder, RelayBPDecoder};
 use crate::jit;
 use crate::test_library::test_jit_library;
 use crate::util::BitVector;
@@ -30,10 +29,11 @@ fn instruction(gid: u64, gtype: u64) -> jit::JitInstruction {
 
 #[tokio::test]
 async fn cancelled_compilation_does_not_consume_predecessor_checks() {
-    let coordinator = Arc::new(WindowCoordinator::new(
+    let coordinator = WindowCoordinator::new(
         serde_json::json!({"buffer_radius": 0, "persistent_decoder": false}),
-        DynDecoder::BlackBoxRelayBP(Arc::new(RelayBPDecoder::new(serde_json::json!({"parallel": 1})))),
-    ));
+        crate::decoder::DecoderType::BlackBoxRelayBP.create(serde_json::json!({"parallel": 1})),
+    )
+    .into_shared();
     let controller = JitController::new_from_library(test_jit_library());
     controller
         .start(CoordinatorClient::Local(DynCoordinator::Window(coordinator)))
@@ -72,10 +72,11 @@ async fn cancelled_compilation_does_not_consume_predecessor_checks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reset_releases_unfinished_execution_state_but_retains_cached_types() {
-    let coordinator = Arc::new(WindowCoordinator::new(
+    let coordinator = WindowCoordinator::new(
         serde_json::json!({"buffer_radius": 0, "persistent_decoder": false}),
-        DynDecoder::BlackBoxRelayBP(Arc::new(RelayBPDecoder::new(serde_json::json!({"parallel": 1})))),
-    ));
+        crate::decoder::DecoderType::BlackBoxRelayBP.create(serde_json::json!({"parallel": 1})),
+    )
+    .into_shared();
     let library = test_jit_library();
     let terminal_types = library.gadget_types.len() as u64;
     let controller = JitController::new_from_library(library);
@@ -112,10 +113,11 @@ async fn reset_releases_unfinished_execution_state_but_retains_cached_types() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unresolved_future_checks_keep_their_old_measurements_live() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let coordinator = Arc::new(WindowCoordinator::new(
+        let coordinator = WindowCoordinator::new(
             serde_json::json!({"buffer_radius": 0, "persistent_decoder": false}),
-            DynDecoder::BlackBoxRelayBP(Arc::new(RelayBPDecoder::new(serde_json::json!({"parallel": 1})))),
-        ));
+            crate::decoder::DecoderType::BlackBoxRelayBP.create(serde_json::json!({"parallel": 1})),
+        )
+        .into_shared();
         let controller = JitController::new_from_library(test_jit_library());
         controller
             .start(CoordinatorClient::Local(DynCoordinator::Window(coordinator)))
@@ -173,10 +175,11 @@ async fn alternating_gadgets_reuse_a_bounded_type_working_set() {
     alternate.errors[0].base.as_mut().unwrap().probability = 0.07;
     library.gadget_types.push(alternate);
     let type_limit = u64::try_from(library.gadget_types.len()).unwrap();
-    let coordinator = Arc::new(WindowCoordinator::new(
+    let coordinator = WindowCoordinator::new(
         serde_json::json!({"buffer_radius": 0, "persistent_decoder": false}),
-        DynDecoder::BlackBoxRelayBP(Arc::new(RelayBPDecoder::new(serde_json::json!({"parallel": 1})))),
-    ));
+        crate::decoder::DecoderType::BlackBoxRelayBP.create(serde_json::json!({"parallel": 1})),
+    )
+    .into_shared();
     let controller = JitController::new_from_library(library);
     controller
         .start(CoordinatorClient::Local(DynCoordinator::Window(Arc::clone(&coordinator))))
@@ -239,10 +242,10 @@ async fn continuous_jit_history_is_bounded_and_releases_all_terminal_state() {
             (3, false, 0),
             (1, true, 0),
         ] {
-            let coordinator = Arc::new(WindowCoordinator::new(
+            let coordinator = WindowCoordinator::new(
                 serde_json::json!({"buffer_radius": radius, "lookahead_radius": 0, "persistent_decoder": persistent}),
-                DynDecoder::BlackBoxRelayBP(Arc::new(RelayBPDecoder::new(serde_json::json!({"parallel": 1})))),
-            ));
+                crate::decoder::DecoderType::BlackBoxRelayBP.create(serde_json::json!({"parallel": 1})),
+            ).into_shared();
             let controller = JitController::new(serde_json::json!({"cache_limit_ratio": ratio}));
             controller
                 .start(CoordinatorClient::Local(DynCoordinator::Window(coordinator)))
@@ -364,7 +367,6 @@ async fn continuous_jit_history_is_bounded_and_releases_all_terminal_state() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn asymmetric_streamed_branches_match_the_uncollected_reference() {
-    use crate::decoder::NaiveDecoder;
     use crate::simulator::DeterministicRng;
     use rand::{RngExt, SeedableRng};
 
@@ -380,10 +382,11 @@ async fn asymmetric_streamed_branches_match_the_uncollected_reference() {
                 if !collect {
                     config["trace_filepath"] = serde_json::json!(trace.path());
                 }
-                let coordinator = Arc::new(WindowCoordinator::new(
+                let coordinator = WindowCoordinator::new(
                     config,
-                    DynDecoder::BlackBoxNaive(Arc::new(NaiveDecoder::new(serde_json::json!({})))),
-                ));
+                    crate::decoder::DecoderType::BlackBoxNaive.create(serde_json::json!({})),
+                )
+                .into_shared();
                 let controller = JitController::new_from_library(test_jit_library());
                 controller
                     .start(CoordinatorClient::Local(DynCoordinator::Window(coordinator)))

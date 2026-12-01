@@ -7,13 +7,13 @@ use futures_util::FutureExt;
 #[tokio::test]
 async fn completed_readouts_can_precede_background_error_model_collection() {
     use crate::coordinator::{Outcomes, WindowCoordinator};
-    use crate::decoder::{DynDecoder, RelayBPDecoder};
 
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        let coordinator = Arc::new(WindowCoordinator::new(
+        let coordinator = WindowCoordinator::new(
             serde_json::json!({"buffer_radius": 0, "persistent_decoder": false}),
-            DynDecoder::BlackBoxRelayBP(Arc::new(RelayBPDecoder::new(serde_json::json!({"parallel": 1})))),
-        ));
+            crate::decoder::DecoderType::BlackBoxRelayBP.create(serde_json::json!({"parallel": 1})),
+        )
+        .into_shared();
         let controller = JitController::new_from_library(test_jit_library());
         controller
             .start(CoordinatorClient::Local(DynCoordinator::Window(coordinator)))
@@ -139,11 +139,13 @@ async fn register_cache_budget_type(controller: &JitController) {
 async fn zero_ratio_allocates_fresh_types_and_retires_uncached_declarations() {
     for automatic_collection in [false, true] {
         let controller = JitController::new(serde_json::json!({"cache_limit_ratio": 0}));
-        let coordinator =
-            CoordinatorClient::Local(DynCoordinator::Window(Arc::new(crate::coordinator::WindowCoordinator::new(
+        let coordinator = CoordinatorClient::Local(DynCoordinator::Window(
+            crate::coordinator::WindowCoordinator::new(
                 serde_json::json!({"forced_gap": !automatic_collection}),
                 crate::decoder::DynDecoder::Mock(Arc::new(crate::decoder::MockDecoder::new())),
-            ))));
+            )
+            .into_shared(),
+        ));
         controller.start(coordinator.clone()).await;
         controller
             .load_library(jit::JitLibrary {
@@ -570,12 +572,13 @@ async fn rejected_type_unloads_remain_pending_for_retry() {
 
     let controller = collecting_controller();
     controller.generated_types.lock().await.ctype.push(1);
-    *controller.coordinator.write().await = Some(CoordinatorClient::Local(DynCoordinator::Window(Arc::new(
+    *controller.coordinator.write().await = Some(CoordinatorClient::Local(DynCoordinator::Window(
         WindowCoordinator::new(
             serde_json::json!({"forced_gap": true}),
             DynDecoder::Mock(Arc::new(MockDecoder::new())),
-        ),
-    ))));
+        )
+        .into_shared(),
+    )));
     assert!(controller.collect_garbage().await.is_err());
     assert_eq!(controller.generated_types.lock().await.ctype, vec![1]);
     assert_eq!(*controller.collection_completed.lock().await, 0);
@@ -732,10 +735,13 @@ async fn cache_budget_is_independent_of_persistence_and_collection() {
     for (persistent, forced_gap) in [(false, false), (true, false), (false, true), (true, true)] {
         let controller = JitController::new(serde_json::json!({"cache_limit_ratio": 1}));
         register_cache_budget_type(&controller).await;
-        let coordinator = CoordinatorClient::Local(DynCoordinator::Window(Arc::new(WindowCoordinator::new(
-            serde_json::json!({"persistent_decoder": persistent, "forced_gap": forced_gap}),
-            DynDecoder::Mock(Arc::new(MockDecoder::new())),
-        ))));
+        let coordinator = CoordinatorClient::Local(DynCoordinator::Window(
+            WindowCoordinator::new(
+                serde_json::json!({"persistent_decoder": persistent, "forced_gap": forced_gap}),
+                DynDecoder::Mock(Arc::new(MockDecoder::new())),
+            )
+            .into_shared(),
+        ));
         controller.start(coordinator.clone()).await;
         for index in 0..2 {
             let mut check_model = bin::CheckModelType {

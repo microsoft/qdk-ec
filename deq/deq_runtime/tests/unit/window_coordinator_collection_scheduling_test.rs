@@ -40,7 +40,7 @@ async fn persistent_windows_survive_shot_reset_but_not_library_or_decoder_reset(
     for reset_library in [false, true] {
         let coordinator = WindowCoordinator::new(
             serde_json::json!({"buffer_radius": 0, "persistent_decoder": true}),
-            DynDecoder::BlackBoxMwpm(Arc::new(crate::decoder::MwpmDecoder::new(serde_json::json!({"parallel": 2})))),
+            crate::decoder::DecoderType::BlackBoxMwpm.create(serde_json::json!({"parallel": 2})),
         );
         load_empty_gadget(&coordinator).await;
         let mut first_handle = None;
@@ -137,10 +137,8 @@ async fn duplicate_outcomes_do_not_overwrite_pending_measurements_or_seed() {
 #[tokio::test]
 async fn dropping_a_reserved_decode_cancels_the_shot_instead_of_stranding_followers() {
     let mock = Arc::new(MockDecoder::new());
-    let coordinator = Arc::new(WindowCoordinator::new(
-        serde_json::json!({"buffer_radius": 0}),
-        DynDecoder::Mock(Arc::clone(&mock)),
-    ));
+    let coordinator =
+        WindowCoordinator::new(serde_json::json!({"buffer_radius": 0}), DynDecoder::Mock(Arc::clone(&mock))).into_shared();
     load_empty_gadget(&coordinator).await;
     register_empty_gadget(&coordinator).await;
     coordinator
@@ -216,7 +214,7 @@ async fn evicted_types_release_only_unused_window_graphs_and_decoder_instances()
     for (persistent, modified) in [(false, false), (true, false), (true, true)] {
         let coordinator = WindowCoordinator::new(
             serde_json::json!({"buffer_radius": 0, "persistent_decoder": persistent}),
-            DynDecoder::BlackBoxMwpm(Arc::new(crate::decoder::MwpmDecoder::new(serde_json::json!({"parallel": 1})))),
+            crate::decoder::DecoderType::BlackBoxMwpm.create(serde_json::json!({"parallel": 1})),
         );
         load_empty_gadget(&coordinator).await;
         coordinator
@@ -583,11 +581,12 @@ async fn memory_stats_finish_before_a_queued_type_retirement() {
     assert!(retirement.as_mut().now_or_never().is_none());
     drop(gadgets);
 
-    let (statistics, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    let (statistics, retirement) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::join!(statistics, retirement)
     })
     .await
     .expect("queued type writers must not prevent the existing statistics reader from finishing");
+    retirement.unwrap();
     let statistics = statistics.unwrap().into_inner();
     assert_eq!(statistics.check_model_types, 1);
     assert_eq!(statistics.error_model_types, 1);
@@ -710,11 +709,11 @@ async fn type_collection_rechecks_models_after_graph_retirement() {
             modified_remote_check_models: Arc::new(vec![]),
         },
     );
-    coordinator.collect_unused_types().await;
+    coordinator.collect_unused_types().await.unwrap();
     assert!(coordinator.error_model_types.read().await.contains_key(&9));
     assert_eq!(coordinator.pending_type_unloads.lock().await.etype, vec![9]);
     coordinator.error_models.write().await.clear();
-    coordinator.collect_unused_types().await;
+    coordinator.collect_unused_types().await.unwrap();
     assert!(coordinator.error_model_types.read().await.is_empty());
     assert!(coordinator.pending_type_unloads.lock().await.etype.is_empty());
 }
