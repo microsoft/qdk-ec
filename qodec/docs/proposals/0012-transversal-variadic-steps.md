@@ -14,6 +14,19 @@ The distinction matters for measurements. An MPP instruction with one
 variadic group measures one caller-supplied Pauli product and returns one bit.
 Applying a measurement once per block returns a variable number of bits.
 
+## Shared input/output alignment
+
+All three options use the same positional rule to match input and output
+groups. For each position present in both `in` and `out`, the groups must have
+the same block width, variadic status, bound length, and flat start. This keeps
+each surviving group's local indices aligned on both sides. An output group
+without an input group at that position is newly prepared; an input group
+without an output group is consumed.
+
+This rule prevents a group at a shared position from changing width, variadic
+status, length, or flat start. The options still differ in which variadic
+groups must have equal lengths for their repetition.
+
 ## Option 1: `pack` — repeat the whole action on zipped packs
 
 `pack` is a non-negative integer. Omitted or zero preserves the current
@@ -115,7 +128,9 @@ action:
 Local indices number those blocks in `over` order: index 0 is the qubit in the
 current `left` block and index 1 the qubit in the current `right` block. This
 is the same template as `batch` and `pack: 1`. `over` could select groups by
-block type or operand position; that choice remains open.
+block type or operand position; that choice remains open. Selecting by type is
+ambiguous when the same type occurs at multiple positions, as in
+`in: [[foo], [foo]]`.
 
 **Benefits**
 
@@ -142,10 +157,10 @@ block type or operand position; that choice remains open.
 | Variable observations in gadgets | Requires call-specific counts | Requires call-specific counts | Avoided by restriction |
 
 All three avoid generated fixed-count instruction families. They require
-consumers to bind concrete variadic group lengths and reject incompatible
-shapes. They differ in whether repetition belongs to the whole action or an
-individual step, how participating groups are chosen, and whether observations
-may repeat.
+consumers to bind concrete variadic group lengths, apply the shared input/output
+alignment rule, and reject incompatible shapes. They differ in whether
+repetition belongs to the whole action or an individual step, how participating
+groups are chosen, and whether observations may repeat.
 
 ## Other alternatives
 
@@ -162,8 +177,10 @@ may repeat.
   `over`, or another model?
 - For `pack`, should v1 support values greater than one, or reserve them and
   begin with only `pack: 1`?
-- How should each model define empty groups, output/input group correspondence,
-  and temporary qubits?
+- How should each model define empty groups and temporary qubits?
+- Should `over` select groups by block type or operand position?
+- If `over` selects by position, are positions relative to inputs, outputs, or
+  their aligned shared positions?
 - Which models should allow guards, and should guards refer to outcomes local
   to one member or shared across the call?
 - Should declaration-only `observe_count` remain available for instructions
