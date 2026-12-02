@@ -19,7 +19,7 @@ pub(super) struct FrameType {
     pub input_to_output: FrameMatrix,
     pub input_to_readout: FrameMatrix,
     pub readout_to_output: FrameMatrix,
-    /// Physical measurements to the output frame, read from the measurement ring.
+    /// Physical measurements to the output frame, read from the measurement store.
     pub physical_to_output: FrameMatrix,
     /// Remote readouts of a conditional correction to the output frame.
     pub remote_to_output: FrameMatrix,

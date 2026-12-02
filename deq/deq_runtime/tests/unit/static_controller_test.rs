@@ -441,7 +441,7 @@ fn static_programs_carry_their_ids_and_number_gadgets_in_program_order() {
     }
 }
 
-/// A block coordinator coordinator with small rings.
+/// A block coordinator with few slots.
 #[cfg(feature = "mwpm")]
 fn block() -> CoordinatorClient {
     CoordinatorClient::Local(DynCoordinator::Block(Arc::new(

@@ -8,15 +8,16 @@
 //! `DecodeBatch`, whose response carries the gadget's readouts once its frame
 //! finishes. `ExecuteBatch` never waits: a client executes the program shortly
 //! before its measurements, so the program's length does not matter, and a
-//! program running further ahead of decoding than the rings hold fails the
-//! shot.
+//! program with more live gadgets than `slots` fails the shot. A gadget is live
+//! until it is decoded and no later gadget can read it, so a patch may wait for
+//! its next gadget however long.
 //!
 //! Each gadget's window decodes the checks its errors touch: its own block and
 //! the later blocks they reach. It commits only the gadget's own errors.
 //! Errors of later gadgets touching those checks are projected onto the
 //! window, ignoring their checks outside it; earlier gadgets' corrections are
 //! immutable dependencies. A window is planned as soon as its checks and every
-//! error touching them have arrived (see [`stream`]), so the client's lead in
+//! error touching them have arrived (see [`planner`]), so the client's lead in
 //! executing the program, not a fixed lookahead, determines how early it is
 //! ready. Frames are published only after every input frame and owned
 //! correction exists.
@@ -42,6 +43,7 @@ mod dataflow;
 mod executor;
 mod frame;
 mod plan;
+mod planner;
 mod profile;
 mod runtime;
 mod stream;
@@ -69,13 +71,12 @@ pub struct BlockCoordinatorConfig {
     /// Reject programs exceeding this number of distinct decoder templates
     /// (default [`DEFAULT_MAX_TEMPLATES`]).
     pub max_templates: usize,
-    /// Registered gadgets kept in flight, a power of two of at least 4. A
-    /// quarter of them are kept for references between gadgets, which may span
-    /// no more than that, and the program may run about half of them ahead of
-    /// decoding; either beyond fails the shot. The default
-    /// ([`DEFAULT_SLOTS`]) suits brickwall-like programs up to a few thousand
-    /// patches wide. The measurement ring holds `slots` gadgets of the
-    /// library's largest type.
+    /// Gadgets live at once, each holding the measurements of the library's
+    /// largest type. A gadget is live from its execution until it is decoded
+    /// and no later gadget can read it: the last gadgets of each patch stay
+    /// live however long the patch waits for its next gadget. More live
+    /// gadgets fail the shot. The default ([`DEFAULT_SLOTS`]) suits
+    /// brickwall-like programs some thousands of patches wide.
     pub slots: usize,
 }
 
@@ -95,9 +96,8 @@ impl Default for BlockCoordinatorConfig {
 /// so this bounds their memory for programs whose windows do not repeat.
 pub const DEFAULT_MAX_TEMPLATES: usize = 2048;
 
-/// Gadgets kept in flight by default: 16,384 of history covers the brickwall's
-/// references, about 4.5 gadgets per patch of width, up to a few thousand
-/// patches, and leaves room for more than 30,000 gadgets ahead of decoding.
+/// Gadgets live at once by default: a brickwall executed two blocks ahead of
+/// its measurements keeps about 20 live gadgets per patch of width.
 pub const DEFAULT_SLOTS: usize = 1 << 16;
 
 /// Idle polling on dedicated CPUs: longer than the gaps between a running
@@ -105,9 +105,11 @@ pub const DEFAULT_SLOTS: usize = 1 << 16;
 /// coordinator stops using its CPUs within a second.
 pub const DEDICATED_IDLE_SPIN_US: u64 = 1_000_000;
 
-/// A measurement ring holding `slots` gadgets of `largest` measurements.
-fn ring_bits_for(slots: usize, largest: usize) -> usize {
-    slots.saturating_mul(largest).max(64).next_power_of_two()
+/// A readout history for conditional corrections reading up to
+/// [`planner::READOUT_LOOKBACK`] readouts back, while `slots` live gadgets of
+/// up to `readouts` readouts each may record theirs.
+fn readout_history(slots: usize, readouts: usize) -> usize {
+    (planner::READOUT_LOOKBACK + slots.saturating_mul(readouts)).next_power_of_two()
 }
 
 pub struct BlockCoordinator {
@@ -120,7 +122,7 @@ pub struct BlockCoordinator {
     lifecycle: tokio::sync::Mutex<()>,
     /// The shot configuration, once a library provided the types.
     program: Mutex<Option<Arc<stream::StreamConfig>>>,
-    templates: stream::TemplateCache,
+    templates: planner::TemplateCache,
     epoch: Mutex<Option<Arc<stream::StreamEpoch>>>,
     shot: Mutex<Option<Arc<stream::StreamedShot>>>,
 }
@@ -151,10 +153,7 @@ impl BlockCoordinator {
             "invalid block worker count"
         );
         assert!(config.max_templates > 0, "block template limit must be positive");
-        assert!(
-            config.slots.is_power_of_two() && config.slots >= 4,
-            "block slots must be a power of two of at least 4"
-        );
+        assert!(config.slots > 0, "block slots must be positive");
         // With a CPU for each worker and the owner, each polls on its own, keeping
         // its caches; the planner, which does not poll, gets the rest. With
         // fewer, they share the CPUs and sleep when idle.
@@ -189,7 +188,7 @@ impl BlockCoordinator {
             idle_spin,
             lifecycle: tokio::sync::Mutex::new(()),
             program: Mutex::new(None),
-            templates: stream::TemplateCache::default(),
+            templates: planner::TemplateCache::default(),
             epoch: Mutex::new(None),
             shot: Mutex::new(None),
         }
@@ -217,7 +216,7 @@ impl BlockCoordinator {
             match epoch.as_ref() {
                 Some(rings) if rings.claim() => Arc::clone(rings),
                 _ => {
-                    let rings = Arc::new(stream::StreamEpoch::new(config.slots, config.ring_bits));
+                    let rings = Arc::new(stream::StreamEpoch::new(config.slots, config.stride, config.readout_history));
                     rings.claim();
                     *epoch = Some(Arc::clone(&rings));
                     rings
@@ -247,19 +246,13 @@ impl Coordinator for BlockCoordinator {
             ));
         }
         let library = request.into_inner();
-        let types = stream::ProgramTypes::new(&library).map_err(Status::invalid_argument)?;
+        let types = planner::ProgramTypes::new(&library).map_err(Status::invalid_argument)?;
+        let largest = |count: fn(&bin::GadgetType) -> usize| library.gadget_types.iter().map(count).max().unwrap_or(0);
         let config = Arc::new(stream::StreamConfig {
             types: Arc::new(types),
             slots: self.config.slots,
-            ring_bits: ring_bits_for(
-                self.config.slots,
-                library
-                    .gadget_types
-                    .iter()
-                    .map(|kind| kind.measurements.len())
-                    .max()
-                    .unwrap_or(0),
-            ),
+            stride: largest(|kind| kind.measurements.len()).div_ceil(8).max(1),
+            readout_history: readout_history(self.config.slots, largest(|kind| kind.readouts.len())),
             worker_threads: self.config.worker_threads,
             max_templates: self.config.max_templates,
             owner_cpus: self.owner_cpus.clone(),

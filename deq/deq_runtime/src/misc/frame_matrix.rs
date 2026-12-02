@@ -139,7 +139,7 @@ impl FrameMatrix {
     }
 
     /// XOR the product into `target`, reading each input bit through `bit`,
-    /// for inputs not held in a bit vector, such as a measurement ring.
+    /// for inputs not held in a bit vector, such as a measurement store.
     pub(crate) fn xor_into_with(&self, target: &mut BitVec, bit: impl Fn(usize) -> bool) {
         assert_eq!(target.len(), self.row_count());
         match &self.plan {

@@ -202,6 +202,9 @@ def test_simulate_timing_decodes_every_shot_in_the_file(tmp_path: Path, capsys) 
     naive_shots, naive_errors = decode_with_simulate_timing(capsys, jit_path, samples, "naive")
     assert mwpm_shots == naive_shots == 40
     assert mwpm_errors < naive_errors
+    compressed = tmp_path / "samples.b8.gz"
+    compressed.write_bytes(gzip.compress(samples.read_bytes()))
+    assert decode_with_simulate_timing(capsys, jit_path, compressed, "mwpm") == (40, mwpm_errors)
     with pytest.raises(ValueError, match="holds 40 shots, fewer than the requested 41"):
         simulate__timing(jit_path, str(samples), shots=41)
 
@@ -209,7 +212,6 @@ def test_simulate_timing_decodes_every_shot_in_the_file(tmp_path: Path, capsys) 
 @pytest.mark.parametrize(
     ("options", "message"),
     [
-        ({"samples": "s.b8.gz"}, "uncompressed"),
         ({"untimed": True, "registration_lead_seconds": 0.1}, "timed delivery"),
         ({"shots": -1}, "non-negative"),
     ],

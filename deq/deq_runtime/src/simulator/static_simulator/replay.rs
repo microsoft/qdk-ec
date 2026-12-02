@@ -21,7 +21,7 @@
 //!   is also timed from that gadget's scheduled completion: the latency the
 //!   decoding system adds.
 //!
-//! Memory depends on the coordinator's rings and backlog, not the program
+//! Memory depends on the coordinator's live gadgets and backlog, not the program
 //! length. A shot is a logical error when a decoded readout parity differs from
 //! its `ASSERT_EQ` value. Each shot prints one JSON line; the aggregate of the
 //! measured shots is printed last and written to `output`.
@@ -35,13 +35,13 @@ use crate::util::BitVector;
 use hashbrown::HashMap;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot::Sender;
 
-/// Gadgets whose schedule is kept to time late readouts: far more than any
-/// coordinator keeps in flight.
+/// Recent gadgets whose completion times are kept, to time readouts from the
+/// latest input they depended on, which was just delivered.
 const SCHEDULE_SLOTS: usize = 1 << 20;
 
 /// A replay, resolved from the static simulator's configuration.
@@ -200,13 +200,21 @@ struct Delivery {
     measurements: usize,
 }
 
-/// Each scheduled gadget's completion and readout range, kept in a ring for
-/// the readout thread, and the shot's shared state.
+/// A scheduled gadget whose readouts have not arrived: its completion and
+/// readout range.
+struct Outstanding {
+    completion_ns: u64,
+    readout_start: u64,
+    readout_count: u32,
+}
+
+/// The scheduled gadgets for the readout thread, and the shot's shared state.
 struct Schedule {
+    /// Recent gadgets' completions, by gid.
     completion_ns: Box<[AtomicU64]>,
-    readout_start: Box<[AtomicU64]>,
-    readout_count: Box<[AtomicU32]>,
     mask: usize,
+    /// Gadgets whose readouts have not arrived, however long they wait.
+    outstanding: Mutex<HashMap<usize, Outstanding>>,
     scheduled: AtomicUsize,
     total_readouts: AtomicU64,
     final_completion_ns: AtomicU64,
@@ -219,9 +227,8 @@ impl Schedule {
     fn new(slots: usize) -> Self {
         Self {
             completion_ns: (0..slots).map(|_| AtomicU64::new(0)).collect(),
-            readout_start: (0..slots).map(|_| AtomicU64::new(0)).collect(),
-            readout_count: (0..slots).map(|_| AtomicU32::new(0)).collect(),
             mask: slots - 1,
+            outstanding: Mutex::new(HashMap::new()),
             scheduled: AtomicUsize::new(0),
             total_readouts: AtomicU64::new(u64::MAX),
             final_completion_ns: AtomicU64::new(u64::MAX),
@@ -236,17 +243,17 @@ impl Schedule {
         self.failed.store(true, Ordering::Release);
     }
 
-    /// The ring slot of a scheduled gadget, if its entry is still held.
-    fn slot(&self, gid: usize) -> Result<usize, String> {
+    /// The completion of a recently scheduled gadget.
+    fn completion_ns(&self, gid: usize) -> Result<u64, String> {
         let scheduled = self.scheduled.load(Ordering::Acquire);
         if gid >= scheduled || gid + self.mask < scheduled {
             return Err(format!(
-                "a readout of gadget {} arrived outside the schedule window of {} gadgets",
+                "a readout depended on gadget {}, outside the last {} gadgets scheduled",
                 gid + 1,
                 self.mask + 1
             ));
         }
-        Ok(gid & self.mask)
+        Ok(self.completion_ns[gid & self.mask].load(Ordering::Relaxed))
     }
 }
 
@@ -319,10 +326,15 @@ fn schedule_shot(
             .ok_or_else(|| format!("unknown gadget type {}", gadget.gtype))?;
         let (start, duration) = gadget_timing(&gadget)?.ok_or("replaying samples needs PROGRAM timing on every gadget")?;
         let completion_ns = start.checked_add(duration).ok_or("gadget completion overflows")?;
-        let slot = gid & schedule.mask;
-        schedule.completion_ns[slot].store(completion_ns, Ordering::Relaxed);
-        schedule.readout_start[slot].store(readout_start, Ordering::Relaxed);
-        schedule.readout_count[slot].store(readouts, Ordering::Relaxed);
+        schedule.completion_ns[gid & schedule.mask].store(completion_ns, Ordering::Relaxed);
+        schedule.outstanding.lock().unwrap().insert(
+            gid,
+            Outstanding {
+                completion_ns,
+                readout_start,
+                readout_count: readouts,
+            },
+        );
         gid += 1;
         schedule.scheduled.store(gid, Ordering::Release);
         if let Some(metadata) = &gadget.metadata {
@@ -516,8 +528,16 @@ fn consume_shot(
         let arrived = Instant::now();
         let message = message.map_err(|status| format!("decoding failed: {}", status.message()))?;
         let gid = absolute(message.gid)?;
-        let slot = schedule.slot(gid)?;
-        let count = schedule.readout_count[slot].load(Ordering::Relaxed);
+        let Outstanding {
+            completion_ns,
+            readout_start: start,
+            readout_count: count,
+        } = schedule
+            .outstanding
+            .lock()
+            .unwrap()
+            .remove(&gid)
+            .ok_or_else(|| format!("readouts of gadget {} arrived twice or before it was scheduled", gid + 1))?;
         let bits = message.readouts.ok_or("readouts without bits")?;
         if bits.size != u64::from(count) {
             return Err(format!(
@@ -529,7 +549,6 @@ fn consume_shot(
         if count == 0 {
             continue;
         }
-        let start = schedule.readout_start[slot].load(Ordering::Relaxed);
         for bit in 0..u64::from(count) {
             if bit_vector::get_bit(&bits, bit) {
                 let index = usize::try_from(start + bit).map_err(|error| error.to_string())?;
@@ -540,19 +559,17 @@ fn consume_shot(
             }
         }
         summary.readouts += u64::from(count);
-        let scheduled = origin + Duration::from_nanos(schedule.completion_ns[slot].load(Ordering::Relaxed));
+        let scheduled = origin + Duration::from_nanos(completion_ns);
         let latency = u64::try_from(arrived.saturating_duration_since(scheduled).as_nanos()).unwrap_or(u64::MAX);
-        let histogram = if schedule.completion_ns[slot].load(Ordering::Relaxed)
-            == schedule.final_completion_ns.load(Ordering::Acquire)
-        {
+        let histogram = if completion_ns == schedule.final_completion_ns.load(Ordering::Acquire) {
             &mut summary.final_readouts
         } else {
             &mut summary.intermediate
         };
         histogram.add(latency, u64::from(count));
         if let Some(input) = message.latest_input_gid.checked_sub(1) {
-            let input = schedule.slot(usize::try_from(input).map_err(|error| error.to_string())?)?;
-            let scheduled = origin + Duration::from_nanos(schedule.completion_ns[input].load(Ordering::Relaxed));
+            let input = usize::try_from(input).map_err(|error| error.to_string())?;
+            let scheduled = origin + Duration::from_nanos(schedule.completion_ns(input)?);
             let latency = u64::try_from(arrived.saturating_duration_since(scheduled).as_nanos()).unwrap_or(u64::MAX);
             summary.from_latest_input.add(latency, u64::from(count));
         }
