@@ -108,13 +108,13 @@ mnemonic: pairwise_xz
 in:  [[left], [right]]
 out: [[left], [right]]
 action:
-  - pauli: in[0].X_0 in[1].Z_0
+  - pauli: X_0 Z_1
     over: [left, right]
 ```
 
-Both factors use index 0: the first addresses the qubit in the current `left`
-block, the second the qubit in the current `right` block. These operand-relative
-indices come from [0011](0011-parameterized-pauli-indices.md). `over` could select groups by
+Local indices number those blocks in `over` order: index 0 is the qubit in the
+current `left` block and index 1 the qubit in the current `right` block. This
+is the same template as `batch` and `pack: 1`. `over` could select groups by
 block type or operand position; that choice remains open.
 
 **Benefits**
@@ -128,8 +128,6 @@ block type or operand position; that choice remains open.
 
 - It adds a selector to individual steps, like `batch`, and restricts which
   steps may use it.
-- Multi-group actions need operand-relative indices or another way to identify
-  each group's index space.
 - It cannot describe repeated measurement, and its interaction with guards
   remains to be specified.
 
@@ -138,7 +136,7 @@ block type or operand position; that choice remains open.
 | Property | `pack` | `batch` | `over` |
 |---|---|---|---|
 | Repetition unit | Whole action per pack | Selected step per member | Selected step per member |
-| Indexing | Local, zipped row order | Local to a tuple; expands to flat indices | Relative to each selected operand |
+| Indexing | Local, zipped row order | Local, one block per used group | Local, one block per selected group |
 | Repeated observations | Yes; count depends on call | Yes; count depends on call | No |
 | Mixed repeated and ordinary steps | No | Yes | Yes |
 | Variable observations in gadgets | Requires call-specific counts | Requires call-specific counts | Avoided by restriction |
@@ -146,8 +144,8 @@ block type or operand position; that choice remains open.
 All three avoid generated fixed-count instruction families. They require
 consumers to bind concrete variadic group lengths and reject incompatible
 shapes. They differ in whether repetition belongs to the whole action or an
-individual step, how the action indexes a repeated member, and whether
-observations may repeat.
+individual step, how participating groups are chosen, and whether observations
+may repeat.
 
 ## Other alternatives
 
