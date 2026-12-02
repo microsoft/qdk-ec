@@ -30,7 +30,6 @@ import os
 import re
 import sys
 import tempfile
-from collections.abc import Sequence
 from contextlib import redirect_stdout
 
 import arguably
@@ -40,15 +39,19 @@ import deq.proto.deq_jit_pb2 as jit_pb
 from deq.noise import strip_noise as _strip_noise_text
 from deq.cli.interpret import interpret_measurements
 from deq.cli.jit import transpile, compile_, jit_compile_program_to_file
-from deq.sampler import Simulator, compile_sampler
-from deq.cli.util import bits_to_hex, load_deq_files
+from deq.sampler import ShotSample, Simulator, compile_sampler
+from deq.cli.util import load_deq_files
 from deq.circuit.body_validation import is_private
 from deqagram import GadgetDefinition
 from deq.defaults import DEFAULT_MAX_PRESELECT_ATTEMPTS
-from deq.transpiler.circuits.metadata import instruction_num_measurements
+from deq.transpiler.circuits.metadata import (
+    instruction_num_measurements,
+    repeat_block_count,
+    split_stim_instruction,
+)
 
 _require_target_pattern = re.compile(r"(!?)rec\[-(\d+)\]")
-_repeat_pattern = re.compile(r"REPEAT\s+(\d+)\s*\{")
+_selection_pattern = re.compile(r"(?:SELECT|PREPARE)\s*\{", re.IGNORECASE)
 
 
 def _expand_repeat_blocks(stim_text: str) -> str:
@@ -68,21 +71,18 @@ def _expand_repeat_blocks(stim_text: str) -> str:
                     raise ValueError("unexpected closing brace")
                 return expanded, line_index, raw_line
 
-            repeat_match = _repeat_pattern.fullmatch(line)
-            if repeat_match is not None:
-                repeat_count = int(repeat_match.group(1))
-                if repeat_count < 1:
-                    raise ValueError("REPEAT count must be at least 1")
+            repeat_count = repeat_block_count(split_stim_instruction(raw_line))
+            if repeat_count is not None:
                 body, line_index, _ = expand_block_recursive(line_index, line)
                 expanded.extend(body * repeat_count)
                 continue
-            if line.startswith("REPEAT"):
+            if line.upper().startswith("REPEAT"):
                 raise ValueError(
                     f"invalid REPEAT block header "
                     f"(expected 'REPEAT <count> {{'): {line!r}"
                 )
 
-            if line.endswith("{"):
+            if _selection_pattern.fullmatch(line):
                 body, line_index, closing_line = expand_block_recursive(
                     line_index, line
                 )
@@ -111,8 +111,8 @@ def _strip_preselect_directives(
     in_select = False
 
     for raw_line in stim_text.splitlines():
-        line = raw_line.strip()
-        if line in {"SELECT {", "PREPARE {"}:
+        line = raw_line.partition("#")[0].strip()
+        if _selection_pattern.fullmatch(line):
             if in_select:
                 raise ValueError("nested SELECT blocks are not supported")
             in_select = True
@@ -120,14 +120,14 @@ def _strip_preselect_directives(
         if line == "}" and in_select:
             in_select = False
             continue
-        parts = line.split(maxsplit=1)
-        if parts and parts[0] == "REQUIRE":
+        parts = split_stim_instruction(raw_line)
+        if parts is not None and parts.opcode == "REQUIRE":
             if not in_select:
                 raise ValueError("REQUIRE must be inside a SELECT block")
             relative_requires: list[tuple[int, bool]] = []
             constant_parity = False
             target_count = 0
-            for target in parts[1].split() if len(parts) > 1 else []:
+            for target in parts.targets.split():
                 target_count += 1
                 if target in {"0", "1"}:
                     constant_parity ^= target == "1"
@@ -154,7 +154,7 @@ def _strip_preselect_directives(
         clean_lines.append(raw_line)
         if line and not line.startswith("#"):
             try:
-                measurement_count += instruction_num_measurements(line)
+                measurement_count += instruction_num_measurements(raw_line)
             except IndexError:
                 pass
 
@@ -165,13 +165,23 @@ def _strip_preselect_directives(
 
 
 def _require_is_satisfied(
-    candidate: Sequence[bool], require: tuple[list[tuple[int, bool]], bool]
+    candidate: ShotSample, require: tuple[list[tuple[int, bool]], bool]
 ) -> bool:
     targets, constant_parity = require
-    parity = constant_parity + sum(
-        bool(candidate[index]) ^ negated for index, negated in targets
-    )
-    return parity % 2 == 0
+    indices: set[int] = set()
+    parity = constant_parity
+    for index, negated in targets:
+        indices.symmetric_difference_update([index])
+        parity ^= negated
+    outcomes = candidate.outcomes.data
+    loss_mask = candidate.loss_mask
+    loss_data = loss_mask.data
+    for index in indices:
+        mask = 1 << (7 - (index & 7))
+        if loss_mask.size and loss_data[index >> 3] & mask:
+            return False
+        parity ^= bool(outcomes[index >> 3] & mask)
+    return not parity
 
 
 def _sample_stim_text(
@@ -180,12 +190,12 @@ def _sample_stim_text(
     seed: int | None,
     simulator: Simulator | str = Simulator.qdk,
 ) -> list[str]:
-    """Sample from a Stim circuit string, returning hex measurement strings."""
+    """Return one hex record per shot, followed by a loss mask when present."""
     stim_text = _expand_repeat_blocks(stim_text)
     stim_text, requirements = _strip_preselect_directives(stim_text)
     sampler = compile_sampler(stim_text, seed, simulator)
 
-    samples: list[Sequence[bool]] = []
+    samples: list[ShotSample] = []
     consecutive_failures = 0
     while len(samples) < shots:
         candidates = sampler.sample(shots - len(samples))
@@ -204,9 +214,11 @@ def _sample_stim_text(
                     )
 
     results: list[str] = []
-    for row in samples:
-        bits = [int(b) for b in row]
-        results.append(bits_to_hex(bits))
+    for shot in samples:
+        record = "0x" + shot.outcomes.data.hex()
+        if shot.HasField("loss_mask") and shot.loss_mask.size:
+            record += " 0x" + shot.loss_mask.data.hex()
+        results.append(record)
     return results
 
 
@@ -317,6 +329,11 @@ def sample(
     loss_model: str | None = None,
 ) -> list[str] | list[tuple[str, str]]:
     """Sample measurement outcomes from a .stim circuit or .deq source.
+
+    Each output line contains measurement hex and, for loss-bearing shots, a
+    second hex loss mask. A set mask bit means the corresponding zero outcome
+    is only a placeholder. ``--interpret`` shows affected values as unknown;
+    it does not decode or perform loss imputation.
 
     **Input dispatch by file extension:**
 

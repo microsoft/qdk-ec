@@ -4,7 +4,7 @@
 from collections.abc import Iterable
 import math
 import re
-from typing import Literal, cast
+from typing import Literal, NamedTuple, cast
 
 from paulimer import SparsePauli
 from deqagram import (
@@ -164,20 +164,68 @@ NOISE_INSTRUCTIONS_ALL: frozenset[str] = (
 )
 
 
+_STIM_INSTRUCTION_PATTERN = re.compile(
+    r"\s*(?P<opcode>[A-Za-z_][A-Za-z_0-9]*)"
+    r"(?:\[[^\]\r\n]*\])?"
+    r"(?:\((?P<arguments>[^)\r\n]*)\))?"
+    r"(?:[ \t]+(?P<targets>[^#\r\n]*?))?"
+    r"[ \t]*(?:#(?P<comment>.*))?"
+)
+
+
+class StimInstructionParts(NamedTuple):
+    opcode: str
+    arguments: str | None
+    targets: str
+    comment: str | None
+
+
+def split_stim_instruction(text: str) -> StimInstructionParts | None:
+    """Split a flat instruction without treating tag contents as targets/comments.
+
+    This only locates fields; the selected compiler validates gate syntax.
+    Comments, braces, and other non-instruction lines do not match.
+    """
+    match = _STIM_INSTRUCTION_PATTERN.fullmatch(text)
+    if match is None:
+        return None
+    return StimInstructionParts(
+        match.group("opcode").upper(),
+        match.group("arguments"),
+        (match.group("targets") or "").strip(),
+        match.group("comment"),
+    )
+
+
+def repeat_block_count(parts: StimInstructionParts | None) -> int | None:
+    """Read a tagged or untagged REPEAT header, validating the expanded count."""
+    if parts is None or parts.opcode != "REPEAT":
+        return None
+    header = re.fullmatch(r"(\d+)\s*\{", parts.targets)
+    if parts.arguments is not None or header is None:
+        raise ValueError("invalid REPEAT block header (expected 'REPEAT <count> {')")
+    count = int(header.group(1))
+    if count < 1:
+        raise ValueError("REPEAT count must be at least 1")
+    return count
+
+
 def instruction_num_measurements(instruction_text: str) -> int:
     """Count measurement bits produced by one flat Stim-format instruction."""
-    line = instruction_text.partition("#")[0].strip()
-    if not line:
+    line = instruction_text.strip()
+    if not line or line.startswith("#"):
         return 0
-    parts = line.split(maxsplit=1)
-    name = parts[0].split("[", 1)[0].split("(", 1)[0].upper()
+    parts = split_stim_instruction(line)
+    if parts is None:
+        raise ValueError(f"invalid Stim-format instruction: {instruction_text!r}")
+    name = parts.opcode
     if name in PASSTHROUGH_NOISE_INSTRUCTIONS | NON_CLIFFORD_INSTRUCTIONS:
         return 0
     metadata = gate_data(name)
     assert isinstance(metadata, GateData)
     if not metadata.produces_measurements:
         return 0
-    target_text = parts[1] if len(parts) > 1 else ""
+    target_text = parts.targets
     if metadata.takes_pauli_targets:
         normalized = re.sub(r"\s*\*\s*", "*", target_text)
         return len(normalized.split())
@@ -194,7 +242,8 @@ def circuit_num_measurements(circuit_text: str) -> int:
     def count_block(index: int, nested: bool) -> tuple[int, int]:
         total = 0
         while index < len(lines):
-            line = lines[index].partition("#")[0].strip()
+            raw_line = lines[index]
+            line = raw_line.partition("#")[0].strip()
             index += 1
             if not line:
                 continue
@@ -202,18 +251,18 @@ def circuit_num_measurements(circuit_text: str) -> int:
                 if not nested:
                     raise ValueError("unexpected closing brace")
                 return total, index
-            repeat_match = re.fullmatch(r"REPEAT\s+(\d+)\s*\{", line, re.IGNORECASE)
-            if repeat_match is not None:
+            repeat_count = repeat_block_count(split_stim_instruction(raw_line))
+            if repeat_count is not None:
                 body_total, index = count_block(index, True)
-                total += int(repeat_match.group(1)) * body_total
+                total += repeat_count * body_total
                 continue
-            if line.endswith("{"):
+            if re.fullmatch(r"(?:SELECT|PREPARE)\s*\{", line, re.IGNORECASE):
                 body_total, index = count_block(index, True)
                 total += body_total
                 continue
             if line.startswith("REQUIRE"):
                 continue
-            total += instruction_num_measurements(line)
+            total += instruction_num_measurements(raw_line)
         if nested:
             raise ValueError("unclosed circuit block")
         return total, index

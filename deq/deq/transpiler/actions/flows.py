@@ -6,12 +6,12 @@ including measurement-only checks. Default logical-row inference in
 Both paths use shared signed primitive execution.
 """
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from binar import BitMatrix, null_space
-from paulimer import Circuit, SparsePauli, action_of
+from binar import BitMatrix, BitVector, EchelonForm, null_space
+from paulimer import Circuit, PauliGroup, SparsePauli, action_of, centralizer_of
 
 from deq.transpiler.circuits.lowering import (
     DecomposedBody,
@@ -204,6 +204,81 @@ def project_flows(
             )
         )
     return result
+
+
+def record_kernel(
+    flow_parities: Sequence[Collection[int]],
+    readout_parities: Sequence[Collection[int]],
+    measurement_count: int,
+) -> BitMatrix:
+    """Find combinations that eliminate all unretained measurement records."""
+    return null_space(
+        binary_matrix(
+            [
+                [measurement in parity for parity in flow_parities]
+                + [measurement in parity for parity in readout_parities]
+                for measurement in range(measurement_count)
+            ],
+            len(flow_parities) + len(readout_parities),
+        )
+    )
+
+
+def validate_input_independence(
+    flows: Sequence[PauliFlow],
+    input_stabilizers: Sequence[SparsePauli],
+    input_basis: Sequence[SparsePauli],
+    output_basis: Sequence[SparsePauli],
+    correction_parities: Sequence[Collection[int]],
+    readout_parities: Sequence[Collection[int]],
+    qubits: int,
+    measurement_count: int,
+) -> None:
+    """Reject gauge/ancilla references retained after frame corrections.
+
+    Intersect with the full input-code centralizer before eliminating records.
+    Projecting onto the declared input basis first would certify only the
+    maximally mixed average over unspecified input degrees of freedom.
+    """
+    centralizer = [
+        abs(pauli)
+        for pauli in centralizer_of(
+            PauliGroup(input_stabilizers), range(qubits)
+        ).generators
+        if pauli.weight
+    ]
+    if len(centralizer) <= len(input_basis):
+        return
+    relations = project_flows(flows, centralizer, output_basis, qubits)
+    parities = []
+    for relation in relations:
+        parity = set(relation.flow.measurements)
+        for column in relation.outputs:
+            parity.symmetric_difference_update(correction_parities[column])
+        parities.append(parity)
+    allowed = EchelonForm(
+        binary_matrix(
+            [
+                [bool(bit) for bit in sparse_pauli_to_symplectic(pauli, qubits)]
+                for pauli in input_basis
+            ],
+            2 * qubits,
+        ).T
+    )
+    for vector in record_kernel(parities, readout_parities, measurement_count).rows:
+        relation = combine_relations(
+            relations, [index for index in vector.support if index < len(relations)]
+        )
+        support = BitVector(
+            [
+                bool(bit)
+                for bit in sparse_pauli_to_symplectic(relation.flow.input_pauli, qubits)
+            ]
+        )
+        if allowed.solve(support) is None:
+            raise ValueError(
+                "the output/readout channel depends on unspecified input gauge or uninitialized ancillary state"
+            )
 
 
 def logical_representative(

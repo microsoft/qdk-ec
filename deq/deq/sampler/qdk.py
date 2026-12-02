@@ -7,14 +7,14 @@ import re
 from collections.abc import Sequence
 
 from deqagram import QubitTarget
-from deq.transpiler.circuits.metadata import circuit_num_measurements
+from deq.misc import pack_bits
+from deq.proto.simulator_pb2 import ShotSample
+from deq.transpiler.circuits.metadata import (
+    circuit_num_measurements,
+    split_stim_instruction,
+)
 
 _QDK_SEED_MASK = (1 << 32) - 1
-_INSTRUCTION_HEAD_PATTERN = re.compile(
-    r"^(?P<opcode>[A-Za-z_][A-Za-z_0-9]*)"
-    r"(?:\[[^]]*\])?"
-    r"(?:\((?P<arguments>[^)]*)\))?$"
-)
 _PAULI_TARGET_PATTERN = re.compile(r"(?P<inverted>!)?(?P<pauli>[XYZ])(?P<qubit>\d+)")
 _QUBIT_TARGET_PATTERN = re.compile(r"(?P<inverted>!)?(?P<qubit>\d+)")
 
@@ -43,13 +43,13 @@ class QdkCompiledSampler:
             ) from error
 
         self._run_qir = run_qir
-        self._result_bits = {Result.Zero: False, Result.One: True}
+        self._result_bits = {Result.Zero: False, Result.One: True, Result.Loss: False}
         self._loss = Result.Loss
         self._measurement_count = circuit_num_measurements(circuit_text)
         self._base_seed = seed & _QDK_SEED_MASK if seed is not None else None
         self._batch_index = 0
 
-    def sample(self, shots: int) -> Sequence[Sequence[bool]]:
+    def sample(self, shots: int) -> list[ShotSample]:
         batch_seed = (
             (self._base_seed + self._batch_index) & _QDK_SEED_MASK
             if self._base_seed is not None
@@ -65,19 +65,39 @@ class QdkCompiledSampler:
         )
         return [self._convert_shot(shot) for shot in raw_shots]
 
+    def _convert_shot(self, shot: Sequence[object]) -> ShotSample:
+        if len(shot) != self._measurement_count:
+            raise RuntimeError(
+                f"qdk.stim returned {len(shot)} measurements for a circuit "
+                f"declaring {self._measurement_count}"
+            )
+        try:
+            bits = [self._result_bits[result] for result in shot]
+        except KeyError as error:
+            result = error.args[0]
+            raise RuntimeError(
+                f"qdk.stim returned an unknown measurement result: {result!r}"
+            ) from None
+        sample = ShotSample(outcomes=pack_bits(bits))
+        loss_mask = [result == self._loss for result in shot]
+        if any(loss_mask):
+            sample.loss_mask.CopyFrom(pack_bits(loss_mask))
+        return sample
 
 
 def _max_qubit_index(circuit_text: str) -> int:
     maximum = -1
     for raw_line in circuit_text.splitlines():
-        instruction = raw_line.partition("#")[0].strip()
-        parts = instruction.split(maxsplit=1)
-        if len(parts) < 2:
+        parts = split_stim_instruction(raw_line)
+        if parts is None or parts.opcode in {
+            "MPAD",
+            "REPEAT",
+            "SELECT",
+            "PREPARE",
+            "REQUIRE",
+        }:
             continue
-        head_match = _INSTRUCTION_HEAD_PATTERN.fullmatch(parts[0])
-        if head_match is not None and head_match.group("opcode").upper() == "MPAD":
-            continue
-        target_text = re.sub(r"\s*\*\s*", " ", parts[1])
+        target_text = re.sub(r"\s*\*\s*", " ", parts.targets)
         for target in target_text.split():
             match = _PAULI_TARGET_PATTERN.fullmatch(
                 target
@@ -182,26 +202,21 @@ def lower_for_qdk(circuit_text: str) -> str:
     lowered_lines: list[str] = []
     changed = False
     for raw_line in circuit_text.splitlines():
-        instruction, separator, comment = raw_line.partition("#")
-        parts = instruction.strip().split(maxsplit=1)
-        if not parts:
-            lowered_lines.append(raw_line)
-            continue
-        head_match = _INSTRUCTION_HEAD_PATTERN.fullmatch(parts[0])
-        if head_match is None:
+        parts = split_stim_instruction(raw_line)
+        if parts is None:
             lowered_lines.append(raw_line)
             continue
         lowered = _lower_instruction(
-            head_match.group("opcode").upper(),
-            head_match.group("arguments"),
-            parts[1] if len(parts) > 1 else "",
+            parts.opcode,
+            parts.arguments,
+            parts.targets,
             ancilla,
         )
         if lowered is None:
             lowered_lines.append(raw_line)
             continue
         changed = True
-        if separator and lowered:
-            lowered[0] += f"  # {comment}"
+        if parts.comment is not None and lowered:
+            lowered[0] += f"  # {parts.comment}"
         lowered_lines.extend(lowered)
     return "\n".join(lowered_lines) if changed else circuit_text

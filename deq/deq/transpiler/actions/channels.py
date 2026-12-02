@@ -13,8 +13,8 @@ Every emitted candidate is also audited by the caller against the source.
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
-from binar import BitMatrix, BitVector, EchelonForm, null_space
-from paulimer import PauliGroup, SparsePauli, centralizer_of, encoding_clifford_of
+from binar import BitVector, EchelonForm, null_space
+from paulimer import PauliGroup, SparsePauli, encoding_clifford_of
 from deqagram import (
     CodeDefinition,
     CombinerTarget,
@@ -32,8 +32,8 @@ from deq.transpiler.actions.validation import _frame_parities
 from deq.transpiler.actions.flows import (
     binary_matrix,
     circuit_flows,
-    combine_relations,
-    project_flows,
+    record_kernel,
+    validate_input_independence,
 )
 from deq.transpiler.circuits.clifford import synthesize_clifford
 from deq.transpiler.circuits.faults import build_port_paulis
@@ -54,23 +54,6 @@ def _transpose(pauli: SparsePauli) -> SparsePauli:
     return -pauli if sum(pauli[index] == "Y" for index in pauli.support) % 2 else pauli
 
 
-def _record_kernel(
-    flow_parities: Sequence[Sequence[int]],
-    readout_parities: Sequence[Sequence[int]],
-    measurement_count: int,
-) -> BitMatrix:
-    return null_space(
-        binary_matrix(
-            [
-                [measurement in parity for parity in flow_parities]
-                + [measurement in parity for parity in readout_parities]
-                for measurement in range(measurement_count)
-            ],
-            len(flow_parities) + len(readout_parities),
-        )
-    )
-
-
 def analyze_instrument(
     gadget: GadgetDefinition,
     codes: dict[str, CodeDefinition],
@@ -80,7 +63,8 @@ def analyze_instrument(
 
     Physical inputs start in their declared code with zero incoming Pauli frame.
     The caller separately audits arbitrary incoming frames against the compiled
-    propagation rows. Gauge/ancilla independence is checked after corrections.
+    propagation rows. Gauge/ancilla independence is checked after corrections
+    in both physical instruction views.
     """
     flat = flatten_body(gadget.body)
     if any(
@@ -171,58 +155,25 @@ def analyze_instrument(
     output_basis = [
         output_frame_basis[index] for index in sorted(output_layout.logical_columns)
     ]
-    # Keep gauge references until checking the complete retained instrument.
-    # Removing them first would incorrectly certify only their maximally mixed average.
-    centralizer = [
-        abs(pauli)
-        for pauli in centralizer_of(
-            PauliGroup(input_stabilizers), range(body.qubit_count)
-        ).generators
-        if pauli.weight
-    ]
-    if len(centralizer) > len(input_basis):
-        relations = project_flows(
-            circuit_flows(body, body.qubit_count),
-            centralizer,
+    simulation_body = build_decomposed_body(
+        flatten_body(gadget.body, for_simulate=True)
+    )
+    views = [body]
+    if simulation_body.instructions != body.instructions:
+        views.append(simulation_body)
+    for view in views:
+        if view.total_measurements != body.total_measurements:
+            raise ValueError("compiled measurements do not match the physical channel")
+        validate_input_independence(
+            circuit_flows(view, view.qubit_count),
+            input_stabilizers,
+            input_basis,
             output_basis,
-            body.qubit_count,
-        )
-        kernel = _record_kernel(
-            [
-                corrected(relation.flow.measurements, sorted(relation.outputs))[0]
-                for relation in relations
-            ],
+            [parity for parity, _ in corrections],
             readout_parities,
-            body.total_measurements,
+            view.qubit_count,
+            view.total_measurements,
         )
-        allowed = EchelonForm(
-            binary_matrix(
-                [
-                    [
-                        bool(bit)
-                        for bit in sparse_pauli_to_symplectic(pauli, body.qubit_count)
-                    ]
-                    for pauli in input_basis
-                ],
-                2 * body.qubit_count,
-            ).T
-        )
-        for vector in kernel.rows:
-            relation = combine_relations(
-                relations, [index for index in vector.support if index < len(relations)]
-            )
-            support = BitVector(
-                [
-                    bool(bit)
-                    for bit in sparse_pauli_to_symplectic(
-                        relation.flow.input_pauli, body.qubit_count
-                    )
-                ]
-            )
-            if allowed.solve(support) is None:
-                raise ValueError(
-                    "the output/readout channel depends on unspecified input gauge or uninitialized ancillary state"
-                )
 
     signs = {
         row
@@ -230,7 +181,7 @@ def analyze_instrument(
         if column == propagation.cols - 1
     }
     generators = []
-    for coefficients in _record_kernel(
+    for coefficients in record_kernel(
         [flow.measurements for flow in flows], readout_parities, body.total_measurements
     ).rows:
         pauli = SparsePauli.identity()
@@ -331,7 +282,7 @@ def measurement_circuit(target: "InstrumentChoi") -> list[Instruction] | None:
         body = build_decomposed_body(result)
         flows = circuit_flows(body, target.input_count)
         generated = []
-        for coefficients in _record_kernel(
+        for coefficients in record_kernel(
             [flow.measurements for flow in flows],
             [(index,) for index in range(target.readout_count)],
             body.total_measurements,

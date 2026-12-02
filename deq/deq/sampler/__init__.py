@@ -8,7 +8,8 @@ from collections.abc import Sequence
 from enum import Enum
 from typing import Protocol
 
-from deq.sampler._shots import ShotSample, split_sample
+from deq.misc import split_sample
+from deq.proto.simulator_pb2 import ShotSample
 from deq.sampler.qdk import QdkCompiledSampler
 from deq.sampler.stim import StimCompiledSampler
 

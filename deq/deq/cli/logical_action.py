@@ -1,6 +1,7 @@
 """Print equivalent logical circuits as directly copyable ACTION blocks."""
 
 from collections.abc import Iterator
+from contextlib import redirect_stdout
 from pathlib import Path
 from textwrap import indent
 import sys
@@ -44,9 +45,10 @@ def _actions(
     skip_mako_warning: bool,
 ) -> Iterator[tuple[str, str]]:
     try:
-        document = load_deq_files(
-            deq_files, mako=mako, skip_mako_warning=skip_mako_warning
-        )
+        with redirect_stdout(sys.stderr):
+            document = load_deq_files(
+                deq_files, mako=mako, skip_mako_warning=skip_mako_warning
+            )
     except ValueError as error:
         print(error, file=sys.stderr)
         return
