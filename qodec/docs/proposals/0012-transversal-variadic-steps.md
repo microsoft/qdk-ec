@@ -4,25 +4,15 @@
 
 ## Context
 
-A variadic operand accepts a variable number of blocks, but the action is a
-fixed list of steps. A caller who wants the same operation on each block needs
-either a generated family of fixed-size instructions, repeated calls, or a way
-to declare how the action relates to the variadic operands.
+Consider one instruction, `pairwise_xz`, that applies X to the left qubit and
+Z to the right qubit of each pair. The block types `left` and `right` each
+encode one logical qubit. A call with groups `[a, b, c]` and `[u, v, w]`
+acts on the pairs `(a,u)`, `(b,v)`, and `(c,w)`. All three options below
+describe this same call; none specifies timing.
 
 The distinction matters for measurements. An MPP instruction with one
 variadic group measures one caller-supplied Pauli product and returns one bit.
 Applying a measurement once per block returns a variable number of bits.
-
-For example, `move` should be one hardware instruction that moves each atom in
-one group to the corresponding site in another:
-
-```yaml
-mnemonic: move
-in:  [[held], [site]]
-out: [[site], [held]]
-```
-
-This proposal compares three ways to define that repetition.
 
 ## Option 1: `pack` — repeat the whole action on zipped packs
 
@@ -31,19 +21,18 @@ whole-call action over the flat, group-major index space. A positive value is
 the number of zipped rows in one pack. The full action runs once per pack.
 
 ```yaml
-mnemonic: move
-in:  [[held], [site]]
-out: [[site], [held]]
+mnemonic: pairwise_xz
+in:  [[left], [right]]
+out: [[left], [right]]
 pack: 1
 action:
-  - clifford: {X_0: X_1, Z_0: Z_1, X_1: X_0, Z_1: Z_0}
+  - pauli: X_0 Z_1
 ```
 
-For `move: [[a, b, c], [u, v, w]]`, `pack: 1` applies the action to
-`(a,u)`, then `(b,v)`, then `(c,w)`. With four pairs and `pack: 2`, the action
-runs once on `(a,u,b,v)`, then once on `(c,w,d,x)`; its template must describe
-both pairs in each pack. Indices start at zero within each pack; blocks are
-laid out in zipped row order. Require equal group lengths and reject a length
+With `pack: 1`, indices 0 and 1 are local to each pair. With `pack: 2`, the
+first pack would be `(a,u,b,v)` and the step would need `X_0 Z_1 X_2 Z_3`
+to act on both pairs. The example's three pairs are valid for `pack: 1` but
+not `pack: 2`: require equal group lengths and reject a length
 not divisible by `pack`. Within each pack, guards see that pack's prior
 outcomes and temporary qubits are local to it; parameters are shared by all
 packs. Outcomes are concatenated pack by pack before the call's flags. A call
@@ -51,8 +40,7 @@ remains one instruction; `pack` does not describe timing or physical overlap.
 
 **Benefits**
 
-- One field selects both zipped indexing and repetition; `pack: 1` directly
-  expresses pairwise `move`.
+- One field selects both zipped indexing and repetition across pairs.
 - The action remains an ordinary list. Repeating the whole list keeps each
   pack's measurement outcomes, guards, and temporary qubits together.
 - Values above one express joint operations on a fixed number of zipped rows.
@@ -69,35 +57,33 @@ remains one instruction; `pack` does not describe timing or physical overlap.
 - Zero keeps today's flat, group-major interpretation; it does not express a
   single joint action over all zipped rows.
 
-## Option 2: Yarin's `batch` — repeat selected steps
+## Option 2: `batch` — repeat selected steps
 
 `batch: true` is attached to an action step. That step applies to corresponding
-members of the variadic operand groups it uses. Each step is expanded in action
-order, then over members. The template retains the existing flat indices:
-with two one-qubit groups of length three, `X_0 Z_1` expands to
-`X_0 Z_3`, `X_1 Z_4`, and `X_2 Z_5`.
+members of the variadic operand groups it uses. The template numbers one block
+from each group. Expansion maps those local indices into the call's flat order
+`(a,b,c,u,v,w)`: `X_0 Z_1` becomes `X_0 Z_3`, `X_1 Z_4`, and `X_2 Z_5`.
 
 ```yaml
 mnemonic: pairwise_xz
-in:  [[qubit], [qubit]]
-out: [[qubit], [qubit]]
+in:  [[left], [right]]
+out: [[left], [right]]
 action:
   - pauli: X_0 Z_1
     batch: true
 ```
 
 Only variadic groups used by the step participate, and they must have equal
-lengths. A fixed operand is not broadcast. Batched observations emit one
-outcome per member, in member order, before the call's flags.
+lengths. A fixed operand is not broadcast. A batched observation emits its
+outcomes in member order, before the call's flags.
 
 **Benefits**
 
 - The marker is local to each step. An action can mix batched and ordinary
   steps.
 - Batched `observe` and `stabilize` steps support patterns such as measuring
-  each atom and then resetting each atom.
-- The template uses the existing flat index space; no new local indexing rule
-  is needed.
+  each qubit and then resetting each qubit.
+- Expanded steps use ordinary flat indices.
 
 **Costs**
 
@@ -118,20 +104,17 @@ corresponding blocks advance together. The proposal limits this to unitary
 steps and `stabilize`, so it does not introduce variable observation counts.
 
 ```yaml
-mnemonic: move_rows
-in:  [[register_row], [interaction_row]]
-out: [[register_row], [interaction_row]]
+mnemonic: pairwise_xz
+in:  [[left], [right]]
+out: [[left], [right]]
 action:
-  - clifford:
-      in[0].X_0: out[1].X_0
-      in[0].Z_0: out[1].Z_0
-      in[1].X_0: out[0].X_0
-      in[1].Z_0: out[0].Z_0
-    over: [register_row, interaction_row]
+  - pauli: in[0].X_0 in[1].Z_0
+    over: [left, right]
 ```
 
-The example uses operand-relative indices from
-[0011](0011-parameterized-pauli-indices.md). `over` could select groups by
+Both factors use index 0: the first addresses the qubit in the current `left`
+block, the second the qubit in the current `right` block. These operand-relative
+indices come from [0011](0011-parameterized-pauli-indices.md). `over` could select groups by
 block type or operand position; that choice remains open.
 
 **Benefits**
@@ -155,7 +138,7 @@ block type or operand position; that choice remains open.
 | Property | `pack` | `batch` | `over` |
 |---|---|---|---|
 | Repetition unit | Whole action per pack | Selected step per member | Selected step per member |
-| Indexing | Local, zipped row order | Existing flat indices | One block per selected group |
+| Indexing | Local, zipped row order | Local to a tuple; expands to flat indices | Relative to each selected operand |
 | Repeated observations | Yes; count depends on call | Yes; count depends on call | No |
 | Mixed repeated and ordinary steps | No | Yes | Yes |
 | Variable observations in gadgets | Requires call-specific counts | Requires call-specific counts | Avoided by restriction |
@@ -170,9 +153,8 @@ observations may repeat.
 
 - **Generate fixed-count instructions:** no new semantics or consumer support,
   but definitions multiply with operand counts.
-- **Repeat calls in the source generator:** simple when repetition is not part
-  of the hardware instruction contract, but the instruction set cannot express
-  the one-call multi-atom operation.
+- **Repeat calls in the source generator:** simple when separate calls are
+  acceptable, but the instruction set no longer declares one call on both groups.
 - **Add a general `foreach`:** permits per-member variation, but requires a
   loop variable and a larger expression language.
 
