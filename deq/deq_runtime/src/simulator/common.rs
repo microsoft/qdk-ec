@@ -757,8 +757,7 @@ impl StimSampler {
                     return;
                 }
                 let has_measurements = circuit.num_measurements() != 0;
-                let reference = super::stim_reference::reference_sample(&circuit);
-                let mut sampler = circuit.compile_sampler_with_seed(true, seed);
+                let mut sampler = circuit.compile_sampler_with_seed(false, seed);
                 drop(circuit);
 
                 if has_measurements {
@@ -775,13 +774,7 @@ impl StimSampler {
                     }
 
                     let shot = if has_measurements {
-                        let batch = sampler.sample(1);
-                        batch
-                            .row(0)
-                            .iter()
-                            .zip(&reference)
-                            .map(|(flip, reference)| flip ^ reference)
-                            .collect()
+                        sampler.sample(1).row(0).to_vec()
                     } else {
                         // stim's Rust batch unpacker cannot represent a zero-width row.
                         vec![]
@@ -1084,5 +1077,28 @@ mod tests {
             shot.loss_mask.is_none(),
             "loss_mask should stay absent when the sampler did not produce one"
         );
+    }
+}
+
+/// Placeholder sampler: streamed samples are read by the streaming client.
+#[cfg(feature = "simulator")]
+pub(crate) struct StreamedSamples;
+
+#[cfg(feature = "simulator")]
+impl Sampler for StreamedSamples {
+    fn sample(&self, _rng: &mut DeterministicRng) -> ErrorSet {
+        panic!("streamed samples are read by the replaying client")
+    }
+    fn sample_single_error(&self, _index: usize) -> ErrorSet {
+        panic!("streamed samples do not support single-error iteration")
+    }
+    fn count_single_error(&self) -> usize {
+        panic!("streamed samples do not support single-error iteration")
+    }
+    fn readouts_match(&self, _actual: &crate::util::BitVector, _expected: &crate::util::BitVector) -> bool {
+        true
+    }
+    fn error_tag(&self, _marginal_index: usize, _error_index: usize) -> &str {
+        ""
     }
 }

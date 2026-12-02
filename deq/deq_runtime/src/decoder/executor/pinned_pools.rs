@@ -474,3 +474,196 @@ impl PinnedPools {
     }
 }
 
+/// Whether a solver may outlive its request: its graph is still registered
+/// or held by someone other than this request.
+fn retained(graph: &GraphRef) -> bool {
+    !graph.retired.load(Ordering::Acquire) && Arc::strong_count(&graph.source) > 1
+}
+
+fn remove_cached(state: &WorkerState, decoder: u64, graphs: Option<&HashSet<u64>>) {
+    state
+        .cached
+        .write()
+        .unwrap()
+        .retain(|key| key.decoder != decoder || graphs.is_some_and(|ids| !ids.contains(&key.graph)));
+}
+
+fn next_message(receiver: &mpsc::Receiver<Message>, idle_spin: std::time::Duration) -> Option<Message> {
+    crate::misc::sync::spin_for(idle_spin, || match receiver.try_recv() {
+        Ok(message) => Some(Some(message)),
+        Err(mpsc::TryRecvError::Disconnected) => Some(None),
+        Err(mpsc::TryRecvError::Empty) => None,
+    })
+    .unwrap_or_else(|| receiver.recv().ok())
+}
+
+fn worker_loop(state: &WorkerState, receiver: &mpsc::Receiver<Message>) {
+    let mut cache = WorkerCache::new();
+    while let Some(message) = next_message(receiver, state.domain.idle_spin) {
+        match message {
+            Message::Run { key, work } => {
+                if !cache.contains_key(&key) {
+                    cache.retain(|key, entry| {
+                        if entry.owner.strong_count() == 0 {
+                            state.cached.write().unwrap().remove(key);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&mut cache))).is_err() {
+                    eprintln!("decoder task panicked in pool {}", state.domain.name);
+                }
+            }
+            Message::Evict { decoder, graphs, done } => {
+                let keep =
+                    |key: &CacheKey| key.decoder != decoder || graphs.as_ref().is_some_and(|ids| !ids.contains(&key.graph));
+                cache.retain(|key, _| keep(key));
+                state.cached.write().unwrap().retain(keep);
+                state.domain.prepared.lock().unwrap().retain(|key, _| keep(key));
+                // A cancelled caller does not cancel worker-local cleanup.
+                let _ = done.send(());
+            }
+        }
+    }
+}
+
+pub(super) fn parse_cpus(value: &str) -> io::Result<Vec<usize>> {
+    let mut cpus = Vec::new();
+    let mut seen = HashSet::new();
+    for item in value.split(',') {
+        let item = item.trim();
+        let (start, end) = item.split_once('-').unwrap_or((item, item));
+        let start = start.parse::<usize>().map_err(|_| invalid_cpu_list(value))?;
+        let end = end.parse::<usize>().map_err(|_| invalid_cpu_list(value))?;
+        if start > end || end >= 1024 {
+            return Err(invalid_cpu_list(value));
+        }
+        for cpu in start..=end {
+            if !seen.insert(cpu) {
+                return Err(invalid_cpu_list(value));
+            }
+            cpus.push(cpu);
+        }
+    }
+    if cpus.is_empty() {
+        return Err(invalid_cpu_list(value));
+    }
+    Ok(cpus)
+}
+
+fn invalid_cpu_list(value: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("invalid or repeated CPU in list {value:?}"),
+    )
+}
+
+fn validate_pools(configurations: &[DecoderPoolConfig]) -> io::Result<Vec<(&DecoderPoolConfig, Vec<usize>)>> {
+    if configurations.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "at least one decoder pool is required",
+        ));
+    }
+    let mut names = HashSet::new();
+    let mut assigned = HashSet::new();
+    let mut parsed = Vec::new();
+    for (index, configuration) in configurations.iter().enumerate() {
+        let name = if configuration.name.is_empty() {
+            format!("pool-{index}")
+        } else {
+            configuration.name.clone()
+        };
+        if !names.insert(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "decoder pool names must be unique",
+            ));
+        }
+        let cpus = parse_cpus(&configuration.cpus)?;
+        if configuration.max_initializations == 0 || configuration.max_initializations > cpus.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "initialization capacity must be between one and the pool size",
+            ));
+        }
+        let mut node = None;
+        for &cpu in &cpus {
+            if !assigned.insert(cpu) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "decoder pool CPU lists overlap"));
+            }
+            let current = numa_node(cpu)?;
+            if let Some(previous) = node {
+                if previous != current {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "each decoder pool must stay within one NUMA node",
+                    ));
+                }
+            } else {
+                node = Some(current);
+            }
+        }
+        parsed.push((configuration, cpus));
+    }
+    Ok(parsed)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn numa_node(cpu: usize) -> io::Result<Option<usize>> {
+    for entry in std::fs::read_dir(format!("/sys/devices/system/cpu/cpu{cpu}"))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(node) = name.to_str().and_then(|name| name.strip_prefix("node")) {
+            return node
+                .parse()
+                .map(Some)
+                .map_err(|_| io::Error::other("invalid NUMA node identifier"));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn numa_node(_cpu: usize) -> io::Result<Option<usize>> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "CPU-list decoder pools currently require Linux",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn bind_cpu(cpu: usize) -> io::Result<()> {
+    // cpu_set_t is an integer bitset; CPU_SET is only called with an in-range index.
+    let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    if cpu >= usize::try_from(libc::CPU_SETSIZE).unwrap() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CPU exceeds the supported affinity mask",
+        ));
+    }
+    let result = unsafe {
+        libc::CPU_ZERO(&mut mask);
+        libc::CPU_SET(cpu, &mut mask);
+        libc::sched_setaffinity(0, std::mem::size_of_val(&mask), &raw const mask)
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn bind_cpu(_cpu: usize) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "CPU-list decoder pools currently require Linux",
+    ))
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/pinned_pools_test.rs"]
+pub(crate) mod tests;
