@@ -17,9 +17,9 @@
 //! Errors of later gadgets touching those checks are projected onto the
 //! window, ignoring their checks outside it; earlier gadgets' corrections are
 //! immutable dependencies. A window is planned as soon as its checks and every
-//! error touching them have arrived (see [`planner`]), so the client's lead in
-//! executing the program, not a fixed lookahead, determines how early it is
-//! ready. Frames are published only after every input frame and owned
+//! error touching them have arrived (see the `planner` module), so the
+//! client's lead in executing the program, not a fixed lookahead, determines
+//! how early it is ready. Frames are published only after every input frame and owned
 //! correction exists.
 //!
 //! This is a general coordinator with a narrower contract, not a tool for one
@@ -42,12 +42,14 @@ use tonic::{Request, Response, Status};
 mod dataflow;
 mod executor;
 mod frame;
-mod plan;
+mod owner;
 mod planner;
+mod plans;
 mod profile;
-mod runtime;
-mod stream;
+mod shot;
+mod slots;
 mod tasks;
+mod types;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -76,7 +78,7 @@ pub struct BlockCoordinatorConfig {
     /// and no later gadget can read it: the last gadgets of each patch stay
     /// live however long the patch waits for its next gadget. More live
     /// gadgets fail the shot. The default ([`DEFAULT_SLOTS`]) suits
-    /// brickwall-like programs some thousands of patches wide.
+    /// brickwall-like programs up to about 8,000 patches wide.
     pub slots: usize,
 }
 
@@ -97,7 +99,7 @@ impl Default for BlockCoordinatorConfig {
 pub const DEFAULT_MAX_TEMPLATES: usize = 2048;
 
 /// Gadgets live at once by default: a brickwall executed two blocks ahead of
-/// its measurements keeps about 20 live gadgets per patch of width.
+/// its measurements keeps about 8 live gadgets per patch of width.
 pub const DEFAULT_SLOTS: usize = 1 << 16;
 
 /// Idle polling on dedicated CPUs: longer than the gaps between a running
@@ -115,16 +117,16 @@ fn readout_history(slots: usize, readouts: usize) -> usize {
 pub struct BlockCoordinator {
     config: BlockCoordinatorConfig,
     decoder: DynDecoder,
-    pool: Arc<executor::Executor>,
+    workers: Arc<executor::Executor>,
     owner_cpus: Option<Vec<usize>>,
     planner_cpus: Option<Vec<usize>>,
     idle_spin: std::time::Duration,
     lifecycle: tokio::sync::Mutex<()>,
     /// The shot configuration, once a library provided the types.
-    program: Mutex<Option<Arc<stream::StreamConfig>>>,
-    templates: planner::TemplateCache,
-    epoch: Mutex<Option<Arc<stream::StreamEpoch>>>,
-    shot: Mutex<Option<Arc<stream::StreamedShot>>>,
+    shot_config: Mutex<Option<Arc<shot::ShotConfig>>>,
+    templates: plans::TemplateCache,
+    slots: Mutex<Option<Arc<slots::Slots>>>,
+    shot: Mutex<Option<Arc<shot::Shot>>>,
 }
 
 impl BlockCoordinator {
@@ -173,7 +175,8 @@ impl BlockCoordinator {
                 Some(cpus[workers + 1..].to_vec()),
             ),
             None => (
-                cpus.clone().map_or(executor::Placement::Inherit, executor::Placement::Shared),
+                cpus.clone()
+                    .map_or(executor::Placement::Inherit, executor::Placement::ShotState),
                 cpus.clone(),
                 cpus.clone(),
             ),
@@ -182,19 +185,19 @@ impl BlockCoordinator {
         Self {
             config,
             decoder,
-            pool: Arc::new(pool),
+            workers: Arc::new(pool),
             owner_cpus,
             planner_cpus,
             idle_spin,
             lifecycle: tokio::sync::Mutex::new(()),
-            program: Mutex::new(None),
-            templates: planner::TemplateCache::default(),
-            epoch: Mutex::new(None),
+            shot_config: Mutex::new(None),
+            templates: plans::TemplateCache::default(),
+            slots: Mutex::new(None),
             shot: Mutex::new(None),
         }
     }
 
-    fn current_shot(&self) -> Result<Arc<stream::StreamedShot>, Status> {
+    fn current_shot(&self) -> Result<Arc<shot::Shot>, Status> {
         self.shot
             .lock()
             .unwrap()
@@ -209,22 +212,22 @@ impl BlockCoordinator {
         }
     }
 
-    async fn start_shot(&self, config: &Arc<stream::StreamConfig>) -> Result<(), Status> {
+    async fn start_shot(&self, config: &Arc<shot::ShotConfig>) -> Result<(), Status> {
         self.stop_shot().await;
-        let epoch = {
-            let mut epoch = self.epoch.lock().unwrap();
-            match epoch.as_ref() {
-                Some(rings) if rings.claim() => Arc::clone(rings),
+        let slots = {
+            let mut kept = self.slots.lock().unwrap();
+            match kept.as_ref() {
+                Some(slots) if slots.claim() => Arc::clone(slots),
                 _ => {
-                    let rings = Arc::new(stream::StreamEpoch::new(config.slots, config.stride, config.readout_history));
-                    rings.claim();
-                    *epoch = Some(Arc::clone(&rings));
-                    rings
+                    let slots = Arc::new(slots::Slots::new(config.slots, config.stride, config.readout_history));
+                    slots.claim();
+                    *kept = Some(Arc::clone(&slots));
+                    slots
                 }
             }
         };
-        let shot = stream::StreamedShot::start(config, &self.pool, &self.decoder, &self.templates, epoch)
-            .map_err(Status::internal)?;
+        let shot =
+            shot::Shot::start(config, &self.workers, &self.decoder, &self.templates, slots).map_err(Status::internal)?;
         *self.shot.lock().unwrap() = Some(Arc::new(shot));
         Ok(())
     }
@@ -240,15 +243,15 @@ impl Coordinator for BlockCoordinator {
 
     async fn load_library(&self, request: Request<bin::Library>) -> Result<Response<()>, Status> {
         let _lifecycle = self.lifecycle.lock().await;
-        if self.program.lock().unwrap().is_some() {
+        if self.shot_config.lock().unwrap().is_some() {
             return Err(Status::already_exists(
                 "block coordinator types are immutable; create a new coordinator to replace them",
             ));
         }
         let library = request.into_inner();
-        let types = planner::ProgramTypes::new(&library).map_err(Status::invalid_argument)?;
+        let types = types::LibraryTypes::new(&library).map_err(Status::invalid_argument)?;
         let largest = |count: fn(&bin::GadgetType) -> usize| library.gadget_types.iter().map(count).max().unwrap_or(0);
-        let config = Arc::new(stream::StreamConfig {
+        let config = Arc::new(shot::ShotConfig {
             types: Arc::new(types),
             slots: self.config.slots,
             stride: largest(|kind| kind.measurements.len()).div_ceil(8).max(1),
@@ -259,7 +262,7 @@ impl Coordinator for BlockCoordinator {
             planner_cpus: self.planner_cpus.clone(),
             idle_spin: self.idle_spin,
         });
-        *self.program.lock().unwrap() = Some(config);
+        *self.shot_config.lock().unwrap() = Some(config);
         Ok(Response::new(()))
     }
 
@@ -271,7 +274,7 @@ impl Coordinator for BlockCoordinator {
             ));
         }
         let _lifecycle = self.lifecycle.lock().await;
-        let config = self.program.lock().unwrap().clone();
+        let config = self.shot_config.lock().unwrap().clone();
         match config {
             Some(config) => self.start_shot(&config).await?,
             None => self.stop_shot().await,
@@ -295,7 +298,7 @@ impl Coordinator for BlockCoordinator {
     async fn decode(&self, request: Request<coordinator::Outcomes>) -> Result<Response<coordinator::Readouts>, Status> {
         let shot = self.current_shot()?;
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        shot.submit(vec![(request.into_inner(), stream::Reply::One(sender))])?;
+        shot.submit(vec![(request.into_inner(), shot::Reply::One(sender))])?;
         receiver
             .await
             .unwrap_or_else(|_| Err(Status::aborted(shot.error())))
@@ -313,7 +316,7 @@ impl Coordinator for BlockCoordinator {
         shot.submit(
             outcomes
                 .into_iter()
-                .map(|outcomes| (outcomes, stream::Reply::Batch(sender.clone())))
+                .map(|outcomes| (outcomes, shot::Reply::Batch(sender.clone())))
                 .collect(),
         )?;
         drop(sender);

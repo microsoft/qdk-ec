@@ -43,7 +43,7 @@ pub(super) enum Placement {
     /// On the creating thread's CPUs.
     Inherit,
     /// Together on these CPUs.
-    Shared(Vec<usize>),
+    ShotState(Vec<usize>),
     /// Each on its own CPU, in order.
     Each(Vec<usize>),
 }
@@ -66,7 +66,7 @@ impl Executor {
                 let queue = Arc::clone(&queue);
                 let cpus = match &placement {
                     Placement::Inherit => None,
-                    Placement::Shared(cpus) => Some(cpus.clone()),
+                    Placement::ShotState(cpus) => Some(cpus.clone()),
                     Placement::Each(cpus) => Some(vec![cpus[index % cpus.len()]]),
                 };
                 std::thread::Builder::new().name(format!("deq-fast-{index}")).spawn(move || {

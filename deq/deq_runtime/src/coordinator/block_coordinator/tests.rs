@@ -416,7 +416,7 @@ async fn reset_cancels_a_running_shot_and_isolates_its_queued_work() {
     for _ in 0..2 {
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, blocked) = std::sync::mpsc::channel();
-        coordinator.pool.spawn(move || {
+        coordinator.workers.spawn(move || {
             started.send(()).unwrap();
             blocked.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         });
@@ -683,12 +683,12 @@ fn measurements_publish_from_every_offset_of_a_batch() {
         size: u64::try_from(bits.len()).unwrap(),
         data: crate::misc::bit_vector::pack_bits(&bits),
     };
-    let epoch = super::stream::StreamEpoch::new(2, 13, 64);
+    let slots = super::slots::Slots::new(2, 13, 64);
     for offset in 0..bits.len() {
         let length = (bits.len() - offset).min(100);
-        epoch.publish(1, &packed, offset, length);
+        slots.write_measurements(1, &packed, offset, length);
         for (index, &bit) in bits[offset..offset + length].iter().enumerate() {
-            assert_eq!(epoch.raw_bit(13 * 8 + index), bit, "offset {offset}, bit {index}");
+            assert_eq!(slots.measurement(13 * 8 + index), bit, "offset {offset}, bit {index}");
         }
     }
 }
@@ -825,7 +825,7 @@ fn grouped_syndromes_match_each_check_evaluated_directly() {
             ..Default::default()
         })
         .collect();
-    let kind = super::plan::compile_check_type(
+    let kind = super::types::compile_check_type(
         1,
         &bin::CheckModelType {
             ctype: 1,
@@ -911,8 +911,8 @@ fn two_patches(waiting: u64) -> bin::Library {
 fn a_waiting_patch_holds_back_only_its_own_window() {
     const WAITING: u64 = 1000;
     let input = two_patches(WAITING);
-    let program_types = Arc::new(super::planner::ProgramTypes::new(&types(&input)).unwrap());
-    let mut planner = super::planner::Planner::new(program_types, 16, super::planner::TemplateCache::default());
+    let program_types = Arc::new(super::types::LibraryTypes::new(&types(&input)).unwrap());
+    let mut planner = super::planner::Planner::new(program_types, 16, super::plans::TemplateCache::default());
     let mut windows = Vec::new();
     let mut most_kept = 0;
     for instruction in input.program {
