@@ -27,48 +27,42 @@ This rule prevents a group at a shared position from changing width, variadic
 status, length, or flat start. The options still differ in which variadic
 groups must have equal lengths for their repetition.
 
-## Option 1: `pack` — repeat the whole action on zipped packs
+## Option 1: `map` — repeat the whole action over zipped rows
 
-`pack` is a non-negative integer. Omitted or zero preserves the current
-whole-call action over the flat, group-major index space. A positive value is
-the number of zipped rows in one pack. The full action runs once per pack.
+`map: true` applies the whole action once to each zipped row of the variadic
+groups. Omitted or false preserves the current whole-call action over the flat,
+group-major index space. All variadic groups must have equal lengths.
 
 ```yaml
 mnemonic: pairwise_xz
 in:  [[left], [right]]
 out: [[left], [right]]
-pack: 1
+map: true
 action:
   - pauli: X_0 Z_1
 ```
 
-With `pack: 1`, indices 0 and 1 are local to each pair. With `pack: 2`, the
-first pack would be `(a,u,b,v)` and the step would need `X_0 Z_1 X_2 Z_3`
-to act on both pairs. The example's three pairs are valid for `pack: 1` but
-not `pack: 2`: require equal group lengths and reject a length
-not divisible by `pack`. Within each pack, guards see that pack's prior
-outcomes and temporary qubits are local to it; parameters are shared by all
-packs. Outcomes are concatenated pack by pack before the call's flags. A call
-remains one instruction; `pack` does not describe timing or physical overlap.
+Indices 0 and 1 are local to each pair. The action runs in row order. Guards
+see only outcomes from the current row, and temporary qubits are local to that
+row; parameters are shared by all rows. Outcomes are concatenated row by row
+before the call's flags. A call remains one instruction; `map` does not
+describe timing or physical overlap.
 
 **Benefits**
 
-- One field selects both zipped indexing and repetition across pairs.
+- One field selects zipped indexing and repetition across pairs.
 - The action remains an ordinary list. Repeating the whole list keeps each
-  pack's measurement outcomes, guards, and temporary qubits together.
-- Values above one express joint operations on a fixed number of zipped rows.
+  row's measurement outcomes, guards, and temporary qubits together.
 
 **Costs**
 
-- The integer's unit needs a clear definition: it counts zipped rows per action
-  application, not blocks per call or hardware operations.
-- Positive values require grouped call operands, strict shape checks, and
-  expansion over packs. Fixed operands must not be silently broadcast.
+- Mapping requires grouped call operands and strict shape checks. Fixed
+  operands must not be silently broadcast.
 - If an action observes, its outcome count depends on the concrete call size.
   Consumers must count outcomes per call; gadgets cannot resolve declaration-
   only readout roles without the bound group lengths.
-- Zero keeps today's flat, group-major interpretation; it does not express a
-  single joint action over all zipped rows.
+- Mapping applies the action once per row; it does not express one joint action
+  over multiple zipped rows.
 
 ## Option 2: `batch` — repeat selected steps
 
@@ -107,7 +101,7 @@ outcomes in member order, before the call's flags.
 - Guards and parameters are shared across members; a result from one member
   cannot directly guard a correction on that same member.
 - Batched observations have call-dependent counts, with the same gadget
-  readout-role limitation as `pack`.
+  readout-role limitation as `map`.
 
 ## Option 3: `over` — repeat selected unitary or preparation steps
 
@@ -127,7 +121,7 @@ action:
 
 Local indices number those blocks in `over` order: index 0 is the qubit in the
 current `left` block and index 1 the qubit in the current `right` block. This
-is the same template as `batch` and `pack: 1`. `over` could select groups by
+is the same template as `batch` and `map: true`. `over` could select groups by
 block type or operand position; that choice remains open. Selecting by type is
 ambiguous when the same type occurs at multiple positions, as in
 `in: [[foo], [foo]]`.
@@ -148,9 +142,9 @@ ambiguous when the same type occurs at multiple positions, as in
 
 ## Comparison
 
-| Property | `pack` | `batch` | `over` |
+| Property | `map` | `batch` | `over` |
 |---|---|---|---|
-| Repetition unit | Whole action per pack | Selected step per member | Selected step per member |
+| Repetition unit | Whole action per row | Selected step per member | Selected step per member |
 | Indexing | Local, zipped row order | Local, one block per used group | Local, one block per selected group |
 | Repeated observations | Yes; count depends on call | Yes; count depends on call | No |
 | Mixed repeated and ordinary steps | No | Yes | Yes |
@@ -173,10 +167,6 @@ groups are chosen, and whether observations may repeat.
 
 ## Open questions
 
-- Should the proposal use whole-action `pack`, step-level `batch`, step-level
-  `over`, or another model?
-- For `pack`, should v1 support values greater than one, or reserve them and
-  begin with only `pack: 1`?
 - How should each model define empty groups and temporary qubits?
 - Should `over` select groups by block type or operand position?
 - If `over` selects by position, are positions relative to inputs, outputs, or
