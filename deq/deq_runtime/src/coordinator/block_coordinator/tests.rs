@@ -138,7 +138,7 @@ pub(crate) fn coordinator() -> BlockCoordinator {
     coordinator_waiting(0)
 }
 
-/// Small rings that still hold a whole program of a few hundred gadgets.
+/// Few slots, which still hold a whole program of a few hundred gadgets.
 pub(crate) fn small_config(idle_spin_us: u64) -> serde_json::Value {
     serde_json::json!({
         "worker_threads": 2, "cpus": "inherit", "idle_spin_us": idle_spin_us,
@@ -381,7 +381,7 @@ async fn windows_waiting_for_later_inputs_fit_a_small_ring() {
     narrow.load_library(Request::new(types(&input))).await.unwrap();
     assert_eq!(run_paced(&narrow, &input, &outcomes, 3).await.unwrap(), expected);
     let ahead = run_shot(&narrow, &input, &outcomes).await.unwrap_err();
-    assert!(ahead.contains("ahead of decoding"), "{ahead}");
+    assert!(ahead.contains("slots"), "{ahead}");
     narrow.cancel_pending().await;
 }
 
@@ -648,7 +648,7 @@ fn repeated_error_effects_do_not_expand_instance_binding_storage() {
     let mut input = library();
     let error = input.error_model_types[0].errors[0].clone();
     input.error_model_types[0].errors = vec![error; 4096];
-    for (length, capacity) in stream::error_supports(input, 3).unwrap() {
+    for (length, capacity) in super::planner::error_supports(input).unwrap() {
         assert_eq!(length, 1);
         assert!(capacity <= 4);
     }
@@ -677,31 +677,18 @@ fn idle_workers_sleep_after_polling_and_wake_for_new_jobs() {
 }
 
 #[test]
-fn chunked_publication_matches_every_alignment() {
-    use std::sync::atomic::{AtomicU8, Ordering};
+fn measurements_publish_from_every_offset_of_a_batch() {
     let bits: Vec<bool> = (0..97_usize).map(|index| (index * 37 + index / 5) % 3 == 0).collect();
-    for first in 0..=bits.len() {
-        for second in 0..=bits.len() - first {
-            let raw: Vec<AtomicU8> = (0..=bits.len().div_ceil(8)).map(|_| AtomicU8::new(0)).collect();
-            let mut start = 0;
-            for length in [first, second, bits.len() - first - second] {
-                let chunk = &bits[start..start + length];
-                let mut packed = crate::util::BitVector {
-                    size: u64::try_from(length).unwrap(),
-                    data: crate::misc::bit_vector::pack_bits(chunk),
-                };
-                if let Some(last) = packed.data.last_mut() {
-                    *last |= !(u8::MAX << ((8 - length % 8) % 8));
-                }
-                super::runtime::publish_bits(&raw, start, &packed);
-                start += length;
-            }
-            for (index, &bit) in bits.iter().enumerate() {
-                assert_eq!(raw[index / 8].load(Ordering::Relaxed) & (0x80 >> (index % 8)) != 0, bit);
-            }
-            assert!(
-                (bits.len()..raw.len() * 8).all(|index| raw[index / 8].load(Ordering::Relaxed) & (0x80 >> (index % 8)) == 0)
-            );
+    let packed = crate::util::BitVector {
+        size: u64::try_from(bits.len()).unwrap(),
+        data: crate::misc::bit_vector::pack_bits(&bits),
+    };
+    let epoch = super::stream::StreamEpoch::new(2, 13, 64);
+    for offset in 0..bits.len() {
+        let length = (bits.len() - offset).min(100);
+        epoch.publish(1, &packed, offset, length);
+        for (index, &bit) in bits[offset..offset + length].iter().enumerate() {
+            assert_eq!(epoch.raw_bit(13 * 8 + index), bit, "offset {offset}, bit {index}");
         }
     }
 }
@@ -751,7 +738,7 @@ async fn each_gadget_must_carry_its_measurements() {
     .await
     .unwrap_err();
     assert!(
-        error.contains("carry 5 measurements in total, but their types have 4"),
+        error.contains("gadget 4 carries 2 measurements, but its type has 1"),
         "{error}"
     );
     coordinator.cancel_pending().await;
@@ -872,4 +859,306 @@ fn grouped_syndromes_match_each_check_evaluated_directly() {
             assert_eq!(syndrome.count, count);
         }
     }
+}
+
+/// Two patches of `forward_chain` gadgets: the first prepares a patch that
+/// then waits while the second runs `waiting` gadgets, and only then continues.
+fn two_patches(waiting: u64) -> bin::Library {
+    let mut library = forward_chain(1);
+    library.program.clear();
+    let mut push = |gid: u64, parent: Option<u64>, etype: u64| {
+        library.program.extend([
+            bin::Instruction {
+                create: Some(bin::instruction::Create::Gadget(bin::Gadget {
+                    gid,
+                    gtype: if parent.is_some() { 1 } else { 2 },
+                    connectors: parent
+                        .map(|parent| bin::gadget::Connector { gid: parent, port: 0 })
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                })),
+            },
+            bin::Instruction {
+                create: Some(bin::instruction::Create::CheckModel(bin::CheckModel {
+                    gid,
+                    cid: gid,
+                    ctype: if parent.is_some() { 1 } else { 2 },
+                    ..Default::default()
+                })),
+            },
+            bin::Instruction {
+                create: Some(bin::instruction::Create::ErrorModel(bin::ErrorModel {
+                    eid: gid,
+                    cid: gid,
+                    etype,
+                    ..Default::default()
+                })),
+            },
+        ]);
+    };
+    push(1, None, 1);
+    push(2, None, 1);
+    for gid in 3..=waiting + 2 {
+        push(gid, Some(gid - 1), 1);
+    }
+    push(waiting + 3, Some(1), 2);
+    push(waiting + 4, Some(waiting + 2), 2);
+    library
+}
+
+#[test]
+fn a_waiting_patch_holds_back_only_its_own_window() {
+    const WAITING: u64 = 1000;
+    let input = two_patches(WAITING);
+    let program_types = Arc::new(super::planner::ProgramTypes::new(&types(&input)).unwrap());
+    let mut planner = super::planner::Planner::new(program_types, 16, super::planner::TemplateCache::default());
+    let mut windows = Vec::new();
+    let mut most_kept = 0;
+    for instruction in input.program {
+        planner.add(instruction.create.unwrap()).unwrap();
+        planner
+            .advance(&mut |entry| {
+                if let super::planner::Entry::Window(window) = entry {
+                    windows.push(window.gid);
+                }
+                Ok(())
+            })
+            .unwrap();
+        most_kept = most_kept.max(planner.kept());
+    }
+    assert!(most_kept <= 5, "{most_kept} gadgets kept");
+    // Every window of the running patch but its last is planned before the waiting patch continues.
+    let waiting_window = windows.iter().position(|&gid| gid == 0).unwrap();
+    assert!(waiting_window >= usize::try_from(WAITING).unwrap(), "{waiting_window}");
+    assert_eq!(windows.len(), usize::try_from(WAITING + 4).unwrap());
+}
+
+/// Like `run_paced`, but waits only until at most `in_flight` executed gadgets
+/// are undecoded, so gadgets waiting for later ones do not stall the client.
+async fn run_streamed(
+    coordinator: &BlockCoordinator,
+    library: &bin::Library,
+    outcomes: &BitVector,
+    chunk: usize,
+    in_flight: usize,
+) -> Result<Vec<coordinator::Readouts>, String> {
+    use futures_util::StreamExt as _;
+    let message = |status: Status| status.message().to_string();
+    coordinator
+        .reset(Request::new(coordinator::ResetRequest::default()))
+        .await
+        .map_err(message)?;
+    let mut gadgets: Vec<Vec<bin::Instruction>> = Vec::new();
+    for instruction in &library.program {
+        if matches!(instruction.create, Some(bin::instruction::Create::Gadget(_))) {
+            gadgets.push(Vec::new());
+        }
+        gadgets.last_mut().unwrap().push(instruction.clone());
+    }
+    let requests = gadget_outcomes(library, outcomes);
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut readouts = Vec::new();
+    let mut executed = 0;
+    for (instructions, requests) in gadgets.chunks(chunk).zip(requests.chunks(chunk)) {
+        while executed - readouts.len() > in_flight {
+            let readout: Result<coordinator::Readouts, Status> =
+                tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv())
+                    .await
+                    .map_err(|_| "no readout arrived".to_string())?
+                    .ok_or("the readout streams closed")?;
+            readouts.push(readout.map_err(message)?);
+        }
+        coordinator
+            .execute_batch(Request::new(coordinator::InstructionBatch {
+                instructions: instructions.concat(),
+            }))
+            .await
+            .map_err(message)?;
+        let mut stream = coordinator
+            .decode_batch(Request::new(coordinator::OutcomesBatch {
+                outcomes: requests.to_vec(),
+            }))
+            .await
+            .map_err(message)?
+            .into_inner();
+        let sender = sender.clone();
+        tokio::spawn(async move {
+            while let Some(readout) = stream.next().await {
+                let _ = sender.send(readout);
+            }
+        });
+        executed += requests.len();
+    }
+    drop(sender);
+    while let Some(readout) = receiver.recv().await {
+        readouts.push(readout.map_err(message)?);
+    }
+    readouts.sort_by_key(|readout| readout.gid);
+    Ok(readouts)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_patch_may_wait_while_more_gadgets_run_than_the_slots_hold() {
+    const WAITING: u64 = 300;
+    let input = two_patches(WAITING);
+    let count = WAITING + 4;
+    let indices: Vec<u64> = (0..count).filter(|index| index % 7 == 3).collect();
+    let outcomes = from_sparse_indices(count, &indices);
+    let wide = coordinator();
+    wide.load_library(Request::new(types(&input))).await.unwrap();
+    let expected = run_shot(&wide, &input, &outcomes).await.unwrap();
+    wide.cancel_pending().await;
+    assert!(expected.iter().any(|readout| readout.correction_count > 0));
+    let narrow = BlockCoordinator::new(
+        serde_json::json!({"worker_threads": 2, "cpus": "inherit", "slots": 16}),
+        DecoderType::BlackBoxMwpm.create(serde_json::json!({"parallel": 2})),
+    );
+    narrow.load_library(Request::new(types(&input))).await.unwrap();
+    for _shot in 0..2 {
+        assert_eq!(run_streamed(&narrow, &input, &outcomes, 3, 7).await.unwrap(), expected);
+    }
+    narrow.cancel_pending().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conditional_corrections_read_readouts_of_freed_gadgets() {
+    const COUNT: u64 = 60;
+    const CONDITIONAL: u64 = 50;
+    let mut input = chain(COUNT);
+    // The first gadget prepares logical 1, so every readout of the chain is 1.
+    let mut flip = zeros(1, 1);
+    append_bit(&mut flip, 0, 0);
+    input.gadget_types[1].correction_propagation = Some(flip.clone());
+    let plain = input.clone();
+    for instruction in &mut input.program {
+        if let Some(bin::instruction::Create::Gadget(gadget)) = &mut instruction.create
+            && gadget.gid == CONDITIONAL
+        {
+            gadget.modifier = Some(bin::GadgetModifier {
+                remote_conditional_correction: Some(bin::RemoteConditionalCorrection {
+                    remote_readouts: vec![bin::remote_conditional_correction::RemoteReadout {
+                        gid: 2,
+                        readout_index: 0,
+                    }],
+                    correction: Some(flip.clone()),
+                }),
+                ..Default::default()
+            });
+        }
+    }
+    let outcomes = from_sparse_indices(COUNT, &[]);
+    let coordinator = || {
+        BlockCoordinator::new(
+            serde_json::json!({"worker_threads": 2, "cpus": "inherit", "slots": 16}),
+            DecoderType::BlackBoxMwpm.create(serde_json::json!({"parallel": 2})),
+        )
+    };
+    let before = coordinator();
+    before.load_library(Request::new(types(&plain))).await.unwrap();
+    let unconditional = run_paced(&before, &plain, &outcomes, 3).await.unwrap();
+    before.cancel_pending().await;
+    let after = coordinator();
+    after.load_library(Request::new(types(&input))).await.unwrap();
+    let conditional = run_paced(&after, &input, &outcomes, 3).await.unwrap();
+    after.cancel_pending().await;
+    let bit = |readout: &coordinator::Readouts| get_bit(readout.readouts.as_ref().unwrap(), 0);
+    // Gadget 2 was freed long before gadget 50 read its readout, 1, and flipped the frame.
+    for (gid, (plain, flipped)) in (1..).zip(unconditional.iter().zip(&conditional)) {
+        assert_eq!(bit(plain), gid > 1, "gadget {gid}");
+        assert_eq!(bit(flipped), gid > 1 && gid <= CONDITIONAL, "gadget {gid}");
+    }
+}
+
+/// A gadget whose two outputs are consumed `later` gadgets apart, and whose
+/// errors touch the checks of both consumers, among `forward_chain` gadgets.
+fn fork(later: u64) -> bin::Library {
+    let mut library = forward_chain(1);
+    library.program.clear();
+    let one = bin::gadget_type::Port {
+        ptype: 1,
+        ..Default::default()
+    };
+    library.gadget_types.push(bin::GadgetType {
+        gtype: 3,
+        inputs: vec![],
+        outputs: vec![one.clone(), one],
+        measurements: vec![bin::gadget_type::Measurement::default()],
+        correction_propagation: Some(zeros(2, 1)),
+        readout_propagation: Some(zeros(0, 1)),
+        logical_correction: Some(zeros(2, 0)),
+        physical_correction: Some(zeros(2, 1)),
+        ..Default::default()
+    });
+    let mut error_type = library.error_model_types[0].clone();
+    error_type.etype = 3;
+    error_type.remote_check_models.push(bin::error_model_type::RemoteCheckModel {
+        port: Some(bin::error_model_type::remote_check_model::Port::Output(1)),
+        ..Default::default()
+    });
+    let mut second = error_type.errors[0].clone();
+    second.checks[1].remote_check_model = Some(1);
+    let mut own = error_type.errors[0].clone();
+    own.checks.truncate(1);
+    error_type.errors.extend([second, own]);
+    library.error_model_types.push(error_type);
+    let mut push = |gid: u64, gtype: u64, connector: Option<(u64, u64)>, etype: u64| {
+        library.program.extend([
+            bin::Instruction {
+                create: Some(bin::instruction::Create::Gadget(bin::Gadget {
+                    gid,
+                    gtype,
+                    connectors: connector
+                        .map(|(gid, port)| bin::gadget::Connector { gid, port })
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                })),
+            },
+            bin::Instruction {
+                create: Some(bin::instruction::Create::CheckModel(bin::CheckModel {
+                    gid,
+                    cid: gid,
+                    ctype: if gtype == 1 { 1 } else { 2 },
+                    ..Default::default()
+                })),
+            },
+            bin::Instruction {
+                create: Some(bin::instruction::Create::ErrorModel(bin::ErrorModel {
+                    eid: gid,
+                    cid: gid,
+                    etype,
+                    ..Default::default()
+                })),
+            },
+        ]);
+    };
+    push(1, 3, None, 3);
+    push(2, 1, Some((1, 0)), 2);
+    push(3, 2, None, 1);
+    for gid in 4..later + 3 {
+        push(gid, 1, Some((gid - 1, 0)), 1);
+    }
+    push(later + 3, 1, Some((later + 2, 0)), 2);
+    push(later + 4, 1, Some((1, 1)), 2);
+    library
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_ready_before_its_predecessors_waits_for_them() {
+    let input = fork(20);
+    let coordinator = coordinator();
+    coordinator.load_library(Request::new(types(&input))).await.unwrap();
+    // The first consumer's window is ready long before the fork's, which it
+    // waits for; registering it first used to lose that dependency.
+    let readouts = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_shot(&coordinator, &input, &from_sparse_indices(24, &[0])),
+    )
+    .await
+    .expect("every gadget is decoded")
+    .unwrap();
+    assert_eq!(readouts.len(), 24);
+    assert_eq!(readouts.iter().map(|readout| readout.correction_count).sum::<u64>(), 1);
+    coordinator.cancel_pending().await;
 }

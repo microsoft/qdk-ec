@@ -4,4 +4,7 @@
 /work/
 /ler-work/
 /ler-results.json.tmp
+/performance-data.json
+/performance-block-data.json
+/ler-results.json
 *.deq

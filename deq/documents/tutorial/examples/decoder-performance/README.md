@@ -1,0 +1,234 @@
+# Decoder performance evaluation
+
+These tools measure how quickly and how accurately deq decodes the brickwall
+workload of the [decoder performance chapter](../../chapters/decoder-performance.md).
+They cover a latency sweep over circuit width, a logical-error-rate sweep,
+programs of millions of logical gates, and how to tune a host for low latency.
+
+## Setup
+
+Use one [source-installed Python environment](../../../../README.md#install-from-source).
+From the repository root:
+
+```bash
+export RUSTFLAGS="-C target-cpu=native"
+(cd deq/deqagram/bindings/python && python -m maturin develop --release)
+(cd deq/deq_runtime && python -m maturin develop --release)
+python deq/deq/proto/compile.py
+python -m pip install -e './deq[benchmark]'
+```
+
+`target-cpu=native` tunes the build to this machine; rebuild on every host you
+measure rather than copying binaries. Do not run builds or other heavy work
+during a measurement.
+
+## Latency sweep
+
+```bash
+python deq/documents/tutorial/examples/decoder-performance/run.py \
+    --threads 24 --memory-gib 48
+python deq/documents/tutorial/examples/decoder-performance/plot.py \
+    --data deq/documents/tutorial/examples/decoder-performance/performance-data.json \
+    --output deq/documents/tutorial/examples/decoder-performance/performance.png
+```
+
+Each decoder configuration (`--series`: `mwpf`, `mwpm`, `persistent`,
+`persistent_mwpf`, `block`, `block_mwpf`) runs `deq simulate ler --strict-timing`
+on brickwalls of width 1, 2, 4, ... with distance 7, `p=0.001`, 50 layers, and
+fresh samples at every width. Each gadget is announced two blocks before its
+measurements arrive. A readout's latency runs from its last scheduled input to
+the moment its window commits. A configuration stops after its first width with
+a mean latency above one second. Every task runs in its own process under
+memory and time limits; `--resume` continues an interrupted sweep.
+
+`plot.py` can combine several data files measured on the same workload. The
+JSON outputs stay with the run; only the figures are checked in. On a larger
+machine, scale `--threads` and `--memory-gib` and write to a fresh `--results`
+directory. To see how long individual solver calls take in a run's trace:
+
+```bash
+python deq/documents/tutorial/examples/decoder-performance/readout_latency.py \
+    path/to/timing.pb --output target/solver-distribution.json
+```
+
+## Logical error rate
+
+```bash
+python deq/documents/tutorial/examples/decoder-performance/evaluate_ler.py \
+    --jobs 1 --threads 24 --memory-gib 48 --results target/deq-ler/ler-results.json
+```
+
+MWPM and MWPF run `deq simulate ler` at doubling widths until each collects 20
+logical errors per point, stopping once the whole-program error rate exceeds
+80%. Add `--plot-only` to redraw the figure from saved results.
+
+## Programs with millions of logical gates
+
+Compiling a long PROGRAM in Python, exporting it to Stim, or sampling it with
+Stim does not scale to millions of CNOTs. Three streaming steps do:
+
+```bash
+python deq/documents/tutorial/examples/decoder-performance/generate_large_jit.py \
+    --directory target/gigaquop/10m --width 2048 --layers 9772
+deq sample target/gigaquop/10m/circuit.deq.jit.gz --fast-dem \
+    --b8 target/gigaquop/10m/samples.b8 --seed 2026
+deq simulate timing target/gigaquop/10m/circuit.deq.jit.gz target/gigaquop/10m/samples.b8 \
+    --untimed --decoder-config '{"parallel": 22}' \
+    --coordinator-config '{"buffer_radius": 1, "lookahead_radius": 0, "persistent_decoder": true, "assert_parity_factor": true}'
+```
+
+`generate_large_jit.py` compiles a short template and repeats its two-layer
+period, so generation never compiles the whole program. `deq sample --fast-dem`
+samples from the program's error model and its `ASSERT_EQ` values, which must
+therefore be correct (see
+[timed simulation](../../chapters/timed-simulation.md#sampling-programs-too-large-for-stim)).
+Each step uses memory independent of the program's length. Drop `--untimed` and
+add `--registration-lead-seconds 0.14` to deliver measurements on schedule.
+
+### Real-time decoding with the block coordinator
+
+The JIT controller cannot keep up with such programs in real time; the `block`
+coordinator can. Here the static controller streams a compact static library
+(`--static`) from disk, and the sampler feeds shots through a FIFO without
+storing them:
+
+```bash
+python deq/documents/tutorial/examples/decoder-performance/generate_large_jit.py \
+    --directory target/gigaquop/w128-3aux-10m --width 128 --layers 157482 \
+    --block-seconds 0.007 --use-3aux --noise measurement --probability 1e-5 --static
+mkfifo samples.fifo
+taskset -c 23 deq-runtime-cli sample-jit target/gigaquop/w128-3aux-10m/circuit.deq.jit.gz \
+    samples.fifo --shots 10 --seed 1 &
+deq-runtime-cli server --addr '[::1]:0' --decoder mwpm \
+    --decoder-config '{"pools":[{"cpus":"8-19","max_initializations":2,"idle_spin_us":1000000}]}' \
+    --coordinator block --coordinator-config '{}' \
+    --controller static \
+    --controller-config '{"filepath":"target/gigaquop/w128-3aux-10m/circuit.deq.bin.gz","stream_program":true}' \
+    --simulator static \
+    --simulator-config '{"samples_filepath":"samples.fifo","shots":10,"strict_timing":true,"registration_lead_seconds":0.014,"cpus":"20-22","output":"summary.json"}'
+```
+
+This is 10 million CNOTs on 128 logical qubits with pairwise-measurement
+extraction (`--use-3aux`), measurement flips as the only noise, and 1 ms per
+round: 55 minutes of program time per shot.
+
+The block coordinator treats every gadget as a block. A window decodes the
+checks that its centre gadget's errors touch and commits only those errors, so
+it can be planned as soon as the blocks it reads have arrived, in whatever order
+that happens. A patch waiting for its next gadget holds back only its own
+windows. Memory is bounded by the gadgets still live, one of `slots` (default
+65,536) each, not by the program's length. The coordinator accepts compiled
+static programs whose errors only reach forward, and rejects anything else
+explicitly.
+
+The simulator executes each gadget `registration_lead_seconds` before its
+measurements arrive. Two blocks is enough for every window to be planned before
+its last measurement; one block is not. It times every readout from the latest
+input it depended on (`from_latest_input`), the delay the decoder adds. Give the
+simulator at least three CPUs of its own: its delivery and readout threads spin.
+
+On an Intel Core Ultra 9 285K, a depth-1000 brickwall with 7 ms blocks returns
+readouts about 115 µs after their latest input at W=128, and 39 µs at W=20. A
+decoder call takes about 15 µs; most of the rest is computing the syndromes of
+each newly arrived block of gadgets. With an earlier build, ten 10-million-CNOT
+shots averaged 363 µs with no logical error and a 1.9 GB peak memory, and one
+100-million-CNOT shot (1.1 billion gadgets, 9.2 hours) averaged 318 µs with
+1.6 GiB. A program's final readouts use decoder templates seen nowhere else, so
+their decoders are built cold; raising `max_initializations` to the pool size
+shortens that wait.
+
+### Storing compressed shots
+
+To decode a shot repeatedly or elsewhere, store it with free bits fixed to 0,
+which keeps the detection events and logical outcomes and compresses well (a
+10-million-CNOT shot shrinks from 40 GB to 1.5 GB):
+
+```bash
+deq-runtime-cli sample-jit target/gigaquop/w128-3aux-10m/circuit.deq.jit.gz \
+    samples.b8.gz --shots 1 --seed 1 --fixed-gauge
+```
+
+Then pass `"samples_filepath":"samples.b8.gz"` to the `static` simulator.
+
+## Tuning the host
+
+Readout latency depends on the whole pipeline, not only the solver. A host is
+split into a **frontend**, which runs the coordinator, controller, and I/O, and
+**decoder pools**, each a set of workers that own their solvers.
+
+### Start from the thread plan
+
+The runtime derives a split from the CPUs it may use and prints it:
+
+```bash
+deq-runtime-cli thread-plan
+```
+
+- With several NUMA nodes, the frontend takes the largest node, and every other
+  node hosts one pool on four fifths of its cores.
+- On a hybrid CPU, the frontend takes the performance cores and the efficiency
+  cores form the pools.
+- On a uniform CPU, the cores are split in half.
+
+Configurations that say `"auto"` (decoder `pools`, block coordinator `cpus`)
+use this plan; copy it from the output to adjust it. The plan reads the job's
+cpuset, so check what the job may use (`grep Cpus_allowed_list /proc/self/status`)
+and allocate it the frontend and the pools together. Keep each pool within one
+NUMA node, and use one worker per physical core.
+
+### Keep latency-critical CPUs awake
+
+A thread that sleeps between measurements pays the OS wakeup and the CPU's
+idle-state exit latency on every handoff, which is over 1 ms on some desktop
+processors. Idle block-coordinator workers and pool workers therefore poll for
+`idle_spin_us` before sleeping; the plan sets one second on dedicated CPUs. On
+the Core Ultra host this cut a W=8 replay from 871 µs to about 190 µs. Polling
+CPUs should not run other work; use `"idle_spin_us": 0` on shared machines.
+
+### Keep memory near its workers
+
+Workers allocate their solvers on their own node when they are pinned, so do not
+force memory onto one node with `numactl --membind`. Long tail pauses can come
+from the memory allocator rather than the decoder. On a 120-CPU, four-node host
+with glibc 2.34, starting the server with both of the following cut the W=1024
+p99.99 latency from 4.5 s to 115 ms:
+
+```bash
+GLIBC_TUNABLES=glibc.malloc.mxfast=0 numactl --localalloc deq-runtime-cli server ...
+```
+
+Check where threads run with `ps -L -p <PID> -o tid,comm,psr`; pool workers are
+named `deq-p...`.
+
+### Measure the load you will deploy
+
+A fast solver does not guarantee a fast system. On that 120-CPU host, the
+window coordinator with a static program kept W=1024 readouts at 7 ms with
+70 ms blocks, but with 7 ms blocks it fell tens of seconds behind, although its solver
+calls still took under 100 µs: the frontend, not the decoders, ran out of time.
+The block coordinator sustained the 7 ms blocks at 1.8 ms mean latency. Always
+measure at the deployment's real measurement rate, and leave headroom.
+
+For diagnosis, `DEQ_TRACE_MODE=latency` with `--trace` records every readout
+losslessly, and `DEQ_TRACE_DIAGNOSTICS=1` adds per-phase records. Keep
+diagnostic runs short and compare them with an uninstrumented run.
+
+## Files
+
+| File | Purpose |
+| --- | --- |
+| `run.py` | Latency sweep: isolated tasks, provenance, and resume |
+| `study_utils.py` | Sample quotas, atomic JSON writes, and process guards |
+| `lattice_surgery_latency.py` | Runs one configuration through the CLI and validates its readouts |
+| `readout_latency.py` | Readout latencies and solver-call distributions from traces |
+| `summarize.py`, `plot.py` | Compact data and figures |
+| `evaluate_ler.py` | Logical-error-rate sweep and figure |
+| `generate_large_jit.py` | Long brickwall programs, as JIT or compact static libraries |
+| `generate_circuits.py`, `draw_circuits.py` | Workload circuits and the chapter's diagrams |
+
+The circuits themselves come from the shared
+[lattice-surgery helper](../jit-basics/lattice_surgery.py). Run the tests with:
+
+```bash
+(cd deq && python -m pytest documents/tutorial/examples/decoder-performance -q)
+```

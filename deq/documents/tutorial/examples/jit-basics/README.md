@@ -171,7 +171,9 @@ the report to verify alongside SHA-256 fixture provenance.
 
 ## Reports
 
-No timing baseline is published. Criterion maintains raw samples, estimates,
+The [recorded baseline](results/jit_compiler_baseline.md) is the report of one
+run on an Intel Core Ultra 9 285K; replace it with a new report, rather than
+editing it, after workload or compiler changes. Criterion maintains raw samples, estimates,
 and statistical comparisons under `target/criterion/`, alongside run provenance.
 The report command writes Markdown to `target/jit-benchmark-report/`.
 The summary records

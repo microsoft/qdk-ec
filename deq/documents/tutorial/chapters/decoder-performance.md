@@ -50,13 +50,13 @@ PROGRAM Brickwall {
         Syndrome 3
     }
 
-    @START(at=0.49,duration=0.07)
+    @START(at=0.49,duration=0.01)
     MeasureZ 0
-    @START(at=0.49,duration=0.07)
+    @START(at=0.49,duration=0.01)
     MeasureZ 1
-    @START(at=0.49,duration=0.07)
+    @START(at=0.49,duration=0.01)
     MeasureZ 2
-    @START(at=0.49,duration=0.07)
+    @START(at=0.49,duration=0.01)
     MeasureZ 3
 }
 ```
@@ -83,7 +83,8 @@ The ancilla's **PrepareXNonFT uses one SE round**, overlapped with the final rou
 of the preceding data block. It does not add a separate time block. 
 Every idle **SE block lasts d rounds**. The ZZ and XX gadgets merge neighboring
 patches, measure their joint parity for d rounds, and split them again.
-The readout block retains its syndrome extraction before the final measurement.
+The readout **MeasureZ is a single transversal measurement layer**, timed as
+one round: its checks compare the measured data with the last syndrome round.
 Initial data-patch preparation is unchanged and still takes d rounds.
 `NonFT` makes explicit that this preparation is not independently fault-tolerant;
 the following merge supplies the additional syndrome history.
@@ -104,7 +105,7 @@ PROGRAM CNOT {
     MXX 2 1
     @START(at=0.08,duration=0.07)
     Syndrome 0
-    @START(at=0.15,duration=0.07)
+    @START(at=0.15,duration=0.01)
     MeasureZ 2
     @START(at=0.15,duration=0.07)
     Syndrome 0
@@ -142,7 +143,7 @@ during surgery as well as **final readouts** of the data patches, and each
 logical layer now occupies three timed blocks. With initial data preparation
 and final measurement, 50 layers therefore produce **152 blocks**.
 
-## Three decoder confiurations to run the same circuit
+## Six decoder configurations to run the same circuit
 
 | Configuration | Details |
 | --- | --- |
@@ -163,15 +164,37 @@ compilation from the online path, making it attractive for known, repetitive
 programs. The compiled coordinator additionally removes dynamic window discovery
 and per-gadget async tasks: its window plans are fixed before inputs arrive.
 
+## Measuring latency
+
+How long does a logical readout wait for its decoder? We run each configuration
+on brickwalls of growing width W = 1, 2, 4, ..., with physical measurements
+delivered at their scheduled times (70 ms per block of d=7 rounds, `p=0.001`).
+A readout's latency is the time from its last scheduled input to the moment its
+window commits, so it counts queueing, compilation, and graph preparation as
+well as the solver. Each curve stops once its mean latency exceeds a threshold
+(10 s for this figure) or W reaches 1024.
+
+![Native PROGRAM timing latency through overload or the W=1024 width limit](../examples/decoder-performance/performance.png)
+
+Two lessons stand out. First, the solver is not the whole story: the same MWPM
+solver overloads at W=512 with JIT compilation, but stays near 17 ms at W=1024
+on the block coordinator, which moves compilation and window bookkeeping off
+the critical path. Second, once that overhead is gone, the solver decides: MWPF's
+more expensive search saturates the decoder pools from W=256 even there.
+
+## Logical error rate
+
+Speed is only useful if the answers are right. `deq simulate ler` runs the same
+program without wall-clock delays until each width collects 20 logical errors.
+
+![Whole-program logical error rate versus width for MWPM and MWPF, both measured through the 80% stopping threshold](../examples/decoder-performance/logical-error-rate.png)
+
+The plotted rate is the probability that *any* assertion in the whole program
+fails, so it grows with width simply because there are more patches and gates.
+Compare decoders at the same width instead: MWPF, which also corrects the
+hyperedge errors that MWPM drops, has the lower rate at every width.
 
 ## Explore further
 
-- [Figure data](../examples/decoder-performance/performance-data.json) contain
-  the measured distributions and build provenance.
 - [Evaluation guide](../examples/decoder-performance/README.md) explains setup,
   rerunning the sweep, and generating the full brickwall and surgery programs.
-- To redraw the PNG from the saved data without running a simulation:
-
-  ```bash
-  python deq/documents/tutorial/examples/decoder-performance/plot.py
-  ```
