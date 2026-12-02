@@ -101,36 +101,81 @@ def draw_brickwall(output: Path) -> None:
     plt.close(figure)
 
 
-def draw_surgery(output: Path) -> None:
-    figure, axis = plt.subplots(figsize=(12, 4.5))
-    stages = ("Previous block", "ZZ surgery", "XX surgery", "Read ancilla")
-    for x, label in zip((2, 5, 8, 11), stages):
-        axis.axvspan(x - 1.2, x + 1.2, color="#f6f8fb", zorder=0)
-        axis.text(x, 5, label, ha="center", fontsize=12, weight="bold", color=INK)
-        duration = "preparation overlaps" if x == 2 else "d rounds"
-        axis.text(x, 4.6, duration, ha="center", fontsize=10, color="#627086")
-    for y, label in ((4, "Control (0)"), (2, "Ancilla (2)"), (0, "Target (1)")):
-        start, end = (2, 11) if y == 2 else (0.3, 12.5)
-        axis.plot([start, end], [y, y], color=INK, linewidth=1.3, zorder=1)
-        axis.text(0.1, y, label, ha="right", va="center", fontsize=12, color=INK)
-    for y in (4, 0):
-        gate(axis, 2, y, "Prior work", color="#f0f0f0")
-    for x, y in ((5, 0), (8, 4), (11, 4), (11, 0)):
-        gate(axis, x, y, "SE\n$d$ rounds", height=0.8)
-    gate(axis, 2, 2, "PrepareX\nNonFT\n1 SE round", height=1.15)
-    gate(axis, 5, 3, "$M_{ZZ}$\nmerge\n& split", height=2.6, color="#eee5f7")
-    gate(axis, 8, 1, "$M_{XX}$\nmerge\n& split", height=2.6, color="#eee5f7")
-    gate(axis, 11, 2, "$M_Z$", color=ORANGE)
-    axis.text(
-        6.5,
-        -0.8,
-        "Ancilla preparation overlaps the final round of prior work; no extra time block.",
-        ha="center",
-        fontsize=11,
-        color=INK,
+def span(
+    axis: Axes,
+    start: float,
+    end: float,
+    bottom: float,
+    top: float,
+    label: str = "",
+    *,
+    color: str = BLUE,
+) -> None:
+    """Draw a box covering rounds ``start`` to ``end``, labelled inside."""
+    axis.add_patch(
+        FancyBboxPatch(
+            (start + 0.08, bottom),
+            end - start - 0.16,
+            top - bottom,
+            boxstyle="round,pad=0,rounding_size=0.15",
+            facecolor=color,
+            edgecolor=INK,
+            linewidth=1.2,
+            zorder=3,
+        )
     )
-    axis.set(xlim=(-1.8, 12.9), ylim=(-1.1, 5.4))
-    axis.set_aspect("equal")
+    if label:
+        axis.text(
+            (start + end) / 2, (bottom + top) / 2, label,
+            ha="center", va="center", fontsize=11, color=INK, zorder=4,
+        )
+
+
+def draw_surgery(output: Path, distance: int = 7) -> None:
+    """Draw the CNOT with box widths to scale in syndrome rounds."""
+    d = distance
+    control, ancilla, target = 4, 2, 0
+    figure, axis = plt.subplots(figsize=(13, 5))
+    for start, end, label in (
+        (-5, 0, "Previous block"),
+        (0, d, "ZZ surgery"),
+        (d, 2 * d, "XX surgery"),
+        (2 * d, 3 * d, "Read ancilla"),
+    ):
+        shade = "#f6f8fb" if start % (2 * d) else "#eef2f7"
+        axis.fill_between([start, end], -0.6, 5.5, color=shade, linewidth=0, zorder=0)
+        axis.text((start + end) / 2, 5.05, label, ha="center", fontsize=12, weight="bold", color=INK)
+    for y, label in ((control, "Control (0)"), (ancilla, "Ancilla (2)"), (target, "Target (1)")):
+        start, end = (-1, 2 * d + 1) if y == ancilla else (-5, 3 * d + 0.6)
+        axis.plot([start, end], [y, y], color=INK, linewidth=1.3, zorder=1)
+        axis.text(-5.4, y, label, ha="right", va="center", fontsize=12, color=INK)
+    for y in (control, target):
+        span(axis, -5, 0, y - 0.4, y + 0.4, "Prior work", color="#f0f0f0")
+    span(axis, 0, d, target - 0.4, target + 0.4, "SE, $d$ rounds")
+    span(axis, d, 2 * d, control - 0.4, control + 0.4, "SE, $d$ rounds")
+    for y in (control, target):
+        span(axis, 2 * d, 3 * d, y - 0.4, y + 0.4, "SE, $d$ rounds")
+    span(axis, 0, d, ancilla - 0.4, control + 0.4, "$M_{ZZ}$ merge & split\n$d$ rounds", color="#eee5f7")
+    span(axis, d, 2 * d, target - 0.4, ancilla + 0.4, "$M_{XX}$ merge & split\n$d$ rounds", color="#eee5f7")
+    span(axis, -1, 0, ancilla - 0.4, ancilla + 0.4)
+    axis.annotate(
+        "PrepareXNonFT\n1 round", xy=(-0.5, ancilla - 0.4), xytext=(-2.5, ancilla - 1.0),
+        ha="center", va="center", fontsize=11, color=INK,
+        arrowprops={"arrowstyle": "-", "color": "#627086", "linewidth": 1},
+    )
+    span(axis, 2 * d, 2 * d + 1, ancilla - 0.4, ancilla + 0.4, color=ORANGE)
+    axis.text(2 * d + 1.4, ancilla, "$M_Z$, 1 layer\n(1 round)", ha="left", va="center", fontsize=11, color=INK)
+    ticks = [(-1, "-1"), (0, "0"), (d, "$d$"), (2 * d, "$2d$"), (3 * d, "$3d$")]
+    for x, label in ticks:
+        axis.plot([x, x], [-0.75, -0.6], color=INK, linewidth=1)
+        axis.text(x, -0.95, label, ha="center", va="top", fontsize=10, color=INK)
+    axis.plot([-5, 3 * d + 0.6], [-0.6, -0.6], color=INK, linewidth=1)
+    axis.text(
+        (3 * d - 5) / 2, -1.45,
+        f"Time in syndrome rounds, to scale for $d = {d}$; ancilla preparation overlaps the final prior round.",
+        ha="center", va="top", fontsize=11, color=INK,
+    )
+    axis.set(xlim=(-9.5, 3 * d + 1), ylim=(-2.2, 5.5))
     axis.axis("off")
     figure.savefig(output, dpi=200, bbox_inches="tight", facecolor="white")
     plt.close(figure)
