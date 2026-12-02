@@ -469,7 +469,7 @@ def test_current_configurations_run_from_generated_inputs(tmp_path: Path):
         result = runner.perform_task(job)
         assert result["series"] == series.key
         assert result["populations"]["final"]["samples"] == 4
-        assert result["input_kind"] == "physical_stim_sampling"
+        assert result["input_kind"] == "fast_dem_sampling"
         command = json.loads(
             (Path(result["run_directory"]) / "command.json").read_text()
         )

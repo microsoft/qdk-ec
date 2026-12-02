@@ -237,6 +237,11 @@ def simulate__ler(
     registration_lead_seconds: float | None = None,
     #: Maximum wall time per native simulation batch, in seconds.
     timeout: float = DEFAULT_TIMEOUT,
+    #: Sample each batch from the program's JIT error model with the parallel
+    #: ``deq sample --fast-dem`` sampler instead of Stim. Needs a timed PROGRAM
+    #: and the static or jit-static simulator; ``ASSERT_EQ`` values serve as the
+    #: noiseless reference, so they must be correct.
+    fast_dem: bool = False,
 ) -> None:
     """
     Run logical error rate simulation from .deq files.
@@ -314,6 +319,8 @@ def simulate__ler(
         raise ValueError("timeout must be positive and finite")
     if strict_timing and simulator not in ("static", "jit-static"):
         raise ValueError("timed simulation currently supports static and jit-static")
+    if fast_dem and (simulator not in ("static", "jit-static") or stim is not None):
+        raise ValueError("--fast-dem samples for the static or jit-static simulator without --stim")
     if trace is not None and (jobs != 1 or batch_size < shots):
         raise ValueError("--trace requires --jobs 1 and --batch-size at least --shots")
     if registration_lead_seconds is not None and (
@@ -451,7 +458,15 @@ def simulate__ler(
             )
         gtype_to_name = {gt.base.gtype: gt.base.name for gt in jit_library.gadget_types}
         stim_path = os.path.join(out, f"{program}.stim")
-        if stim is not None:
+        assert_path = None
+        if fast_dem:
+            # The sampler needs no circuit; the assertions judge each shot instead.
+            stim_path = ""
+            assert_path = os.path.join(out, f"{program}.rhai")
+            with open(assert_path, "w", encoding="utf-8") as f:
+                f.write(_rhai_assertion_script(assertions, program_def))
+            print(f"  Assertions: {assert_path}")
+        elif stim is not None:
             # User-provided stim file overrides the auto-generated one
             shutil.copy(stim, stim_path)
             print(f"  Stim circuit (override): {stim_path} (from {stim})")
@@ -542,6 +557,7 @@ def simulate__ler(
                     trace=trace,
                     registration_lead_seconds=registration_lead_seconds,
                     timeout=timeout,
+                    fast_dem_assertions=assert_path,
                 )
                 futures[fut] = (this_batch, batch_trace_output, batch_id)
                 if next_seed is not None:
@@ -709,6 +725,14 @@ def simulate__timing(
         raise ValueError(f"{samples} holds {result.shots} shots, fewer than the requested {shots}")
 
 
+def _rhai_assertion_script(assertions: list[tuple[list[int], bool, str]], program_def: object) -> str:
+    """The ``ASSERT_EQ`` checks as a standalone Rhai script, as Stim files embed them."""
+    from deq.cli.jit import _render_rhai_assertion_block
+
+    block = _render_rhai_assertion_block(assertions, program_def).splitlines()[1:]
+    return "\n".join(line.removeprefix("# ").removeprefix("#") for line in block) + "\n"
+
+
 def _run_batch(
     bin_path: str,
     stim_path: str,
@@ -731,11 +755,15 @@ def _run_batch(
     trace: str | None = None,
     registration_lead_seconds: float | None = None,
     samples_path: str | None = None,
+    fast_dem_assertions: str | None = None,
 ) -> dict[str, int | float]:
     """Spawn one deq_runtime server process for a batch of shots.
 
     With ``samples_path``, the jit-static simulator streams the program and
     the samples written by ``deq sample --fast-dem`` instead of sampling ``stim_path``.
+    With ``fast_dem_assertions``, the batch is first sampled from ``jit_path``
+    by the parallel fast-DEM sampler, and the simulator replays those shots,
+    judging them by the assertion script at that path.
     """
     coordinator_config = _configure_loss_imputation(
         coordinator,
@@ -755,6 +783,20 @@ def _run_batch(
         simulator_config["seed"] = seed
     if simulator_trace_output is not None:
         simulator_config["simulator_trace_output"] = simulator_trace_output
+    fast_dem_samples = None
+    if fast_dem_assertions is not None:
+        import tempfile
+
+        import deq_runtime
+
+        descriptor, fast_dem_samples = tempfile.mkstemp(suffix=".b8", dir=os.path.dirname(jit_path))
+        os.close(descriptor)
+        deq_runtime.sample_jit(jit_path, fast_dem_samples, seed=seed, shots=batch_size)
+        del simulator_config["filepath"]
+        simulator_config["python_sampler"] = {"sampler": "@b8_sampler", "py_config": {"path": fast_dem_samples}}
+        simulator_config["logical_assert_filepath"] = fast_dem_assertions
+        if simulator == "static":
+            simulator_config["program_filepath"] = bin_path
     if samples_path is not None:
         if simulator != "jit-static":
             raise ValueError("streamed samples require the jit-static simulator")
@@ -812,13 +854,17 @@ def _run_batch(
     runtime_env = os.environ.copy()
     runtime_env.setdefault("TOKIO_WORKER_THREADS", str(DEFAULT_TOKIO_WORKER_THREADS))
     runtime_env.setdefault("RAYON_NUM_THREADS", str(DEFAULT_RAYON_NUM_THREADS))
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=runtime_env,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=runtime_env,
+        )
+    finally:
+        if fast_dem_samples is not None:
+            os.remove(fast_dem_samples)
     combined = proc.stdout + proc.stderr
 
     if debug_dir is not None:

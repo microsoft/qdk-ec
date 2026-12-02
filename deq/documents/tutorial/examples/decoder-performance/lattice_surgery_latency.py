@@ -61,7 +61,7 @@ def run_case(
     registration_lead_seconds: float | None = None,
     coordinator: str = "window",
 ) -> dict:
-    """Decode fresh physical samples with strict PROGRAM timing.
+    """Decode fresh fast-DEM samples with strict PROGRAM timing.
 
     The ``window`` coordinator uses ``threads`` decoder workers. The
     ``block`` coordinator requires the static simulator and takes its workers
@@ -154,6 +154,7 @@ def run_case(
         "--simulator-trace-output",
         str((run / "shots.pb").resolve()),
         "--skip-mako-warning",
+        "--fast-dem",
     ]
     if registration_lead_seconds is not None:
         command.extend(["--registration-lead-seconds", str(registration_lead_seconds)])
@@ -235,7 +236,7 @@ def analyze_completed_run(run: Path) -> dict:
                 "seed",
             )
         },
-        "input_kind": "physical_stim_sampling",
+        "input_kind": "fast_dem_sampling",
         "input_provenance": configuration.get("input_provenance"),
         "run_directory": str(run.resolve()),
         "logical_errors": failures,

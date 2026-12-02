@@ -89,6 +89,17 @@ def test_noisy_samples_match_stim_statistics(tmp_path: Path) -> None:
     assert abs(pairs.mean() - expected_pairs.mean()) < 5 * np.sqrt(expected_pairs.mean() / (shots * pairs.shape[1]))
 
 
+@pytest.mark.parametrize("name", ["samples.b8", "samples.b8.gz"])
+def test_samples_do_not_depend_on_the_thread_count(tmp_path: Path, name: str) -> None:
+    jit_path, _ = compile_program(tmp_path, 0.05, timed=True)
+    outputs = []
+    for threads in (1, 2, 7):
+        output = tmp_path / f"{threads}-{name}"
+        deq_runtime.sample_jit(jit_path, output, seed=11, shots=50, threads=threads)
+        outputs.append(output.read_bytes())
+    assert outputs[0] == outputs[1] == outputs[2]
+
+
 def test_missing_program_is_rejected(tmp_path: Path) -> None:
     jit_path = tmp_path / "missing.deq.jit"
     with pytest.raises(ValueError, match="I/O error"):

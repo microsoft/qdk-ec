@@ -219,6 +219,7 @@ def sample_jit(
     seed: Optional[int] = None,
     shots: int = 1,
     fixed_gauge: bool = False,
+    threads: int = 0,
 ) -> dict[str, int]:
     """Stream physical measurement samples of a ``.deq.jit`` program to a file.
 
@@ -234,6 +235,10 @@ def sample_jit(
     With ``fixed_gauge``, measurements and readouts left free by the checks
     and assertions are 0 instead of random; the sampled errors of a seed are
     unchanged. An ``output_path`` ending in ``.gz`` is gzip-compressed.
+
+    Gadgets are sampled on ``threads`` threads (0 uses every available CPU)
+    as soon as their inputs are ready; each gadget draws from its own random
+    streams, so the samples of a seed do not depend on ``threads``.
 
     Returns ``seed``, ``shots``, ``gadgets_per_shot``,
     ``measurements_per_shot``, ``readouts_per_shot``, ``errors`` (sampled

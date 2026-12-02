@@ -1,14 +1,13 @@
 //! Stream physical measurement samples directly from a `.deq.jit` program.
 //!
-//! The sampler never builds a circuit. It walks the program once, gadget by
-//! gadget, and for every gadget instance:
+//! The sampler never builds a circuit. It streams the program once and, for
+//! every gadget instance:
 //!
 //! 1. samples the gadget's errors from its JIT error rows. Rows linked through
 //!    `metadata["co"]` are mutually exclusive alternatives of one fault, each
 //!    with its own probability; other rows are independent. Each such *event*
-//!    belongs to a probability class, and every class keeps one geometric
-//!    countdown across the whole program, so a gadget costs O(classes) unless
-//!    an error actually happens;
+//!    belongs to a probability class, sampled by geometric skips, so a gadget
+//!    costs O(classes) unless an error actually happens;
 //! 2. chooses each logical readout: the value fixed by `metadata["assertions"]`
 //!    (written by the transpiler from `ASSERT_EQ`) when the gadget completes an
 //!    assertion, or a uniformly random bit otherwise;
@@ -28,6 +27,12 @@
 //! samples that no physical circuit could produce; verify assertions on small
 //! instances with a Stim-based simulation first. Loss models and readout-mask
 //! semantics are ignored.
+//!
+//! Gadgets are sampled in parallel as soon as their input ports, and the
+//! readouts their assertions or remote corrections read, are available. Each
+//! gadget draws its errors and free bits from its own random streams, keyed
+//! by the seed, the shot, and its program position, so the samples do not
+//! depend on the number of threads.
 //!
 //! Samples are written in Stim's `b8` format: each shot's measurements in
 //! program order, eight per byte with the first measurement in the least
@@ -95,6 +100,9 @@ pub struct JitSampleOptions {
     /// random. Shots then come from one branch of the free outcomes rather than
     /// a uniform mixture, which makes them far more compressible.
     pub fixed_gauge: bool,
+    /// Sampling and compression threads; 0 uses every available CPU. The
+    /// samples do not depend on it.
+    pub threads: usize,
 }
 
 /// Counts reported after sampling.
@@ -127,33 +135,585 @@ pub fn sample_jit_file(
     output: impl AsRef<Path>,
     options: &JitSampleOptions,
 ) -> Result<JitSampleSummary> {
-    let mut writer = BitWriter::new(create_sample_file(output.as_ref())?);
-    let mut rng = Xoshiro256PlusPlus::seed_from_u64(options.seed);
+    let threads = if options.threads == 0 {
+        std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+    } else {
+        options.threads
+    };
+    let mut writer = BitWriter::new(create_sample_file_with_threads(output.as_ref(), threads)?);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|index| format!("deq-sample-{index}"))
+        .build()
+        .map_err(|error| JitSampleError::Invalid(format!("cannot start sampling threads: {error}")))?;
     let mut summary = JitSampleSummary::default();
     let mut library: Option<SamplerLibrary> = None;
-    for _ in 0..options.shots {
-        let mut stream = JitProgramStream::new(open_jit_file(input.as_ref())?)?;
+    let ports = PortStore::new();
+    let readouts = ReadoutStore::new();
+    let slots: Vec<Slot> = (0..WINDOW).map(|_| Slot::default()).collect();
+    for shot in 0..options.shots {
+        let stream = JitProgramStream::new(open_jit_file(input.as_ref())?)?;
         if library.is_none() {
             library = Some(SamplerLibrary::new(&stream.gadget_types, &stream.port_types)?);
         }
-        let library = library.as_ref().unwrap();
-        let mut shot = ShotSampler::new(library, &mut rng, options.fixed_gauge);
-        let mut instruction = StreamedInstruction::default();
-        while let Some(bytes) = stream.next_instruction()? {
-            instruction.clear();
-            instruction.merge(bytes)?;
-            shot.process(&instruction, &mut writer)?;
-        }
+        ports.clear();
+        readouts.clear(summary.readouts_per_shot);
+        let state = ShotState {
+            library: library.as_ref().unwrap(),
+            shot_seed: mix(options.seed ^ mix(shot)),
+            fixed_gauge: options.fixed_gauge,
+            ports: &ports,
+            readouts: &readouts,
+            errors: std::sync::atomic::AtomicU64::new(0),
+        };
+        let counts = sample_shot(&pool, &state, &slots, stream, &mut writer)?;
         writer.pad_to_byte()?;
-        summary.gadgets_per_shot = shot.gadgets;
-        summary.measurements_per_shot = shot.measurements;
-        summary.readouts_per_shot = shot.readouts;
-        summary.errors += shot.errors;
+        summary.gadgets_per_shot = counts.gadgets;
+        summary.measurements_per_shot = counts.measurements;
+        summary.readouts_per_shot = counts.readouts;
+        summary.errors += state.errors.load(std::sync::atomic::Ordering::Relaxed);
         summary.shots += 1;
     }
     summary.bytes_written = writer.finish()?;
     summary.stored_bytes = std::fs::metadata(output.as_ref()).map_or(0, |metadata| metadata.len());
     Ok(summary)
+}
+
+/// Gadgets of a shot in flight between dispatch and writing.
+const WINDOW: usize = 1 << 16;
+/// Gadgets ready on dispatch that one task runs.
+const READY_GROUP: usize = 16;
+/// Serialized instructions handed from the reader to the dispatcher at a time.
+const READ_BATCH: usize = 1024;
+
+#[derive(Default)]
+struct ShotCounts {
+    gadgets: u64,
+    measurements: u64,
+    readouts: u64,
+}
+
+/// One gadget's place in the dependency window.
+#[derive(Default)]
+struct SlotState {
+    position: u64,
+    done: bool,
+    dependents: Vec<u64>,
+    /// The gadget to run, valid while `queued`.
+    job: GadgetJob,
+    queued: bool,
+    /// Packed measurements once done, until written.
+    words: Vec<u64>,
+    bits: usize,
+    ready: bool,
+}
+
+#[derive(Default)]
+struct Slot {
+    state: std::sync::Mutex<SlotState>,
+    /// Unfinished prerequisites, plus one while the dispatcher registers them.
+    pending: std::sync::atomic::AtomicUsize,
+}
+
+/// The dependency window of one shot.
+struct Schedule<'a> {
+    state: &'a ShotState<'a>,
+    slots: &'a [Slot],
+    /// Gadgets before this position are written.
+    written: std::sync::atomic::AtomicU64,
+    failed: std::sync::atomic::AtomicBool,
+    error: std::sync::Mutex<Option<JitSampleError>>,
+}
+
+impl Schedule<'_> {
+    #[allow(clippy::cast_possible_truncation, reason = "the remainder is below WINDOW")]
+    fn slot(&self, position: u64) -> &Slot {
+        &self.slots[(position % WINDOW as u64) as usize]
+    }
+
+    fn fail(&self, error: JitSampleError) {
+        self.error.lock().unwrap().get_or_insert(error);
+        self.failed.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn failed(&self) -> bool {
+        self.failed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Run gadget `position`, then release the gadgets waiting for it.
+    fn run<'scope>(&'scope self, scope: &rayon::ScopeFifo<'scope>, position: u64) {
+        if self.failed() {
+            return;
+        }
+        let slot = self.slot(position);
+        let job = {
+            let mut state = slot.state.lock().unwrap();
+            assert!(std::mem::take(&mut state.queued), "a ready gadget has its job");
+            std::mem::take(&mut state.job)
+        };
+        SCRATCH.with(|scratch| {
+            let scratch = &mut *scratch.borrow_mut();
+            match self.state.process(&job, scratch) {
+                Ok(bits) => {
+                    let mut state = slot.state.lock().unwrap();
+                    state.job = job;
+                    state.words.clear();
+                    state.words.extend_from_slice(&scratch.words);
+                    state.bits = bits;
+                    state.ready = true;
+                    state.done = true;
+                    for &dependent in &state.dependents {
+                        self.release(scope, dependent);
+                    }
+                    state.dependents.clear();
+                }
+                Err(error) => self.fail(error),
+            }
+        });
+    }
+
+    fn release<'scope>(&'scope self, scope: &rayon::ScopeFifo<'scope>, position: u64) {
+        if self.slot(position).pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            scope.spawn_fifo(move |scope| self.run(scope, position));
+        }
+    }
+
+    /// Block until gadgets before `position` are written, or the shot fails.
+    fn wait_written(&self, position: u64) -> bool {
+        while self.written.load(std::sync::atomic::Ordering::Acquire) < position {
+            if self.failed() {
+                return false;
+            }
+            std::thread::park_timeout(std::time::Duration::from_micros(50));
+        }
+        true
+    }
+}
+
+/// A varint at `*offset` of `bytes`, advancing past it.
+fn slice_varint(bytes: &[u8], offset: &mut usize) -> Result<u64> {
+    let mut value = 0_u64;
+    for shift in (0..64).step_by(7) {
+        let byte = *bytes.get(*offset).ok_or_else(truncated)?;
+        *offset += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    invalid("varint is too long")
+}
+
+/// Visit the fields of the protobuf message `bytes`: varints as values, and
+/// length-delimited fields as byte ranges; other wire types are skipped.
+fn scan_fields(bytes: &[u8], mut visit: impl FnMut(u64, Field<'_>) -> Result<()>) -> Result<()> {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let key = slice_varint(bytes, &mut offset)?;
+        let (field, wire_type) = (key >> 3, key & 7);
+        match wire_type {
+            0 => visit(field, Field::Varint(slice_varint(bytes, &mut offset)?))?,
+            1 => offset += 8,
+            2 => {
+                let length = usize::try_from(slice_varint(bytes, &mut offset)?)
+                    .map_err(|_| JitSampleError::Invalid("field length exceeds usize".into()))?;
+                let end = offset
+                    .checked_add(length)
+                    .filter(|&end| end <= bytes.len())
+                    .ok_or_else(truncated)?;
+                visit(field, Field::Bytes(&bytes[offset..end]))?;
+                offset = end;
+            }
+            5 => offset += 4,
+            _ => return invalid(format!("unsupported protobuf wire type {wire_type}")),
+        }
+    }
+    if offset > bytes.len() {
+        return Err(truncated());
+    }
+    Ok(())
+}
+
+enum Field<'a> {
+    Varint(u64),
+    Bytes(&'a [u8]),
+}
+
+/// Scan a serialized `JitInstruction` for the fields that order its gadget,
+/// without decoding it, appending its connectors and remote readouts.
+fn scan_header(bytes: &[u8], connectors: &mut Vec<(u64, u64)>, remote_readouts: &mut Vec<(u64, u64)>) -> Result<Header> {
+    let mut header = Header {
+        gtype: 0,
+        gid: 0,
+        connectors: connectors.len()..connectors.len(),
+        remote_readouts: remote_readouts.len()..remote_readouts.len(),
+        expected_remote_references: 0,
+        asserts: false,
+    };
+    let mut has_gadget = false;
+    scan_fields(bytes, |field, value| {
+        let (1, Field::Bytes(gadget)) = (field, value) else {
+            return Ok(());
+        };
+        has_gadget = true;
+        scan_fields(gadget, |field, value| {
+            match (field, value) {
+                (1, Field::Varint(gtype)) => header.gtype = gtype,
+                (5, Field::Varint(gid)) => header.gid = gid,
+                (7, Field::Varint(count)) => header.expected_remote_references = count,
+                (3, Field::Bytes(connector)) => {
+                    let (mut gid, mut port) = (0, 0);
+                    scan_fields(connector, |field, value| {
+                        match (field, value) {
+                            (1, Field::Varint(value)) => gid = value,
+                            (2, Field::Varint(value)) => port = value,
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    connectors.push((gid, port));
+                }
+                (6, Field::Bytes(modifier)) => {
+                    if let Some(remote) = bin::GadgetModifier::decode(modifier)?.remote_conditional_correction {
+                        remote_readouts.extend(
+                            remote
+                                .remote_readouts
+                                .iter()
+                                .map(|reference| (reference.gid, reference.readout_index)),
+                        );
+                    }
+                }
+                (8, Field::Bytes(metadata)) => {
+                    // A `google.protobuf.Struct`: map entries whose key is field 1.
+                    scan_fields(metadata, |field, value| {
+                        if let (1, Field::Bytes(entry)) = (field, value) {
+                            scan_fields(entry, |field, value| {
+                                if let (1, Field::Bytes(key)) = (field, value) {
+                                    header.asserts |= key == ASSERTIONS_KEY.as_bytes();
+                                }
+                                Ok(())
+                            })?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+    })?;
+    if !has_gadget {
+        return invalid("JIT instruction without gadget");
+    }
+    header.connectors.end = connectors.len();
+    header.remote_readouts.end = remote_readouts.len();
+    Ok(header)
+}
+
+/// Resolves each gadget's prerequisites in program order.
+struct Dispatcher {
+    /// Output ports not yet consumed, and the position of their producer.
+    outputs: HashMap<(u64, u64), u64>,
+    retained: HashMap<u64, RetainedReadouts>,
+    position: u64,
+    readouts: u64,
+    prerequisites: Vec<u64>,
+    remote_readouts: Vec<u64>,
+    /// Dispatched gadgets whose prerequisites were already done.
+    ready: Vec<u64>,
+}
+
+impl Dispatcher {
+    #[allow(clippy::too_many_lines)]
+    fn dispatch<'scope>(
+        &mut self,
+        schedule: &'scope Schedule<'scope>,
+        scope: &rayon::ScopeFifo<'scope>,
+        batch: &Batch,
+        index: usize,
+    ) -> Result<bool> {
+        let library = schedule.state.library;
+        let position = self.position;
+        let header = &batch.headers[index];
+        let gid = if header.gid == 0 { position + 1 } else { header.gid };
+        let plan = library
+            .types
+            .get(&header.gtype)
+            .ok_or_else(|| JitSampleError::Invalid(format!("gid {gid} uses unknown gadget type {}", header.gtype)))?;
+        let fail = |message: String| JitSampleError::Invalid(format!("gid {gid} ({}): {message}", plan.name));
+        if header.connectors.len() != plan.input_virtual_offsets.len() {
+            return Err(fail("connector count differs from input ports".into()));
+        }
+        self.prerequisites.clear();
+        for &(source, port) in &batch.connectors[header.connectors.clone()] {
+            let producer = self
+                .outputs
+                .remove(&(source, port))
+                .ok_or_else(|| fail(format!("input gid {source} port {port} is unknown or already consumed")))?;
+            self.prerequisites.push(producer);
+        }
+        self.remote_readouts.clear();
+        let references = &batch.remote_readouts[header.remote_readouts.clone()];
+        if !references.is_empty() {
+            for &(source, readout_index) in references {
+                let retained = self
+                    .retained
+                    .get(&source)
+                    .ok_or_else(|| fail(format!("remote readout source gid {source} is not retained")))?;
+                if readout_index >= retained.count {
+                    return Err(fail("remote readout index is out of range".into()));
+                }
+                self.remote_readouts.push(retained.first_readout + readout_index);
+                self.prerequisites.push(retained.position);
+            }
+            let mut sources: Vec<u64> = references.iter().map(|&(source, _)| source).collect();
+            sources.sort_unstable();
+            sources.dedup();
+            for source in sources {
+                let retained = self.retained.get_mut(&source).unwrap();
+                retained.remaining = retained.remaining.saturating_sub(1);
+                if retained.remaining == 0 {
+                    self.retained.remove(&source);
+                }
+            }
+        }
+        for port in 0..plan.output_virtual.len() as u64 {
+            self.outputs.insert((gid, port), position);
+        }
+        let first_readout = self.readouts;
+        self.readouts += plan.num_readouts as u64;
+        if header.expected_remote_references > 0 && plan.num_readouts > 0 {
+            self.retained.insert(
+                gid,
+                RetainedReadouts {
+                    remaining: header.expected_remote_references,
+                    first_readout,
+                    count: plan.num_readouts as u64,
+                    position,
+                },
+            );
+        }
+        schedule.state.readouts.reserve(self.readouts)?;
+        // Assertions read earlier readouts: wait for every earlier gadget.
+        let wait_for = if header.asserts {
+            position
+        } else {
+            (position + 1).saturating_sub(WINDOW as u64)
+        };
+        if schedule.written.load(std::sync::atomic::Ordering::Acquire) < wait_for {
+            self.flush(schedule, scope);
+            if !schedule.wait_written(wait_for) {
+                return Ok(false);
+            }
+        }
+        let slot = schedule.slot(position);
+        {
+            let mut state = slot.state.lock().unwrap();
+            state.position = position;
+            state.done = false;
+            state.ready = false;
+            state.dependents.clear();
+            let job = &mut state.job;
+            job.bytes.clear();
+            job.bytes.extend_from_slice(batch.instruction(index));
+            job.position = position;
+            job.gid = gid;
+            job.first_readout = first_readout;
+            job.remote_readouts.clear();
+            job.remote_readouts.extend_from_slice(&self.remote_readouts);
+            state.queued = true;
+        }
+        slot.pending.store(1, std::sync::atomic::Ordering::Release);
+        let written = schedule.written.load(std::sync::atomic::Ordering::Acquire);
+        for &producer in &self.prerequisites {
+            if producer < written {
+                continue;
+            }
+            let mut state = schedule.slot(producer).state.lock().unwrap();
+            if !state.done {
+                slot.pending.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                state.dependents.push(position);
+            }
+        }
+        self.position += 1;
+        if slot.pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            self.ready.push(position);
+            if self.ready.len() >= READY_GROUP {
+                self.flush(schedule, scope);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Hand gadgets that were ready when dispatched to the workers, a group
+    /// per task, so that a busy dispatcher does not wake a worker per gadget.
+    fn flush<'scope>(&mut self, schedule: &'scope Schedule<'scope>, scope: &rayon::ScopeFifo<'scope>) {
+        if self.ready.is_empty() {
+            return;
+        }
+        let group = std::mem::replace(&mut self.ready, Vec::with_capacity(READY_GROUP));
+        scope.spawn_fifo(move |scope| {
+            for position in group {
+                schedule.run(scope, position);
+            }
+        });
+    }
+}
+
+/// Read the program's serialized instructions in batches.
+fn read_instructions(
+    mut stream: JitProgramStream<Box<dyn Read + Send>>,
+    batches: &std::sync::mpsc::SyncSender<Result<Batch>>,
+) {
+    let new_batch = || Batch {
+        data: Vec::with_capacity(READ_BATCH * 256),
+        ends: Vec::with_capacity(READ_BATCH),
+        headers: Vec::with_capacity(READ_BATCH),
+        connectors: Vec::with_capacity(READ_BATCH * 2),
+        remote_readouts: vec![],
+    };
+    let mut batch = new_batch();
+    loop {
+        match stream.next_instruction() {
+            Ok(Some(bytes)) => {
+                match scan_header(bytes, &mut batch.connectors, &mut batch.remote_readouts) {
+                    Ok(header) => batch.headers.push(header),
+                    Err(error) => {
+                        let _ = batches.send(Err(error));
+                        return;
+                    }
+                }
+                batch.data.extend_from_slice(bytes);
+                batch.ends.push(batch.data.len());
+                if batch.ends.len() == READ_BATCH && batches.send(Ok(std::mem::replace(&mut batch, new_batch()))).is_err() {
+                    return;
+                }
+            }
+            Ok(None) => {
+                if !batch.ends.is_empty() {
+                    let _ = batches.send(Ok(batch));
+                }
+                return;
+            }
+            Err(error) => {
+                let _ = batches.send(Err(error));
+                return;
+            }
+        }
+    }
+}
+
+/// Sample one shot: a reader decodes the program, a dispatcher resolves each
+/// gadget's prerequisites in program order, workers of `pool` sample gadgets
+/// whose inputs are ready, and this thread writes their measurements in
+/// program order.
+fn sample_shot<W: Write + Send>(
+    pool: &rayon::ThreadPool,
+    state: &ShotState<'_>,
+    slots: &[Slot],
+    stream: JitProgramStream<Box<dyn Read + Send>>,
+    writer: &mut BitWriter<W>,
+) -> Result<ShotCounts> {
+    let schedule = Schedule {
+        state,
+        slots,
+        written: std::sync::atomic::AtomicU64::new(0),
+        failed: std::sync::atomic::AtomicBool::new(false),
+        error: std::sync::Mutex::new(None),
+    };
+    let queued = std::sync::atomic::AtomicU64::new(0);
+    let finished = std::sync::atomic::AtomicBool::new(false);
+    let mut counts = ShotCounts::default();
+    std::thread::scope(|threads| {
+        let (sender, batches) = std::sync::mpsc::sync_channel(64);
+        std::thread::Builder::new()
+            .name("deq-sample-read".into())
+            .spawn_scoped(threads, move || read_instructions(stream, &sender))
+            .expect("cannot start the program reader");
+        let schedule = &schedule;
+        let (queued, finished) = (&queued, &finished);
+        let planner = std::thread::Builder::new()
+            .name("deq-sample-plan".into())
+            .spawn_scoped(threads, move || {
+                let mut dispatcher = Dispatcher {
+                    outputs: HashMap::new(),
+                    retained: HashMap::new(),
+                    position: 0,
+                    readouts: 0,
+                    prerequisites: vec![],
+                    remote_readouts: vec![],
+                    ready: vec![],
+                };
+                pool.in_place_scope_fifo(|scope| {
+                    'read: for batch in batches {
+                        let batch = match batch {
+                            Ok(batch) => batch,
+                            Err(error) => {
+                                schedule.fail(error);
+                                break;
+                            }
+                        };
+                        for index in 0..batch.ends.len() {
+                            match dispatcher.dispatch(schedule, scope, &batch, index) {
+                                Ok(true) => {}
+                                Ok(false) => break 'read,
+                                Err(error) => {
+                                    schedule.fail(error);
+                                    break 'read;
+                                }
+                            }
+                        }
+                        dispatcher.flush(schedule, scope);
+                        queued.store(dispatcher.position, std::sync::atomic::Ordering::Release);
+                    }
+                    dispatcher.flush(schedule, scope);
+                });
+                queued.store(dispatcher.position, std::sync::atomic::Ordering::Release);
+                finished.store(true, std::sync::atomic::Ordering::Release);
+                dispatcher.readouts
+            })
+            .expect("cannot start the sample dispatcher");
+        let mut next = 0;
+        loop {
+            let written = {
+                let mut slot = schedule.slot(next).state.lock().unwrap();
+                if slot.position == next && slot.ready {
+                    slot.ready = false;
+                    Some(writer.write_words(&slot.words, slot.bits).map(|()| slot.bits))
+                } else {
+                    None
+                }
+            };
+            match written {
+                Some(Ok(bits)) => {
+                    counts.measurements += bits as u64;
+                    next += 1;
+                    schedule.written.store(next, std::sync::atomic::Ordering::Release);
+                    continue;
+                }
+                Some(Err(error)) => {
+                    schedule.fail(error);
+                    break;
+                }
+                None => {}
+            }
+            if schedule.failed() {
+                break;
+            }
+            if finished.load(std::sync::atomic::Ordering::Acquire)
+                && next == queued.load(std::sync::atomic::Ordering::Acquire)
+            {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_micros(20));
+        }
+        counts.gadgets = next;
+        counts.readouts = planner.join().expect("the sample dispatcher panicked");
+    });
+    if let Some(error) = schedule.error.into_inner().unwrap() {
+        return Err(error);
+    }
+    Ok(counts)
 }
 
 /// Whether a sample path selects gzip compression (a `.gz` extension).
@@ -175,33 +735,70 @@ fn gzip_unsupported() -> std::io::Error {
 #[cfg(feature = "simulator")]
 const COMPRESSION_BLOCK: usize = 4 << 20;
 
-/// A writer that gzip-compresses on a background thread, so compression
-/// overlaps sampling. Each block becomes one gzip member; concatenated members
-/// form one gzip stream.
+/// A writer that gzip-compresses blocks on background threads, so compression
+/// overlaps sampling. Each block becomes one gzip member, written in order;
+/// concatenated members form one gzip stream, independent of the thread count.
 #[cfg(feature = "simulator")]
 struct CompressingWriter {
     buffer: Vec<u8>,
-    sender: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
-    worker: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    sender: Option<std::sync::mpsc::SyncSender<(u64, Vec<u8>)>>,
+    sent: u64,
+    workers: Vec<std::thread::JoinHandle<std::io::Result<()>>>,
+    file_writer: Option<std::thread::JoinHandle<std::io::Result<()>>>,
 }
 
 #[cfg(feature = "simulator")]
 impl CompressingWriter {
-    fn new(file: std::fs::File) -> std::io::Result<Self> {
-        let (sender, blocks) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
-        let worker = std::thread::Builder::new().name("deq-sample-gzip".into()).spawn(move || {
+    fn new(file: std::fs::File, threads: usize) -> std::io::Result<Self> {
+        let threads = threads.max(1);
+        let (sender, blocks) = std::sync::mpsc::sync_channel::<(u64, Vec<u8>)>(2 * threads);
+        let blocks = std::sync::Arc::new(std::sync::Mutex::new(blocks));
+        let (compressed_sender, compressed) = std::sync::mpsc::sync_channel::<(u64, Vec<u8>)>(2 * threads);
+        let file_writer = std::thread::Builder::new().name("deq-sample-file".into()).spawn(move || {
             let mut file = BufWriter::with_capacity(1 << 20, file);
-            for block in blocks {
-                let mut encoder = flate2::write::GzEncoder::new(&mut file, flate2::Compression::new(6));
-                encoder.write_all(&block)?;
-                encoder.finish()?;
+            let mut pending = std::collections::BTreeMap::new();
+            let mut next = 0;
+            for (index, block) in compressed {
+                pending.insert(index, block);
+                while let Some(block) = pending.remove(&next) {
+                    file.write_all(&block)?;
+                    next += 1;
+                }
+            }
+            if !pending.is_empty() {
+                return Err(std::io::Error::other("a compression thread stopped"));
             }
             file.flush()
         })?;
+        let workers = (0..threads)
+            .map(|index| {
+                let blocks = std::sync::Arc::clone(&blocks);
+                let compressed_sender = compressed_sender.clone();
+                std::thread::Builder::new()
+                    .name(format!("deq-sample-gzip-{index}"))
+                    .spawn(move || {
+                        loop {
+                            let Ok((index, block)) = blocks.lock().unwrap().recv() else {
+                                return Ok(());
+                            };
+                            let mut encoder = flate2::write::GzEncoder::new(
+                                Vec::with_capacity(block.len() / 8),
+                                flate2::Compression::new(6),
+                            );
+                            encoder.write_all(&block)?;
+                            if compressed_sender.send((index, encoder.finish()?)).is_err() {
+                                return Err(std::io::Error::other("the sample file writer stopped"));
+                            }
+                        }
+                    })
+            })
+            .collect::<std::io::Result<_>>()?;
         Ok(Self {
             buffer: Vec::with_capacity(COMPRESSION_BLOCK),
             sender: Some(sender),
-            worker: Some(worker),
+            sent: 0,
+            workers,
+            file_writer: Some(file_writer),
         })
     }
 
@@ -210,20 +807,34 @@ impl CompressingWriter {
             return Ok(());
         }
         let block = std::mem::replace(&mut self.buffer, Vec::with_capacity(COMPRESSION_BLOCK));
-        if self.sender.as_ref().is_some_and(|sender| sender.send(block).is_ok()) {
+        if self
+            .sender
+            .as_ref()
+            .is_some_and(|sender| sender.send((self.sent, block)).is_ok())
+        {
+            self.sent += 1;
             Ok(())
         } else {
-            self.join().and(Err(std::io::Error::other("the compression thread stopped")))
+            self.join().and(Err(std::io::Error::other("the compression threads stopped")))
         }
     }
 
     fn join(&mut self) -> std::io::Result<()> {
         self.sender = None;
-        match self.worker.take().map(std::thread::JoinHandle::join) {
-            Some(Ok(result)) => result,
-            Some(Err(_)) => Err(std::io::Error::other("the compression thread panicked")),
-            None => Ok(()),
+        let mut result = Ok(());
+        for worker in self.workers.drain(..) {
+            let joined = worker
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("a compression thread panicked")));
+            result = result.and(joined);
         }
+        if let Some(file_writer) = self.file_writer.take() {
+            let joined = file_writer
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("the sample file writer panicked")));
+            result = result.and(joined);
+        }
+        result
     }
 }
 
@@ -257,9 +868,20 @@ impl Drop for CompressingWriter {
 /// Returns an error if the file or the compression thread cannot be created,
 /// or for a `.gz` name without the `simulator` feature.
 pub fn create_sample_file(path: &Path) -> std::io::Result<Box<dyn Write + Send>> {
+    create_sample_file_with_threads(path, 1)
+}
+
+/// Create a sample file like [`create_sample_file`], compressing on `threads` threads.
+///
+/// # Errors
+/// Returns an error if the file cannot be created, or for a `.gz` name without
+/// the `simulator` feature.
+pub fn create_sample_file_with_threads(path: &Path, threads: usize) -> std::io::Result<Box<dyn Write + Send>> {
+    #[cfg(not(feature = "simulator"))]
+    let _ = threads;
     if is_compressed_sample_path(path) {
         #[cfg(feature = "simulator")]
-        return Ok(Box::new(CompressingWriter::new(std::fs::File::create(path)?)?));
+        return Ok(Box::new(CompressingWriter::new(std::fs::File::create(path)?, threads)?));
         #[cfg(not(feature = "simulator"))]
         return Err(gzip_unsupported());
     }
@@ -1030,24 +1652,255 @@ fn toggle_term(terms: &mut Vec<u32>, index: u32) {
 // ---------------------------------------------------------------------------
 
 struct PortState {
-    virtual_values: Vec<u8>,
-    observables: Vec<u8>,
+    virtual_values: PackedBits,
+    observables: PackedBits,
 }
 
+/// 0/1 values packed into bits, inline when short, so that handing a port
+/// between workers does not allocate.
+enum PackedBits {
+    Inline { words: [u64; 2], len: usize },
+    Heap { words: Vec<u64>, len: usize },
+}
+
+impl PackedBits {
+    fn pack(values: impl ExactSizeIterator<Item = u8>) -> Self {
+        let len = values.len();
+        if len <= 128 {
+            let mut words = [0_u64; 2];
+            for (index, value) in values.enumerate() {
+                words[index / 64] |= u64::from(value) << (index % 64);
+            }
+            Self::Inline { words, len }
+        } else {
+            let mut words = vec![0_u64; len.div_ceil(64)];
+            for (index, value) in values.enumerate() {
+                words[index / 64] |= u64::from(value) << (index % 64);
+            }
+            Self::Heap { words, len }
+        }
+    }
+
+    fn unpack_into(&self, values: &mut Vec<u8>) {
+        let (words, len) = match self {
+            Self::Inline { words, len } => (&words[..], *len),
+            Self::Heap { words, len } => (&words[..], *len),
+        };
+        values.extend((0..len).map(|index| (words[index / 64] >> (index % 64) & 1) as u8));
+    }
+}
+
+/// Readouts a later remote conditional correction still reads.
 struct RetainedReadouts {
     remaining: u64,
-    values: Vec<u8>,
+    first_readout: u64,
+    count: u64,
+    position: u64,
 }
 
+/// Mix `value` into a well-distributed 64-bit seed (the `SplitMix64` finalizer).
+fn mix(value: u64) -> u64 {
+    let mut z = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// The independent error and free-bit streams of one gadget instance.
+///
+/// Each gadget draws from its own streams, keyed by the shot seed and its
+/// program position, so a shot does not depend on how gadgets are scheduled
+/// across threads. Errors are independent Bernoulli trials, so restarting each
+/// geometric countdown at every gadget leaves their distribution unchanged.
+fn gadget_seed(shot_seed: u64, position: u64) -> u64 {
+    mix(shot_seed ^ mix(position))
+}
+
+/// Port states waiting for their consumer, sharded to keep workers apart.
+struct PortStore {
+    shards: Vec<std::sync::Mutex<HashMap<(u64, u64), PortState>>>,
+}
+
+impl PortStore {
+    const SHARDS: usize = 64;
+
+    /// Drop ports left over from the previous shot.
+    fn clear(&self) {
+        for shard in &self.shards {
+            shard.lock().unwrap().clear();
+        }
+    }
+
+    fn new() -> Self {
+        Self {
+            shards: (0..Self::SHARDS).map(|_| std::sync::Mutex::default()).collect(),
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation, reason = "the remainder is below SHARDS")]
+    fn shard(&self, gid: u64) -> &std::sync::Mutex<HashMap<(u64, u64), PortState>> {
+        &self.shards[(mix(gid) % Self::SHARDS as u64) as usize]
+    }
+
+    fn take(&self, key: (u64, u64)) -> Option<PortState> {
+        self.shard(key.0).lock().unwrap().remove(&key)
+    }
+
+    fn insert(&self, key: (u64, u64), state: PortState) {
+        self.shard(key.0).lock().unwrap().insert(key, state);
+    }
+}
+
+/// Every logical readout value of a shot, indexed over the whole program.
+struct ReadoutStore {
+    segments: Vec<std::sync::OnceLock<Box<[std::sync::atomic::AtomicU64]>>>,
+    /// Segments allocated so far; only the dispatcher reserves.
+    reserved: std::sync::atomic::AtomicUsize,
+}
+
+impl ReadoutStore {
+    const SEGMENT_WORDS: usize = 1 << 12;
+    const SEGMENT_BITS: u64 = (Self::SEGMENT_WORDS as u64) * 64;
+    const SEGMENTS: usize = 1 << 20;
+
+    fn new() -> Self {
+        Self {
+            segments: (0..Self::SEGMENTS).map(|_| std::sync::OnceLock::new()).collect(),
+            reserved: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Clear readouts `0..end` for the next shot.
+    #[allow(clippy::cast_possible_truncation, reason = "reserved segment counts fit in usize")]
+    fn clear(&self, end: u64) {
+        for segment in self.segments[..end.div_ceil(Self::SEGMENT_BITS) as usize]
+            .iter()
+            .filter_map(std::sync::OnceLock::get)
+        {
+            segment
+                .iter()
+                .for_each(|word| word.store(0, std::sync::atomic::Ordering::Relaxed));
+        }
+    }
+
+    /// Allocate storage for readouts `0..end`.
+    #[allow(clippy::cast_possible_truncation, reason = "checked against SEGMENTS before use")]
+    fn reserve(&self, end: u64) -> Result<()> {
+        let segments = end.div_ceil(Self::SEGMENT_BITS) as usize;
+        let reserved = self.reserved.load(std::sync::atomic::Ordering::Relaxed);
+        if segments <= reserved {
+            return Ok(());
+        }
+        if segments > Self::SEGMENTS {
+            return invalid("the program has too many logical readouts");
+        }
+        self.reserved.store(segments, std::sync::atomic::Ordering::Relaxed);
+        for segment in &self.segments[reserved..segments] {
+            segment.get_or_init(|| {
+                (0..Self::SEGMENT_WORDS)
+                    .map(|_| std::sync::atomic::AtomicU64::new(0))
+                    .collect()
+            });
+        }
+        Ok(())
+    }
+
+    fn word(&self, index: u64) -> &std::sync::atomic::AtomicU64 {
+        let segment = self.segments[(index / Self::SEGMENT_BITS) as usize]
+            .get()
+            .expect("readout storage is reserved before its gadget runs");
+        &segment[(index % Self::SEGMENT_BITS / 64) as usize]
+    }
+
+    fn get(&self, index: u64) -> u8 {
+        (self.word(index).load(std::sync::atomic::Ordering::Relaxed) >> (index % 64) & 1) as u8
+    }
+
+    fn set(&self, index: u64) {
+        self.word(index)
+            .fetch_or(1 << (index % 64), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Serialized instructions read together, with the fields that order them.
+struct Batch {
+    data: Vec<u8>,
+    ends: Vec<usize>,
+    headers: Vec<Header>,
+    /// `(gid, port)` of every connector, indexed by [`Header::connectors`].
+    connectors: Vec<(u64, u64)>,
+    /// `(gid, readout index)` of every remote readout, indexed by [`Header::remote_readouts`].
+    remote_readouts: Vec<(u64, u64)>,
+}
+
+/// The fields of one instruction that the dispatcher needs.
+struct Header {
+    gtype: u64,
+    gid: u64,
+    connectors: std::ops::Range<usize>,
+    remote_readouts: std::ops::Range<usize>,
+    expected_remote_references: u64,
+    asserts: bool,
+}
+
+impl Batch {
+    fn instruction(&self, index: usize) -> &[u8] {
+        let start = index.checked_sub(1).map_or(0, |previous| self.ends[previous]);
+        &self.data[start..self.ends[index]]
+    }
+}
+
+/// One gadget instance, resolved by the dispatcher.
+#[derive(Default)]
+struct GadgetJob {
+    /// The serialized instruction; its buffer is reused by later gadgets.
+    bytes: Vec<u8>,
+    position: u64,
+    gid: u64,
+    first_readout: u64,
+    /// Global indices of the remote readouts its conditional correction reads.
+    remote_readouts: Vec<u64>,
+}
+
+/// Buffers a worker reuses across gadgets.
+#[derive(Default)]
+struct Scratch {
+    unfinished_flips: Vec<u8>,
+    readout_flips: Vec<u8>,
+    residual_flips: Vec<u8>,
+    input_virtual: Vec<u8>,
+    input_observables: Vec<u8>,
+    readout_values_local: Vec<u8>,
+    right_hand_side: Vec<u8>,
+    measured: Vec<u8>,
+    fired: Vec<u32>,
+    words: Vec<u64>,
+}
+
+thread_local! {
+    static SCRATCH: std::cell::RefCell<Scratch> = std::cell::RefCell::default();
+}
+
+/// Free bits of one gadget: 0 with a fixed gauge, else uniform coins.
 struct Coins {
+    rng: Option<Xoshiro256PlusPlus>,
+    seed: u64,
+    fixed_gauge: bool,
     word: u64,
     remaining: u32,
 }
 
 impl Coins {
-    fn flip(&mut self, rng: &mut Xoshiro256PlusPlus) -> u8 {
+    fn flip(&mut self) -> u8 {
+        if self.fixed_gauge {
+            return 0;
+        }
         if self.remaining == 0 {
-            self.word = rng.next_u64();
+            let seed = self.seed;
+            self.word = self
+                .rng
+                .get_or_insert_with(|| Xoshiro256PlusPlus::seed_from_u64(mix(seed ^ 0xC01C_C01C_C01C_C01C)))
+                .next_u64();
             self.remaining = 64;
         }
         let bit = (self.word & 1) as u8;
@@ -1070,91 +1923,25 @@ fn geometric(rng: &mut Xoshiro256PlusPlus, log_complement: f64) -> u64 {
     if draw >= 4.0e18 { u64::MAX / 2 } else { draw as u64 }
 }
 
-struct ShotSampler<'a> {
+/// State shared by every gadget of one shot.
+struct ShotState<'a> {
     library: &'a SamplerLibrary,
-    rng: &'a mut Xoshiro256PlusPlus,
-    coins: Coins,
-    /// Draws free bits separately from errors, so fixing the gauge leaves the
-    /// sampled errors of a seed unchanged.
-    coin_rng: Xoshiro256PlusPlus,
+    shot_seed: u64,
     fixed_gauge: bool,
-    countdowns: Vec<u64>,
-    ports: HashMap<(u64, u64), PortState>,
-    retained: HashMap<u64, RetainedReadouts>,
-    readout_values: Vec<u64>,
-    gadgets: u64,
-    measurements: u64,
-    readouts: u64,
-    errors: u64,
-    // Scratch buffers reused across gadgets.
-    unfinished_flips: Vec<u8>,
-    readout_flips: Vec<u8>,
-    residual_flips: Vec<u8>,
-    input_virtual: Vec<u8>,
-    input_observables: Vec<u8>,
-    readout_values_local: Vec<u8>,
-    right_hand_side: Vec<u8>,
-    measured: Vec<u8>,
-    fired: Vec<u32>,
+    ports: &'a PortStore,
+    readouts: &'a ReadoutStore,
+    errors: std::sync::atomic::AtomicU64,
 }
 
-impl<'a> ShotSampler<'a> {
-    fn new(library: &'a SamplerLibrary, rng: &'a mut Xoshiro256PlusPlus, fixed_gauge: bool) -> Self {
-        let coin_rng = Xoshiro256PlusPlus::seed_from_u64(rng.next_u64());
-        let countdowns = library
-            .class_log_complements
-            .iter()
-            .map(|&log_complement| geometric(rng, log_complement))
-            .collect();
-        Self {
-            library,
-            rng,
-            coins: Coins { word: 0, remaining: 0 },
-            coin_rng,
-            fixed_gauge,
-            countdowns,
-            ports: HashMap::new(),
-            retained: HashMap::new(),
-            readout_values: vec![],
-            gadgets: 0,
-            measurements: 0,
-            readouts: 0,
-            errors: 0,
-            unfinished_flips: vec![],
-            readout_flips: vec![],
-            residual_flips: vec![],
-            input_virtual: vec![],
-            input_observables: vec![],
-            readout_values_local: vec![],
-            right_hand_side: vec![],
-            measured: vec![],
-            fired: vec![],
-        }
-    }
-
-    /// A measurement or readout value left free by the checks and assertions.
-    fn free_bit(&mut self) -> u8 {
-        if self.fixed_gauge {
-            0
-        } else {
-            self.coins.flip(&mut self.coin_rng)
-        }
-    }
-
-    fn readout_value(&self, index: u64) -> u8 {
-        (self.readout_values[(index / 64) as usize] >> (index % 64) & 1) as u8
-    }
-
-    fn push_readout_value(&mut self, value: u8) {
-        if self.readouts.is_multiple_of(64) {
-            self.readout_values.push(0);
-        }
-        *self.readout_values.last_mut().unwrap() |= u64::from(value) << (self.readouts % 64);
-        self.readouts += 1;
-    }
-
-    fn sample_errors(&mut self, plan: &TypePlan, modifier: Option<&bin::ProbabilityModifier>) -> Result<()> {
-        self.fired.clear();
+impl ShotState<'_> {
+    fn sample_errors(
+        &self,
+        plan: &TypePlan,
+        modifier: Option<&bin::ProbabilityModifier>,
+        rng: &mut Xoshiro256PlusPlus,
+        fired: &mut Vec<u32>,
+    ) -> Result<()> {
+        fired.clear();
         if let Some(modifier) = modifier {
             let mut probabilities = plan.error_probabilities.clone();
             if !modifier.probabilities.is_empty() {
@@ -1170,103 +1957,123 @@ impl<'a> ShotSampler<'a> {
             }
             for event in &plan.events {
                 let total: f64 = event.members.iter().map(|&member| probabilities[member as usize]).sum();
-                let draw = uniform(self.rng);
+                let draw = uniform(rng);
                 if draw < total {
                     let mut cumulative = 0.0;
                     let chosen = event.members.iter().copied().find(|&member| {
                         cumulative += probabilities[member as usize];
                         draw < cumulative
                     });
-                    self.fired.push(chosen.unwrap_or(*event.members.last().unwrap()));
+                    fired.push(chosen.unwrap_or(*event.members.last().unwrap()));
                 }
             }
             return Ok(());
         }
         for (class, events) in &plan.classes {
+            let log_complement = self.library.class_log_complements[*class];
             let count = events.len() as u64;
-            let mut position = self.countdowns[*class];
+            let mut position = geometric(rng, log_complement);
             while position < count {
                 let event = &plan.events[events[position as usize] as usize];
                 let member = if event.members.len() == 1 {
                     event.members[0]
                 } else {
-                    let draw = uniform(self.rng) * event.total;
+                    let draw = uniform(rng) * event.total;
                     let chosen = event.cumulative.iter().position(|&cumulative| draw < cumulative);
                     event.members[chosen.unwrap_or(event.members.len() - 1)]
                 };
-                self.fired.push(member);
-                position += 1 + geometric(self.rng, self.library.class_log_complements[*class]);
+                fired.push(member);
+                position += 1 + geometric(rng, log_complement);
             }
-            self.countdowns[*class] = position - count;
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn process(&mut self, instruction: &StreamedInstruction, writer: &mut BitWriter<impl Write>) -> Result<()> {
+    /// Sample one gadget once its input ports and the readouts it reads are available.
+    #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
+    /// Returns the number of measurements, packed into `scratch.words`.
+    fn process(&self, job: &GadgetJob, scratch: &mut Scratch) -> Result<usize> {
+        let instruction = StreamedInstruction::decode(job.bytes.as_slice())?;
         let gadget = instruction
             .gadget
             .as_ref()
             .ok_or_else(|| JitSampleError::Invalid("JIT instruction without gadget".into()))?;
-        self.gadgets += 1;
-        let gid = if gadget.gid == 0 { self.gadgets } else { gadget.gid };
+        let gid = job.gid;
         let library = self.library;
         let plan = library
             .types
             .get(&gadget.gtype)
             .ok_or_else(|| JitSampleError::Invalid(format!("gid {gid} uses unknown gadget type {}", gadget.gtype)))?;
         let fail = |message: String| JitSampleError::Invalid(format!("gid {gid} ({}): {message}", plan.name));
-        if gadget.connectors.len() != plan.input_virtual_offsets.len() {
-            return Err(fail("connector count differs from input ports".into()));
-        }
+        let seed = gadget_seed(self.shot_seed, job.position);
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        let mut coins = Coins {
+            rng: None,
+            seed,
+            fixed_gauge: self.fixed_gauge,
+            word: 0,
+            remaining: 0,
+        };
+        let Scratch {
+            unfinished_flips,
+            readout_flips,
+            residual_flips,
+            input_virtual,
+            input_observables,
+            readout_values_local,
+            right_hand_side,
+            measured,
+            fired,
+            words,
+        } = scratch;
 
-        self.input_virtual.clear();
-        self.input_observables.clear();
+        input_virtual.clear();
+        input_observables.clear();
         for connector in &gadget.connectors {
-            let state = self.ports.remove(&(connector.gid, connector.port)).ok_or_else(|| {
+            let state = self.ports.take((connector.gid, connector.port)).ok_or_else(|| {
                 fail(format!(
                     "input gid {} port {} is unknown or already consumed",
                     connector.gid, connector.port
                 ))
             })?;
-            self.input_virtual.extend_from_slice(&state.virtual_values);
-            self.input_observables.extend_from_slice(&state.observables);
+            state.virtual_values.unpack_into(input_virtual);
+            state.observables.unpack_into(input_observables);
         }
-        if self.input_virtual.len() != plan.num_input_virtual || self.input_observables.len() != plan.num_input_observables {
+        if input_virtual.len() != plan.num_input_virtual || input_observables.len() != plan.num_input_observables {
             return Err(fail("connected port types differ from the gadget's input ports".into()));
         }
-        self.input_observables.push(1);
+        input_observables.push(1);
 
-        self.sample_errors(plan, instruction.probability_modifier.as_ref())?;
-        self.errors += self.fired.len() as u64;
-        let finished_count = plan.finished.len();
-        self.right_hand_side.clear();
-        self.right_hand_side.extend_from_slice(&plan.finished_constants);
-        self.right_hand_side.resize(finished_count + plan.num_readouts, 0);
-        for &(check, input) in &plan.finished_inputs {
-            self.right_hand_side[check as usize] ^= self.input_virtual[input as usize];
+        self.sample_errors(plan, instruction.probability_modifier.as_ref(), &mut rng, fired)?;
+        if !fired.is_empty() {
+            self.errors
+                .fetch_add(fired.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
-        reset(&mut self.unfinished_flips, plan.unfinished.len());
-        reset(&mut self.readout_flips, plan.num_readouts);
-        reset(&mut self.residual_flips, plan.num_output_observables);
-        for &error in &self.fired {
+        let finished_count = plan.finished.len();
+        right_hand_side.clear();
+        right_hand_side.extend_from_slice(&plan.finished_constants);
+        right_hand_side.resize(finished_count + plan.num_readouts, 0);
+        for &(check, input) in &plan.finished_inputs {
+            right_hand_side[check as usize] ^= input_virtual[input as usize];
+        }
+        reset(unfinished_flips, plan.unfinished.len());
+        reset(readout_flips, plan.num_readouts);
+        reset(residual_flips, plan.num_output_observables);
+        for &error in fired.iter() {
             let effect = &plan.errors[error as usize];
-            effect
-                .finished
-                .iter()
-                .for_each(|&check| self.right_hand_side[check as usize] ^= 1);
+            effect.finished.iter().for_each(|&check| right_hand_side[check as usize] ^= 1);
             effect
                 .unfinished
                 .iter()
-                .for_each(|&check| self.unfinished_flips[check as usize] ^= 1);
+                .for_each(|&check| unfinished_flips[check as usize] ^= 1);
             effect
                 .readouts
                 .iter()
-                .for_each(|&readout| self.readout_flips[readout as usize] ^= 1);
+                .for_each(|&readout| readout_flips[readout as usize] ^= 1);
             effect
                 .residual
                 .iter()
-                .for_each(|&column| self.residual_flips[column as usize] ^= 1);
+                .for_each(|&column| residual_flips[column as usize] ^= 1);
         }
 
         let modifier = gadget.modifier.as_ref();
@@ -1292,38 +2099,39 @@ impl<'a> ShotSampler<'a> {
         let logical_correction = logical_correction.as_ref().unwrap_or(&plan.logical_correction);
         let physical_correction = physical_correction.as_ref().unwrap_or(&plan.physical_correction);
 
-        let first_readout = self.readouts;
+        let first_readout = job.first_readout;
         let assertions = parse_assertions(&gadget.metadata, first_readout, plan.num_readouts as u64).map_err(fail)?;
-        self.readout_values_local.clear();
+        readout_values_local.clear();
         for readout in 0..plan.num_readouts {
             let global = first_readout + readout as u64;
             let value = if let Some((_, others, expected)) = assertions.iter().find(|(pivot, ..)| *pivot == global) {
                 others.iter().fold(u8::from(*expected), |parity, &other| {
                     parity
                         ^ match other.checked_sub(first_readout) {
-                            Some(local) => self.readout_values_local[local as usize],
-                            None => self.readout_value(other),
+                            Some(local) => readout_values_local[local as usize],
+                            None => self.readouts.get(other),
                         }
                 })
             } else {
-                self.free_bit()
+                coins.flip()
             };
-            self.readout_values_local.push(value);
+            readout_values_local.push(value);
         }
-        for readout in 0..plan.num_readouts {
-            let value = self.readout_values_local[readout];
-            self.push_readout_value(value);
+        for (readout, &value) in readout_values_local.iter().enumerate() {
+            if value != 0 {
+                self.readouts.set(first_readout + readout as u64);
+            }
         }
 
         for readout in 0..plan.num_readouts {
-            self.right_hand_side[finished_count + readout] = self.readout_values_local[readout]
-                ^ self.readout_flips[readout]
-                ^ readout_propagation.row_parity(readout, &self.input_observables);
+            right_hand_side[finished_count + readout] = readout_values_local[readout]
+                ^ readout_flips[readout]
+                ^ readout_propagation.row_parity(readout, input_observables);
         }
         for dependency in &plan.solve.dependencies {
             if dependency
                 .iter()
-                .fold(0, |parity, &index| parity ^ self.right_hand_side[index as usize])
+                .fold(0, |parity, &index| parity ^ right_hand_side[index as usize])
                 != 0
             {
                 return Err(fail(
@@ -1333,13 +2141,13 @@ impl<'a> ShotSampler<'a> {
         }
 
         let solve = &plan.solve;
-        reset(&mut self.measured, plan.num_measurements);
+        reset(measured, plan.num_measurements);
         for (measurement, step) in solve.steps.iter().enumerate() {
             let value = match *step {
-                SolveStep::Random => self.free_bit(),
-                SolveStep::Constraint(constraint) => self.right_hand_side[constraint as usize],
+                SolveStep::Random => coins.flip(),
+                SolveStep::Constraint(constraint) => right_hand_side[constraint as usize],
                 SolveStep::ConstraintAndMeasurement(constraint, other) => {
-                    self.right_hand_side[constraint as usize] ^ self.measured[other as usize]
+                    right_hand_side[constraint as usize] ^ measured[other as usize]
                 }
                 SolveStep::General => {
                     let others_start = measurement
@@ -1350,41 +2158,24 @@ impl<'a> ShotSampler<'a> {
                         .map_or(0, |previous| solve.combination_end[previous] as usize);
                     let others = &solve.others[others_start..solve.others_end[measurement] as usize];
                     let combination = &solve.combinations[combination_start..solve.combination_end[measurement] as usize];
-                    others.iter().fold(0, |value, &other| value ^ self.measured[other as usize])
+                    others.iter().fold(0, |value, &other| value ^ measured[other as usize])
                         ^ combination
                             .iter()
-                            .fold(0, |value, &index| value ^ self.right_hand_side[index as usize])
+                            .fold(0, |value, &index| value ^ right_hand_side[index as usize])
                 }
             };
-            self.measured[measurement] = value;
+            measured[measurement] = value;
         }
-        writer.write_values(&self.measured)?;
-        self.measurements += plan.num_measurements as u64;
+        words.clear();
+        words.resize(measured.len().div_ceil(64), 0);
+        for (word, chunk) in words.iter_mut().zip(measured.chunks(64)) {
+            *word = chunk
+                .iter()
+                .enumerate()
+                .fold(0, |word, (bit, &value)| word | (u64::from(value) << bit));
+        }
 
-        let mut remote_values = vec![];
-        if let Some(remote) = modifier.and_then(|modifier| modifier.remote_conditional_correction.as_ref()) {
-            for reference in &remote.remote_readouts {
-                let retained = self
-                    .retained
-                    .get(&reference.gid)
-                    .ok_or_else(|| fail(format!("remote readout source gid {} is not retained", reference.gid)))?;
-                let value = *retained
-                    .values
-                    .get(reference.readout_index as usize)
-                    .ok_or_else(|| fail("remote readout index is out of range".into()))?;
-                remote_values.push(value);
-            }
-            let mut sources: Vec<u64> = remote.remote_readouts.iter().map(|reference| reference.gid).collect();
-            sources.sort_unstable();
-            sources.dedup();
-            for source in sources {
-                let retained = self.retained.get_mut(&source).unwrap();
-                retained.remaining = retained.remaining.saturating_sub(1);
-                if retained.remaining == 0 {
-                    self.retained.remove(&source);
-                }
-            }
-        }
+        let remote_values: Vec<u8> = job.remote_readouts.iter().map(|&index| self.readouts.get(index)).collect();
         let remote_correction = modifier
             .and_then(|modifier| modifier.remote_conditional_correction.as_ref())
             .map(|remote| {
@@ -1402,28 +2193,24 @@ impl<'a> ShotSampler<'a> {
         let mut observable_start = 0;
         for (port, (&stabilizers, &observable_count)) in plan.output_virtual.iter().zip(&plan.output_observables).enumerate()
         {
-            let virtual_values = (virtual_start..virtual_start + stabilizers)
-                .map(|index| {
-                    let check = &plan.unfinished[index];
-                    let local = check.local.iter().fold(0, |parity, &m| parity ^ self.measured[m as usize]);
-                    let inputs = check
-                        .inputs
-                        .iter()
-                        .fold(0, |parity, &input| parity ^ self.input_virtual[input as usize]);
-                    local ^ inputs ^ check.flipped ^ self.unfinished_flips[index]
-                })
-                .collect();
-            let observables = (observable_start..observable_start + observable_count)
-                .map(|row| {
-                    correction_propagation.row_parity(row, &self.input_observables)
-                        ^ physical_correction.row_parity(row, &self.measured)
-                        ^ logical_correction.row_parity(row, &self.readout_values_local)
-                        ^ remote_correction
-                            .as_ref()
-                            .map_or(0, |matrix| matrix.row_parity(row, &remote_values))
-                        ^ self.residual_flips[row]
-                })
-                .collect();
+            let virtual_values = PackedBits::pack((virtual_start..virtual_start + stabilizers).map(|index| {
+                let check = &plan.unfinished[index];
+                let local = check.local.iter().fold(0, |parity, &m| parity ^ measured[m as usize]);
+                let inputs = check
+                    .inputs
+                    .iter()
+                    .fold(0, |parity, &input| parity ^ input_virtual[input as usize]);
+                local ^ inputs ^ check.flipped ^ unfinished_flips[index]
+            }));
+            let observables = PackedBits::pack((observable_start..observable_start + observable_count).map(|row| {
+                correction_propagation.row_parity(row, input_observables)
+                    ^ physical_correction.row_parity(row, measured)
+                    ^ logical_correction.row_parity(row, readout_values_local)
+                    ^ remote_correction
+                        .as_ref()
+                        .map_or(0, |matrix| matrix.row_parity(row, &remote_values))
+                    ^ residual_flips[row]
+            }));
             self.ports.insert(
                 (gid, port as u64),
                 PortState {
@@ -1434,16 +2221,7 @@ impl<'a> ShotSampler<'a> {
             virtual_start += stabilizers;
             observable_start += observable_count;
         }
-        if gadget.expected_remote_references > 0 && plan.num_readouts > 0 {
-            self.retained.insert(
-                gid,
-                RetainedReadouts {
-                    remaining: gadget.expected_remote_references,
-                    values: self.readout_values_local.clone(),
-                },
-            );
-        }
-        Ok(())
+        Ok(plan.num_measurements)
     }
 }
 
@@ -1530,71 +2308,78 @@ fn parse_assertions(
 /// Write bits in Stim's `b8` order: LSB-first within each byte.
 struct BitWriter<W: Write> {
     writer: W,
+    /// Whole words waiting for one large write.
+    buffer: Vec<u8>,
     accumulator: u64,
     bits: u32,
     bytes: u64,
 }
 
 impl<W: Write> BitWriter<W> {
+    const BUFFER: usize = 1 << 20;
+
+    #[inline]
+    fn emit(&mut self, bytes: &[u8]) -> Result<()> {
+        self.buffer.extend_from_slice(bytes);
+        if self.buffer.len() >= Self::BUFFER {
+            self.writer.write_all(&self.buffer)?;
+            self.buffer.clear();
+        }
+        Ok(())
+    }
+
     fn new(writer: W) -> Self {
         Self {
             writer,
+            buffer: Vec::with_capacity(Self::BUFFER),
             accumulator: 0,
             bits: 0,
             bytes: 0,
         }
     }
 
-    #[inline]
-    fn push(&mut self, value: u8) -> Result<()> {
-        self.accumulator |= u64::from(value) << self.bits;
-        self.bits += 1;
-        if self.bits == 64 {
-            self.writer.write_all(&self.accumulator.to_le_bytes())?;
+    /// Append the first `bits` bits of `words`, LSB-first.
+    fn write_words(&mut self, words: &[u64], bits: usize) -> Result<()> {
+        let full = bits / 64;
+        for &word in &words[..full] {
+            if self.bits == 0 {
+                self.emit(&word.to_le_bytes())?;
+            } else {
+                let out = self.accumulator | word << self.bits;
+                self.emit(&out.to_le_bytes())?;
+                self.accumulator = word >> (64 - self.bits);
+            }
             self.bytes += 8;
-            self.accumulator = 0;
-            self.bits = 0;
+        }
+        let rest = u32::try_from(bits % 64).expect("a remainder below 64");
+        if rest > 0 {
+            let word = words[full] & ((1_u64 << rest) - 1);
+            self.accumulator |= word << self.bits;
+            let total = self.bits + rest;
+            if total >= 64 {
+                self.emit(&self.accumulator.to_le_bytes())?;
+                self.bytes += 8;
+                self.accumulator = if self.bits == 0 { 0 } else { word >> (64 - self.bits) };
+                self.bits = total - 64;
+            } else {
+                self.bits = total;
+            }
         }
         Ok(())
-    }
-
-    /// Append up to 8 bits held in the low bits of `value`.
-    #[inline]
-    fn push_chunk(&mut self, value: u64, count: u32) -> Result<()> {
-        self.accumulator |= value << self.bits;
-        let total = self.bits + count;
-        if total >= 64 {
-            self.writer.write_all(&self.accumulator.to_le_bytes())?;
-            self.bytes += 8;
-            self.accumulator = value >> (64 - self.bits);
-            self.bits = total - 64;
-        } else {
-            self.bits = total;
-        }
-        Ok(())
-    }
-
-    /// Append 0/1 values in order, eight at a time.
-    fn write_values(&mut self, values: &[u8]) -> Result<()> {
-        let mut chunks = values.chunks_exact(8);
-        for chunk in &mut chunks {
-            let byte = chunk
-                .iter()
-                .enumerate()
-                .fold(0_u64, |byte, (index, &value)| byte | (u64::from(value) << index));
-            self.push_chunk(byte, 8)?;
-        }
-        chunks.remainder().iter().try_for_each(|&value| self.push(value))
     }
 
     #[cfg(test)]
     fn write_bits(&mut self, values: &[u8]) -> Result<()> {
-        self.write_values(values)
+        let mut words = vec![0_u64; values.len().div_ceil(64)];
+        for (index, &value) in values.iter().enumerate() {
+            words[index / 64] |= u64::from(value) << (index % 64);
+        }
+        self.write_words(&words, values.len())
     }
 
     fn pad_to_byte(&mut self) -> Result<()> {
         let bytes = self.bits.div_ceil(8) as usize;
-        self.writer.write_all(&self.accumulator.to_le_bytes()[..bytes])?;
+        self.emit(&self.accumulator.to_le_bytes()[..bytes])?;
         self.bytes += bytes as u64;
         self.accumulator = 0;
         self.bits = 0;
@@ -1603,6 +2388,7 @@ impl<W: Write> BitWriter<W> {
 
     fn finish(mut self) -> Result<u64> {
         self.pad_to_byte()?;
+        self.writer.write_all(&self.buffer)?;
         self.writer.flush()?;
         Ok(self.bytes)
     }
@@ -1629,7 +2415,7 @@ impl JitSampleSummary {
 /// Returns a dict with the seed and the counts in [`JitSampleSummary`].
 #[cfg(feature = "python_binding")]
 #[pyo3::pyfunction]
-#[pyo3(name = "sample_jit", signature = (jit_path, output_path, *, seed = None, shots = 1, fixed_gauge = false))]
+#[pyo3(name = "sample_jit", signature = (jit_path, output_path, *, seed = None, shots = 1, fixed_gauge = false, threads = 0))]
 pub fn py_sample_jit(
     py: pyo3::Python<'_>,
     jit_path: std::path::PathBuf,
@@ -1637,12 +2423,14 @@ pub fn py_sample_jit(
     seed: Option<u64>,
     shots: u64,
     fixed_gauge: bool,
+    threads: usize,
 ) -> pyo3::PyResult<std::collections::BTreeMap<&'static str, u64>> {
     let seed = seed.unwrap_or_else(|| rand::rng().next_u64());
     let options = JitSampleOptions {
         seed,
         shots,
         fixed_gauge,
+        threads,
     };
     let summary = py
         .detach(|| sample_jit_file(&jit_path, &output_path, &options))

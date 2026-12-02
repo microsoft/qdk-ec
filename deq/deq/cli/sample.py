@@ -348,7 +348,8 @@ def sample(
     #: path to a pre-compiled .deq.jit file; with .deq input skips
     #: gadget-type construction; with .stim input enables --interpret
     jit: str | None = None,
-    #: number of parallel worker processes for JIT transpilation
+    #: number of parallel worker processes for JIT transpilation; with
+    #: --fast-dem, also the sampling and compression threads
     jobs: int = max((os.cpu_count() or 1) - 2, 1),
     #: register an external check plugin from a .py file
     plugin: list[str] | None = None,
@@ -561,6 +562,7 @@ def _sample_fast_dem(
             verbose=verbose,
             b8=b8,
             fixed_gauge=fixed_gauge,
+            jobs=jobs,
         )
 
     if program is None:
@@ -586,6 +588,7 @@ def _sample_fast_dem(
             verbose=verbose,
             b8=b8,
             fixed_gauge=fixed_gauge,
+            jobs=jobs,
         )
 
 
@@ -598,12 +601,13 @@ def _sample_jit_library(
     verbose: bool,
     b8: str | None,
     fixed_gauge: bool,
+    jobs: int,
 ) -> list[str] | list[tuple[str, str]]:
     import deq_runtime
 
     if b8 is not None:
         summary = deq_runtime.sample_jit(
-            jit_path, b8, seed=seed, shots=shots, fixed_gauge=fixed_gauge
+            jit_path, b8, seed=seed, shots=shots, fixed_gauge=fixed_gauge, threads=jobs
         )
         print(json.dumps(summary))
         return []
@@ -611,7 +615,12 @@ def _sample_jit_library(
     with tempfile.TemporaryDirectory() as tmpdir:
         samples_path = os.path.join(tmpdir, "samples.b8")
         summary = deq_runtime.sample_jit(
-            jit_path, samples_path, seed=seed, shots=shots, fixed_gauge=fixed_gauge
+            jit_path,
+            samples_path,
+            seed=seed,
+            shots=shots,
+            fixed_gauge=fixed_gauge,
+            threads=jobs,
         )
         rows = stim.read_shot_data_file(
             path=samples_path,

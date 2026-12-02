@@ -2,7 +2,6 @@
 
 import json
 from pathlib import Path
-import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "jit-basics"))
@@ -51,13 +50,9 @@ def test_native_source_simulators_preserve_noiseless_corrections(
     native_jit = JitLibrary.FromString((run / "Brickwall.deq.jit").read_bytes())
     reference = JitLibrary.FromString((tmp_path / "circuit.deq.jit").read_bytes())
     assert native_jit == reference
-    exported = re.sub(
-        r"(?m)^(#.*)  \(circuit\.deq:\d+\)$",
-        r"\1",
-        (run / "Brickwall.stim").read_text(),
-    )
-    assert exported == (tmp_path / "circuit.stim").read_text()
-    assert not (run / "timed.stim").exists()
+    # Fast-DEM sampling needs no Stim circuit; the assertions judge each shot.
+    assert not (run / "Brickwall.stim").exists()
+    assert "fn is_logical_error" in (run / "Brickwall.rhai").read_text()
     if simulator == "static":
         binary = Library.FromString((run / "Brickwall.deq.bin").read_bytes())
         gadgets = [

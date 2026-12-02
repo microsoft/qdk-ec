@@ -280,6 +280,9 @@ impl PinnedPools {
             for domain in &domains {
                 for &index in &domain.workers {
                     let worker = &self.workers[index];
+                    if worker.state.busy.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     let mut control = worker.control.lock().unwrap();
                     if worker.state.busy.load(Ordering::Acquire)
                         || worker.state.cached.read().unwrap().contains(&key) != cached

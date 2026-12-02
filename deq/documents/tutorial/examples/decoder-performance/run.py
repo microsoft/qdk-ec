@@ -38,7 +38,7 @@ class Series:
 
 
 BASIS = "Z"
-INPUT_PROTOCOL = "fresh physical sampling at every width; native PROGRAM timing"
+INPUT_PROTOCOL = "fresh fast-DEM samples at every width; native PROGRAM timing"
 SERIES = (
     Series("mwpf", "MWPF c=10", "mwpf"),
     Series("mwpm", "MWPM", "mwpm"),

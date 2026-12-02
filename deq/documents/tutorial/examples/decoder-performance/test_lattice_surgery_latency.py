@@ -67,7 +67,7 @@ def test_cnot_noiseless_truth_tables(
     )
     assert result["logical_errors"] == 0
     assert result["shots"] == 8
-    assert result["input_kind"] == "physical_stim_sampling"
+    assert result["input_kind"] == "fast_dem_sampling"
     assert not (tmp_path / "circuit.stim").exists()
 
 

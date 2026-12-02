@@ -172,6 +172,24 @@ fn bit_writer_uses_stim_b8_order_and_pads_each_shot() {
 }
 
 #[test]
+fn word_writes_match_bitwise_writes_at_every_alignment() {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(11);
+    let lengths = [0, 1, 63, 64, 65, 130, 7, 200, 64, 1];
+    let mut expected = vec![];
+    let mut buffer = vec![];
+    let mut writer = BitWriter::new(&mut buffer);
+    for length in lengths {
+        let words: Vec<u64> = (0..usize::div_ceil(length, 64)).map(|_| rng.next_u64()).collect();
+        expected.extend((0..length).map(|bit| (words[bit / 64] >> (bit % 64) & 1) as u8));
+        writer.write_words(&words, length).unwrap();
+    }
+    writer.finish().unwrap();
+    let written: Vec<u8> = (0..expected.len()).map(|bit| buffer[bit / 8] >> (bit % 8) & 1).collect();
+    assert_eq!(written, expected);
+    assert_eq!(buffer.len(), expected.len().div_ceil(8));
+}
+
+#[test]
 fn geometric_countdowns_match_the_bernoulli_rate() {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(9);
     let probability: f64 = 0.01;

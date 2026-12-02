@@ -59,6 +59,10 @@ enum Commands {
         /// to 0 instead of random bits, which makes samples efficiently compressible
         #[clap(long)]
         fixed_gauge: bool,
+        /// sampling and compression threads; 0 uses every available CPU (the
+        /// samples do not depend on it)
+        #[clap(long, default_value_t = 0)]
+        threads: usize,
     },
     /// Print the detected CPU topology and the default thread placement as JSON
     ///
@@ -103,6 +107,7 @@ impl Cli {
                 seed,
                 shots,
                 fixed_gauge,
+                threads,
             } => {
                 use rand::Rng;
                 let seed = seed.unwrap_or_else(|| rand::rng().next_u64());
@@ -110,6 +115,7 @@ impl Cli {
                     seed,
                     shots,
                     fixed_gauge,
+                    threads,
                 };
                 match crate::jit::sampler::sample_jit_file(&input, &output, &options) {
                     Ok(summary) => println!("{}", summary.to_json(seed)),

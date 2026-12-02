@@ -175,8 +175,7 @@ impl BlockCoordinator {
                 Some(cpus[workers + 1..].to_vec()),
             ),
             None => (
-                cpus.clone()
-                    .map_or(executor::Placement::Inherit, executor::Placement::ShotState),
+                cpus.clone().map_or(executor::Placement::Inherit, executor::Placement::Shared),
                 cpus.clone(),
                 cpus.clone(),
             ),
