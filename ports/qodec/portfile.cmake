@@ -14,7 +14,7 @@ endif()
 
 vcpkg_from_git(OUT_SOURCE_PATH SOURCE_PATH
     URL https://github.com/microsoft/qdk-ec.git
-    REF d2abd04962ff514242f5e7effcd22e444d77e307)
+    REF 95cd00f0d890764b15add138d7eb345129055532)
 
 # Triplet variables let consumers select a specific Rust toolchain, Cargo
 # configuration (for example, a registry mirror), and Rust flags. Because they
