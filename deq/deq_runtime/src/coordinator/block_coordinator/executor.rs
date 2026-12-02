@@ -38,26 +38,40 @@ impl Queue {
     }
 }
 
+/// Where the workers run.
+pub(super) enum Placement {
+    /// On the creating thread's CPUs.
+    Inherit,
+    /// Together on these CPUs.
+    Shared(Vec<usize>),
+    /// Each on its own CPU, in order.
+    Each(Vec<usize>),
+}
+
 pub(super) struct Executor {
     queue: Arc<Queue>,
     workers: Vec<JoinHandle<()>>,
 }
 
 impl Executor {
-    /// Start `threads` workers, optionally bound to `cpus`, that poll for
+    /// Start `threads` workers, placed by `placement`, that poll for
     /// `idle_spin` before sleeping.
     ///
     /// # Errors
     /// Fails if a worker thread cannot start.
-    pub fn new(threads: usize, cpus: Option<Vec<usize>>, idle_spin: Duration) -> std::io::Result<Self> {
+    pub fn new(threads: usize, placement: Placement, idle_spin: Duration) -> std::io::Result<Self> {
         let queue = Arc::new(Queue::default());
-        let cpus = Arc::new(cpus);
         let workers = (0..threads)
             .map(|index| {
-                let (queue, cpus) = (Arc::clone(&queue), Arc::clone(&cpus));
+                let queue = Arc::clone(&queue);
+                let cpus = match &placement {
+                    Placement::Inherit => None,
+                    Placement::Shared(cpus) => Some(cpus.clone()),
+                    Placement::Each(cpus) => Some(vec![cpus[index % cpus.len()]]),
+                };
                 std::thread::Builder::new().name(format!("deq-fast-{index}")).spawn(move || {
-                    if let Some(cpus) = cpus.as_ref() {
-                        crate::misc::topology::bind_current_thread(cpus).expect("cannot bind block worker CPUs");
+                    if let Some(cpus) = cpus {
+                        crate::misc::topology::bind_current_thread(&cpus).expect("cannot bind block worker CPUs");
                     }
                     work(&queue, idle_spin);
                 })
@@ -107,8 +121,12 @@ impl Drop for Executor {
             self.queue.stopping.store(true, Ordering::Release);
             self.queue.available.notify_all();
         }
+        // A job may drop the last reference on a worker, which cannot join itself.
+        let current = std::thread::current().id();
         for worker in self.workers.drain(..) {
-            let _ = worker.join();
+            if worker.thread().id() != current {
+                let _ = worker.join();
+            }
         }
     }
 }

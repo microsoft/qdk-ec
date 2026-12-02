@@ -643,6 +643,7 @@ impl MonolithicCoordinator {
                 correction_count,
                 correction_weight,
                 frame_probabilities: vec![],
+                latest_input_gid: 0,
             }));
         }
     }

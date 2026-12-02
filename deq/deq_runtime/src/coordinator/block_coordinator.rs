@@ -38,9 +38,11 @@ use std::sync::{Arc, Mutex};
 use structdoc::StructDoc;
 use tonic::{Request, Response, Status};
 
+mod dataflow;
 mod executor;
 mod frame;
 mod plan;
+mod profile;
 mod runtime;
 mod stream;
 mod tasks;
@@ -55,18 +57,15 @@ pub struct BlockCoordinatorConfig {
     /// CPUs for those workers, the dataflow owner, and the planner: `"auto"`
     /// (the topology plan's frontend CPUs), `"inherit"` (the creating thread's
     /// affinity), or a CPU list such as `"0-7"`. With at least two more CPUs
-    /// than workers and owner, the planner gets the remainder.
+    /// than workers, each worker and the owner get a CPU of their own and the
+    /// planner the remainder.
     pub cpus: String,
     /// Microseconds idle workers and the dataflow owner poll for work before
     /// sleeping, as decoder pools' `idle_spin_us` (0 sleeps at once). Polling
     /// avoids OS wakeup and CPU idle-state exit latency but uses the CPU.
-    /// Unset polls for [`DEDICATED_IDLE_SPIN_US`] when pinned to enough CPUs
-    /// for every worker and the owner, and sleeps at once otherwise.
+    /// Unset polls for [`DEDICATED_IDLE_SPIN_US`] when each worker and the
+    /// owner get a CPU of their own, and sleeps at once otherwise.
     pub idle_spin_us: Option<u64>,
-    /// Maximum dataflow tasks per CPU batch, 1-256 (default
-    /// [`DEFAULT_BATCH_SIZE`]). Ready tasks are first spread over free worker
-    /// slots; batches fill only when tasks outnumber the slots.
-    pub batch_size: usize,
     /// Reject programs exceeding this number of distinct decoder templates
     /// (default [`DEFAULT_MAX_TEMPLATES`]).
     pub max_templates: usize,
@@ -75,13 +74,9 @@ pub struct BlockCoordinatorConfig {
     /// no more than that, and the program may run about half of them ahead of
     /// decoding; either beyond fails the shot. The default
     /// ([`DEFAULT_SLOTS`]) suits brickwall-like programs up to a few thousand
-    /// patches wide.
+    /// patches wide. The measurement ring holds `slots` gadgets of the
+    /// library's largest type.
     pub slots: usize,
-    /// Measurement ring capacity in bits (a power of two, at least 64), for
-    /// the measurements of every gadget in `slots`. Unset, it holds `slots`
-    /// gadgets of the library's largest type. The rings are allocated at the
-    /// first reset and reused by every shot.
-    pub ring_bits: Option<usize>,
 }
 
 impl Default for BlockCoordinatorConfig {
@@ -90,18 +85,11 @@ impl Default for BlockCoordinatorConfig {
             worker_threads: 0,
             cpus: "auto".into(),
             idle_spin_us: None,
-            batch_size: DEFAULT_BATCH_SIZE,
             max_templates: DEFAULT_MAX_TEMPLATES,
             slots: DEFAULT_SLOTS,
-            ring_bits: None,
         }
     }
 }
-
-/// Dataflow tasks per CPU batch by default: enough to amortize handing a
-/// backlog to the workers, few enough that one batch does not hold back the
-/// tasks queued behind it.
-pub const DEFAULT_BATCH_SIZE: usize = 8;
 
 /// Distinct decoder templates allowed by default. Templates are never evicted,
 /// so this bounds their memory for programs whose windows do not repeat.
@@ -162,33 +150,36 @@ impl BlockCoordinator {
             config.worker_threads > 0 && config.worker_threads <= 1024,
             "invalid block worker count"
         );
-        assert!(config.batch_size > 0 && config.batch_size <= 256, "invalid block batch size");
         assert!(config.max_templates > 0, "block template limit must be positive");
         assert!(
             config.slots.is_power_of_two() && config.slots >= 4,
             "block slots must be a power of two of at least 4"
         );
-        assert!(
-            config.ring_bits.is_none_or(|bits| bits.is_power_of_two() && bits >= 64),
-            "block ring_bits must be a power of two of at least 64"
-        );
-        let dedicated = cpus.as_ref().is_some_and(|cpus| cpus.len() > config.worker_threads);
+        // With a CPU for each worker and the owner, each polls on its own, keeping
+        // its caches; the planner, which does not poll, gets the rest. With
+        // fewer, they share the CPUs and sleep when idle.
+        let workers = config.worker_threads;
+        let dedicated = cpus.as_ref().filter(|cpus| cpus.len() >= workers + 2);
         let idle_spin_us = *config
             .idle_spin_us
-            .get_or_insert(if dedicated { DEDICATED_IDLE_SPIN_US } else { 0 });
+            .get_or_insert(if dedicated.is_some() { DEDICATED_IDLE_SPIN_US } else { 0 });
         let idle_spin = std::time::Duration::from_micros(idle_spin_us);
         config.cpus = cpus
             .as_deref()
             .map_or_else(|| "inherit".into(), crate::misc::topology::format_cpus);
-        // The planner does not poll; with enough CPUs it gets those beyond
-        // the owner and workers.
-        let spinners = config.worker_threads + 1;
-        let (owner_cpus, planner_cpus) = match &cpus {
-            Some(cpus) if cpus.len() >= spinners + 2 => (Some(cpus[..spinners].to_vec()), Some(cpus[spinners..].to_vec())),
-            cpus => (cpus.clone(), cpus.clone()),
+        let (worker_cpus, owner_cpus, planner_cpus) = match dedicated {
+            Some(cpus) => (
+                executor::Placement::Each(cpus[..workers].to_vec()),
+                Some(vec![cpus[workers]]),
+                Some(cpus[workers + 1..].to_vec()),
+            ),
+            None => (
+                cpus.clone().map_or(executor::Placement::Inherit, executor::Placement::Shared),
+                cpus.clone(),
+                cpus.clone(),
+            ),
         };
-        let pool = executor::Executor::new(config.worker_threads, owner_cpus.clone(), idle_spin)
-            .expect("cannot create block CPU pool");
+        let pool = executor::Executor::new(workers, worker_cpus, idle_spin).expect("cannot create block CPU pool");
         Self {
             config,
             decoder,
@@ -260,17 +251,16 @@ impl Coordinator for BlockCoordinator {
         let config = Arc::new(stream::StreamConfig {
             types: Arc::new(types),
             slots: self.config.slots,
-            ring_bits: self.config.ring_bits.unwrap_or_else(|| {
-                let largest = library
+            ring_bits: ring_bits_for(
+                self.config.slots,
+                library
                     .gadget_types
                     .iter()
                     .map(|kind| kind.measurements.len())
                     .max()
-                    .unwrap_or(0);
-                ring_bits_for(self.config.slots, largest)
-            }),
+                    .unwrap_or(0),
+            ),
             worker_threads: self.config.worker_threads,
-            batch_size: self.config.batch_size,
             max_templates: self.config.max_templates,
             owner_cpus: self.owner_cpus.clone(),
             planner_cpus: self.planner_cpus.clone(),

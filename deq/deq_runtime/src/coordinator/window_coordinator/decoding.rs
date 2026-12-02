@@ -217,6 +217,7 @@ impl WindowCoordinator {
             correction_count,
             correction_weight,
             frame_probabilities,
+            latest_input_gid: 0,
         })
         .into())
     }

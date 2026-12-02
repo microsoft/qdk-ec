@@ -462,6 +462,7 @@ impl Readouts {
             result.syndrome_count += gadget.syndrome_count;
             result.correction_count += gadget.correction_count;
             result.correction_weight += gadget.correction_weight;
+            result.latest_input_gid = result.latest_input_gid.max(gadget.latest_input_gid);
         }
         Ok(result)
     }

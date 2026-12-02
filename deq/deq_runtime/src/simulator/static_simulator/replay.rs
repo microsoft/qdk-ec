@@ -16,8 +16,10 @@
 //!   and times each from the scheduled completion of its own gadget to its
 //!   arrival here, so latency is measured as a client of the decoding system
 //!   perceives it. A readout waiting for later gadgets' measurements, as most
-//!   intermediate readouts do, includes that wait; other definitions are left
-//!   to post-processing.
+//!   intermediate readouts do, includes that wait. When the coordinator
+//!   reports the latest gadget a readout depended on (`latest_input_gid`), it
+//!   is also timed from that gadget's scheduled completion: the latency the
+//!   decoding system adds.
 //!
 //! Memory depends on the coordinator's rings and backlog, not the program
 //! length. A shot is a logical error when a decoded readout parity differs from
@@ -27,7 +29,7 @@
 use crate::controller::static_controller::{StaticController, static_controller_server};
 use crate::misc::bit_vector;
 use crate::misc::program_stream::ProgramStream;
-use crate::misc::sample_stream::SampleStream;
+use crate::misc::sample_stream::{DEFAULT_READ_AHEAD_MIB, SampleStream};
 use crate::simulator::program_timing::gadget_timing;
 use crate::util::BitVector;
 use hashbrown::HashMap;
@@ -37,6 +39,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot::Sender;
+
+/// Gadgets whose schedule is kept to time late readouts: far more than any
+/// coordinator keeps in flight.
+const SCHEDULE_SLOTS: usize = 1 << 20;
 
 /// A replay, resolved from the static simulator's configuration.
 pub struct ReplayConfig {
@@ -51,9 +57,6 @@ pub struct ReplayConfig {
     pub warmup_shots: usize,
     /// How long before its completion each gadget is executed.
     pub lead: Duration,
-    pub sample_buffer_bytes: usize,
-    /// Gadgets whose schedule is kept to time late readouts (a power of two).
-    pub schedule_slots: usize,
     pub cpus: Option<Vec<usize>>,
     pub output: Option<PathBuf>,
 }
@@ -148,6 +151,9 @@ pub struct ShotSummary {
     pub failed_assertions: usize,
     pub intermediate: Histogram,
     pub final_readouts: Histogram,
+    /// Every readout, timed from the scheduled completion of the latest gadget
+    /// whose measurements it depended on, when the coordinator reports it.
+    pub from_latest_input: Histogram,
     pub scheduled_seconds: f64,
     pub max_late_input_us: f64,
 }
@@ -164,6 +170,7 @@ impl ShotSummary {
             "logical_error": self.failed_assertions > 0,
             "intermediate": self.intermediate.to_json(),
             "final": self.final_readouts.to_json(),
+            "from_latest_input": self.from_latest_input.to_json(),
             "scheduled_seconds": self.scheduled_seconds,
             "max_late_input_us": self.max_late_input_us,
         })
@@ -234,7 +241,7 @@ impl Schedule {
         let scheduled = self.scheduled.load(Ordering::Acquire);
         if gid >= scheduled || gid + self.mask < scheduled {
             return Err(format!(
-                "a readout of gadget {} arrived outside the schedule window of {} gadgets; increase schedule_slots",
+                "a readout of gadget {} arrived outside the schedule window of {} gadgets",
                 gid + 1,
                 self.mask + 1
             ));
@@ -543,6 +550,12 @@ fn consume_shot(
             &mut summary.intermediate
         };
         histogram.add(latency, u64::from(count));
+        if let Some(input) = message.latest_input_gid.checked_sub(1) {
+            let input = schedule.slot(usize::try_from(input).map_err(|error| error.to_string())?)?;
+            let scheduled = origin + Duration::from_nanos(schedule.completion_ns[input].load(Ordering::Relaxed));
+            let latency = u64::try_from(arrived.saturating_duration_since(scheduled).as_nanos()).unwrap_or(u64::MAX);
+            summary.from_latest_input.add(latency, u64::from(count));
+        }
     }
     let expected = schedule.total_readouts.load(Ordering::Acquire);
     if summary.readouts != expected {
@@ -605,7 +618,7 @@ fn replay(
     let placement = Placement::new(config.cpus.clone());
     // This thread stays unpinned: threads the controller starts while it
     // resets a shot inherit its affinity.
-    let mut samples = SampleStream::open(&config.samples, config.sample_buffer_bytes, placement.readers.clone())?;
+    let mut samples = SampleStream::open(&config.samples, DEFAULT_READ_AHEAD_MIB << 20, placement.readers.clone())?;
     let lead = config.lead;
     let started = Instant::now();
     let mut summaries: Vec<ShotSummary> = Vec::new();
@@ -626,7 +639,7 @@ fn replay(
         let readouts = runtime
             .block_on(controller.subscribe_readouts())
             .map_err(|status| status.message().to_string())?;
-        let schedule = Schedule::new(config.schedule_slots);
+        let schedule = Schedule::new(SCHEDULE_SLOTS);
         let (delivery_sender, deliveries) = mpsc::sync_channel(1 << 16);
         let origin = Instant::now() + Duration::from_millis(20);
         let (summary, delivered) = std::thread::scope(|scope| {
@@ -687,9 +700,11 @@ fn replay(
     }
     let measured = &summaries[config.warmup_shots.min(summaries.len())..];
     let mut intermediate = Histogram::default();
+    let mut from_latest_input = Histogram::default();
     let mut last = Histogram::default();
     for summary in measured {
         intermediate.merge(&summary.intermediate);
+        from_latest_input.merge(&summary.from_latest_input);
         last.merge(&summary.final_readouts);
     }
     let aggregate = serde_json::json!({
@@ -698,6 +713,7 @@ fn replay(
         "logical_error_shots": measured.iter().filter(|summary| summary.failed_assertions > 0).count(),
         "intermediate": intermediate.to_json(),
         "final": last.to_json(),
+        "from_latest_input": from_latest_input.to_json(),
         "wall_seconds": started.elapsed().as_secs_f64(),
         "peak_rss_gib": peak_rss_gib(),
     });

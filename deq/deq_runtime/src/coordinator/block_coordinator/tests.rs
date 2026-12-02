@@ -141,8 +141,8 @@ pub(crate) fn coordinator() -> BlockCoordinator {
 /// Small rings that still hold a whole program of a few hundred gadgets.
 pub(crate) fn small_config(idle_spin_us: u64) -> serde_json::Value {
     serde_json::json!({
-        "worker_threads": 2, "batch_size": 2, "cpus": "inherit", "idle_spin_us": idle_spin_us,
-        "slots": 1024, "ring_bits": 4096,
+        "worker_threads": 2, "cpus": "inherit", "idle_spin_us": idle_spin_us,
+        "slots": 1024,
     })
 }
 
@@ -375,7 +375,7 @@ async fn windows_waiting_for_later_inputs_fit_a_small_ring() {
     wide.cancel_pending().await;
     assert!(expected.iter().any(|readout| readout.correction_count > 0));
     let narrow = BlockCoordinator::new(
-        serde_json::json!({"worker_threads": 2, "cpus": "inherit", "batch_size": 2, "slots": 16}),
+        serde_json::json!({"worker_threads": 2, "cpus": "inherit", "slots": 16}),
         DecoderType::BlackBoxMwpm.create(serde_json::json!({"parallel": 2})),
     );
     narrow.load_library(Request::new(types(&input))).await.unwrap();
@@ -507,8 +507,8 @@ async fn a_blocked_decode_leaves_cpu_workers_free_for_other_windows() {
     mock.set_response(from_sparse_indices(1, &[0]).data, vec![0]).await;
     let coordinator = Arc::new(BlockCoordinator::new(
         serde_json::json!({
-            "worker_threads": 1, "batch_size": 1, "cpus": "inherit", "idle_spin_us": 0,
-            "slots": 256, "ring_bits": 4096,
+            "worker_threads": 1, "cpus": "inherit", "idle_spin_us": 0,
+            "slots": 256,
         }),
         crate::decoder::DynDecoder::Mock(Arc::clone(&mock)),
     ));
@@ -655,48 +655,9 @@ fn repeated_error_effects_do_not_expand_instance_binding_storage() {
 }
 
 #[test]
-fn inline_frame_maps_match_existing_sparse_matrix_and_modifier_semantics() {
-    use binar::{BitVec, Bitwise};
-    for rows in [0, 1, 50, 106, 128] {
-        for columns in [0, 1, 51, 107, 128] {
-            let mut source = zeros(rows, columns);
-            for row in 0..rows {
-                for column in 0..columns {
-                    if (row * 17 + column) % 29 == 0 {
-                        append_bit(&mut source, row, column);
-                        source.i.push(u64::try_from(row).unwrap());
-                        source.j.push(u64::try_from(column).unwrap());
-                    }
-                }
-            }
-            let input = (0..columns).fold(0_u128, |input, bit| input | (u128::from(bit % 3 == 0) << bit));
-            let vector: BitVec = (0..columns).map(|bit| input & (1_u128 << bit) != 0).collect();
-            let dense = crate::misc::bit_matrix::sparse_to_dense(&source);
-            let expected = &dense * &vector.as_view();
-            let actual = frame::LinearMap::compile(Some(&source), None, rows, columns)
-                .unwrap()
-                .apply(input);
-            for bit in 0..rows {
-                assert_eq!(expected.index(bit), actual & (1_u128 << bit) != 0);
-            }
-            let modifier = bin::BitMatrixModifier {
-                toggle: Some(source.clone()),
-                overwrite: None,
-            };
-            assert_eq!(
-                frame::LinearMap::compile(Some(&source), Some(&modifier), rows, columns)
-                    .unwrap()
-                    .apply(input),
-                0
-            );
-        }
-    }
-}
-
-#[test]
 fn idle_workers_sleep_after_polling_and_wake_for_new_jobs() {
     for idle_spin in [std::time::Duration::ZERO, std::time::Duration::from_millis(1)] {
-        let executor = super::executor::Executor::new(2, None, idle_spin).unwrap();
+        let executor = super::executor::Executor::new(2, super::executor::Placement::Inherit, idle_spin).unwrap();
         for _ in 0..3 {
             let (sender, receiver) = std::sync::mpsc::channel();
             for job in 0..4 {
@@ -760,8 +721,8 @@ async fn programs_streamed_through_small_rings_match_a_single_batch() {
 
     let narrow = Arc::new(BlockCoordinator::new(
         serde_json::json!({
-            "worker_threads": 2, "cpus": "inherit", "batch_size": 2, "max_templates": 16,
-            "slots": 32, "ring_bits": 128,
+            "worker_threads": 2, "cpus": "inherit", "max_templates": 16,
+            "slots": 32,
         }),
         DecoderType::BlackBoxMwpm.create(serde_json::json!({"parallel": 2})),
     ));
@@ -850,4 +811,65 @@ async fn errors_touching_earlier_gadgets_are_rejected() {
         .unwrap_err();
     assert!(error.contains("output ports or absolute IDs"), "{error}");
     coordinator.cancel_pending().await;
+}
+
+#[test]
+fn grouped_syndromes_match_each_check_evaluated_directly() {
+    use crate::bin::check_model_type::{Check, RemoteMeasurement};
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let checks: Vec<Check> = (0..150)
+        .map(|_| Check {
+            measurements: (0..1 + next() % 9)
+                .map(|_| {
+                    let source = next() % 3;
+                    RemoteMeasurement {
+                        remote_gadget: (source > 0).then(|| source - 1),
+                        measurement_index: next() % 300,
+                    }
+                })
+                .collect(),
+            naturally_flipped: next() % 4 == 0,
+            ..Default::default()
+        })
+        .collect();
+    let kind = super::plan::compile_check_type(
+        1,
+        &bin::CheckModelType {
+            ctype: 1,
+            checks: checks.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let raw: Vec<u8> = (0..4096).map(|_| (next() & 0xFF) as u8).collect();
+    let raw_bit = |index: usize| raw[(index / 8) % raw.len()] & (0x80 >> (index % 8)) != 0;
+    for gadgets in [1, 5, 8, 9, 16] {
+        let bases: Vec<Vec<usize>> = (0..gadgets)
+            .map(|_| (0..3).map(|_| usize::try_from(next() % 32_000).unwrap()).collect())
+            .collect();
+        let slices: Vec<&[usize]> = bases.iter().map(Vec::as_slice).collect();
+        let computed = super::tasks::compute_syndromes(&kind, &slices, |index| raw[index % raw.len()]);
+        for (gadget, syndrome) in bases.iter().zip(&computed) {
+            let mut count = 0;
+            for (row, check) in checks.iter().enumerate() {
+                let value = check.measurements.iter().fold(check.naturally_flipped, |value, term| {
+                    let source = term.remote_gadget.map_or(0, |remote| remote as usize + 1);
+                    value ^ raw_bit(gadget[source] + term.measurement_index as usize)
+                });
+                assert_eq!(
+                    syndrome.bits[row / 8] & (0x80 >> (row % 8)) != 0,
+                    value,
+                    "{gadgets} gadgets, row {row}"
+                );
+                count += u64::from(value);
+            }
+            assert_eq!(syndrome.count, count);
+        }
+    }
 }

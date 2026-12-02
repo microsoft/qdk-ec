@@ -42,6 +42,50 @@ impl FrameMatrix {
         Self { dense, plan }
     }
 
+    /// Compile a `rows` × `columns` matrix and its instance modifier, rejecting
+    /// matrices of another shape or with entries outside it. A missing matrix
+    /// is zero, and only allowed for an empty shape.
+    pub(crate) fn compile(
+        source: Option<&util::BitMatrix>,
+        modifier: Option<&bin::BitMatrixModifier>,
+        rows: usize,
+        columns: usize,
+    ) -> Result<Self, String> {
+        let check = |matrix: &util::BitMatrix| -> Result<(), String> {
+            if usize::try_from(matrix.rows).ok() != Some(rows)
+                || usize::try_from(matrix.cols).ok() != Some(columns)
+                || matrix.i.len() != matrix.j.len()
+            {
+                return Err("frame matrix shape does not match its gadget".into());
+            }
+            let in_range = |index: u64, bound: usize| usize::try_from(index).is_ok_and(|index| index < bound);
+            if matrix
+                .i
+                .iter()
+                .zip(&matrix.j)
+                .any(|(&row, &column)| !in_range(row, rows) || !in_range(column, columns))
+            {
+                return Err("frame matrix index is out of range".into());
+            }
+            Ok(())
+        };
+        let mut dense = if let Some(source) = source {
+            check(source)?;
+            sparse_to_dense(source)
+        } else if rows == 0 || columns == 0 {
+            BitMatrix::zeros(rows, columns)
+        } else {
+            return Err("missing nonempty frame matrix".into());
+        };
+        if let Some(modifier) = modifier {
+            for matrix in [&modifier.toggle, &modifier.overwrite].into_iter().flatten() {
+                check(matrix)?;
+            }
+            dense = apply_modifier(dense, modifier);
+        }
+        Ok(Self::new(dense))
+    }
+
     pub(crate) fn multiply(&self, input: &BitVec) -> BitVec {
         assert_eq!(input.len(), self.column_count());
         if matches!(self.plan, Plan::Dense) {
@@ -87,6 +131,36 @@ impl FrameMatrix {
                 let input = input.as_view();
                 for (index, row) in self.dense.rows().enumerate() {
                     if row.dot(&input) {
+                        target.negate_index(index);
+                    }
+                }
+            }
+        }
+    }
+
+    /// XOR the product into `target`, reading each input bit through `bit`,
+    /// for inputs not held in a bit vector, such as a measurement ring.
+    pub(crate) fn xor_into_with(&self, target: &mut BitVec, bit: impl Fn(usize) -> bool) {
+        assert_eq!(target.len(), self.row_count());
+        match &self.plan {
+            Plan::Zero => {}
+            Plan::CopyPrefix => {
+                for row in 0..self.row_count() {
+                    if bit(row) {
+                        target.negate_index(row);
+                    }
+                }
+            }
+            Plan::Sparse(indices) => {
+                for &(row, column) in indices {
+                    if bit(column) {
+                        target.negate_index(row);
+                    }
+                }
+            }
+            Plan::Dense => {
+                for (index, row) in self.dense.rows().enumerate() {
+                    if row.support().fold(false, |parity, column| parity ^ bit(column)) {
                         target.negate_index(index);
                     }
                 }
@@ -193,9 +267,42 @@ mod tests {
                     expected.bitxor_assign(&product);
                     compiled.xor_into(&mut actual, &input);
                     assert_eq!(actual, expected);
+                    let mut lazy: BitVec = (0..rows).map(|index| index % 3 == 1).collect();
+                    compiled.xor_into_with(&mut lazy, |column| input.index(column));
+                    assert_eq!(lazy, expected);
                 }
             }
         }
+    }
+
+    #[test]
+    fn compile_validates_shapes_and_applies_modifiers() {
+        let mut source = zeros(2, 3);
+        append_bit(&mut source, 0, 1);
+        let input: BitVec = [false, true, false].into_iter().collect();
+        let compiled = FrameMatrix::compile(Some(&source), None, 2, 3).unwrap();
+        assert_eq!(compiled.multiply(&input), [true, false].into_iter().collect::<BitVec>());
+        let toggle = bin::BitMatrixModifier {
+            toggle: Some(source.clone()),
+            overwrite: None,
+        };
+        assert!(
+            FrameMatrix::compile(Some(&source), Some(&toggle), 2, 3)
+                .unwrap()
+                .multiply(&input)
+                .is_zero()
+        );
+        assert!(FrameMatrix::compile(Some(&source), None, 3, 3).is_err());
+        let mut outside = zeros(2, 3);
+        append_bit(&mut outside, 2, 0);
+        assert!(FrameMatrix::compile(Some(&outside), None, 2, 3).is_err());
+        let bad_modifier = bin::BitMatrixModifier {
+            toggle: None,
+            overwrite: Some(zeros(1, 3)),
+        };
+        assert!(FrameMatrix::compile(Some(&source), Some(&bad_modifier), 2, 3).is_err());
+        assert!(FrameMatrix::compile(None, None, 2, 3).is_err());
+        assert_eq!(FrameMatrix::compile(None, None, 2, 0).unwrap().row_count(), 2);
     }
 
     #[test]

@@ -22,26 +22,49 @@ gadget definitions from the [workload library](../examples/jit-basics/lattice_su
 
 ```deq
 PROGRAM Brickwall {
+    @START(at=0,duration=0.07)
     PrepareZ0 0
+    @START(at=0,duration=0.07)
     PrepareZ0 1
+    @START(at=0,duration=0.07)
     PrepareZ0 2
+    @START(at=0,duration=0.07)
     PrepareZ0 3
 
-    # 1st layer
+    # Ancilla preparation overlaps the preceding data block.
+    @START(at=0.06,duration=0.22)
     CNOT 0 1
+    @START(at=0.06,duration=0.22)
     CNOT 2 3
 
-    # 2nd layer
-    REPEAT 3 { Syndrome 0 }
+    @START(at=0.27,duration=0.22)
     CNOT 1 2
-    REPEAT 3 { Syndrome 3 }
+    @START(at=0.28)
+    REPEAT 3 {
+        @DELAY(0.07)
+        Syndrome 0
+    }
+    @START(at=0.28)
+    REPEAT 3 {
+        @DELAY(0.07)
+        Syndrome 3
+    }
 
+    @START(at=0.49,duration=0.07)
     MeasureZ 0
+    @START(at=0.49,duration=0.07)
     MeasureZ 1
+    @START(at=0.49,duration=0.07)
     MeasureZ 2
+    @START(at=0.49,duration=0.07)
     MeasureZ 3
 }
 ```
+
+Each REPEAT sets the PROGRAM cursor to 0.28 s once, then advances it by 0.07 s
+before each syndrome call. These zero-duration calls deliver at 0.35, 0.42,
+and 0.49 s. Use explicit call durations when execution intervals, rather than
+only measurement delivery times, need to be modeled.
 
 The evaluation scales this to **W data patches and 50 layers**, with random
 computational-basis inputs. Ancilla patches used during surgery are additional
@@ -71,13 +94,21 @@ The library expresses that expansion as a reusable DEQ subprogram:
 PROGRAM CNOT {
     INPUT SurfaceCode 0
     INPUT SurfaceCode 1
+    @START(at=0,duration=0.01)
     PrepareXNonFT 2
+    @START(at=0.01,duration=0.07)
     MZZ 0 2
+    @START(at=0.01,duration=0.07)
     Syndrome 1
+    @START(at=0.08,duration=0.07)
     MXX 2 1
+    @START(at=0.08,duration=0.07)
     Syndrome 0
+    @START(at=0.15,duration=0.07)
     MeasureZ 2
+    @START(at=0.15,duration=0.07)
     Syndrome 0
+    @START(at=0.15,duration=0.07)
     Syndrome 1
     CONDITIONAL rec[-2] Z0 0
     CONDITIONAL rec[-3] X0 1
@@ -94,6 +125,17 @@ The numbers name patch wires: `PrepareXNonFT 2` creates the temporary ancilla on
 The three `CONDITIONAL` statements use the
 decoded XX, ZZ, and ancilla-Z readouts to update the Pauli frame; they do not
 require extra physical correction gates but are just virtual Pauli frame corrections.
+They complete automatically at the latest required dependency time, with zero
+duration; do not annotate corrections directly.
+
+These annotations author the physical schedule, not a post-export timing pass.
+`@START` sets the local source cursor and the duration of that call only.
+`@DELAY(seconds)` advances that cursor for following source statements.
+An omitted duration is zero; definitions do not provide timing defaults.
+Each subprogram has an independent clock relative to its invocation origin.
+The native compiler sorts by completion time with source-order ties, remapping
+logical references and physical measurement order together. See
+[timed simulation](timed-simulation.md#scheduling-a-program) for the full rules.
 
 This explains two features of the benchmark: there are **intermediate readouts**
 during surgery as well as **final readouts** of the data patches, and each
@@ -107,61 +149,20 @@ and final measurement, 50 layers therefore produce **152 blocks**.
 | MWPF c=10 | runtime JIT compilation; a hypergraph decoder with `cluster_node_limit=10` |
 | MWPM | runtime JIT compilation; matching on graphlike errors |
 | Static + persistent MWPM | Compile the static program ahead of time; reuse loaded graphs and solver instances |
+| Static + persistent MWPF c=10 | The same static execution and persistence, with MWPF and `cluster_node_limit=10` |
+| Block MWPM | The static program on the `block` coordinator: windows, dependencies, and frame transforms are compiled as the program arrives, and windows decode asynchronously on the decoder pools |
+| Block MWPF c=10 | The same block coordinator with MWPF and `cluster_node_limit=10` |
 
 MWPF can represent errors involving more than two checks; MWPM filters out
 unsupported hyperedges. The MWPF search limit controls work, not elapsed time.
 Decoder choice can therefore affect accuracy as well as speed.
 
-All three share immutable graph preparation where possible. Persistence goes
+All six share immutable graph preparation where possible. Persistence goes
 further by reusing mutable solver instances. Static execution also removes JIT
 compilation from the online path, making it attractive for known, repetitive
-programs.
+programs. The compiled coordinator additionally removes dynamic window discovery
+and per-gadget async tasks: its window plans are fixed before inputs arrive.
 
-## Reading the results
-
-**Recorded baseline:** this plot measures the earlier four-block CNOT schedule,
-including d rounds of ancilla preparation (202 blocks for 50 layers).
-The shorter, overlapped schedule above has not been timed in this dataset.
-
-![Intermediate and final readout latency for three decoder configurations](../examples/decoder-performance/performance.png)
-
-The left panel shows surgery readouts; the right shows final data readouts.
-Violin shapes show the distributions, and connected markers show **medians**.
-Both axes are logarithmic. W=1 is a memory-only control with no surgery readouts.
-
-At small widths, latency mainly reflects per-request overhead. As width grows,
-the runtime eventually cannot keep pace, and queued work drives latency upward.
-Each curve stops at the first width where **mean** intermediate or final latency
-exceeds 10 seconds:
-
-| Configuration | Stopping width | Mean intermediate latency | Mean final latency |
-| --- | ---: | ---: | ---: |
-| MWPF c=10 | 128 | 16.592 s | 31.171 s |
-| MWPM | 512 | 28.522 s | 35.280 s |
-| Static + persistent MWPM | 1024 | 11.735 s | 14.289 s |
-
-The interesting improvement is not just the stopping width. At W=256, mean
-final latency is **1.554 seconds** for JIT MWPM versus **25.6 milliseconds** for
-static/persistent MWPM. Avoiding repeated setup can matter as much as making
-the solver faster. Note that both exercises the full deq decoding system with runtime delivering of physical measurements and asynchronous outputing of logical readouts, but just with different configurations.
-
-### Conditions and limits
-
-The evaluation uses distance-7 patches, noise parameter `p=0.001`,
-24 workers, and 10 ms per syndrome extraction (or 70ms per d-round block). All configurations use window
-decoding with buffer radius 1 and lookahead 0. Latency runs from the scheduled
-arrival of a window's last required input to all of its logical readouts, including queueing,
-preparation, and solving.
-
-JIT runs submit metadata two blocks early and allow startup grace, because in reality when we already know the block to execute while executing them in quantum hardware; static runs
-include code startup with no grace. Cold graphs and solvers remain in the
-measurements. The figure contains 611 shots and 353,935 readout observations;
-logical-error shots are not discarded.
-
-**This is a throughput study, not a logical-error-rate comparison.** Above
-W=128, wider circuits use extended measurement-replay fixtures rather than fresh
-full-width noise trajectories. The crossings depend on this machine, workload,
-and cadence, not a universal capacity limit.
 
 ## Explore further
 

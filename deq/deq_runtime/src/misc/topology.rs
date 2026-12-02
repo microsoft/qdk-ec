@@ -222,19 +222,29 @@ impl Topology {
         let frontend_cpus: Vec<usize> = frontend.iter().map(|core| core.cpu).collect();
         // Workers and the dataflow owner spin; keep two more CPUs for Tokio and input delivery.
         let reserve = (frontend_cpus.len() / 5).max(3);
+        let decoder_pools = decoders
+            .into_iter()
+            .map(|(name, cores)| {
+                // Pools on CPUs of their own poll like the block workers; a
+                // pool sharing a frontend CPU sleeps at once.
+                let dedicated = cores.iter().all(|core| !frontend_cpus.contains(&core.cpu));
+                DecoderPoolConfig {
+                    name,
+                    cpus: format_cpus(&cores.iter().map(|core| core.cpu).collect::<Vec<_>>()),
+                    max_initializations: cores.len().min(2),
+                    idle_spin_us: if dedicated {
+                        crate::coordinator::block_coordinator::DEDICATED_IDLE_SPIN_US
+                    } else {
+                        0
+                    },
+                }
+            })
+            .collect();
         ThreadPlan {
             block_worker_threads: frontend_cpus.len().saturating_sub(reserve).max(1),
             frontend_cpus,
             tokio_worker_threads: 2,
-            decoder_pools: decoders
-                .into_iter()
-                .map(|(name, cores)| DecoderPoolConfig {
-                    name,
-                    cpus: format_cpus(&cores.iter().map(|core| core.cpu).collect::<Vec<_>>()),
-                    max_initializations: cores.len().min(2),
-                    idle_spin_us: 0,
-                })
-                .collect(),
+            decoder_pools,
         }
     }
 }

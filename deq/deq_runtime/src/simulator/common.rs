@@ -990,6 +990,7 @@ mod tests {
                 correction_count: 2,
                 correction_weight: 4.0,
                 frame_probabilities: vec![],
+                latest_input_gid: 0,
             },
         ];
         let aggregate = crate::coordinator::Readouts::gather(&gadget_readouts).unwrap();

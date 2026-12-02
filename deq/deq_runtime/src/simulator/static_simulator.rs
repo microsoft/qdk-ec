@@ -43,22 +43,13 @@ pub struct StaticSimulatorConfig {
     /// In strict timing, execute each gadget this many seconds before its
     /// scheduled completion, as the JIT simulator's option of the same name
     /// registers it; unset or 0 executes it with its measurements. Needs the
-    /// local static controller and PROGRAM timing. Evaluations should use a
-    /// representative block time, such as 0.07 for d=7 rounds of 10 ms.
+    /// local static controller and PROGRAM timing. Evaluations should execute
+    /// about two blocks ahead, such as 0.14 for d=7 rounds of 10 ms.
     #[serde(default)]
     pub registration_lead_seconds: Option<f64>,
     /// With `samples_filepath`, leading shots excluded from the aggregate latency.
     #[serde(default)]
     pub warmup_shots: usize,
-    /// With `samples_filepath`, MiB of samples read ahead of delivery. Keep it
-    /// to a few seconds of samples: chunks buffered for long may be paged out
-    /// on a host under memory pressure, stalling delivery when read.
-    #[serde(default = "default_sample_buffer_mib")]
-    pub sample_buffer_mib: usize,
-    /// With `samples_filepath`, gadgets whose schedule is kept to time late
-    /// readouts (a power of two).
-    #[serde(default = "default_schedule_slots")]
-    pub schedule_slots: usize,
     /// With `samples_filepath`, CPUs of the replay threads: `"inherit"` or a
     /// CPU list, on which the readout thread spins. With three or more CPUs,
     /// the delivery and readout threads, which the measured latency depends
@@ -72,14 +63,6 @@ pub struct StaticSimulatorConfig {
     /// common simulation configuration
     #[serde(flatten)]
     pub common: CommonSimulatorConfig,
-}
-
-fn default_sample_buffer_mib() -> usize {
-    crate::misc::sample_stream::DEFAULT_READ_AHEAD_MIB
-}
-
-fn default_schedule_slots() -> usize {
-    1 << 20
 }
 
 fn default_cpus() -> String {
@@ -113,9 +96,6 @@ impl StaticSimulatorConfig {
         }
         if !self.common.strict_timing {
             return Err("samples_filepath replays at the program's timing and requires strict_timing");
-        }
-        if !self.schedule_slots.is_power_of_two() {
-            return Err("schedule_slots must be a power of two");
         }
         Ok(())
     }
@@ -219,8 +199,6 @@ impl StaticSimulator {
                     .registration_lead_seconds
                     .map_or(Ok(Duration::ZERO), super::program_timing::duration)
                     .expect("invalid registration lead"),
-                sample_buffer_bytes: config.sample_buffer_mib << 20,
-                schedule_slots: config.schedule_slots,
                 cpus: match config.cpus.as_str() {
                     "inherit" => None,
                     list => Some(crate::misc::topology::parse_cpus(list).expect("invalid replay CPU list")),
