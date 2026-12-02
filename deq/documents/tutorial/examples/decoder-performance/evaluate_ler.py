@@ -1,4 +1,4 @@
-"""Evaluate fresh physical samples with `deq simulate ler` and plot whole-program LER."""
+"""Evaluate whole-program LER with `deq simulate ler`, sampling with Stim and with fast-DEM."""
 
 from __future__ import annotations
 
@@ -18,7 +18,11 @@ sys.path.insert(0, str(HERE.parent / "jit-basics"))
 from lattice_surgery import circuit_source
 from study_utils import run_process, save_json
 
-SERIES = {"mwpm": "MWPM", "mwpf": "MWPF c=10"}
+DECODERS = {"mwpm": "MWPM", "mwpf": "MWPF c=10"}
+# Stim simulates the circuit; fast-DEM samples the program's error model and
+# takes its noiseless reference from the assertions (``--fast-dem``).
+SAMPLERS = {"stim": "Stim", "fast-dem": "fast-DEM"}
+CURVES = [(decoder, sampler) for decoder in DECODERS for sampler in SAMPLERS]
 WORKLOAD = dict(distance=7, probability=0.001, layers=50, basis="Z", seed=42)
 TARGET_ERRORS = 20
 STOP_RATE = 0.8
@@ -103,7 +107,7 @@ def evaluate(
             raise ValueError("resume requires identical code, binaries and settings")
     else:
         result = {
-            "input_protocol": "fresh physical sampling; native completion-ordered DEQ",
+            "input_protocol": "fresh Stim and fast-DEM samples; native completion-ordered DEQ",
             "settings": settings,
             "provenance": provenance,
             "points": [],
@@ -114,11 +118,11 @@ def evaluate(
     try:
         while True:
             stopped = {
-                point["decoder"]
+                (point["decoder"], point["sampler"])
                 for point in result["points"]
                 if point["rate"] > STOP_RATE
             }
-            if stopped == set(SERIES):
+            if stopped == set(CURVES):
                 break
             case = output.parent / "ler-work" / f"w{width}"
             case.mkdir(parents=True, exist_ok=True)
@@ -127,13 +131,13 @@ def evaluate(
             if source_path.exists() and source_path.read_text() != source:
                 raise ValueError(f"workload changed: {source_path}")
             source_path.write_text(source)
-            for decoder in SERIES:
-                if decoder in stopped or any(
-                    p["width"] == width and p["decoder"] == decoder
+            for decoder, sampler in CURVES:
+                if (decoder, sampler) in stopped or any(
+                    p["width"] == width and (p["decoder"], p["sampler"]) == (decoder, sampler)
                     for p in result["points"]
                 ):
                     continue
-                run = case / decoder
+                run = case / f"{decoder}-{sampler}"
                 run.mkdir()  # A failed attempt must be inspected, not silently overwritten.
                 decoder_config = {"parallel": threads}
                 if decoder == "mwpf":
@@ -182,9 +186,12 @@ def evaluate(
                     "36000",
                     "--skip-mako-warning",
                 ]
+                if sampler == "fast-dem":
+                    command.append("--fast-dem")
                 save_json(run / "command.json", command)
                 print(
-                    f"W={width} {decoder}: collecting at least {TARGET_ERRORS} errors",
+                    f"W={width} {decoder} with {SAMPLERS[sampler]} samples: "
+                    f"collecting at least {TARGET_ERRORS} errors",
                     flush=True,
                 )
                 resources = run_process(
@@ -197,6 +204,7 @@ def evaluate(
                 point = {
                     "width": width,
                     "decoder": decoder,
+                    "sampler": sampler,
                     **parse_result((run / "cli.log").read_text()),
                     **resources,
                     "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
@@ -239,10 +247,12 @@ def plot(document: dict, output: Path, *, allow_incomplete: bool = False) -> Non
         raise ValueError("evaluation must finish or stop before publication")
     if document["status"] != "complete" and not allow_incomplete:
         raise ValueError("only completed evaluations can be published")
+    colors = {"mwpm": "#e67e00", "mwpf": "#8b45b4"}
+    styles = {"stim": ("o", "-"), "fast-dem": ("s", "--")}
     curves = []
-    for decoder, color in (("mwpm", "#e67e00"), ("mwpf", "#8b45b4")):
+    for decoder, sampler in CURVES:
         points = sorted(
-            (p for p in document["points"] if p["decoder"] == decoder),
+            (p for p in document["points"] if (p["decoder"], p["sampler"]) == (decoder, sampler)),
             key=lambda p: p["width"],
         )
         if [p["width"] for p in points] != [
@@ -262,9 +272,10 @@ def plot(document: dict, output: Path, *, allow_incomplete: bool = False) -> Non
         incomplete = points[-1]["rate"] <= STOP_RATE
         if incomplete and (not allow_incomplete or document["status"] == "complete"):
             raise ValueError("each completed curve must end above 80%")
-        curves.append((decoder, color, points, incomplete))
+        curves.append((decoder, sampler, points, incomplete))
     figure, axis = plt.subplots(figsize=(8, 4.5))
-    for decoder, color, points, incomplete in curves:
+    for decoder, sampler, points, incomplete in curves:
+        marker, line = styles[sampler]
         bounds = [wilson(p["errors"], p["shots"]) for p in points]
         axis.errorbar(
             [p["width"] for p in points],
@@ -273,9 +284,11 @@ def plot(document: dict, output: Path, *, allow_incomplete: bool = False) -> Non
                 [max(0, p["rate"] - bound[0]) for p, bound in zip(points, bounds)],
                 [max(0, bound[1] - p["rate"]) for p, bound in zip(points, bounds)],
             ],
-            fmt="o-",
-            color=color,
-            label=SERIES[decoder] + (" (incomplete)" if incomplete else ""),
+            marker=marker,
+            linestyle=line,
+            color=colors[decoder],
+            label=f"{DECODERS[decoder]}, {SAMPLERS[sampler]} samples"
+            + (" (incomplete)" if incomplete else ""),
             capsize=3,
         )
     widths = sorted({point["width"] for point in document["points"]})

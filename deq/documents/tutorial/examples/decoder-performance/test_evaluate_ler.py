@@ -32,6 +32,7 @@ def test_plot_requires_each_curve_to_cross_eighty_percent(tmp_path: Path):
     points = [
         {
             "decoder": decoder,
+            "sampler": sampler,
             "width": width,
             "shots": shots,
             "errors": 20,
@@ -39,6 +40,7 @@ def test_plot_requires_each_curve_to_cross_eighty_percent(tmp_path: Path):
             "rate": 20 / shots,
         }
         for decoder in ("mwpm", "mwpf")
+        for sampler in ("stim", "fast-dem")
         for width, shots in ((1, 200), (2, 24))
     ]
     document = {"status": "complete", "points": points}

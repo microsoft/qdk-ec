@@ -102,7 +102,10 @@ deq simulate timing timed.deq.jit samples.b8 --registration-lead-seconds 0.002
 
 The sampler reads the program one gadget at a time and writes its measurements
 as soon as they are known, so its memory does not grow with the program's
-length. For each gadget, it:
+length. It samples gadgets on every CPU as soon as their inputs are ready
+(`--jobs` sets the number of threads); each gadget draws from its own random
+stream, so the samples of a seed do not depend on the thread count. For each
+gadget, it:
 
 [TODO]: double check probability in correlated entries. My worry is when converting the error probabilities to independent errors, they are no longer the same value claimed in the stim file. Does the sampler accurately represent it?
 
@@ -125,7 +128,9 @@ without changing the detection events or logical outcomes, and shrinks a
 10-million-CNOT shot from 40 GB to 1.5 GB. The sampler is also available as
 `deq_runtime.sample_jit` in Python and `deq-runtime-cli sample-jit`.
 
-`deq simulate timing` streams the program and samples (a file or a FIFO) into
+`deq simulate ler --fast-dem` samples each batch this way instead of with Stim,
+which makes timed runs of wide programs practical. `deq simulate timing`
+streams the program and samples (a file or a FIFO) into
 the decoder on the program's schedule, or as fast as possible with `--untimed`,
 and reports how late each shot's readouts were. The
 [large-circuit guide](../examples/decoder-performance/README.md#programs-with-millions-of-logical-gates)

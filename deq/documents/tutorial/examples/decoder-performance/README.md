@@ -34,8 +34,9 @@ python deq/documents/tutorial/examples/decoder-performance/plot.py \
 
 Each decoder configuration (`--series`: `mwpf`, `mwpm`, `persistent`,
 `persistent_mwpf`, `block`, `block_mwpf`) runs `deq simulate ler --strict-timing`
-on brickwalls of width 1, 2, 4, ... with distance 7, `p=0.001`, 50 layers, and
-fresh samples at every width. Each gadget is announced two blocks before its
+on brickwalls of width 1, 2, 4, ... with distance 7, `p=0.001`, and 50 layers.
+`--fast-dem` draws fresh samples for every run from the program's error model,
+on every CPU before the shot's clock starts, so no Stim circuit is built. Each gadget is announced two blocks before its
 measurements arrive. A readout's latency runs from its last scheduled input to
 the moment its window commits. A configuration stops after its first width with
 a mean latency above one second. Every task runs in its own process under
@@ -58,9 +59,12 @@ python deq/documents/tutorial/examples/decoder-performance/evaluate_ler.py \
     --jobs 1 --threads 24 --memory-gib 48 --results target/deq-ler/ler-results.json
 ```
 
-MWPM and MWPF run `deq simulate ler` at doubling widths until each collects 20
-logical errors per point, stopping once the whole-program error rate exceeds
-80%. Add `--plot-only` to redraw the figure from saved results.
+MWPM and MWPF each run `deq simulate ler` twice, once sampling with Stim and
+once with fast-DEM samples (`--fast-dem`), at doubling widths until each curve
+collects 20 logical errors per point, stopping once the whole-program error
+rate exceeds 80%. Matching curves check that the fast-DEM sampler, which takes
+its noiseless reference from the assertions, reproduces Stim's error rates.
+Add `--plot-only` to redraw the figure from saved results.
 
 ## Programs with millions of logical gates
 
@@ -80,7 +84,7 @@ deq simulate timing target/gigaquop/10m/circuit.deq.jit.gz target/gigaquop/10m/s
 `generate_large_jit.py` compiles a short template and repeats its two-layer
 period, so generation never compiles the whole program. `deq sample --fast-dem`
 samples from the program's error model and its `ASSERT_EQ` values, which must
-therefore be correct (see
+therefore be correct, on every CPU unless `--jobs` limits it (see
 [timed simulation](../../chapters/timed-simulation.md#sampling-programs-too-large-for-stim)).
 Each step uses memory independent of the program's length. Drop `--untimed` and
 add `--registration-lead-seconds 0.14` to deliver measurements on schedule.
@@ -90,7 +94,8 @@ add `--registration-lead-seconds 0.14` to deliver measurements on schedule.
 The JIT controller cannot keep up with such programs in real time; the `block`
 coordinator can. Here the static controller streams a compact static library
 (`--static`) from disk, and the sampler feeds shots through a FIFO without
-storing them:
+storing them. One sampling thread on a CPU of its own keeps ahead of real time
+without competing with the decoders:
 
 ```bash
 python deq/documents/tutorial/examples/decoder-performance/generate_large_jit.py \
@@ -98,7 +103,7 @@ python deq/documents/tutorial/examples/decoder-performance/generate_large_jit.py
     --block-seconds 0.007 --use-3aux --noise measurement --probability 1e-5 --static
 mkfifo samples.fifo
 taskset -c 23 deq-runtime-cli sample-jit target/gigaquop/w128-3aux-10m/circuit.deq.jit.gz \
-    samples.fifo --shots 10 --seed 1 &
+    samples.fifo --shots 10 --seed 1 --threads 1 &
 deq-runtime-cli server --addr '[::1]:0' --decoder mwpm \
     --decoder-config '{"pools":[{"cpus":"8-19","max_initializations":2,"idle_spin_us":1000000}]}' \
     --coordinator block --coordinator-config '{}' \
@@ -141,7 +146,8 @@ shortens that wait.
 
 To decode a shot repeatedly or elsewhere, store it with free bits fixed to 0,
 which keeps the detection events and logical outcomes and compresses well (a
-10-million-CNOT shot shrinks from 40 GB to 1.5 GB):
+10-million-CNOT shot shrinks from 40 GB to 1.5 GB). Stored shots are sampled on
+every CPU, over 30 times faster than real time on 22 threads:
 
 ```bash
 deq-runtime-cli sample-jit target/gigaquop/w128-3aux-10m/circuit.deq.jit.gz \
