@@ -45,8 +45,8 @@ impl SharedDecodingHypergraph {
         let binding = self
             .binding
             .get_or_init(|| {
-                validation::validate_hypergraph(&self.hypergraph).map_err(Status::invalid_argument)?;
                 backend.validate(&self.hypergraph).map_err(Status::invalid_argument)?;
+                validation::validate_hypergraph(&self.hypergraph).map_err(Status::invalid_argument)?;
                 Ok(Binding {
                     decoder,
                     prepared: OnceLock::new(),

@@ -3,14 +3,14 @@
 use super::collection::StatePins;
 use super::scoring::{CausalGapProblem, original_scoring_baseline};
 use super::{ErrorModel, ForcedGapStrategy, Gadget, GadgetState, WindowCoordinator, trace};
-use crate::coordinator::decoder_cache_key::{ErrorModelFingerprint, etype_digest};
+use crate::coordinator::DecoderCacheKey;
+use crate::coordinator::decoder_cache_key::{ErrorModelFingerprint, etype_digest, fingerprints_with_digests};
 use crate::coordinator::loss_handler::{RawLossSite, has_loss_model};
 use crate::coordinator::reweight_handler::{
     ProjectedErrors, apply_reweights, correction_weights, decode_projected, deduplicate_decoder_input,
     edge_isolated_vertices, hard_decoding_hypergraph, ignore_edge_isolated_history_vertices, load_projected_decoder,
     prepare_decoder, probability_reweights,
 };
-use crate::coordinator::{DecoderCacheKey, build_modifier_fingerprints};
 use crate::decoder::SharedDecodingHypergraph;
 use crate::decoder::blackbox_decoder::{self, DecodingHypergraph, Hyperedge, ParityFactor};
 use crate::decoder::blackbox_util::assert_parity_factor;
@@ -932,6 +932,45 @@ impl WindowCoordinator {
         }
     }
 
+    /// Handles stay queued until their unloading succeeds.
+    pub(super) async fn unload_retired_prepared_windows(&self, handles: &mut Vec<u64>) -> Result<(), Status> {
+        if !handles.is_empty() {
+            self.decoder.unload_hypergraphs(handles).await?;
+            handles.clear();
+        }
+        Ok(())
+    }
+
+    async fn cache_persistent_prepared_window(
+        &self,
+        key: DecoderCacheKey,
+        prepared: &Arc<PreparedWindow>,
+        retired_handles: &mut Vec<u64>,
+    ) -> Result<bool, Status> {
+        {
+            let mut cached = self.persistent_prepared_windows.lock().unwrap();
+            if cached.len() == cached.cap().get() {
+                let inactive = cached
+                    .iter()
+                    .rev()
+                    .find(|(_, window)| Arc::strong_count(window) == 1)
+                    .map(|(key, _)| key.clone());
+                let Some(inactive) = inactive else { return Ok(false) };
+                let evicted = cached.pop(&inactive).unwrap();
+                if let Some(&hid) = evicted.loaded_hid.get() {
+                    retired_handles.push(hid);
+                }
+            }
+        }
+        // Keep the handle in coordinator-owned state across cancellation, and unload before admitting its replacement.
+        self.unload_retired_prepared_windows(retired_handles).await?;
+        self.persistent_prepared_windows
+            .lock()
+            .unwrap()
+            .put(key, Arc::clone(prepared));
+        Ok(true)
+    }
+
     async fn decode_temporary(
         &self,
         hypergraph: Arc<SharedDecodingHypergraph>,
@@ -945,7 +984,7 @@ impl WindowCoordinator {
         span.add_event(Event::new("decoding").with_property(|| {
             (
                 "type",
-                if self.config.persistent_decoder {
+                if self.config.persistent_decoder && prepared_window.is_some() {
                     "persistent_prepared"
                 } else {
                     "temporary"
@@ -1078,13 +1117,14 @@ impl WindowCoordinator {
                 .await;
             // Cache hits must not enter an async handoff queue behind graph preparation.
             let cached = self.cached_prepared_window(&key);
-            let (prepared, cache_hit) = if let Some(prepared) = cached {
-                (prepared, true)
+            let (prepared, cache_hit, reuse_loaded_decoder) = if let Some(prepared) = cached {
+                (prepared, true, self.config.persistent_decoder)
             } else {
-                let _preparation = self.prepared_window_preparation.lock().await;
+                let mut retired_handles = self.prepared_window_preparation.lock().await;
+                self.unload_retired_prepared_windows(&mut retired_handles).await?;
                 let cached = self.cached_prepared_window(&key);
                 if let Some(prepared) = cached {
-                    (prepared, true)
+                    (prepared, true, self.config.persistent_decoder)
                 } else {
                     let prepared = self
                         .prepare_window(
@@ -1096,15 +1136,14 @@ impl WindowCoordinator {
                             deduplicate,
                         )
                         .await;
-                    if self.config.persistent_decoder {
-                        self.persistent_prepared_windows
-                            .lock()
-                            .unwrap()
-                            .insert(key, Arc::clone(&prepared));
+                    let reuse_loaded_decoder = if self.config.persistent_decoder {
+                        self.cache_persistent_prepared_window(key, &prepared, &mut retired_handles)
+                            .await?
                     } else {
                         self.prepared_windows.lock().unwrap().put(key, Arc::clone(&prepared));
-                    }
-                    (prepared, false)
+                        false
+                    };
+                    (prepared, false, reuse_loaded_decoder)
                 }
             };
             span.add_property(|| ("prepared_window", if cache_hit { "hit" } else { "miss" }));
@@ -1120,7 +1159,7 @@ impl WindowCoordinator {
                     None,
                     decoder_seed,
                     span,
-                    Some(&prepared),
+                    reuse_loaded_decoder.then_some(prepared.as_ref()),
                 )
                 .await?;
             if self.config.assert_parity_factor {
@@ -1143,12 +1182,23 @@ impl WindowCoordinator {
         };
         let cache_key = if self.config.persistent_decoder && logical_flips_are_cacheable {
             let error_model_types = self.error_model_types.read().await;
+            let stored_digests = self.referenced_error_remotes.read().await;
             // Construction-time modifiers define the base graph and therefore
             // its cache identity. Outcomes.modifiers are shot-scoped assignments
             // projected below; including them here would defeat decoder reuse.
             Some(DecoderCacheKey {
                 relative_program: relative_program.clone(),
-                error_model_fingerprints: build_modifier_fingerprints(mapping, error_models, &error_model_types),
+                error_model_fingerprints: fingerprints_with_digests(
+                    mapping,
+                    error_models,
+                    &error_model_types,
+                    |model_type| {
+                        stored_digests
+                            .get(&model_type.etype)
+                            .and_then(|cached| cached.digest_for_type(model_type))
+                            .unwrap_or_else(|| etype_digest(model_type))
+                    },
+                ),
                 committing_local_cids: committing_local_cids_sorted(committing_cids, mapping),
                 logical_flip_signature: logical_flip_signature(logical_targets, mapping),
             })

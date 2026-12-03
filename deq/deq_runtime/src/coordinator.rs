@@ -128,6 +128,20 @@ where
     Ok(tonic::Response::new(Box::pin(readouts)))
 }
 
+/// One solving problem and one ready preparation per worker; input waits do not consume this budget.
+const READY_PROBLEMS_PER_WORKER: usize = 2;
+
+pub(crate) fn ready_decoding_capacity(decoder: &DynDecoder, gap_decoder: Option<&DynDecoder>) -> usize {
+    decoder
+        .execution_capacity()
+        .or_else(|| gap_decoder.and_then(DynDecoder::execution_capacity))
+        .map_or(tokio::sync::Semaphore::MAX_PERMITS, |workers| {
+            workers
+                .saturating_mul(READY_PROBLEMS_PER_WORKER)
+                .min(tokio::sync::Semaphore::MAX_PERMITS)
+        })
+}
+
 /// Latches the first seed for a shot and rejects later differences.
 /// `None` means no call yet; `Some(None)` latches an absent seed.
 pub(crate) fn accept_decoder_seed(slot: &mut Option<Option<u64>>, decoder_seed: Option<u64>) -> Result<(), Status> {

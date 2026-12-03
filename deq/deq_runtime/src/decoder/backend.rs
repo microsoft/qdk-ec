@@ -91,6 +91,7 @@ pub trait DecoderInstance {
     }
 
     /// Validates constraints imposed by a specific decoder backend.
+    /// Runs before common validation and must handle structurally invalid input.
     ///
     /// # Errors
     ///
@@ -154,7 +155,8 @@ pub trait DecoderBackend: Send + Sync {
 
     fn features(&self) -> DecoderFeatures;
 
-    /// Check that the backend can represent a structurally valid graph.
+    /// Check that the backend can represent the graph.
+    /// Runs before common validation and must handle structurally invalid input.
     ///
     /// # Errors
     /// Describes why the backend rejects the graph.

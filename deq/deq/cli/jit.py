@@ -739,6 +739,7 @@ def _expand_program_calls(
     *wire_counter* is a mutable ``[next_id]`` used to allocate fresh wire IDs.
     *expanding* tracks the call stack for cycle detection.
     *gadget_types* supplies port counts for positional calls inside sub-programs.
+    *call_types* shares declared sub-program interfaces throughout the expansion.
     """
     from deqagram import (
         ConditionalCorrection,
@@ -854,7 +855,6 @@ def _expand_program_calls(
                 clock.schedule.statements[id(application)] = clock.schedule.statements[id(item)]
             normalized.append(application)
         sub_body = normalized
-        _validate_program_ports(sub_prog, sub_body, gadget_types, port_types)
         sub_in, sub_out = list(sub_inputs), list(sub_outputs)
         if caller_indices is not None:
             if len(caller_indices) != max(len(sub_in), len(sub_out)):

@@ -261,11 +261,13 @@ mod linux {
         assert_eq!(DESTROYED.load(Ordering::Relaxed), 2);
     }
 
+    #[cfg(any(feature = "relay-bp", feature = "mwpm", feature = "mwpf", feature = "tesseract"))]
     #[tokio::test]
     async fn pooled_native_backends_preserve_protocol_results() {
         use crate::decoder::DecoderType;
-        #[cfg_attr(not(any(feature = "mwpm", feature = "mwpf", feature = "tesseract")), allow(unused_mut))]
-        let mut kinds = vec![DecoderType::BlackBoxRelayBP, DecoderType::BlackBoxRelayBpF32];
+        let mut kinds = Vec::new();
+        #[cfg(feature = "relay-bp")]
+        kinds.extend([DecoderType::BlackBoxRelayBP, DecoderType::BlackBoxRelayBpF32]);
         #[cfg(feature = "mwpm")]
         kinds.extend([DecoderType::BlackBoxMwpm, DecoderType::BlackBoxUf]);
         #[cfg(feature = "mwpf")]

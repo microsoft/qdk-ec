@@ -911,7 +911,7 @@ impl Planner {
     }
 
     /// Gadgets kept for later instructions and unplanned windows.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "mwpm"))]
     pub fn kept(&self) -> usize {
         self.records.len()
     }

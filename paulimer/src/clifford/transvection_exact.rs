@@ -19,7 +19,7 @@ use binar::matrix::AlignedBitMatrix;
 use binar::vec::AlignedBitVec;
 use binar::{Bitwise, BitwiseMut, BitwisePair, BitwisePairMut, IndexSet};
 
-use super::transvection::{assign_positive_hermitian_phase, symplectic_basis};
+use super::transvection::{assign_positive_hermitian_phase, pauli_from_vector, symplectic_basis};
 use super::{Clifford, CliffordMutable, CliffordUnitary, PreimageViews};
 use crate::{Pauli, SparsePauli};
 
@@ -110,7 +110,7 @@ pub fn clifford_to_transvections_minimal(clifford: &CliffordUnitary) -> Transvec
     let vectors = minimal_decomposition(&action, qubit_count);
     let transvections = vectors
         .iter()
-        .map(|vector| vector_to_pauli(vector, qubit_count))
+        .map(|vector| pauli_from_vector(vector, qubit_count))
         .collect::<Vec<_>>();
     let pauli_correction = final_pauli_correction(clifford, &transvections);
     TransvectionDecomposition {
@@ -157,14 +157,9 @@ fn action_matrix(clifford: &CliffordUnitary) -> AlignedBitMatrix {
     let mut matrix = AlignedBitMatrix::zeros(dimension, dimension);
     for (row, basis) in symplectic_basis(qubit_count).enumerate() {
         let image = clifford.image(&basis);
-        for qubit in 0..qubit_count {
-            if image.x_bits().index(qubit) {
-                matrix.set((row, qubit), true);
-            }
-            if image.z_bits().index(qubit) {
-                matrix.set((row, qubit_count + qubit), true);
-            }
-        }
+        let mut matrix_row = matrix.row_mut(row);
+        matrix_row.assign_with_offset(image.x_bits(), 0, qubit_count);
+        matrix_row.assign_with_offset(image.z_bits(), qubit_count, qubit_count);
     }
     matrix
 }
@@ -194,16 +189,8 @@ fn transvection_matrix(vector: &AlignedBitVec, qubit_count: usize) -> AlignedBit
 /// The vector `ṽ` with `x·ṽᵀ = ⟨x, v⟩` for every `x`: the `x` and `z` halves of `v` swapped.
 fn symplectic_dual(vector: &AlignedBitVec, qubit_count: usize) -> AlignedBitVec {
     let mut dual = AlignedBitVec::zeros(2 * qubit_count);
-    for bit in vector.support() {
-        dual.assign_index(
-            if bit < qubit_count {
-                bit + qubit_count
-            } else {
-                bit - qubit_count
-            },
-            true,
-        );
-    }
+    dual.assign_from_interval(vector, qubit_count, qubit_count);
+    dual.assign_with_offset(vector, qubit_count, qubit_count);
     dual
 }
 
@@ -218,15 +205,8 @@ fn residue_matrix(action: &AlignedBitMatrix, qubit_count: usize) -> AlignedBitMa
         } else {
             row - qubit_count
         };
-        for column in 0..dimension {
-            let mut bit = action.get((swapped, column));
-            if swapped == column {
-                bit ^= true;
-            }
-            if bit {
-                residue.set((row, column), true);
-            }
-        }
+        residue.row_mut(row).assign(&action.row(swapped));
+        residue.negate((row, swapped));
     }
     residue
 }
@@ -241,11 +221,7 @@ fn row_reduce_with_transform(matrix: &AlignedBitMatrix) -> (AlignedBitMatrix, Al
     let columns = matrix.column_count();
     let mut augmented = AlignedBitMatrix::zeros(rows, columns + rows);
     for row in 0..rows {
-        for column in 0..columns {
-            if matrix.get((row, column)) {
-                augmented.set((row, column), true);
-            }
-        }
+        augmented.row_mut(row).assign_with_offset(&matrix.row(row), 0, columns);
         augmented.set((row, columns + row), true);
     }
     let mut pivot_row = 0;
@@ -265,16 +241,11 @@ fn row_reduce_with_transform(matrix: &AlignedBitMatrix) -> (AlignedBitMatrix, Al
     let mut basis = AlignedBitMatrix::zeros(rank, columns);
     let mut transform = AlignedBitMatrix::zeros(rank, rows);
     for row in 0..rank {
-        for column in 0..columns {
-            if augmented.get((row, column)) {
-                basis.set((row, column), true);
-            }
-        }
-        for column in 0..rows {
-            if augmented.get((row, columns + column)) {
-                transform.set((row, column), true);
-            }
-        }
+        let augmented_row = augmented.row(row);
+        basis.row_mut(row).assign_with_offset(&augmented_row, 0, columns);
+        transform
+            .row_mut(row)
+            .assign_from_interval(&augmented_row, columns, rows);
     }
     (basis, transform)
 }
@@ -782,20 +753,6 @@ fn find_fix_vector(
         }
     }
     unreachable!("no residue fix vector exists for this non-triangularizable core")
-}
-
-/// Converts a `2n`-bit symplectic vector into a positive Hermitian Pauli (`x`-bits in `[0, n)`,
-/// `z`-bits in `[n, 2n)`).
-fn vector_to_pauli(vector: &AlignedBitVec, qubit_count: usize) -> SparsePauli {
-    let x_bits: IndexSet = vector.support().take_while(|&bit| bit < qubit_count).collect();
-    let z_bits: IndexSet = vector
-        .support()
-        .filter(|&bit| bit >= qubit_count)
-        .map(|bit| bit - qubit_count)
-        .collect();
-    let mut pauli = SparsePauli::from_bits(x_bits, z_bits, 0);
-    assign_positive_hermitian_phase(&mut pauli);
-    pauli
 }
 
 #[cfg(test)]

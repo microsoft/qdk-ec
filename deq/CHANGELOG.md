@@ -33,18 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** check plugins receive parser-native values, including `Decimal`.
 - The Python parser keeps decorators on corrections and rejects dangling ones.
 - Simulators call the controller in process unless `--simulator-use-remote-client`.
-- Compiling and canonicalizing large programs is faster, with
-  byte-identical output. Error rows are projected through per-measurement indices,
-  Pauli conversions visit only non-identity qubits, flow analysis builds its
-  symplectic system sparsely, the Heisenberg walk applies whole instructions,
-  `merge` resolves checks and effects through precomputed tables, and program
-  expansion and merging pause cyclic garbage collection while they build.
+- Monolithic decoding reuses error-model hashes across shots. In a 100-round
+  distance-5 surface-code benchmark, MWPM decoded 1,000 shots ~6× faster.
 
 ### Fixed
 - Strict-timing deliveries wake on time.
 - PROGRAM Stim exports stream to disk instead of staying in memory.
 
-## [0.8.0] - 2026-11-10
+## [0.8.0] - 2026-11-18
 
 ### Added
 - `GetMemoryStats` RPCs and Python `memory_stats()` methods for coordinators and
@@ -59,6 +55,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   generation, and the Python `benchmark` extra.
 
 ### Changed
+- The Rust runtime now has no default features. Enable the CLI and optional
+  decoder backends explicitly; Python wheels retain their full feature set.
+- Compiling and canonicalizing large programs is faster, with
+  byte-identical output. Error rows are projected through per-measurement indices,
+  Pauli conversions visit only non-identity qubits, flow analysis builds its
+  symplectic system sparsely, the Heisenberg walk applies whole instructions,
+  `merge` resolves checks and effects through precomputed tables, and program
+  expansion and merging pause cyclic garbage collection while they build.
 - **Breaking:** replaced the JIT controller's `cache_enabled` option with
   `cache_limit_ratio`. The default is 10 entries per registered JIT gadget type.
   The old option is rejected.
@@ -75,6 +79,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cancellation-safe worker admission and lower-latency task scheduling.
 
 ### Fixed
+- Relay-BP reports nonconvergence as a backend error instead of returning a
+  correction. Oversized or malformed decoder graphs are rejected before
+  backend construction, including when using thread pooling.
 - Avoid unused static compilation for `simulate ler --simulator jit-static`
   and avoid copying compiler state into Python batch-worker processes.
 - Reuse reset, retired physical qubits in PROGRAM Stim exports instead of
@@ -84,7 +91,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserve the first background JIT failure
 - Preserve active dependencies and retained logical readouts during collection
 - Keep input publication progressing independently of pending readout requests
-- Report Relay-BP nonconvergence as a backend failure
 - Propagate spawned simulator panics to a nonzero CLI exit after flushing tracing
 - Normalize Zig compiler target-option spellings for Linux native builds.
 

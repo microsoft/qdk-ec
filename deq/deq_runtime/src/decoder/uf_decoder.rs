@@ -43,8 +43,8 @@ impl DecoderInstance for UfDecoderInstance {
     }
 
     fn validate_hypergraph(hypergraph: &DecodingHypergraph, config: &serde_json::Value) -> Result<(), String> {
-        let _: UfDecoderConfig = serde_json::from_value(config.clone()).map_err(|error| error.to_string())?;
-        MwpmDecoderInstance::validate_hypergraph(hypergraph, config)
+        let config: UfDecoderConfig = serde_json::from_value(config.clone()).map_err(|error| error.to_string())?;
+        MwpmDecoderInstance::validate_with_config(hypergraph, &config.into_mwpm_config())
     }
 
     fn new(hypergraph: &DecodingHypergraph, config: &serde_json::Value) -> Self {
@@ -66,6 +66,16 @@ impl DecoderInstance for UfDecoderInstance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_rejects_invalid_configuration_before_constructing_solvers() {
+        let graph = DecodingHypergraph {
+            vertex_num: 0,
+            hyperedges: vec![],
+        };
+        assert!(UfDecoderInstance::prepare(&graph, &serde_json::json!({"max_half_weight": 0})).is_err());
+        assert!(UfDecoderInstance::prepare(&graph, &serde_json::json!({"max_tree_size": 1})).is_err());
+    }
 
     #[test]
     fn preserves_mwpm_tuning_except_for_fixed_tree_limit() {

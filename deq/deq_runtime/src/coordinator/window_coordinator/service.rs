@@ -979,6 +979,10 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
             let mut token = self.cancellation.write().await;
             *token = CancellationToken::new();
         }
+        {
+            let mut retired_handles = self.prepared_window_preparation.lock().await;
+            self.unload_retired_prepared_windows(&mut retired_handles).await?;
+        }
         if flags.reset_library {
             self.port_types.write().await.clear();
             self.gadget_types.write().await.clear();

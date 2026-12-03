@@ -39,8 +39,10 @@ pub enum DecoderType {
     #[cfg_attr(feature = "cli", value(name = "huf", alias = "black-box-huf"))]
     BlackBoxHuf,
     /// using the public `relay-bp` crate as a blackbox (default f64)
+    #[cfg(feature = "relay-bp")]
     #[cfg_attr(feature = "cli", value(name = "relay-bp", alias = "black-box-relay-bp"))]
     BlackBoxRelayBP,
+    #[cfg(feature = "relay-bp")]
     #[cfg_attr(feature = "cli", value(name = "relay-bp-f32", alias = "black-box-relay-bp-f32"))]
     BlackBoxRelayBpF32,
     /// using a Python-defined decoder as a blackbox
@@ -71,7 +73,9 @@ impl crate::controller::ParseByName for DecoderType {
             "uf" | "black-box-uf" => Some(Self::BlackBoxUf),
             #[cfg(feature = "mwpf")]
             "huf" | "black-box-huf" => Some(Self::BlackBoxHuf),
+            #[cfg(feature = "relay-bp")]
             "relay-bp" | "black-box-relay-bp" => Some(Self::BlackBoxRelayBP),
+            #[cfg(feature = "relay-bp")]
             "relay-bp-f32" | "black-box-relay-bp-f32" => Some(Self::BlackBoxRelayBpF32),
             #[cfg(feature = "python")]
             "python" | "black-box-python" => Some(Self::BlackBoxPython),
@@ -86,14 +90,9 @@ impl crate::controller::ParseByName for DecoderType {
 
     fn variant_names() -> Vec<&'static str> {
         #[allow(unused_mut)]
-        let mut names = vec![
-            "naive",
-            "relay-bp",
-            "relay-bp-f32",
-            "black-box-naive",
-            "black-box-relay-bp",
-            "black-box-relay-bp-f32",
-        ];
+        let mut names = vec!["naive", "black-box-naive"];
+        #[cfg(feature = "relay-bp")]
+        names.extend(["relay-bp", "relay-bp-f32", "black-box-relay-bp", "black-box-relay-bp-f32"]);
         #[cfg(feature = "mwpm")]
         names.extend(["mwpm", "uf", "black-box-mwpm", "black-box-uf"]);
         #[cfg(feature = "mwpf")]
@@ -134,6 +133,7 @@ pub mod mwpf_decoder;
 pub mod mwpm_decoder;
 #[cfg(feature = "python")]
 pub mod python_decoder;
+#[cfg(feature = "relay-bp")]
 pub mod relay_bp_decoder;
 #[cfg(feature = "tesseract")]
 pub mod tesseract_decoder;
@@ -192,7 +192,9 @@ impl DecoderType {
             Self::BlackBoxUf => Arc::new(InstanceBackend::<uf_decoder::UfDecoderInstance>::new(config)),
             #[cfg(feature = "mwpf")]
             Self::BlackBoxHuf => Arc::new(InstanceBackend::<huf_decoder::HufDecoderInstance>::new(config)),
+            #[cfg(feature = "relay-bp")]
             Self::BlackBoxRelayBP => Arc::new(InstanceBackend::<relay_bp_decoder::RelayBPDecoderInstance<f64>>::new(config)),
+            #[cfg(feature = "relay-bp")]
             Self::BlackBoxRelayBpF32 => {
                 Arc::new(InstanceBackend::<relay_bp_decoder::RelayBPDecoderInstance<f32>>::new(config))
             }
@@ -231,7 +233,16 @@ impl DecoderType {
                     String::new()
                 }
             }
-            + &*help_message::<relay_bp_decoder::RelayBPDecoderConfig>("RelayBPDecoderConfig:")
+            + &*{
+                #[cfg(feature = "relay-bp")]
+                {
+                    help_message::<relay_bp_decoder::RelayBPDecoderConfig>("RelayBPDecoderConfig:")
+                }
+                #[cfg(not(feature = "relay-bp"))]
+                {
+                    String::new()
+                }
+            }
             + &*{
                 #[cfg(feature = "python")]
                 {
@@ -412,7 +423,9 @@ mod tests {
         let backends = [
             DecoderType::BlackBoxNaive,
             DecoderType::Mock,
+            #[cfg(feature = "relay-bp")]
             DecoderType::BlackBoxRelayBP,
+            #[cfg(feature = "relay-bp")]
             DecoderType::BlackBoxRelayBpF32,
             #[cfg(feature = "mwpm")]
             DecoderType::BlackBoxMwpm,
@@ -476,7 +489,9 @@ mod tests {
             ("uf", "black-box-uf", DecoderType::BlackBoxUf),
             #[cfg(feature = "mwpf")]
             ("huf", "black-box-huf", DecoderType::BlackBoxHuf),
+            #[cfg(feature = "relay-bp")]
             ("relay-bp", "black-box-relay-bp", DecoderType::BlackBoxRelayBP),
+            #[cfg(feature = "relay-bp")]
             ("relay-bp-f32", "black-box-relay-bp-f32", DecoderType::BlackBoxRelayBpF32),
             #[cfg(feature = "python")]
             ("python", "black-box-python", DecoderType::BlackBoxPython),

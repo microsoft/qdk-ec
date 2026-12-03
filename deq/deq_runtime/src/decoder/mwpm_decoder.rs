@@ -94,6 +94,21 @@ impl MwpmDecoderInstance {
         Ok(Arc::new(move |_, _| Self::from_prepared(&prepared)))
     }
 
+    pub(crate) fn validate_with_config(hypergraph: &DecodingHypergraph, config: &MwpmDecoderConfig) -> Result<(), String> {
+        if config.max_half_weight == 0 {
+            return Err("max_half_weight must be positive".into());
+        }
+        for (edge_index, hyperedge) in hypergraph.hyperedges.iter().enumerate() {
+            if hyperedge.vertices.len() <= 2 && hyperedge.probability > 0.5 {
+                return Err(format!(
+                    "MWPM hyperedge {edge_index} probability must not exceed 0.5, got {}",
+                    hyperedge.probability
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn with_initializer(
         initializer: &SolverInitializer,
         max_tree_size: Option<usize>,
@@ -132,18 +147,7 @@ impl DecoderInstance for MwpmDecoderInstance {
 
     fn validate_hypergraph(hypergraph: &DecodingHypergraph, config: &serde_json::Value) -> Result<(), String> {
         let config: MwpmDecoderConfig = serde_json::from_value(config.clone()).map_err(|error| error.to_string())?;
-        if config.max_half_weight == 0 {
-            return Err("max_half_weight must be positive".into());
-        }
-        for (edge_index, hyperedge) in hypergraph.hyperedges.iter().enumerate() {
-            if hyperedge.vertices.len() <= 2 && hyperedge.probability > 0.5 {
-                return Err(format!(
-                    "MWPM hyperedge {edge_index} probability must not exceed 0.5, got {}",
-                    hyperedge.probability
-                ));
-            }
-        }
-        Ok(())
+        Self::validate_with_config(hypergraph, &config)
     }
 
     fn new(hypergraph: &DecodingHypergraph, config: &serde_json::Value) -> Self {
@@ -335,6 +339,42 @@ mod tests {
     use crate::decoder::blackbox_decoder::Hyperedge;
     use crate::misc::bit_vector::from_sparse_indices;
     use serde_json::json;
+
+    #[test]
+    fn prepared_instances_share_graph_data_without_sharing_solver_state() {
+        let graph = DecodingHypergraph {
+            vertex_num: 3,
+            hyperedges: [(0, 0.0), (0, 0.1), (2, 0.1)]
+                .into_iter()
+                .map(|(vertex, probability)| Hyperedge {
+                    vertices: vec![vertex],
+                    probability,
+                    observable_flips: None,
+                })
+                .collect(),
+        };
+        let config = json!({});
+        let prepared = MwpmDecoderInstance::prepare(&graph, &config).unwrap();
+        let mut first = prepared(&graph, &config);
+        let mut second = prepared(&graph, &config);
+        assert!(Arc::ptr_eq(&first.solver_edge_to_hyperedge, &second.solver_edge_to_hyperedge));
+        assert!(Arc::ptr_eq(&first.components, &second.components));
+
+        for (first_vertex, first_edge, second_vertex, second_edge) in [(0, 1, 2, 2), (2, 2, 0, 1)] {
+            let first_syndrome = from_sparse_indices(3, &[first_vertex]);
+            let second_syndrome = from_sparse_indices(3, &[second_vertex]);
+            let request = |syndrome| DecodeRequest {
+                syndrome,
+                decoder_seed: None,
+                reweights: &[],
+                loss: None,
+            };
+            assert_eq!(first.decode(request(&first_syndrome)).unwrap().subgraph, vec![first_edge]);
+            assert_eq!(second.decode(request(&second_syndrome)).unwrap().subgraph, vec![second_edge]);
+            first.reset();
+            second.reset();
+        }
+    }
 
     #[test]
     fn initializer_filtering_preserves_solver_input_and_original_edge_indices() {
