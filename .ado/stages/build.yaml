@@ -12,6 +12,10 @@ parameters:
   - name: buildWasm
     type: boolean
     default: true
+  # Gate QDK's Python tests against the Linux x86_64 wheels
+  - name: testQdk
+    type: boolean
+    default: true
 
 stages:
   - stage: build
@@ -405,3 +409,64 @@ stages:
         - template: ../templates/build-wasm-wheels-steps.yaml
           parameters:
             pythonVersion: "3.14"
+
+    # QDK's Python tests, run against the Linux x86_64 wheels with the latest
+    # stable and dev QDK. pip picks these wheels only where QDK's version pins
+    # allow, so a failure means this release breaks QDK: bump the minor version
+    # instead of the patch version.
+    - ${{ if eq(parameters.testQdk, true) }}:
+      - job: test_qdk
+        displayName: Test QDK
+        dependsOn:
+        - linux_x86_64
+        - ${{ if eq(parameters.buildDeqRuntime, true) }}:
+          - linux_x86_64_deq_runtime
+        strategy:
+          matrix:
+            stable:
+              qdkRequirement: "qdk[ec]"
+            # A pre-release bound admits QDK dev builds without admitting
+            # pre-releases of QDK's dependencies, as --pre would.
+            dev:
+              qdkRequirement: "qdk[ec]>=0.0.0.dev0"
+        pool:
+          name: "Azure-Pipelines-DevTools-EO"
+          image: "ubuntu-latest"
+          os: linux
+        templateContext:
+          inputs:
+          - input: pipelineArtifact
+            artifactName: linux_x86_64-wheels
+            targetPath: $(Agent.TempDirectory)/wheels
+          - ${{ if eq(parameters.buildDeqRuntime, true) }}:
+            - input: pipelineArtifact
+              artifactName: linux_x86_64-deq-runtime-wheels
+              targetPath: $(Agent.TempDirectory)/wheels
+        steps:
+        - task: UsePythonVersion@0
+          inputs:
+            versionSpec: "3.11"
+          displayName: Use Python 3.11
+
+        - task: PipAuthenticate@1
+          inputs:
+            artifactFeeds: $(pypiArtifactFeed)
+          displayName: Authenticate pip with ADO feed
+
+        - bash: |
+            set -euo pipefail
+            # deq also installs deqagram and deq-runtime, which QDK's decoder tests use.
+            python -m pip install --find-links "$(Agent.TempDirectory)/wheels" "$(qdkRequirement)" deq
+            python -m pip list | grep -Ei '^(qdk|qodec|paulimer|binar|deq|deqagram|deq-runtime) '
+            # QDK tags only its minor releases (vX.Y.0) and publishes dev builds from main.
+            qdk_version="$(python -c 'from importlib.metadata import version; print(version("qdk"))')"
+            case "$qdk_version" in
+              *.dev*) qdk_ref=main ;;
+              *) qdk_ref="v${qdk_version%.*}.0" ;;
+            esac
+            git clone --depth 1 --branch "$qdk_ref" https://github.com/microsoft/qdk.git "$(Agent.TempDirectory)/qdk"
+            cd "$(Agent.TempDirectory)/qdk/source/qdk_package"
+            python -m pip install -r test_requirements.txt
+            cd tests
+            python -m pytest
+          displayName: Run QDK Python tests

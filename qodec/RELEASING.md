@@ -81,3 +81,8 @@ checkout and require CI to pass for the release commit.
 Publication uses the parent [release pipeline](../.ado/publish.yaml), not the
 version-bump command. Keep the binding crates unpublished as Rust packages.
 Create release tags only on reviewed, merged commits.
+
+Before publication, the pipeline's `testQdk` gate runs QDK's Python tests
+against the release wheels with the latest stable and dev QDK. QDK's version
+pins still apply, so a version outside them is not tested. If a patch release
+fails this gate, it breaks QDK: release a minor version instead.
