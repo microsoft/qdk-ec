@@ -856,6 +856,11 @@ class Circuit:
     This is a programmatic pauliverse circuit, not a parser for Stim circuit
     text. It accepts Clifford, Pauli, measurement, and outcome-conditioned
     operations through the same method names as the simulator classes.
+
+    Recording raises ``ValueError`` for malformed gate supports, non-bijective
+    permutations, unavailable outcome references, and non-Hermitian observables.
+    Controlled-Pauli operands must commute. Invalid operations are not appended.
+    Qubit labels can grow the circuit; input and output ports must each be distinct.
     """
 
     def __new__(cls) -> "Circuit": ...
@@ -899,8 +904,8 @@ def action_of(
     """Compute the logical action of a recorded stabilizer circuit.
 
     Raises:
-        ValueError: If simulation fails or an omitted auxiliary qubit remains
-            entangled with the input/output Choi state.
+        ValueError: If either port repeats a qubit, simulation fails, or an
+            omitted auxiliary qubit remains entangled with the input/output Choi state.
     """
     ...
 

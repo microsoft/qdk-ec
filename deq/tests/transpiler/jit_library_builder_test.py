@@ -4,7 +4,6 @@ import warnings
 from pathlib import Path
 
 import pytest
-import stim
 
 from deqagram import CodeDefinition, GadgetDefinition, Instruction, ProgramDefinition
 from deq.circuit.parser import parse, parse_file, render_and_parse_file
@@ -1379,7 +1378,7 @@ def test_compose_rejects_non_gtype_decorator() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with pytest.raises(
-            ValueError, match="only @GTYPE, @REPROPAGATE and @PRIVATE are supported"
+            ValueError, match="only @GTYPE and @PRIVATE are supported"
         ):
             build_jit_library(parse(source))
 
@@ -1477,7 +1476,7 @@ def test_unrecognized_compose_decorator_raises() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with pytest.raises(
-            ValueError, match="only @GTYPE, @REPROPAGATE and @PRIVATE are supported"
+            ValueError, match="only @GTYPE and @PRIVATE are supported"
         ):
             build_jit_library(parse(source))
 
@@ -2272,13 +2271,16 @@ def test_build_jit_program_drives_compile_program_for_jit() -> None:
 
 
 @pytest.mark.parametrize("last_gate", ["I", "X", "H"])
-def test_logical_correction_rows_are_signed_stim_flows(last_gate):
+@pytest.mark.parametrize("measurement", ["MX 0", "MX !0"])
+@pytest.mark.parametrize("feedback", ["", "CZ rec[-1] 1"])
+def test_logical_correction_rows_are_signed_stim_flows(last_gate, measurement, feedback):
+    stim = pytest.importorskip("stim")
     from deq.transpiler.jit_noise_builder import _compute_pc_logical_via_flows
     from deq.transpiler.jit_transpiler import PortColumnLayout
 
     # One-bit teleportation: the surviving qubit carries the input frame,
     # with a correction controlled by the random X measurement.
-    body = f"RX 1\nCZ 0 1\nMX 0\n{last_gate} 1"
+    body = f"RX 1\nCZ 0 1\n{measurement}\n{feedback}\n{last_gate} 1"
     code, gadget = parse(f"""
         CODE C [[1,1,1]] {{ LOGICAL X0 Z0 }}
         GADGET Transfer {{ INPUT C 0

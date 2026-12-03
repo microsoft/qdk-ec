@@ -1,0 +1,132 @@
+"""Optional parity tests against Stim's gate registry and flow verifier."""
+
+from __future__ import annotations
+
+import pytest
+
+stim = pytest.importorskip("stim")
+
+from deqagram import (
+    CombinerTarget,
+    Instruction,
+    PauliTarget,
+    QubitTarget,
+)
+from deq.transpiler.circuits.metadata import circuit_num_measurements
+from deq.transpiler.circuits.gates import (
+    GATE_DATA,
+    GateData,
+    decompose_instruction,
+    gate_data,
+)
+
+
+def _primitive_text(instruction: Instruction) -> str:
+    return "\n".join(str(item) for item in decompose_instruction(instruction))
+
+
+def _assert_flow_equivalent(source: stim.Circuit, lowered_text: str) -> None:
+    lowered = stim.Circuit(lowered_text)
+    assert lowered.num_measurements == source.num_measurements
+    for flow in source.flow_generators():
+        assert lowered.has_flow(flow), (flow, lowered_text)
+
+
+def test_registry_matches_stim_main() -> None:
+    expected = stim.gate_data()
+    assert set(GATE_DATA) == set(expected)
+
+    attributes = (
+        "is_unitary",
+        "is_noisy_gate",
+        "produces_measurements",
+        "is_reset",
+        "is_single_qubit_gate",
+        "is_two_qubit_gate",
+        "takes_pauli_targets",
+        "takes_measurement_record_targets",
+        "num_parens_arguments_range",
+    )
+    for name, expected_gate in expected.items():
+        actual = gate_data(name)
+        assert isinstance(actual, GateData)
+        assert actual.aliases == tuple(expected_gate.aliases)
+        for attribute in attributes:
+            assert getattr(actual, attribute) == getattr(expected_gate, attribute), (
+                name,
+                attribute,
+            )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        name
+        for name, metadata in sorted(stim.gate_data().items())
+        if (
+            (metadata.is_unitary or metadata.produces_measurements or metadata.is_reset)
+            and (metadata.is_single_qubit_gate or metadata.is_two_qubit_gate)
+            and not metadata.takes_pauli_targets
+            and not name.startswith("HERALDED")
+        )
+    ],
+)
+def test_fixed_arity_decomposition_preserves_flows(name: str) -> None:
+    metadata = stim.gate_data(name)
+    arity = 2 if metadata.is_two_qubit_gate else 1
+    source = stim.Circuit()
+    source.append(name, range(arity))
+    instruction = Instruction(
+        name=name,
+        targets=[QubitTarget(index) for index in range(arity)],
+    )
+    _assert_flow_equivalent(source, _primitive_text(instruction))
+
+
+@pytest.mark.parametrize(
+    "source_text",
+    [
+        "MPP X0*X1*X2 Z3*Z4*Z5 X2*Y4 Z3 Z3 Z4*Z5",
+        "MPP X0*Z1*Y2 X3*X4 Y0*Y1*Y2*Y3*Y4",
+        "MPP X0*X0 X0*!X0 X0*Y0*Z0*X1*Y1*Z1",
+        "SPP X0*Y1*Z2",
+        "SPP_DAG !X0*Y1*Z2",
+    ],
+)
+def test_pauli_product_decomposition_preserves_flows(source_text: str) -> None:
+    source = stim.Circuit(source_text)
+    stim_instruction = source[0]
+    targets = []
+    for target in stim_instruction.targets_copy():
+        if target.is_combiner:
+            targets.append(CombinerTarget())
+        else:
+            targets.append(
+                PauliTarget(
+                    target.pauli_type,
+                    target.value,
+                    inverted=target.is_inverted_result_target,
+                )
+            )
+    instruction = Instruction(
+        name=stim_instruction.name,
+        arguments=stim_instruction.gate_args_copy(),
+        targets=targets,
+    )
+    _assert_flow_equivalent(source, _primitive_text(instruction))
+
+
+def test_repeat_aware_measurement_count_matches_stim() -> None:
+    circuit_text = """
+    REPEAT 3 {
+        M 0 1
+        REPEAT 2 {
+            MXX 0 1
+            MPP X0*X1 Z2
+        }
+    }
+    """
+    assert (
+        circuit_num_measurements(circuit_text)
+        == stim.Circuit(circuit_text).num_measurements
+    )

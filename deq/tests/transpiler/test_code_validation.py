@@ -10,10 +10,12 @@ operator, or GADGET.
 
 import pytest
 
-from deqagram import PauliProduct, PauliTerm
+from deqagram import CodeDefinition, GadgetDefinition, PauliProduct, PauliTerm
 from deq.circuit.parser import parse
 from deq.transpiler.code_validation import _pauli_products_commute, validate_code
-from deq.transpiler.jit_library_builder import build_jit_library
+from deq.transpiler.jit_library_builder import build_jit_library, build_jit_program
+from deq.transpiler.actions.analysis import gadget_action
+from deq.transpiler.loss.model_none import NoLossModel
 
 
 class TestQubitIndexRangeValidation:
@@ -76,7 +78,9 @@ class TestQubitIndexRangeValidation:
         validate_code(code)
 
     def test_error_message_mentions_source_line(self) -> None:
-        source = "\n\n\nCODE Tiny[[1,1,1]] {\n    LOGICAL X0 Z0\n    STABILIZER Z0*Z3\n}\n"
+        source = (
+            "\n\n\nCODE Tiny[[1,1,1]] {\n    LOGICAL X0 Z0\n    STABILIZER Z0*Z3\n}\n"
+        )
         qfile = parse(source)
         code = qfile.definitions[0]
         with pytest.raises(ValueError) as exc:
@@ -86,7 +90,7 @@ class TestQubitIndexRangeValidation:
 
 
 class TestUnknownPortCodeName:
-    """``_validate_port_qubit_count`` reports a friendly error for unknown CODE."""
+    """Shared port validation reports a friendly error for unknown CODE."""
 
     def test_unknown_input_port_lists_known_codes(self) -> None:
         source = """
@@ -184,3 +188,141 @@ class TestPauliProductsCommute:
         x0 = PauliProduct(terms=(PauliTerm("X", 0),))
         z0 = PauliProduct(terms=(PauliTerm("Z", 0),))
         assert not _pauli_products_commute(x0, z0)
+
+
+@pytest.mark.parametrize(
+    "source,message",
+    [
+        (
+            "CODE Q [[1,1]] { LOGICAL X0 X0 } GADGET G { INPUT Q 0 OUTPUT Q 0 }",
+            "must anticommute",
+        ),
+        (
+            "CODE Q [[1,1]] { LOGICAL X1 Z1 } GADGET G { INPUT Q 0 OUTPUT Q 0 }",
+            "out of range",
+        ),
+        (
+            "CODE Q [[1,1]] { LOGICAL X0*X0*X0 Z0 } GADGET G { INPUT Q 0 OUTPUT Q 0 }",
+            "duplicate physical index",
+        ),
+        (
+            "CODE Q [[2,1]] { LOGICAL X0 Z0 STABILIZER X1 Z1 } GADGET G { INPUT Q 0 1 OUTPUT Q 0 1 }",
+            "do not commute",
+        ),
+        (
+            "CODE Q [[2,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Q 0 OUTPUT Q 0 }",
+            "has n=2",
+        ),
+        (
+            "CODE Q [[1,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Q 0 INPUT Q 0 OUTPUT Q 0 OUTPUT Q 1 }",
+            "disjoint physical labels",
+        ),
+        (
+            "CODE Q [[1,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Q 0 INPUT Q 1 OUTPUT Q 0 OUTPUT Q 0 }",
+            "disjoint physical labels",
+        ),
+        (
+            "CODE Q [[2,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Q 0 0 OUTPUT Q 0 1 }",
+            "disjoint physical labels",
+        ),
+        (
+            "CODE Q [[1,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Unknown 0 OUTPUT Q 0 }",
+            "undefined CODE",
+        ),
+    ],
+)
+def test_compiler_and_inspector_share_sanity_checks(source, message):
+    document = parse(source)
+    codes = {
+        item.name: item
+        for item in document.definitions
+        if isinstance(item, CodeDefinition)
+    }
+    gadget = next(
+        item for item in document.definitions if isinstance(item, GadgetDefinition)
+    )
+    diagnostics = []
+    for build in (
+        lambda: build_jit_library(document, loss_model=NoLossModel()),
+        lambda: build_jit_program(document),
+        lambda: gadget_action(gadget, codes),
+    ):
+        with pytest.raises(ValueError, match=message) as error:
+            build()
+        diagnostics.append(str(error.value))
+    assert diagnostics[0] == diagnostics[1] == diagnostics[2]
+
+
+def test_negative_physical_port_labels_are_rejected_by_all_consumers():
+    document = parse(
+        "CODE Q [[1,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Q 0 OUTPUT Q 0 }"
+    )
+    code, gadget = document.definitions
+    assert isinstance(code, CodeDefinition)
+    assert isinstance(gadget, GadgetDefinition)
+    gadget.input_ports[0].qubit_indices[0] = -1
+    for build in (
+        lambda: build_jit_library(document, loss_model=NoLossModel()),
+        lambda: build_jit_program(document),
+        lambda: gadget_action(gadget, {code.name: code}),
+    ):
+        with pytest.raises(
+            ValueError, match="physical qubit labels must be nonnegative"
+        ):
+            build()
+
+
+def test_native_composition_validates_internal_code_algebra():
+    from deqagram import ComposeDefinition
+    from deq.transpiler.actions.analysis import compose_action
+
+    document = parse("""
+        CODE Good [[1,1]] { LOGICAL X0 Z0 }
+        CODE Bad [[1,1]] { LOGICAL X0 X0 }
+        GADGET Encode { INPUT Good 0 OUTPUT Bad 0 }
+        GADGET Decode { INPUT Bad 0 OUTPUT Good 0 }
+        COMPOSE G { INPUT Good 0 Encode 0 Decode 0 OUTPUT Good 0 }
+    """)
+    codes = {
+        item.name: item
+        for item in document.definitions
+        if isinstance(item, CodeDefinition)
+    }
+    gadgets = {
+        item.name: item
+        for item in document.definitions
+        if isinstance(item, GadgetDefinition)
+    }
+    composes = {
+        item.name: item
+        for item in document.definitions
+        if isinstance(item, ComposeDefinition)
+    }
+    with pytest.raises(ValueError, match="CODE Bad.*must anticommute"):
+        compose_action(composes["G"], codes, gadgets, composes)
+
+
+@pytest.mark.parametrize("stabilizers", ["X0*X1 Y0*Y1 Z0*Z1", "Z0*Z1 Y0*Y1 X0*X1"])
+def test_stabilizer_observables_can_have_odd_redundancy(stabilizers):
+    from deq.transpiler.jit_transpiler import derive_checks_auto
+
+    document = parse(f"""
+        CODE Redundant [[2,0]] {{ STABILIZER {stabilizers} }}
+        GADGET G {{ INPUT Redundant 0 1 OUTPUT Redundant 0 1 }}
+    """)
+    code, gadget = document.definitions
+    assert isinstance(code, CodeDefinition) and isinstance(gadget, GadgetDefinition)
+    validate_code(code)
+    build_jit_library(document, loss_model=NoLossModel())
+    build_jit_program(document)
+    checks, count = derive_checks_auto(gadget, {code.name: code})
+    assert count == 6
+    assert any(parity for _, parity in checks)
+
+
+def test_consistent_redundant_stabilizers_still_validate():
+    code = parse(
+        "CODE Valid [[3,0]] { STABILIZER Z0*Z1 Z1*Z2 Z0*Z2 Z0*Z1 }"
+    ).definitions[0]
+    assert isinstance(code, CodeDefinition)
+    validate_code(code)

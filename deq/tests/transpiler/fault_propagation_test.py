@@ -3,13 +3,13 @@
 from typing import cast
 
 import pytest
-import stim
 import numpy as np
+from paulimer import SparsePauli
 
 from deqagram import GadgetDefinition, GadgetStatement, Instruction
 from deq.circuit.parser import parse
-from deq.transpiler.circuit_lowering import build_decomposed_body, flatten_body
-from deq.transpiler.fault_propagation import (
+from deq.transpiler.circuits.lowering import build_decomposed_body, flatten_body
+from deq.transpiler.circuits.faults import (
     ErrorProjectionContext,
     MechanismFlips,
     propagate_pauli_mechanisms,
@@ -110,7 +110,7 @@ def test_measurement_count_uses_stim_instruction_metadata() -> None:
 def test_record_fault_propagates_through_lowered_feedback(measurement, feedback, expected):
     body = build_decomposed_body(_body(f"GADGET G {{ R 0 1 2 {measurement} {feedback} rec[-1] 2 }}"))
     result = propagate_pauli_mechanisms(
-        [], body, [], [stim.PauliString("__X"), stim.PauliString("__Z")], measurement_flips=[0],
+        [], body, [], [SparsePauli.x(2), SparsePauli.z(2)], measurement_flips=[0],
     )
     assert result == [MechanismFlips(flipped_real={0}, flipped_output_stabilizers=[], flipped_frame_columns=expected)]
 
@@ -127,8 +127,8 @@ def test_record_fault_preserves_propagator_qubit_count(measurement):
     from paulimer import FramePropagator
 
     body = build_decomposed_body(_body(f"GADGET G {{ R 0 1 {measurement} CX rec[-1] 1 }}"))
-    with patch("deq.transpiler.fault_propagation.FramePropagator", wraps=FramePropagator) as constructor:
-        result = propagate_pauli_mechanisms([], body, [], [stim.PauliString("_Z")], measurement_flips=[0])
+    with patch("deq.transpiler.circuits.faults.FramePropagator", wraps=FramePropagator) as constructor:
+        result = propagate_pauli_mechanisms([], body, [], [SparsePauli.z(1)], measurement_flips=[0])
     assert constructor.call_args.args[0] == body.qubit_count
     assert result == [MechanismFlips(flipped_real={0}, flipped_output_stabilizers=[], flipped_frame_columns=[0])]
 
@@ -153,8 +153,8 @@ def test_duplicate_record_fault_indices_are_rejected():
 def test_record_fault_column_follows_pauli_fault_columns():
     body = build_decomposed_body(_body("GADGET G { R 0 1 M 0 CX rec[-1] 1 }"))
     result = propagate_pauli_mechanisms(
-        [(body.body_start_at[1], stim.PauliString("X_"))], body, [],
-        [stim.PauliString("Z_"), stim.PauliString("_Z")], measurement_flips=[0],
+        [(body.body_start_at[1], SparsePauli.x(0))], body, [],
+        [SparsePauli.z(0), SparsePauli.z(1)], measurement_flips=[0],
     )
     assert result == [
         MechanismFlips(flipped_real={0}, flipped_output_stabilizers=[], flipped_frame_columns=[0, 1]),
@@ -164,7 +164,7 @@ def test_record_fault_column_follows_pauli_fault_columns():
 
 def test_record_faults_on_repeated_targets_are_independent():
     body = build_decomposed_body(_body("GADGET G { R 0 1 M 0 0 CX rec[-2] 1 }"))
-    result = propagate_pauli_mechanisms([], body, [], [stim.PauliString("_Z")], measurement_flips=[0, 1])
+    result = propagate_pauli_mechanisms([], body, [], [SparsePauli.z(1)], measurement_flips=[0, 1])
     assert result == [
         MechanismFlips(flipped_real={0}, flipped_output_stabilizers=[], flipped_frame_columns=[0]),
         MechanismFlips(flipped_real={1}, flipped_output_stabilizers=[], flipped_frame_columns=[]),
@@ -173,7 +173,7 @@ def test_record_faults_on_repeated_targets_are_independent():
 
 def test_record_fault_propagates_through_later_measurements_and_feedback():
     body = build_decomposed_body(_body("GADGET G { MPAD 0 R 0 1 2 M 0 CX rec[-1] 1 M 1 CX rec[-1] 2 }"))
-    result = propagate_pauli_mechanisms([], body, [], [stim.PauliString("__Z")], measurement_flips=[1])
+    result = propagate_pauli_mechanisms([], body, [], [SparsePauli.z(2)], measurement_flips=[1])
     assert result == [MechanismFlips(flipped_real={1, 2}, flipped_output_stabilizers=[], flipped_frame_columns=[0])]
 
 
@@ -183,11 +183,10 @@ def test_record_fault_propagates_through_later_measurements_and_feedback():
 ])
 @pytest.mark.parametrize("basis", ["X", "Y", "Z"])
 def test_checks_and_flows_use_equivalent_lowered_circuit(gate, basis):
+    stim = pytest.importorskip("stim")
     gadget = parse(f"GADGET G {{ R{basis} 0 {gate} 0 M{basis} 0 M{basis} 0 }}").definitions[0]
     timeline = build_decomposed_body(flatten_body(gadget.body))
-    circuit = stim.Circuit()
-    for instruction in timeline.instructions:
-        circuit.append(instruction)
+    circuit = stim.Circuit("\n".join(map(str, timeline.instructions)))
     flow_checks = [
         (frozenset(flow.measurements_copy()), flow.input_copy().sign != flow.output_copy().sign)
         for flow in circuit.flow_generators()
@@ -205,10 +204,9 @@ def test_repeated_rotations_have_independent_dephasing():
 
 
 def _assert_lowered_flows_match_unitary(gate, unitary):
+    stim = pytest.importorskip("stim")
     body = build_decomposed_body(_body(f"GADGET G {{ I 0 1 2 {gate} }}"))
-    circuit = stim.Circuit()
-    for instruction in body.instructions:
-        circuit.append(instruction)
+    circuit = stim.Circuit("\n".join(map(str, body.instructions)))
     assert circuit.num_measurements == 0
     for flow in circuit.flow_generators():
         initial = flow.input_copy() * stim.PauliString(body.qubit_count)
@@ -232,6 +230,7 @@ def _assert_lowered_flows_match_unitary(gate, unitary):
     ("R_PAULI(0.37) !X0*Y1*Z2", "-XYZ", 0.37),
 ])
 def test_joint_dephasing_flows_are_sound(gate, pauli, angle):
+    stim = pytest.importorskip("stim")
     product = stim.PauliString(pauli).to_unitary_matrix(endian="little")
     unitary = np.cos(np.pi * angle / 2) * np.eye(8) - 1j * np.sin(np.pi * angle / 2) * product
     _assert_lowered_flows_match_unitary(gate, unitary)
@@ -365,8 +364,8 @@ def test_propagation_uses_decoder_capacity_with_padded_paulis(rotation):
         }}
     """))
     assert body.qubit_count == (2 if rotation else 1)
-    fault = stim.PauliString("X_________")
-    observable = stim.PauliString("Z_________")
+    fault = SparsePauli.x(0)
+    observable = SparsePauli.z(0)
     flips = propagate_pauli_mechanisms(
         [(body.body_start_at[1], fault)], body, [observable], [observable]
     )
@@ -382,8 +381,8 @@ def test_propagation_includes_qubits_referenced_only_by_ports():
     """))
     assert body.qubit_count == 10
     assert body.instructions == ()
-    fault = stim.PauliString("_________X")
-    observable = stim.PauliString("_________Z")
+    fault = SparsePauli.x(9)
+    observable = SparsePauli.z(9)
     flips = propagate_pauli_mechanisms([(0, fault)], body, [observable], [observable])
     assert flips == [MechanismFlips(
         flipped_real=set(), flipped_output_stabilizers=[0], flipped_frame_columns=[0]

@@ -14,7 +14,6 @@ import tempfile
 from pathlib import Path
 
 import pytest
-import stim
 
 from deq.cli.jit import transpile
 
@@ -37,13 +36,13 @@ _FLOQUET = _FIXTURES / "fixtures" / "floquet666.deq"
 # several logical readouts of which only the final, ``ASSERT_EQ``'d one is
 # deterministic; the intermediate Bell-basis readouts are individually random.
 _TELEPORT_D3 = _FIXTURES / "surface_code" / "teleportation_d3.deq"
-# The teleportation PROGRAMs, covering both the ``@REPROPAGATE`` and the
+# The teleportation PROGRAMs, covering both the ``ACTION`` and the
 # explicit-``CONDITIONAL`` correction pathways, and both COMPOSE-level and
 # PROGRAM-level ``CONDITIONAL`` placement, in the Z and X logical bases.
 _TELEPORT_PROGRAMS = [
-    "TeleportRepropagateMemoryZ",
+    "TeleportActionMemoryZ",
     "TeleportConditionalMemoryZ",
-    "TeleportRepropagateMemoryX",
+    "TeleportActionMemoryX",
     "TeleportConditionalMemoryX",
     "TeleportProgramConditionalMemoryZ",
     "TeleportProgramConditionalMemoryX",
@@ -66,16 +65,18 @@ def _transpile_detectors_stim_text(deq_file: Path, program: str) -> str:
         return Path(tmpdir, "library.stim").read_text(encoding="utf8")
 
 
-def _transpile_with_detectors(deq_file: Path, program: str) -> stim.Circuit:
+def _transpile_with_detectors(deq_file: Path, program: str):
+    stim = pytest.importorskip("stim")
     stim_text = _transpile_detectors_stim_text(deq_file, program)
     return stim.Circuit(stim_text)
 
 
 def test_memory_experiment_has_detectors_and_observable():
-    circuit = _transpile_with_detectors(_REP_D3, "MemoryExperiment")
-    assert circuit.num_detectors > 0
+    stim_text = _transpile_detectors_stim_text(_REP_D3, "MemoryExperiment")
+    lines = stim_text.splitlines()
+    assert any(line.startswith("DETECTOR") for line in lines)
     # The repetition code protects one logical qubit.
-    assert circuit.num_observables == 1
+    assert sum(line.startswith("OBSERVABLE_INCLUDE") for line in lines) == 1
 
 
 def test_detectors_are_deterministic():
@@ -94,6 +95,7 @@ def test_detectors_are_deterministic():
 
 
 def test_loss_extensions_are_omitted_from_detector_export(tmp_path: Path):
+    stim = pytest.importorskip("stim")
     out = tmp_path / "repetition-loss.deq.jit"
     transpile(
         str(_LOSS_REP),
@@ -236,6 +238,7 @@ def test_annotation_preserves_comments_and_records_assert_source():
 
 
 def test_assert_eq_exports_one_parity_observable(tmp_path: Path):
+    stim = pytest.importorskip("stim")
     source = tmp_path / "parity.deq"
     source.write_text("""
         CODE C [[2,2]] { LOGICAL X0 Z0 LOGICAL X1 Z1 }

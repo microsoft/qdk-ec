@@ -9,6 +9,27 @@ from deq.circuit.parser import parse
 from deq.noise import inject_si1000
 from deq.noise import strip_noise
 
+
+@pytest.mark.parametrize("separator", ["} ACTION {", "}\nACTION {"])
+def test_action_is_not_noised(separator: str) -> None:
+    source = f"""GADGET G {{
+    R 0
+    {separator}
+    R 0
+    REPEAT 2 {{
+        H 0
+    }}
+}}
+GADGET Next {{
+    H 1
+}}
+"""
+    result = inject_si1000(source, 0.001)
+    assert result.split("ACTION", 1)[1].split("GADGET Next", 1)[0] == source.split("ACTION", 1)[1].split("GADGET Next", 1)[0]
+    assert "X_ERROR(0.001) 0" in result
+    assert "DEPOLARIZE1(0.001) 1" in result
+    parse(result)
+
 # ── Basic gate noise ─────────────────────────────────────────────────
 
 

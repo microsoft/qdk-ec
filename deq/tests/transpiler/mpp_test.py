@@ -2,8 +2,24 @@
 """Tests for MPP (Measure Pauli Product) support in the deq transpiler."""
 
 import pytest
-from deqagram import CombinerTarget, PauliTarget
-from deq.transpiler.stim_constants import mpp_measurement_count, split_mpp_targets
+from deqagram import (
+    CombinerTarget,
+    Instruction,
+    MeasurementRecordTarget,
+    PauliTarget,
+    QubitTarget,
+    Target,
+)
+from deq.transpiler.circuits.metadata import (
+    mpp_measurement_count,
+    non_clifford_pauli_products,
+    split_mpp_targets,
+)
+from deq.transpiler.circuits.gates import (
+    decompose_instruction,
+    instruction_num_measurements,
+    split_pauli_targets,
+)
 
 # ---------------------------------------------------------------------------
 # split_mpp_targets
@@ -75,6 +91,97 @@ class TestSplitMppTargets:
         groups = split_mpp_targets(targets)
         assert len(groups) == 1
         assert groups[0][0].inverted is True
+
+    def test_empty_targets(self) -> None:
+        assert split_mpp_targets([]) == []
+        assert mpp_measurement_count([]) == 0
+
+    def test_preserves_repeated_terms_and_inversions(self) -> None:
+        first = PauliTarget("X", 0, inverted=True)
+        second = PauliTarget("X", 0)
+        third = PauliTarget("Y", 1, inverted=True)
+        assert split_mpp_targets(
+            [
+                first,
+                CombinerTarget(),
+                second,
+                third,
+            ]
+        ) == [[first, second], [third]]
+
+    def test_shared_splitter_accepts_single_pass_iterables(self) -> None:
+        targets = (
+            PauliTarget("X", 0),
+            CombinerTarget(),
+            PauliTarget("Y", 1),
+            PauliTarget("Z", 2),
+        )
+        groups = split_pauli_targets(iter(targets), instruction_name="SPP")
+        assert groups == [[targets[0], targets[2]], [targets[3]]]
+        assert groups[0][0] is targets[0]
+
+
+@pytest.mark.parametrize(
+    "targets",
+    [
+        [CombinerTarget()],
+        [CombinerTarget(), PauliTarget("X", 0)],
+        [PauliTarget("X", 0), CombinerTarget()],
+        [PauliTarget("X", 0), CombinerTarget(), CombinerTarget(), PauliTarget("Z", 1)],
+        [QubitTarget(0)],
+        [PauliTarget("X", 0), MeasurementRecordTarget(1)],
+        [PauliTarget("Z", -1)],
+    ],
+)
+def test_pauli_target_consumers_reject_malformed_groups(targets: list[Target]) -> None:
+    consumers = [
+        lambda: split_mpp_targets(targets),
+        lambda: mpp_measurement_count(targets),
+        lambda: instruction_num_measurements(Instruction(name="MPP", targets=targets)),
+        lambda: decompose_instruction(Instruction(name="MPP", targets=targets)),
+        lambda: decompose_instruction(Instruction(name="SPP", targets=targets)),
+        lambda: non_clifford_pauli_products(Instruction(name="TPP", targets=targets)),
+    ]
+    for consume in consumers:
+        with pytest.raises(ValueError, match="Pauli-product targets"):
+            consume()
+
+
+def test_instruction_specific_product_validation_is_preserved() -> None:
+    identity = [PauliTarget("X", 0), CombinerTarget(), PauliTarget("X", 0)]
+    assert split_mpp_targets(identity) == [[identity[0], identity[2]]]
+    assert [
+        str(instruction)
+        for instruction in decompose_instruction(
+            Instruction(name="MPP", targets=identity)
+        )
+    ] == ["MPAD 0"]
+    with pytest.raises(ValueError, match="identity Pauli products"):
+        non_clifford_pauli_products(Instruction(name="TPP", targets=identity))
+
+    antihermitian = [PauliTarget("X", 0), CombinerTarget(), PauliTarget("Y", 0)]
+    with pytest.raises(ValueError, match="Hermitian"):
+        non_clifford_pauli_products(Instruction(name="TPP", targets=antihermitian))
+    with pytest.raises(ValueError, match="Pauli-product targets"):
+        non_clifford_pauli_products(Instruction(name="TPP"))
+
+
+def test_non_clifford_product_groups_preserve_signs() -> None:
+    from paulimer import SparsePauli
+
+    instruction = Instruction(
+        name="R_PAULI",
+        arguments=[0.25],
+        targets=[
+            PauliTarget("X", 0, inverted=True),
+            CombinerTarget(),
+            PauliTarget("Y", 1),
+            PauliTarget("Z", 2),
+        ],
+    )
+    assert non_clifford_pauli_products(instruction) == [
+        -SparsePauli("X0 Y1"), SparsePauli.z(2),
+    ]
 
 
 class TestMppMeasurementCount:

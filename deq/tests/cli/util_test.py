@@ -6,6 +6,7 @@ from deq.cli.util import (
     params_of_func_or_cls,
     bool_constructor,
     enum_constructor_of,
+    load_deq_files,
 )
 
 
@@ -86,3 +87,53 @@ def test_enum_constructor() -> None:
     params = params_of_func_or_cls(example)
     assert params["color"]("red") == ColorEnum.red
     assert params["color"]("blue") == ColorEnum.blue
+
+
+def test_load_deq_files_requires_input():
+    with pytest.raises(ValueError, match="at least one .deq file is required"):
+        load_deq_files([])
+
+
+def test_load_deq_files_renders_string_variables_and_deduplicates_imports(tmp_path):
+    from deq.circuit.parser import DefinitionIndex
+
+    codes = tmp_path / "codes.deq"
+    codes.write_text("CODE Q [[1,1]] { LOGICAL X0 Z0 }", encoding="utf-8")
+    gadgets = tmp_path / "gadgets.deq"
+    gadgets.write_text(
+        """
+        <% assert isinstance(q, str) %>
+        IMPORT "codes.deq"
+        GADGET G { INPUT Q ${q} OUTPUT Q ${q} }
+        COMPOSE C { INPUT Q 0 G 0 OUTPUT Q 0 }
+        PROGRAM P { G 0 }
+    """,
+        encoding="utf-8",
+    )
+    document = load_deq_files([codes, gadgets], mako=["q=17"])
+    index = DefinitionIndex.from_file(document)
+    assert list(index.codes) == ["Q"]
+    assert list(index.gadgets) == ["G"]
+    assert list(index.composes) == ["C"]
+    assert list(index.programs) == ["P"]
+    assert index.gadgets["G"].input_ports[0].qubit_indices == [17]
+    assert index.gadgets["G"].source_file == str(gadgets.resolve())
+    assert len(document.definitions) == 4
+
+
+def test_definition_index_does_not_silently_overwrite_duplicate_names():
+    from deq.circuit.parser import DefinitionIndex, parse
+    from deqagram import DeqFile
+
+    first = parse("CODE Duplicate [[1,1]] { LOGICAL X0 Z0 }")
+    second = parse("GADGET Duplicate {}")
+    with pytest.raises(SyntaxError, match="defined more than once"):
+        DefinitionIndex.from_file(
+            DeqFile(definitions=first.definitions + second.definitions)
+        )
+
+
+@pytest.mark.parametrize("mako", [["missing-equals"], ["=missing-name"]])
+def test_load_deq_files_validates_mako_before_reading_sources(mako):
+    with pytest.raises(ValueError, match="invalid --mako argument"):
+        load_deq_files(["file-not-needed.deq"], mako=mako)

@@ -445,7 +445,7 @@ class TestSplitViewGadget:
         assert "Z_ERROR(0.02)" not in stim_text
 
 
-_REPROPAGATE_TELEPORT_SRC = """
+_ACTION_TELEPORT_SRC = """
 CODE Code[[4,1,2]] {
     LOGICAL X0*X2 Z0*Z1
     STABILIZER Z0*Z2 Z1*Z3 X0*X1*X2*X3
@@ -473,22 +473,26 @@ GADGET MeasureX {
     READOUT M0 M2
 }
 
-@REPROPAGATE
 COMPOSE Teleport {
     INPUT Code 0
     PrepareZero 1
     CNOT 0 1
     MeasureX 0
     OUTPUT Code 1
+} ACTION {
+    INPUT Code 0
+    RX 1
+    M 1
+    OUTPUT Code 0
 }
 """
 
 
-class TestSplitViewRepropagateCompose:
-    """Split-view annotation combined with ``@REPROPAGATE``."""
+class TestSplitViewActionCompose:
+    """Split-view annotation combined with composite ACTION synthesis."""
 
-    def test_repropagate_round_trips(self) -> None:
-        qfile = parse(_REPROPAGATE_TELEPORT_SRC)
+    def test_action_round_trips(self) -> None:
+        qfile = parse(_ACTION_TELEPORT_SRC)
         rendered = render_annotated(qfile)
         # The composed gadget is rendered as a flat GADGET block.
         assert "GADGET Teleport {" in rendered
@@ -505,7 +509,7 @@ class TestSplitViewRepropagateCompose:
         anno_stripped, _ = strip_jit_library(anno_lib)
         assert orig_stripped.SerializeToString() == anno_stripped.SerializeToString()
 
-    def test_repropagate_preserves_decorated_measurement_views(self) -> None:
+    def test_action_preserves_decorated_measurement_views(self) -> None:
         qfile = parse(
             """
             CODE C[[1,1,1]] { LOGICAL X0 Z0 }
@@ -518,10 +522,13 @@ class TestSplitViewRepropagateCompose:
                 READOUT M0
                 OUTPUT C 0
             }
-            @REPROPAGATE
             COMPOSE Chain {
                 INPUT C 0
                 Measure 0
+                OUTPUT C 0
+            } ACTION {
+                INPUT C 0
+                MR 0
                 OUTPUT C 0
             }
             """
@@ -538,7 +545,7 @@ class TestSplitViewRepropagateCompose:
         rebuilt, _ = strip_jit_library(build_jit_library(parse(rendered)))
         assert original.SerializeToString() == rebuilt.SerializeToString()
 
-_NON_REPROPAGATE_NOISY_COMPOSE_SRC = """
+_PLAIN_NOISY_COMPOSE_SRC = """
 CODE C[[1,1,1]] {
     LOGICAL X0 Z0
 }
@@ -561,7 +568,7 @@ class TestSplitViewNonRepropagateCompose:
     """A normal COMPOSE retains simulation noise and canonical errors."""
 
     def test_round_trips(self) -> None:
-        qfile = parse(_NON_REPROPAGATE_NOISY_COMPOSE_SRC)
+        qfile = parse(_PLAIN_NOISY_COMPOSE_SRC)
         rendered = render_annotated(qfile)
         orig_lib = build_jit_library(qfile)
         anno_lib = build_jit_library(parse(rendered))
@@ -575,7 +582,7 @@ class TestSplitViewNonRepropagateCompose:
         import deq.transpiler.jit_annotate as annotate_module
         from deq.transpiler.jit_library_builder import JitGadgetArtifacts
 
-        qfile = parse(_NON_REPROPAGATE_NOISY_COMPOSE_SRC)
+        qfile = parse(_PLAIN_NOISY_COMPOSE_SRC)
         original_build = annotate_module.build_jit_library_artifacts
 
         def without_compose_provenance(qfile):

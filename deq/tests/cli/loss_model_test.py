@@ -272,6 +272,8 @@ def test_none_loss_model_drops_loss_error_from_stim(tmp_path: Path) -> None:
     stim_text = (tmp_path / "program.stim").read_text(encoding="utf-8")
 
     assert "LOSS_ERROR" not in stim_text
+    library = jit_pb.JitLibrary.FromString(output.read_bytes())
+    assert library.metadata["loss_enabled"] is False
 
 
 def test_platform_loss_model_keeps_loss_error_in_stim(tmp_path: Path) -> None:
@@ -290,6 +292,98 @@ def test_platform_loss_model_keeps_loss_error_in_stim(tmp_path: Path) -> None:
     stim_text = (tmp_path / "program.stim").read_text(encoding="utf-8")
 
     assert "LOSS_ERROR(0.1)" in stim_text
+    library = jit_pb.JitLibrary.FromString(output.read_bytes())
+    assert library.metadata["loss_enabled"] is True
+
+
+@pytest.mark.parametrize("enabled", [None, True, False])
+def test_export_loss_policy_is_independent_of_decoder_metadata(tmp_path, enabled):
+    from deq.circuit.parser import parse
+    from deq.cli.jit import jit_compile_program_to_file
+    from deq.transpiler.jit_library_builder import build_jit_program
+
+    document = parse(_PROGRAM_SOURCE)
+    library = build_jit_program(document)
+    if enabled is not None:
+        library.metadata["loss_enabled"] = enabled
+    assert not any(g.base.HasField("loss_model") for g in library.gadget_types)
+    output = tmp_path / "raw.deq.jit"
+    jit_compile_program_to_file(library, document, str(output), program="Run")
+    circuit = (tmp_path / "raw.stim").read_text()
+    assert ("LOSS_ERROR(0.1)" in circuit) == (enabled is not False)
+
+
+def test_explicit_none_loss_policy_survives_serialization(tmp_path):
+    from deq.circuit.parser import parse
+    from deq.cli.jit import jit_compile_program_to_file
+    from deq.transpiler.jit_library_builder import build_jit_library
+
+    document = parse(_PROGRAM_SOURCE)
+    library = build_jit_library(document, loss_model=NoLossModel())
+    restored = jit_pb.JitLibrary.FromString(library.SerializeToString())
+    output = tmp_path / "none.deq.jit"
+    jit_compile_program_to_file(restored, document, str(output), program="Run")
+    assert "LOSS_ERROR" not in (tmp_path / "none.stim").read_text()
+
+
+def test_empty_gate_policy_overrides_do_not_disable_loss(tmp_path):
+    from deq.circuit.parser import parse
+    from deq.cli.jit import jit_compile_program_to_file
+    from deq.transpiler.jit_library_builder import build_jit_program
+
+    document = parse(_PROGRAM_SOURCE)
+    library = build_jit_program(document)
+    library.metadata["loss_strategy"] = {}
+    output = tmp_path / "default.deq.jit"
+    jit_compile_program_to_file(library, document, str(output), program="Run")
+    assert "LOSS_ERROR(0.1)" in (tmp_path / "default.stim").read_text()
+
+
+def test_empty_custom_gate_policy_is_not_a_no_loss_model(tmp_path):
+    from deq.circuit.parser import parse
+    from deq.cli.jit import jit_compile_program_to_file
+    from deq.transpiler.jit_library_builder import build_jit_library
+    from deq.transpiler.loss import QdkLossConfig
+
+    class DefaultGatePolicies(NeutralAtomLossModel):
+        config = QdkLossConfig(gate_policies=())
+
+    document = parse(_PROGRAM_SOURCE)
+    library = build_jit_library(document, loss_model=DefaultGatePolicies())
+    assert library.metadata["loss_enabled"] is True
+    assert not MessageToDict(library.metadata)["loss_strategy"]
+    output = tmp_path / "custom.deq.jit"
+    jit_compile_program_to_file(library, document, str(output), program="Run")
+    assert "LOSS_ERROR(0.1)" in (tmp_path / "custom.stim").read_text()
+
+
+def test_explicit_passthrough_filter_overrides_enabled_loss(tmp_path):
+    from deq.circuit.parser import parse
+    from deq.cli.jit import jit_compile_program_to_file
+    from deq.transpiler.jit_library_builder import build_jit_library
+
+    document = parse(_PROGRAM_SOURCE)
+    library = build_jit_library(document)
+    output = tmp_path / "filtered.deq.jit"
+    jit_compile_program_to_file(
+        library, document, str(output), program="Run", include_passthrough_noise=False
+    )
+    assert "LOSS_ERROR" not in (tmp_path / "filtered.stim").read_text()
+
+
+@pytest.mark.parametrize("value", ["false", 0, None, {}])
+def test_invalid_loss_export_policy_is_reported(tmp_path, value):
+    from deq.circuit.parser import parse
+    from deq.cli.jit import jit_compile_program_to_file
+    from deq.transpiler.jit_library_builder import build_jit_program
+
+    document = parse(_PROGRAM_SOURCE)
+    library = build_jit_program(document)
+    library.metadata["loss_enabled"] = value
+    with pytest.raises(ValueError, match="loss_enabled.*boolean"):
+        jit_compile_program_to_file(
+            library, document, str(tmp_path / "invalid.deq.jit"), program="Run"
+        )
 
 
 def test_none_loss_model_annotates_without_loss_statements(tmp_path: Path) -> None:
