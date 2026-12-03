@@ -16,17 +16,19 @@ The distinction matters for measurements. An MPP instruction with one
 variadic group measures one caller-supplied Pauli product and returns one bit.
 Applying a measurement once per block returns a variable number of bits.
 
-## Map input/output alignment
+## Map input/output positions
 
-At each position present in both `in` and `out`, the groups must have the same
-block width, variadic status, bound length, and flat start. This keeps each
-surviving group's local indices aligned on both sides. An output group without
-an input group at that position is newly prepared; an input group without an
-output group is consumed.
+At each position present in both `in` and `out`, a call passes the same block
+label through the stripe. Its block type may change, including its width. For
+example, `in: [[foo]]` and `out: [[bar]]` are valid when `foo` encodes one
+logical qubit and `bar` encodes two; the action can prepare the additional
+output qubit. As in an unmapped call, input indices use the widths of input
+blocks, while output indices use output block widths. A width change can shift
+the indices of later operand positions between those layouts.
 
-This rule prevents a group at a shared position from changing width, variadic
-status, length, or flat start. All variadic groups must have equal lengths for
-`map`.
+An output position without an input position is newly prepared; an input
+position without an output position is consumed. All declared map operands are
+variadic, and every group in a call has the same length.
 
 ## Chosen design: `map` — repeat the whole action over stripes
 
