@@ -45,9 +45,11 @@ REPEAT 3 {
 
 The three calls run at 0.35, 0.42, and 0.49 seconds. The compiler emits gadgets
 in order of completion time, and rejects schedules that overlap on a wire or run
-a gadget before its inputs. Timing does not add noise: idle errors must still be
+a gadget before its inputs. A `CONDITIONAL` correction only updates the Pauli
+frame, so the next gadget on its wire may start before the readout that decides
+the correction arrives; it must not finish earlier. Timing does not add noise: idle errors must still be
 written in the gadgets. The
-[brickwall workload](decoder-performance.md#the-workload-a-brickwall-of-logical-cnots)
+[CNOT-ladder workload](decoder-performance.md#the-workload-a-ladder-of-logical-cnots)
 is a complete timed lattice-surgery program.
 
 ## Running a timed simulation

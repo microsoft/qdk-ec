@@ -677,18 +677,17 @@ fn idle_workers_sleep_after_polling_and_wake_for_new_jobs() {
 }
 
 #[test]
-fn measurements_publish_from_every_offset_of_a_batch() {
+fn measurements_publish_whatever_their_length() {
     let bits: Vec<bool> = (0..97_usize).map(|index| (index * 37 + index / 5) % 3 == 0).collect();
-    let packed = crate::util::BitVector {
-        size: u64::try_from(bits.len()).unwrap(),
-        data: crate::misc::bit_vector::pack_bits(&bits),
-    };
     let slots = super::slots::Slots::new(2, 13, 64);
-    for offset in 0..bits.len() {
-        let length = (bits.len() - offset).min(100);
-        slots.write_measurements(1, &packed, offset, length);
-        for (index, &bit) in bits[offset..offset + length].iter().enumerate() {
-            assert_eq!(slots.measurement(13 * 8 + index), bit, "offset {offset}, bit {index}");
+    for length in 0..=bits.len() {
+        let packed = crate::util::BitVector {
+            size: u64::try_from(length).unwrap(),
+            data: crate::misc::bit_vector::pack_bits(&bits[..length]),
+        };
+        slots.write_measurements(1, &packed);
+        for (index, &bit) in bits[..length].iter().enumerate() {
+            assert_eq!(slots.measurement(13 * 8 + index), bit, "length {length}, bit {index}");
         }
     }
 }

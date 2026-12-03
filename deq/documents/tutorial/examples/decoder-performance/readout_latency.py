@@ -131,7 +131,7 @@ def readout_samples(result: dict) -> tuple[list[ReadoutSample], list[dict]]:
     ):
         raise ValueError("warmup_shots must leave at least one measured shot")
     if result["controller"] == "static":
-        static_library = Library.FromString((run / "Brickwall.deq.bin").read_bytes())
+        static_library = Library.FromString((run / f"{result['program']}.deq.bin").read_bytes())
         counts = {
             item.gtype: len(item.readouts) for item in static_library.gadget_types
         }
@@ -144,7 +144,7 @@ def readout_samples(result: dict) -> tuple[list[ReadoutSample], list[dict]]:
             if item.WhichOneof("create") == "gadget"
         ]
     else:
-        library = JitLibrary.FromString((run / "Brickwall.deq.jit").read_bytes())
+        library = JitLibrary.FromString((run / f"{result['program']}.deq.jit").read_bytes())
         counts = {
             item.base.gtype: len(item.base.readouts) for item in library.gadget_types
         }

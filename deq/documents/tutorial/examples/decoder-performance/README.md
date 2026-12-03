@@ -1,6 +1,6 @@
 # Decoder performance evaluation
 
-These tools measure how quickly and how accurately deq decodes the brickwall
+These tools measure how quickly and how accurately deq decodes the CNOT-ladder
 workload of the [decoder performance chapter](../../chapters/decoder-performance.md).
 They cover a latency sweep over circuit width, a logical-error-rate sweep,
 programs of millions of logical gates, and how to tune a host for low latency.
@@ -26,7 +26,7 @@ during a measurement.
 
 ```bash
 python deq/documents/tutorial/examples/decoder-performance/run.py \
-    --threads 24 --memory-gib 48
+    --threads 24 --memory-gib 48 --max-width 1024
 python deq/documents/tutorial/examples/decoder-performance/plot.py \
     --data deq/documents/tutorial/examples/decoder-performance/performance-data.json \
     --output deq/documents/tutorial/examples/decoder-performance/performance.png
@@ -34,12 +34,12 @@ python deq/documents/tutorial/examples/decoder-performance/plot.py \
 
 Each decoder configuration (`--series`: `mwpf`, `mwpm`, `persistent`,
 `persistent_mwpf`, `block`, `block_mwpf`) runs `deq simulate ler --strict-timing`
-on brickwalls of width 1, 2, 4, ... with distance 7, `p=0.001`, and 50 layers.
+on ladders of width 1, 2, 4, ... with distance 7, `p=0.001`, and 50 layers.
 `--fast-dem` draws fresh samples for every run from the program's error model,
 on every CPU before the shot's clock starts, so no Stim circuit is built. Each gadget is announced two blocks before its
 measurements arrive. A readout's latency runs from its last scheduled input to
 the moment its window commits. A configuration stops after its first width with
-a mean latency above one second. Every task runs in its own process under
+a mean latency above one second, or at W=1024. Every task runs in its own process under
 memory and time limits; `--resume` continues an interrupted sweep.
 
 `plot.py` can combine several data files measured on the same workload. The
@@ -56,15 +56,20 @@ python deq/documents/tutorial/examples/decoder-performance/readout_latency.py \
 
 ```bash
 python deq/documents/tutorial/examples/decoder-performance/evaluate_ler.py \
-    --jobs 1 --threads 24 --memory-gib 48 --results target/deq-ler/ler-results.json
+    --cpus 24 --memory-gib 64 --results target/deq-ler/ler-results.json
 ```
 
-MWPM and MWPF each run `deq simulate ler` twice, once sampling with Stim and
-once with fast-DEM samples (`--fast-dem`), at doubling widths until each curve
-collects 20 logical errors per point, stopping once the whole-program error
-rate exceeds 80%. Matching curves check that the fast-DEM sampler, which takes
-its noiseless reference from the assertions, reproduces Stim's error rates.
-Add `--plot-only` to redraw the figure from saved results.
+MWPM and MWPF each run `deq simulate ler` three times: with the window
+coordinator on Stim samples and on fast-DEM samples (`--fast-dem`), and with
+the block coordinator on fast-DEM samples. Each point collects 50 logical
+errors; widths double until the whole-program error rate exceeds 80% or W
+reaches 32. Matching curves check that the fast-DEM sampler, which takes its
+noiseless reference from the assertions, reproduces Stim's error rates, and
+that the block coordinator decodes as accurately as the window coordinator.
+Window decoders are persistent: reusing each window's prepared solver makes MWPF about
+seven times faster than rebuilding it. Small widths need many shots, so `--cpus`
+runs several batches in parallel, each decoding with three threads. Add
+`--plot-only` to redraw the figure from saved results.
 
 ## Programs with millions of logical gates
 
@@ -73,7 +78,7 @@ Stim does not scale to millions of CNOTs. Three streaming steps do:
 
 ```bash
 python deq/documents/tutorial/examples/decoder-performance/generate_large_jit.py \
-    --directory target/gigaquop/10m --width 2048 --layers 9772
+    --directory target/gigaquop/10m --width 2048 --layers 4886
 deq sample target/gigaquop/10m/circuit.deq.jit.gz --fast-dem \
     --b8 target/gigaquop/10m/samples.b8 --seed 2026
 deq simulate timing target/gigaquop/10m/circuit.deq.jit.gz target/gigaquop/10m/samples.b8 \
@@ -81,7 +86,7 @@ deq simulate timing target/gigaquop/10m/circuit.deq.jit.gz target/gigaquop/10m/s
     --coordinator-config '{"buffer_radius": 1, "lookahead_radius": 0, "persistent_decoder": true, "assert_parity_factor": true}'
 ```
 
-`generate_large_jit.py` compiles a short template and repeats its two-layer
+`generate_large_jit.py` compiles a short template and repeats its one-layer
 period, so generation never compiles the whole program. `deq sample --fast-dem`
 samples from the program's error model and its `ASSERT_EQ` values, which must
 therefore be correct, on every CPU unless `--jobs` limits it (see
@@ -99,7 +104,7 @@ without competing with the decoders:
 
 ```bash
 python deq/documents/tutorial/examples/decoder-performance/generate_large_jit.py \
-    --directory target/gigaquop/w128-3aux-10m --width 128 --layers 157482 \
+    --directory target/gigaquop/w128-3aux-10m --width 128 --layers 78741 \
     --block-seconds 0.007 --use-3aux --noise measurement --probability 1e-5 --static
 mkfifo samples.fifo
 taskset -c 23 deq-runtime-cli sample-jit target/gigaquop/w128-3aux-10m/circuit.deq.jit.gz \
@@ -115,7 +120,7 @@ deq-runtime-cli server --addr '[::1]:0' --decoder mwpm \
 
 This is 10 million CNOTs on 128 logical qubits with pairwise-measurement
 extraction (`--use-3aux`), measurement flips as the only noise, and 1 ms per
-round: 55 minutes of program time per shot.
+round: 18 minutes of program time per shot.
 
 The block coordinator treats every gadget as a block. A window decodes the
 checks that its centre gadget's errors touch and commits only those errors, so
@@ -132,13 +137,13 @@ its last measurement; one block is not. It times every readout from the latest
 input it depended on (`from_latest_input`), the delay the decoder adds. Give the
 simulator at least three CPUs of its own: its delivery and readout threads spin.
 
-On an Intel Core Ultra 9 285K, a depth-1000 brickwall with 7 ms blocks returns
-readouts about 115 µs after their latest input at W=128, and 39 µs at W=20. A
-decoder call takes about 15 µs; most of the rest is computing the syndromes of
-each newly arrived block of gadgets. With an earlier build, ten 10-million-CNOT
-shots averaged 363 µs with no logical error and a 1.9 GB peak memory, and one
-100-million-CNOT shot (1.1 billion gadgets, 9.2 hours) averaged 318 µs with
-1.6 GiB. A program's final readouts use decoder templates seen nowhere else, so
+On an Intel Core Ultra 9 285K, a depth-1000 ladder with 7 ms blocks returns
+readouts about 440 µs after their latest input at W=128, and 110 µs at W=20.
+Each XX readout also waits for the frame of the next CNOT along the ladder, so
+latency grows with width (see the chapter). On the earlier brickwall workload,
+ten 10-million-CNOT shots averaged 363 µs with no logical error and a 1.9 GB
+peak memory, and one 100-million-CNOT shot (1.1 billion gadgets, 9.2 hours)
+averaged 318 µs with 1.6 GiB. A program's final readouts use decoder templates seen nowhere else, so
 their decoders are built cold; raising `max_initializations` to the pool size
 shortens that wait.
 
@@ -146,7 +151,7 @@ shortens that wait.
 
 To decode a shot repeatedly or elsewhere, store it with free bits fixed to 0,
 which keeps the detection events and logical outcomes and compresses well (a
-10-million-CNOT shot shrinks from 40 GB to 1.5 GB). Stored shots are sampled on
+10-million-CNOT brickwall shot shrank from 40 GB to 1.5 GB). Stored shots are sampled on
 every CPU, over 30 times faster than real time on 22 threads:
 
 ```bash
@@ -197,7 +202,7 @@ Workers allocate their solvers on their own node when they are pinned, so do not
 force memory onto one node with `numactl --membind`. Long tail pauses can come
 from the memory allocator rather than the decoder. On a 120-CPU, four-node host
 with glibc 2.34, starting the server with both of the following cut the W=1024
-p99.99 latency from 4.5 s to 115 ms:
+brickwall's p99.99 latency from 4.5 s to 115 ms:
 
 ```bash
 GLIBC_TUNABLES=glibc.malloc.mxfast=0 numactl --localalloc deq-runtime-cli server ...
@@ -206,10 +211,23 @@ GLIBC_TUNABLES=glibc.malloc.mxfast=0 numactl --localalloc deq-runtime-cli server
 Check where threads run with `ps -L -p <PID> -o tid,comm,psr`; pool workers are
 named `deq-p...`.
 
+Coordinators free memory that other threads allocated, so the allocator
+matters. To replace glibc's, install one (`apt install libjemalloc2` or
+`libmimalloc2.0`) and start the server with it preloaded, for example
+`LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libmimalloc.so.2`. On a 48-CPU, two-node
+Xeon 6973P-C host, the block coordinator fell behind a W=128 brickwall with
+0.7 ms blocks using glibc or mimalloc, but kept up with jemalloc
+(`libjemalloc.so.2`, with `MALLOC_CONF=dirty_decay_ms:-1,muzzy_decay_ms:-1`
+so that it keeps freed memory rather than return it to the system). In a
+100-million-CNOT shot, readouts then came 150 to 157 µs after their latest
+input on average, and within 250 µs at p99. Six
+block workers (`worker_threads`) on the frontend's node beat sixteen, which
+contend for the shared task queues; a pool on the same node used its other CPUs.
+
 ### Measure the load you will deploy
 
 A fast solver does not guarantee a fast system. On that 120-CPU host, the
-window coordinator with a static program kept W=1024 readouts at 7 ms with
+window coordinator with a static program kept W=1024 brickwall readouts at 7 ms with
 70 ms blocks, but with 7 ms blocks it fell tens of seconds behind, although its solver
 calls still took under 100 µs: the frontend, not the decoders, ran out of time.
 The block coordinator sustained the 7 ms blocks at 1.8 ms mean latency. Always
@@ -229,7 +247,7 @@ diagnostic runs short and compare them with an uninstrumented run.
 | `readout_latency.py` | Readout latencies and solver-call distributions from traces |
 | `summarize.py`, `plot.py` | Compact data and figures |
 | `evaluate_ler.py` | Logical-error-rate sweep and figure |
-| `generate_large_jit.py` | Long brickwall programs, as JIT or compact static libraries |
+| `generate_large_jit.py` | Long ladder programs, as JIT or compact static libraries |
 | `generate_circuits.py`, `draw_circuits.py` | Workload circuits and the chapter's diagrams |
 
 The circuits themselves come from the shared

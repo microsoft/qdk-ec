@@ -51,8 +51,9 @@ def test_actions_preserve_the_physical_extraction(use_3aux, expected):
 
 
 @pytest.mark.parametrize("use_3aux", [False, True])
-def test_generated_actions_are_enforced_for_surgery_and_preparation(use_3aux):
-    document = parse(surgery_library(3, 0.001, use_3aux=use_3aux))
+@pytest.mark.parametrize("circuit", ["brickwall", "ladder"])
+def test_generated_actions_are_enforced_for_surgery_and_preparation(use_3aux, circuit):
+    document = parse(surgery_library(3, 0.001, use_3aux=use_3aux, circuit=circuit))
     for definition in document.definitions:
         if isinstance(definition, (GadgetDefinition, ComposeDefinition)):
             assert definition.action is not None, definition.name
@@ -61,7 +62,8 @@ def test_generated_actions_are_enforced_for_surgery_and_preparation(use_3aux):
                 for statement in definition.body
             )
     build_jit_library(document, loss_model=NoLossModel())
-    merge = next(item for item in document.definitions if item.name == "MZZ")
+    merge_name = "RX1_MZZ" if circuit == "ladder" else "MZZ"
+    merge = next(item for item in document.definitions if item.name == merge_name)
     wrong_action = [
         replace(statement, name="MXX") if isinstance(statement, Instruction) else statement
         for statement in merge.action
@@ -78,8 +80,11 @@ def test_generated_actions_are_enforced_for_surgery_and_preparation(use_3aux):
 
 
 @pytest.mark.parametrize("use_3aux", [False, True])
-def test_program_feedforward_realizes_cnot_with_compiled_frames_fixed(use_3aux):
-    definitions = DefinitionIndex.from_file(parse(surgery_library(3, 0, use_3aux=use_3aux)))
+@pytest.mark.parametrize("circuit", ["brickwall", "ladder"])
+def test_program_feedforward_realizes_cnot_with_compiled_frames_fixed(use_3aux, circuit):
+    definitions = DefinitionIndex.from_file(
+        parse(surgery_library(3, 0, use_3aux=use_3aux, circuit=circuit))
+    )
     protocol = ComposeDefinition(
         "CnotAudit",
         body=[replace(statement, decorators=[]) for statement in definitions.programs["CNOT"].body],

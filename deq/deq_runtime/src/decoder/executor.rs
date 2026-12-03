@@ -12,7 +12,7 @@ use super::backend::{DecodeError, DecoderBackend, ExecutorConfig, Solver};
 use super::worker_trace::WorkerTrace;
 use hashbrown::HashSet;
 pub use pinned_pools::{DecoderPoolConfig, PinnedPools};
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) use pinned_pools::{numa_node, tests};
 pub use rayon_pool::RayonExecutor;
 use std::sync::Arc;
@@ -106,7 +106,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// A process-unique identity for decoders, graphs, and solvers.
 pub(crate) fn next_identity() -> u64 {
     NEXT_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| value.checked_add(1))
         .expect("decoder cache identities exhausted")
 }
 

@@ -24,7 +24,7 @@ def recorded_run(tmp_path: Path) -> dict:
         gadget = library.program.add().gadget
         gadget.gid, gadget.gtype = gid, 1
         set_gadget_timing(gadget, Timing((gid - 1) * 10_000_000, 10_000_000))
-    (run / "Brickwall.deq.jit").write_bytes(library.SerializeToString())
+    (run / "Ladder.deq.jit").write_bytes(library.SerializeToString())
     shots = SimulatorTrace()
     trace = TraceFile()
     for shot in (0, 1):
@@ -52,6 +52,7 @@ def recorded_run(tmp_path: Path) -> dict:
     (run / "shots.pb").write_bytes(shots.SerializeToString())
     (run / "timing.pb").write_bytes(trace.SerializeToString())
     return {
+        "program": "Ladder",
         "controller": "jit",
         "run_directory": str(run),
         "shots": 2,
@@ -155,12 +156,12 @@ def test_non_readout_windows_are_not_latency_observations(
 ):
     expected = readout_samples(recorded_run)
     run = Path(recorded_run["run_directory"])
-    library = JitLibrary.FromString((run / "Brickwall.deq.jit").read_bytes())
+    library = JitLibrary.FromString((run / "Ladder.deq.jit").read_bytes())
     library.gadget_types.add().base.gtype = 2
     gadget = library.program.add().gadget
     gadget.gid, gadget.gtype = 3, 2
     set_gadget_timing(gadget, Timing(0, 20_000_000))
-    (run / "Brickwall.deq.jit").write_bytes(library.SerializeToString())
+    (run / "Ladder.deq.jit").write_bytes(library.SerializeToString())
     trace = TraceFile.FromString((run / "timing.pb").read_bytes())
     window = trace.spans.add()
     window.CopyFrom(trace.spans[1])
@@ -174,7 +175,7 @@ def test_non_readout_windows_are_not_latency_observations(
 
 
 def test_missing_native_timing_is_rejected(recorded_run: dict):
-    path = Path(recorded_run["run_directory"]) / "Brickwall.deq.jit"
+    path = Path(recorded_run["run_directory"]) / "Ladder.deq.jit"
     library = JitLibrary.FromString(path.read_bytes())
     del library.program[0].gadget.metadata[TIMING_METADATA_KEY]
     path.write_bytes(library.SerializeToString())
@@ -182,7 +183,7 @@ def test_missing_native_timing_is_rejected(recorded_run: dict):
         readout_samples(recorded_run)
 
 def test_empty_gadget_timing_does_not_delay_decoder_input_readiness(recorded_run: dict):
-    path = Path(recorded_run["run_directory"]) / "Brickwall.deq.jit"
+    path = Path(recorded_run["run_directory"]) / "Ladder.deq.jit"
     library = JitLibrary.FromString(path.read_bytes())
     empty = library.gadget_types.add().base
     empty.gtype = 2

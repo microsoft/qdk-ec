@@ -26,7 +26,7 @@ def test_native_source_simulators_preserve_noiseless_corrections(
     monkeypatch.chdir(Path(__file__).resolve().parents[5])
     configuration = compile_case(
         tmp_path, distance=3, probability=0, width=4, layers=2,
-        basis=basis, seed=5, block_seconds=0.002,
+        basis=basis, seed=5, block_seconds=0.002, circuit="ladder",
     )
     result = run_case(
         tmp_path, shots=2, threads=2, noiseless=True,
@@ -47,14 +47,14 @@ def test_native_source_simulators_preserve_noiseless_corrections(
     expected_span = "static_simulator" if simulator == "static" else "jit_static_simulator"
     assert sum(span.name == expected_span for span in trace.spans) == 2
     assert not any(span.name == "static_controller_driver" for span in trace.spans)
-    native_jit = JitLibrary.FromString((run / "Brickwall.deq.jit").read_bytes())
+    native_jit = JitLibrary.FromString((run / "Ladder.deq.jit").read_bytes())
     reference = JitLibrary.FromString((tmp_path / "circuit.deq.jit").read_bytes())
     assert native_jit == reference
     # Fast-DEM sampling needs no Stim circuit; the assertions judge each shot.
-    assert not (run / "Brickwall.stim").exists()
-    assert "fn is_logical_error" in (run / "Brickwall.rhai").read_text()
+    assert not (run / "Ladder.stim").exists()
+    assert "fn is_logical_error" in (run / "Ladder.rhai").read_text()
     if simulator == "static":
-        binary = Library.FromString((run / "Brickwall.deq.bin").read_bytes())
+        binary = Library.FromString((run / "Ladder.deq.bin").read_bytes())
         gadgets = [
             instruction.gadget for instruction in binary.program
             if instruction.WhichOneof("create") == "gadget"

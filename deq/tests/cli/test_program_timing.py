@@ -349,6 +349,31 @@ PROGRAM Main {
 """)
 
 
+@pytest.mark.parametrize("idle_seconds", ["0.001", "0.0005"])
+def test_a_gadget_runs_while_its_input_correction_is_decoded(idle_seconds):
+    source = f"""
+PROGRAM Main {{
+    Prepare 0
+    Prepare 1
+    @START(at=0,duration=0.002) Read 1
+    CONDITIONAL rec[-1] X0 0
+    @START(at=0.001,duration={idle_seconds}) Idle 0
+    @START(at=0.002) Read 0
+}}
+"""
+    if idle_seconds != "0.001":
+        with pytest.raises(ValueError, match="before the correction"):
+            compile_timed(source)
+        return
+    library, _, _ = compile_timed(source)
+    names = {item.base.gtype: item.base.name for item in library.gadget_types}
+    order = [names[item.gadget.gtype] for item in library.program]
+    assert order.index("Idle") > next(
+        index for index, name in enumerate(order) if name.startswith("__identity_")
+    )
+    assert (1_000_000, 1_000_000) in times(library)
+
+
 def test_subprogram_envelope_is_checked_without_rescaling():
     with pytest.raises(ValueError, match="invocation duration"):
         compile_timed("""

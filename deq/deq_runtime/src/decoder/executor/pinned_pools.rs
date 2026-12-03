@@ -293,7 +293,7 @@ impl PinnedPools {
                     if initializing
                         && domain
                             .initializing
-                            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |count| {
+                            .try_update(Ordering::Acquire, Ordering::Relaxed, |count| {
                                 (count < domain.max_initializations).then_some(count + 1)
                             })
                             .is_err()

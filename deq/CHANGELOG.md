@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Python parser keeps decorators on corrections and rejects dangling ones.
 - Simulators call the controller in process unless `--simulator-use-remote-client`.
 - PROGRAM compilation expands a REPEAT body once unless it contains `@START` or `@DELAY`.
+- A timed gadget may start before a `CONDITIONAL` correction on its input is
+  decided; it must still finish after it.
 - Monolithic decoding reuses error-model hashes across shots. In a 100-round
   distance-5 surface-code benchmark, MWPM decoded 1,000 shots ~6× faster.
 - **Breaking:** replace `@REPROPAGATE` with a
@@ -52,6 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Strict-timing deliveries wake on time.
 - PROGRAM Stim exports stream to disk instead of staying in memory.
+- `simulate ler --coordinator block` compiles the compact static library, so
+  gadgets of one type share a prepared decoder.
 - Correct signed-measurement feedback and composition scratch isolation; ACTION audits
   gauge independence, incoming frames, and readout correlations in both instruction views.
 - Preserve authored loss instructions unless explicitly disabled; retain metadata through ACTION synthesis.

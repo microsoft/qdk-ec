@@ -15,8 +15,8 @@ from deq.proto.fastrace_pb2 import Property, SpanRecord
 from deq.transpiler.circuits.lowering import flatten_body
 from deq.transpiler.program_timing import gadget_timing
 from lattice_surgery import (
-    brickwall_program,
     compile_case,
+    ladder_program,
     patch_checks,
     surgery_library,
 )
@@ -32,6 +32,7 @@ from readout_latency import window_event_times
 def test_cnot_has_requested_circuit_distance(tmp_path: Path, distance: int, basis: str):
     compile_case(
         tmp_path,
+        circuit="ladder",
         distance=distance,
         probability=0.001,
         width=2,
@@ -52,6 +53,7 @@ def test_cnot_noiseless_truth_tables(
 ):
     compile_case(
         tmp_path,
+        circuit="ladder",
         distance=3,
         probability=0.001,
         width=2,
@@ -78,7 +80,8 @@ def test_cnot_noiseless_truth_tables(
 @pytest.mark.parametrize("seed", [42, 4, 7, 5])
 def test_3aux_cnot_noiseless_truth_tables(tmp_path: Path, basis: str, seed: int):
     compile_case(
-        tmp_path, distance=3, probability=0.001, width=2, layers=1,
+        tmp_path, circuit="ladder",
+        distance=3, probability=0.001, width=2, layers=1,
         basis=basis, seed=seed, block_seconds=0.001, export_physical=False,
         use_3aux=True,
     )
@@ -98,11 +101,12 @@ def test_3aux_cnot_noiseless_truth_tables(tmp_path: Path, basis: str, seed: int)
 
 
 @pytest.mark.parametrize("distance", [3, 5])
-def test_brickwall_is_reusable_and_scheduled_by_parallel_rounds(
+def test_ladder_is_reusable_and_scheduled_by_parallel_rounds(
     tmp_path: Path, distance: int
 ):
     result = compile_case(
         tmp_path,
+        circuit="ladder",
         distance=distance,
         probability=0.001,
         width=4,
@@ -111,8 +115,8 @@ def test_brickwall_is_reusable_and_scheduled_by_parallel_rounds(
         seed=17,
         block_seconds=0.001,
     )
-    assert result["cnot_count"] == 5
-    assert max(result["epochs"].values()) == 11
+    assert result["cnot_count"] == 9
+    assert max(result["epochs"].values()) == 8
     library = JitLibrary.FromString((tmp_path / "circuit.deq.jit").read_bytes())
     assert [item.gadget.gid for item in library.program] == list(
         range(1, len(library.program) + 1)
@@ -128,7 +132,7 @@ def test_brickwall_is_reusable_and_scheduled_by_parallel_rounds(
         seen.add(instance.gid)
         if remote:
             corrections.append(instance)
-    assert len(corrections) == 3 * result["cnot_count"]
+    assert len(corrections) == 2 * result["cnot_count"]
     assert validate_distance(tmp_path)["graphlike_circuit_distance"] == distance
     decoded = run_case(
         tmp_path,
@@ -144,7 +148,8 @@ def test_native_export_follows_source_completion_and_measurement_order(tmp_path:
     from decimal import Decimal
 
     configuration = compile_case(
-        tmp_path, distance=3, probability=0.001, width=4, layers=2,
+        tmp_path, circuit="ladder",
+        distance=3, probability=0.001, width=4, layers=2,
         basis="Z", seed=42, block_seconds=0.001,
     )
     library = JitLibrary.FromString((tmp_path / "circuit.deq.jit").read_bytes())
@@ -196,12 +201,10 @@ def test_surface_check_generators_commute(distance: int):
 
 
 @pytest.mark.parametrize("distance", [3, 5, 7])
-def test_ancilla_preparation_is_one_overlapped_round(tmp_path: Path, distance: int):
-    from deq.circuit.parser import parse
-    from deqagram import GadgetDefinition
-
+def test_merges_prepare_and_measure_the_ancilla(tmp_path: Path, distance: int):
     configuration = compile_case(
         tmp_path,
+        circuit="ladder",
         distance=distance,
         probability=0.001,
         width=2,
@@ -213,43 +216,20 @@ def test_ancilla_preparation_is_one_overlapped_round(tmp_path: Path, distance: i
     library = JitLibrary.FromString((tmp_path / "circuit.deq.jit").read_bytes())
     types = {item.base.gtype: item.base for item in library.gadget_types}
     by_name = {item.name: item for item in types.values()}
-    checks_per_round = distance**2 - 1
-    assert len(by_name["PrepareXNonFT"].measurements) == checks_per_round
-    assert len(by_name["PrepareXNonFT"].inputs) == 0
-    assert len(by_name["PrepareXNonFT"].outputs) == 1
-    assert "PrepareAncilla" not in by_name
-    assert "PrepareAncillaBegin" not in by_name
-    for name in ("PrepareX0", "PrepareX1", "PrepareZ0", "PrepareZ1", "Syndrome"):
-        assert len(by_name[name].measurements) == distance * checks_per_round
-    source = parse((tmp_path / "circuit.deq").read_text())
-    preparation = next(
-        item
-        for item in source.definitions
-        if isinstance(item, GadgetDefinition) and item.name == "PrepareXNonFT"
-    )
-    assert preparation.input_ports == []
-    assert len(preparation.output_ports) == 1
-    ancilla = next(
-        item.gadget
+    assert [len(by_name["RX1_MZZ"].inputs), len(by_name["RX1_MZZ"].outputs)] == [1, 2]
+    assert [len(by_name["MXX_MZ0"].inputs), len(by_name["MXX_MZ0"].outputs)] == [2, 1]
+    assert [len(by_name[name].readouts) for name in ("RX1_MZZ", "MXX_MZ0")] == [1, 2]
+    block = configuration["block_ns"]
+    merges = {
+        types[item.gadget.gtype].name: item.gadget
         for item in library.program
-        if types[item.gadget.gtype].name == "PrepareXNonFT"
-    )
-    assert not ancilla.connectors
-    assert gadget_timing(ancilla) is not None
-    assert gadget_timing(ancilla).duration == configuration["block_ns"] // distance
-    merge = next(
-        item.gadget
-        for item in library.program
-        if types[item.gadget.gtype].name == "MZZ"
-    )
-    assert merge.connectors[1].gid == ancilla.gid
-    assert gadget_timing(ancilla).start == configuration["block_ns"] - gadget_timing(ancilla).duration
-    assert gadget_timing(merge).start == configuration["block_ns"]
-    assert gadget_timing(merge).duration == configuration["block_ns"]
-    assert (
-        configuration["epochs"][ancilla.gid] == configuration["epochs"][merge.gid] - 1
-    )
-    assert max(configuration["epochs"].values()) == 5
+        if types[item.gadget.gtype].name in ("RX1_MZZ", "MXX_MZ0")
+    }
+    assert merges["MXX_MZ0"].connectors[0].gid == merges["RX1_MZZ"].gid
+    for name, start in (("RX1_MZZ", block), ("MXX_MZ0", 2 * block)):
+        assert (gadget_timing(merges[name]).start, gadget_timing(merges[name]).duration) == (start, block)
+    assert "PrepareXNonFT" not in {types[item.gadget.gtype].name for item in library.program}
+    assert max(configuration["epochs"].values()) == 4
 
 
 def test_invalid_parameters_fail_explicitly():
@@ -258,14 +238,15 @@ def test_invalid_parameters_fail_explicitly():
     with pytest.raises(ValueError, match="probability"):
         surgery_library(5, -0.001)
     with pytest.raises(ValueError, match="width"):
-        brickwall_program(0, 50, "Z", 42)
+        ladder_program(0, 50, "Z", 42)
     with pytest.raises(ValueError, match="distance"):
-        brickwall_program(1, 1, "Z", 42, distance=0)
+        ladder_program(1, 1, "Z", 42, distance=0)
 
 
 def test_cadence_retains_exact_nanosecond_boundaries(tmp_path: Path):
     configuration = compile_case(
-        tmp_path, distance=7, probability=0.001, width=2, layers=1,
+        tmp_path, circuit="ladder",
+        distance=7, probability=0.001, width=2, layers=1,
         basis="Z", seed=42, block_seconds=0.070000001, export_physical=False,
     )
     assert configuration["block_ns"] == 70_000_001
@@ -273,7 +254,7 @@ def test_cadence_retains_exact_nanosecond_boundaries(tmp_path: Path):
     assert max(
         gadget_timing(instruction.gadget).end
         for instruction in library.program
-    ) == 4 * 70_000_001 + 70_000_001 // 7
+    ) == 3 * 70_000_001 + 70_000_001 // 7
     for instruction in library.program:
         gadget = instruction.gadget
         if gadget.modifier.remote_conditional_correction.remote_readouts:
@@ -284,7 +265,7 @@ def test_cadence_retains_exact_nanosecond_boundaries(tmp_path: Path):
 @pytest.mark.parametrize("seconds", [float("nan"), float("inf"), -0.1, 1e-10, 0])
 def test_invalid_cadence_is_rejected(seconds: float):
     with pytest.raises(ValueError):
-        brickwall_program(1, 1, "Z", 42, block_seconds=seconds)
+        ladder_program(1, 1, "Z", 42, block_seconds=seconds)
 
 
 @pytest.mark.parametrize("basis", ["X", "Z"])
@@ -292,13 +273,14 @@ def test_width_one_is_a_noiseless_memory_control(tmp_path: Path, basis: str):
     from readout_latency import readout_samples
 
     configuration = compile_case(
-        tmp_path, distance=3, probability=0.001, width=1, layers=2, basis=basis,
+        tmp_path, circuit="ladder",
+        distance=3, probability=0.001, width=1, layers=2, basis=basis,
         seed=42, block_seconds=0.001,
     )
     assert configuration["cnot_count"] == 0
     assert configuration["readouts"] == 1
-    assert configuration["gadgets"] == 8
-    assert max(configuration["epochs"].values()) == 8
+    assert configuration["gadgets"] == 6
+    assert max(configuration["epochs"].values()) == 6
     result = run_case(
         tmp_path,
         shots=2,

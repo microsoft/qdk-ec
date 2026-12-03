@@ -151,7 +151,7 @@ def test_timeout_stops_descendants(tmp_path: Path):
 def test_quota_counts_and_invalid_limits(tmp_path: Path):
     assert sampling_plan([1, 4], 2) == [
         {"width": 1, "shots": 100, "intermediate": 0, "final": 100},
-        {"width": 4, "shots": 112, "intermediate": 1008, "final": 448},
+        {"width": 4, "shots": 56, "intermediate": 1008, "final": 224},
     ]
     for value in (0, -1, float("nan"), float("inf")):
         with pytest.raises(ValueError):

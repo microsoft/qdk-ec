@@ -12,14 +12,16 @@ import deq.proto.deq_jit_pb2 as jit_pb
 from generate_large_jit import TEMPLATE_LAYERS, write_program
 from lattice_surgery import compile_case
 
-SETTINGS = dict(distance=3, probability=1e-3, basis="Z", seed=11, export_physical=False, block_seconds=0.07)
+SETTINGS = dict(
+    distance=3, probability=1e-3, basis="Z", seed=11, export_physical=False, block_seconds=0.07, circuit="ladder"
+)
 
 
 @pytest.mark.parametrize("width,compress", [(5, True), (6, False)])
 def test_periodic_extension_equals_direct_compilation(tmp_path: Path, width: int, compress: bool) -> None:
     template = tmp_path / "template"
     compile_case(template, width=width, layers=TEMPLATE_LAYERS, **SETTINGS)
-    for layers in (TEMPLATE_LAYERS, TEMPLATE_LAYERS + 2, TEMPLATE_LAYERS + 6):
+    for layers in (TEMPLATE_LAYERS, TEMPLATE_LAYERS + 1, TEMPLATE_LAYERS + 6):
         expected_directory = tmp_path / f"direct-{layers}"
         compile_case(expected_directory, width=width, layers=layers, **SETTINGS)
         expected = jit_pb.JitLibrary.FromString((expected_directory / "circuit.deq.jit").read_bytes())
@@ -37,9 +39,9 @@ def test_periodic_extension_equals_direct_compilation(tmp_path: Path, width: int
         assert summary["gadgets"] == len(list(jit_pb.JitLibrary.FromString((expected_directory / "circuit.deq.jit").read_bytes()).program))
 
 
-def test_layer_counts_must_follow_the_period(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="multiple of 2"):
-        write_program(tmp_path, TEMPLATE_LAYERS + 1, tmp_path / "out.deq.jit", jobs=1)
+def test_programs_must_be_at_least_as_deep_as_the_template(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match=f"at least {TEMPLATE_LAYERS}"):
+        write_program(tmp_path, TEMPLATE_LAYERS - 1, tmp_path / "out.deq.jit", jobs=1)
 
 
 def _static_triples(library) -> tuple[dict, list]:
@@ -61,7 +63,7 @@ def test_static_periodic_extension_equals_direct_static_compilation(tmp_path: Pa
     settings = {**SETTINGS, "use_3aux": use_3aux, "noise": "measurement" if use_3aux else "circuit"}
     template = tmp_path / "template"
     compile_case(template, width=5, layers=TEMPLATE_LAYERS, **settings)
-    for layers in (TEMPLATE_LAYERS, TEMPLATE_LAYERS + 4):
+    for layers in (TEMPLATE_LAYERS, TEMPLATE_LAYERS + 3):
         expected_directory = tmp_path / f"direct-{layers}"
         compile_case(expected_directory, width=5, layers=layers, **settings)
         direct = jit_pb.JitLibrary.FromString((expected_directory / "circuit.deq.jit").read_bytes())

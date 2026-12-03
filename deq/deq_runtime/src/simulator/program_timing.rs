@@ -96,7 +96,8 @@ pub(crate) fn validate_gadgets<'a>(
             return Err(format!("duplicate gadget type {}", definition.gtype));
         }
     }
-    let mut seen = HashMap::<u64, (&bin::GadgetType, u64)>::new();
+    // Each gadget's type, completion, and the time its outputs are physically ready.
+    let mut seen = HashMap::<u64, (&bin::GadgetType, u64, u64)>::new();
     let mut next_gid = 1;
     let mut previous_completion = 0;
     let mut measurements = 0usize;
@@ -121,8 +122,9 @@ pub(crate) fn validate_gadgets<'a>(
         if gadget.connectors.len() != definition.inputs.len() {
             return Err("gadget connector count does not match its input ports".into());
         }
+        let mut inputs_ready = 0;
         for (connector, input) in gadget.connectors.iter().zip(&definition.inputs) {
-            let (source, source_completion) = seen
+            let (source, _, source_ready) = seen
                 .get(&connector.gid)
                 .ok_or_else(|| format!("unknown or forward connector gid={}", connector.gid))?;
             let output = usize::try_from(connector.port)
@@ -132,29 +134,32 @@ pub(crate) fn validate_gadgets<'a>(
             if input.ptype != output.ptype {
                 return Err("connector port types do not match".into());
             }
-            if *source_completion > start {
+            if *source_ready > start {
                 return Err("gadget starts before its input predecessor completes".into());
             }
+            inputs_ready = inputs_ready.max(*source_ready);
         }
-        if let Some(remote) = gadget
+        let remote_readouts = gadget
             .modifier
             .as_ref()
             .and_then(|modifier| modifier.remote_conditional_correction.as_ref())
-        {
-            for readout in &remote.remote_readouts {
-                let (source, source_completion) = seen
-                    .get(&readout.gid)
-                    .ok_or_else(|| format!("unknown or forward readout gid={}", readout.gid))?;
-                if usize::try_from(readout.readout_index).map_or(true, |index| index >= source.readouts.len()) {
-                    return Err("remote readout index is out of range".into());
-                }
-                if *source_completion > start {
-                    return Err("gadget starts before its remote readout predecessor completes".into());
-                }
+            .map_or(&[][..], |remote| &remote.remote_readouts[..]);
+        for readout in remote_readouts {
+            let (source, source_completion, _) = seen
+                .get(&readout.gid)
+                .ok_or_else(|| format!("unknown or forward readout gid={}", readout.gid))?;
+            if usize::try_from(readout.readout_index).map_or(true, |index| index >= source.readouts.len()) {
+                return Err("remote readout index is out of range".into());
+            }
+            if *source_completion > start {
+                return Err("gadget starts before its remote readout predecessor completes".into());
             }
         }
         let gid = if gadget.gid == 0 { next_gid } else { gadget.gid };
-        if seen.insert(gid, (definition, completion)).is_some() {
+        // A conditional Pauli only updates the frame: successors wait for its inputs, not its condition.
+        let is_correction = duration == 0 && definition.measurements.is_empty() && !remote_readouts.is_empty();
+        let ready = if is_correction { inputs_ready } else { completion };
+        if seen.insert(gid, (definition, completion, ready)).is_some() {
             return Err(format!("duplicate gadget gid={gid}"));
         }
         next_gid = next_gid.max(gid.checked_add(1).ok_or("gadget ID overflow")?);
@@ -284,6 +289,70 @@ pub(crate) fn legacy_completions(ranges: &[(usize, usize)], delays: &[DelayBatch
 mod tests {
     use super::*;
     use crate::simulator::stim_delays::extract_delay_schedule;
+
+    #[test]
+    fn successors_wait_for_a_correction_input_not_its_condition() {
+        let port = || bin::gadget_type::Port {
+            ptype: 1,
+            ..Default::default()
+        };
+        let measured = bin::GadgetType {
+            gtype: 1,
+            inputs: vec![port()],
+            outputs: vec![port()],
+            measurements: vec![bin::gadget_type::Measurement::default()],
+            readouts: vec![bin::gadget_type::Readout {
+                measurement_indices: vec![0],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let prepare = bin::GadgetType {
+            gtype: 2,
+            outputs: vec![port()],
+            ..Default::default()
+        };
+        let pauli = bin::GadgetType {
+            gtype: 3,
+            inputs: vec![port()],
+            outputs: vec![port()],
+            ..Default::default()
+        };
+        let gadget = |gid, gtype, input: Option<u64>, start, duration| bin::Gadget {
+            gid,
+            gtype,
+            connectors: input.map(|gid| bin::gadget::Connector { gid, port: 0 }).into_iter().collect(),
+            metadata: timing_metadata(start, duration),
+            ..Default::default()
+        };
+        // Gadget 4 corrects gadget 3's output by gadget 2's readout, which arrives at 20.
+        let program = |successor_start| {
+            let mut correction = gadget(4, 3, Some(3), 20, 0);
+            correction.modifier = Some(bin::GadgetModifier {
+                remote_conditional_correction: Some(bin::RemoteConditionalCorrection {
+                    remote_readouts: vec![bin::remote_conditional_correction::RemoteReadout {
+                        gid: 2,
+                        readout_index: 0,
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            vec![
+                gadget(1, 2, None, 0, 0),
+                gadget(3, 2, None, 0, 10),
+                gadget(2, 1, Some(1), 10, 10),
+                correction,
+                gadget(5, 1, Some(4), successor_start, 20 - successor_start),
+            ]
+        };
+        let types = [measured, prepare, pauli];
+        assert!(validate_gadgets(&program(10), &types).unwrap().is_some());
+        assert_eq!(
+            validate_gadgets(&program(5), &types).unwrap_err(),
+            "gadget starts before its input predecessor completes"
+        );
+    }
 
     #[test]
     fn compares_only_measurement_bearing_deadlines() {

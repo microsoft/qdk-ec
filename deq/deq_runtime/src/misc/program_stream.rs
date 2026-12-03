@@ -77,27 +77,109 @@ impl ProgramStream {
     /// # Errors
     /// Fails for malformed instructions or types following the program.
     pub fn next_instruction(&mut self) -> Result<Option<bin::instruction::Create>, String> {
+        if !self.next_buffer()? {
+            return Ok(None);
+        }
+        let instruction = bin::Instruction::decode(self.buffer.as_slice()).map_err(|error| error.to_string())?;
+        instruction
+            .create
+            .map(Some)
+            .ok_or_else(|| "empty program instruction".to_string())
+    }
+
+    /// The next program instruction like [`Self::next_instruction`], without
+    /// decoding gadget metadata, which decoders never read: it holds each
+    /// gadget's timing as a nested map, the most expensive part to build and
+    /// free for every gadget of a long program.
+    ///
+    /// # Errors
+    /// Fails for malformed instructions or types following the program.
+    pub fn next_instruction_without_metadata(&mut self) -> Result<Option<bin::instruction::Create>, String> {
+        if !self.next_buffer()? {
+            return Ok(None);
+        }
+        let instruction = InstructionWithoutMetadata::decode(self.buffer.as_slice()).map_err(|error| error.to_string())?;
+        Ok(Some(
+            match instruction.create.ok_or_else(|| "empty program instruction".to_string())? {
+                CreateWithoutMetadata::Gadget(gadget) => bin::instruction::Create::Gadget(bin::Gadget {
+                    gtype: gadget.gtype,
+                    tag: gadget.tag,
+                    connectors: gadget.connectors,
+                    position: gadget.position,
+                    gid: gadget.gid,
+                    modifier: gadget.modifier,
+                    expected_remote_references: gadget.expected_remote_references,
+                    metadata: None,
+                }),
+                CreateWithoutMetadata::CheckModel(model) => bin::instruction::Create::CheckModel(model),
+                CreateWithoutMetadata::ErrorModel(model) => bin::instruction::Create::ErrorModel(model),
+            },
+        ))
+    }
+
+    /// Read the next program instruction into `buffer`; false at the end of the library.
+    fn next_buffer(&mut self) -> Result<bool, String> {
         loop {
-            if !std::mem::take(&mut self.pending) {
-                match self.field()? {
-                    None => return Ok(None),
-                    Some(Library::PROGRAM_FIELD) => {}
-                    Some(
-                        Library::GADGET_TYPES_FIELD
-                        | Library::PORT_TYPES_FIELD
-                        | Library::CHECK_MODEL_TYPES_FIELD
-                        | Library::ERROR_MODEL_TYPES_FIELD,
-                    ) => {
-                        return Err("types must precede the program in a streamed library".into());
-                    }
-                    Some(_) => continue,
-                }
+            if std::mem::take(&mut self.pending) {
+                return Ok(true);
             }
-            let instruction = bin::Instruction::decode(self.buffer.as_slice()).map_err(|error| error.to_string())?;
-            return instruction
-                .create
-                .map(Some)
-                .ok_or_else(|| "empty program instruction".to_string());
+            match self.field()? {
+                None => return Ok(false),
+                Some(Library::PROGRAM_FIELD) => return Ok(true),
+                Some(
+                    Library::GADGET_TYPES_FIELD
+                    | Library::PORT_TYPES_FIELD
+                    | Library::CHECK_MODEL_TYPES_FIELD
+                    | Library::ERROR_MODEL_TYPES_FIELD,
+                ) => {
+                    return Err("types must precede the program in a streamed library".into());
+                }
+                Some(_) => {}
+            }
         }
     }
 }
+
+/// `deq.bin.Instruction` with gadgets decoded without their metadata.
+#[derive(Clone, PartialEq, Message)]
+struct InstructionWithoutMetadata {
+    #[prost(oneof = "CreateWithoutMetadata", tags = "1, 2, 3")]
+    create: Option<CreateWithoutMetadata>,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Like the generated `Create`, each value is decoded and converted at once."
+)]
+enum CreateWithoutMetadata {
+    #[prost(message, tag = "1")]
+    Gadget(GadgetWithoutMetadata),
+    #[prost(message, tag = "2")]
+    CheckModel(bin::CheckModel),
+    #[prost(message, tag = "3")]
+    ErrorModel(bin::ErrorModel),
+}
+
+/// `deq.bin.Gadget` without field 8, its metadata, which decoding skips.
+#[derive(Clone, PartialEq, Message)]
+struct GadgetWithoutMetadata {
+    #[prost(uint64, tag = "1")]
+    gtype: u64,
+    #[prost(string, tag = "2")]
+    tag: String,
+    #[prost(message, repeated, tag = "3")]
+    connectors: Vec<bin::gadget::Connector>,
+    #[prost(message, optional, tag = "4")]
+    position: Option<crate::visualizer::Position>,
+    #[prost(uint64, tag = "5")]
+    gid: u64,
+    #[prost(message, optional, tag = "6")]
+    modifier: Option<bin::GadgetModifier>,
+    #[prost(uint64, tag = "7")]
+    expected_remote_references: u64,
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/program_stream_test.rs"]
+mod tests;

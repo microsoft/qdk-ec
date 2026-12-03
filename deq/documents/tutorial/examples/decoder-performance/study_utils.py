@@ -102,7 +102,8 @@ def sampling_plan(widths: list[int], layers: int) -> list[dict[str, int]]:
         raise ValueError("study widths must be distinct")
     rows = []
     for width in widths:
-        intermediate = 3 * sum((width - layer % 2) // 2 for layer in range(layers))
+        # Each ladder CNOT reads the ZZ parity, the XX parity, and its ancilla.
+        intermediate = 3 * (width - 1) * layers
         shots = max(
             math.ceil(100 / width),
             math.ceil(1001 / intermediate) if intermediate else 0,

@@ -15,7 +15,7 @@ import stim
 from deq.cli.jit import _annotate_stim_with_detectors
 from deq.proto.deq_jit_pb2 import JitLibrary
 from deq.proto.simulator_pb2 import SimulatorTrace
-from lattice_surgery import circuit_source
+from lattice_surgery import PROGRAM_NAMES, circuit_source
 from readout_latency import readout_samples
 from study_utils import population, run_process, save_json
 
@@ -85,6 +85,7 @@ def run_case(
             raise ValueError("decoder parallel setting must match threads")
         parameters["parallel"] = threads
     configuration = json.loads((directory / "configuration.json").read_text())
+    program = PROGRAM_NAMES[configuration.get("circuit", "brickwall")]
     coordinator_config = {}
     run = run_directory(directory, simulator, decoder, coordinator)
     run.mkdir()
@@ -100,6 +101,7 @@ def run_case(
                 probability=0,
                 block_seconds=configuration["block_ns"] / 1_000_000_000,
                 use_3aux=configuration.get("use_3aux", False),
+                circuit=configuration.get("circuit", "brickwall"),
             )
         )
     command = [
@@ -110,7 +112,7 @@ def run_case(
         "ler",
         str(source_path.resolve()),
         "--program",
-        "Brickwall",
+        program,
         "--jobs",
         "1",
         "--shots",
@@ -182,6 +184,7 @@ def run_case(
             "interval_ms": configuration["block_ns"] / 1_000_000,
             "noiseless": noiseless,
             "registration_lead_seconds": registration_lead_seconds,
+            "program": program,
             "controller": "static" if simulator == "static" else "jit",
             "simulator": simulator,
             "coordinator": coordinator,

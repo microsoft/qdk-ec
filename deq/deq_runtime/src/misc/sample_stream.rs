@@ -81,19 +81,17 @@ impl SampleStream {
         })
     }
 
-    /// Read the next chunk into the buffer; `false` at the end of the stream.
+    /// Replace the buffer with the next chunk; `false` at the end of the
+    /// stream. Chunks are swapped in rather than copied, so the client does
+    /// not stall on copying megabytes.
     fn fill(&mut self) -> Result<bool, String> {
-        let consumed = self.bit / 8;
-        if consumed > Self::CHUNK {
-            self.buffer.drain(..consumed);
-            self.bit -= consumed * 8;
-        }
         if self.ended {
             return Ok(false);
         }
         let chunk = self.chunks.recv().map_err(|_| "the sample reader stopped".to_string())??;
         self.ended = chunk.is_empty();
-        self.buffer.extend_from_slice(&chunk);
+        self.bit = self.bit.saturating_sub(self.buffer.len() * 8);
+        self.buffer = chunk;
         Ok(!self.ended)
     }
 
@@ -102,13 +100,28 @@ impl SampleStream {
     /// # Errors
     /// Fails if the stream ends first or cannot be read.
     pub fn take(&mut self, length: usize) -> Result<BitVector, String> {
-        while self.buffer.len() < (self.bit + length).div_ceil(8) {
+        let available = (self.buffer.len() * 8).saturating_sub(self.bit);
+        if length <= available {
+            let bits = crate::misc::bit_vector::slice_bytes(&self.buffer, self.bit, length);
+            self.bit += length;
+            return Ok(bits);
+        }
+        let mut bits = if available > 0 {
+            crate::misc::bit_vector::slice_bytes(&self.buffer, self.bit, available)
+        } else {
+            BitVector::default()
+        };
+        self.bit += available;
+        let mut missing = length - available;
+        while missing > 0 {
             if !self.fill()? {
                 return Err("the sample stream ended before the program".into());
             }
+            let count = missing.min(self.buffer.len() * 8);
+            crate::misc::bit_vector::append(&mut bits, &crate::misc::bit_vector::slice_bytes(&self.buffer, 0, count));
+            self.bit = count;
+            missing -= count;
         }
-        let bits = crate::misc::bit_vector::slice_bytes(&self.buffer, self.bit, length);
-        self.bit += length;
         Ok(bits)
     }
 
