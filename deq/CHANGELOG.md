@@ -21,40 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model, with `--fixed-gauge` and `.gz` output.
 - `deq simulate ler --fast-dem` and `deq simulate timing`.
 - `deq sample --b8` output and gzip-compressed `.deq.jit` files.
-
-The next pre-1.0 release introduces a compatibility boundary for deq and deqagram.
-
-### Added
-- Optional `ACTION { ... }` after a gadget or composition declares its intended logical
-  Clifford channel. deq synthesizes frame propagation and readout signs, then
-  checks the corrected channel, output code, and readout correlations against
-  that declaration. Incompatible implementations raise an error.
-- Public examples declare `ACTION` by default; inference and manual-correction
-  lessons deliberately retain their original behavior. Annotation retains
-  contracts, and noise injection leaves the ideal action untouched.
-- `ACTION` verifies accepted branches of Clifford `PRESELECT` factories.
-  Input-free, unencoded non-Clifford preparations can also declare a matching
-  ideal circuit, verified without replacing rotations by dephasing.
-- `COMPOSE ACTION` preserves every child readout in order, including inherited
-  frame-dependent equations. Its contract must describe the full joint quantum
-  and classical channel; auxiliary measurements can model random and correlated
-  readouts. Child actions and nested compositions are supported.
-
-### Breaking changes
-- `@REPROPAGATE` is removed. Replace it with an explicit
-  [`COMPOSE ... ACTION { ... }` contract](documents/tutorial/chapters/compose-repropagate.md),
-  including all child readouts. Old uses report a migration error.
-- Stim is no longer a core Python dependency. Gate metadata, Clifford
-  decomposition, Pauli propagation, flow analysis, and destabilizer
-  construction use DEQ/paulimer/pauliverse implementations. Install
-  `deq[stim]` only to enable the optional `--simulator stim` backend.
-- `deq sample` now uses the cross-platform QDK Stim simulator by default and
-  accepts `--simulator qdk|stim`. QDK circuits are compiled once per command;
-  QDK 1.32 handles all gates in Stim main at commit `79ae4f1` natively except
-  `MPAD`, `HERALDED_ERASE`, and `HERALDED_PAULI_CHANNEL_1`, which DEQ lowers to
-  equivalent circuits without silently falling back to Stim. A backend
-  benchmark is available at
-  `benchmarks/sample_backends.py`.
+- `GADGET` and `COMPOSE ACTION` contracts synthesize and verify logical Clifford
+  channels, including signed preparations, readout correlations, and Clifford PRESELECT.
+- `deq logical-action` preserves validated authored actions or infers copy-paste
+  ACTION circuits without changing the compiled frame convention.
+- `READOUT AUTO`, constant readouts (`_`), and ACTION-constrained `PROPAGATE` rows;
+  annotation retains contracts and emits resolved readout and frame equations.
+- `deq.sampler` provides QDK/Stim backends with loss-aware `ShotSample` results;
+  shared `deq.misc` helpers preserve outcome and loss bits in decoder requests.
 
 ### Changed
 - **Breaking (Rust API):** decoders run on a shared `DecoderExecutor`;
@@ -70,10 +44,18 @@ The next pre-1.0 release introduces a compatibility boundary for deq and deqagra
 - PROGRAM compilation expands a REPEAT body once unless it contains `@START` or `@DELAY`.
 - Monolithic decoding reuses error-model hashes across shots. In a 100-round
   distance-5 surface-code benchmark, MWPM decoded 1,000 shots ~6× faster.
+- **Breaking:** replace `@REPROPAGATE` with a
+  [COMPOSE ACTION contract](documents/tutorial/chapters/compose-repropagate.md#migrating-from-repropagate).
+- **Breaking:** `deq sample` defaults to QDK; native analysis no longer requires Stim.
+  Install `deq[stim]` for `--simulator stim`; loss-bearing hex output includes a second mask field.
 
 ### Fixed
 - Strict-timing deliveries wake on time.
 - PROGRAM Stim exports stream to disk instead of staying in memory.
+- Correct signed-measurement feedback and composition scratch isolation; ACTION audits
+  gauge independence, incoming frames, and readout correlations in both instruction views.
+- Preserve authored loss instructions unless explicitly disabled; retain metadata through ACTION synthesis.
+- Improve Stim-format compatibility and reject malformed Pauli products, ports, and fault boundaries.
 
 ## [0.8.0] - 2026-11-18
 
