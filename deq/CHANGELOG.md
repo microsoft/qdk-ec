@@ -7,16 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `block` coordinator: decodes programs of blocks with memory bounded by the
+  gadgets live at once (`slots`), not by the program's length.
+- NUMA-local decoder pools (`"pools"`) and an automatic thread plan
+  (`deq-runtime-cli thread-plan`).
+- Coordinator protocol: `ExecuteBatch`, `DecodeBatch`, and `Readouts.latest_input_gid`.
+- Static controller `stream_program`; the static simulator replays `b8` samples
+  (`samples_filepath`).
+- PROGRAM timing (`@START`, `@DELAY`) and `simulate ler --strict-timing`.
+- `@METADATA(key=value, ...)` annotations, preserved in JIT and static artifacts.
+- `deq sample --fast-dem`: parallel sampling from a `.deq.jit` program's error
+  model, with `--fixed-gauge` and `.gz` output.
+- `deq simulate ler --fast-dem` and `deq simulate timing`.
+- `deq sample --b8` output and gzip-compressed `.deq.jit` files.
+
 ### Changed
+- **Breaking (Rust API):** decoders run on a shared `DecoderExecutor`;
+  `decoder::thread_pooling` is now `decoder::backend`.
+- **Breaking:** static libraries put each error model right after its check
+  model; recompile them.
 - **Breaking:** PROGRAM subprogram interfaces require explicit `INPUT` and
   `OUTPUT` declarations. Omitted declarations mean zero ports; boundary wires
   are no longer inferred. Port order follows declaration order.
+- **Breaking:** check plugins receive parser-native values, including `Decimal`.
+- The Python parser keeps decorators on corrections and rejects dangling ones.
+- Simulators call the controller in process unless `--simulator-use-remote-client`.
 - Compiling and canonicalizing large programs is faster, with
   byte-identical output. Error rows are projected through per-measurement indices,
   Pauli conversions visit only non-identity qubits, flow analysis builds its
   symplectic system sparsely, the Heisenberg walk applies whole instructions,
   `merge` resolves checks and effects through precomputed tables, and program
   expansion and merging pause cyclic garbage collection while they build.
+
+### Fixed
+- Strict-timing deliveries wake on time.
+- PROGRAM Stim exports stream to disk instead of staying in memory.
 
 ## [0.8.0] - 2026-11-10
 
