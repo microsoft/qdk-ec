@@ -56,15 +56,20 @@ python deq/documents/tutorial/examples/decoder-performance/readout_latency.py \
 
 ```bash
 python deq/documents/tutorial/examples/decoder-performance/evaluate_ler.py \
-    --jobs 1 --threads 24 --memory-gib 48 --results target/deq-ler/ler-results.json
+    --cpus 24 --memory-gib 64 --results target/deq-ler/ler-results.json
 ```
 
-MWPM and MWPF each run `deq simulate ler` twice, once sampling with Stim and
-once with fast-DEM samples (`--fast-dem`), at doubling widths until each curve
-collects 20 logical errors per point, stopping once the whole-program error
-rate exceeds 80%. Matching curves check that the fast-DEM sampler, which takes
-its noiseless reference from the assertions, reproduces Stim's error rates.
-Add `--plot-only` to redraw the figure from saved results.
+MWPM and MWPF each run `deq simulate ler` three times: with the window
+coordinator on Stim samples and on fast-DEM samples (`--fast-dem`), and with
+the block coordinator on fast-DEM samples. Each point collects 50 logical
+errors; widths double until the whole-program error rate exceeds 80% or W
+reaches 32. Matching curves check that the fast-DEM sampler, which takes its
+noiseless reference from the assertions, reproduces Stim's error rates, and
+that the block coordinator decodes as accurately as the window coordinator.
+Window decoders are persistent: reusing each window's prepared solver makes MWPF about
+seven times faster than rebuilding it. Small widths need many shots, so `--cpus`
+runs several batches in parallel, each decoding with three threads. Add
+`--plot-only` to redraw the figure from saved results.
 
 ## Programs with millions of logical gates
 
@@ -132,13 +137,13 @@ its last measurement; one block is not. It times every readout from the latest
 input it depended on (`from_latest_input`), the delay the decoder adds. Give the
 simulator at least three CPUs of its own: its delivery and readout threads spin.
 
-On an Intel Core Ultra 9 285K, a depth-1000 brickwall with 7 ms blocks returns
-readouts about 115 µs after their latest input at W=128, and 39 µs at W=20. A
-decoder call takes about 15 µs; most of the rest is computing the syndromes of
-each newly arrived block of gadgets. With an earlier build, ten 10-million-CNOT
-shots averaged 363 µs with no logical error and a 1.9 GB peak memory, and one
-100-million-CNOT shot (1.1 billion gadgets, 9.2 hours) averaged 318 µs with
-1.6 GiB. A program's final readouts use decoder templates seen nowhere else, so
+On an Intel Core Ultra 9 285K, a depth-1000 ladder with 7 ms blocks returns
+readouts about 440 µs after their latest input at W=128, and 110 µs at W=20.
+Each XX readout also waits for the frame of the next CNOT along the ladder, so
+latency grows with width (see the chapter). On the earlier brickwall workload,
+ten 10-million-CNOT shots averaged 363 µs with no logical error and a 1.9 GB
+peak memory, and one 100-million-CNOT shot (1.1 billion gadgets, 9.2 hours)
+averaged 318 µs with 1.6 GiB. A program's final readouts use decoder templates seen nowhere else, so
 their decoders are built cold; raising `max_initializations` to the pool size
 shortens that wait.
 
@@ -146,7 +151,7 @@ shortens that wait.
 
 To decode a shot repeatedly or elsewhere, store it with free bits fixed to 0,
 which keeps the detection events and logical outcomes and compresses well (a
-10-million-CNOT shot shrinks from 40 GB to 1.5 GB). Stored shots are sampled on
+10-million-CNOT brickwall shot shrank from 40 GB to 1.5 GB). Stored shots are sampled on
 every CPU, over 30 times faster than real time on 22 threads:
 
 ```bash
@@ -197,7 +202,7 @@ Workers allocate their solvers on their own node when they are pinned, so do not
 force memory onto one node with `numactl --membind`. Long tail pauses can come
 from the memory allocator rather than the decoder. On a 120-CPU, four-node host
 with glibc 2.34, starting the server with both of the following cut the W=1024
-p99.99 latency from 4.5 s to 115 ms:
+brickwall's p99.99 latency from 4.5 s to 115 ms:
 
 ```bash
 GLIBC_TUNABLES=glibc.malloc.mxfast=0 numactl --localalloc deq-runtime-cli server ...
@@ -222,7 +227,7 @@ contend for the shared task queues; a pool on the same node used its other CPUs.
 ### Measure the load you will deploy
 
 A fast solver does not guarantee a fast system. On that 120-CPU host, the
-window coordinator with a static program kept W=1024 readouts at 7 ms with
+window coordinator with a static program kept W=1024 brickwall readouts at 7 ms with
 70 ms blocks, but with 7 ms blocks it fell tens of seconds behind, although its solver
 calls still took under 100 µs: the frontend, not the decoders, ran out of time.
 The block coordinator sustained the 7 ms blocks at 1.8 ms mean latency. Always

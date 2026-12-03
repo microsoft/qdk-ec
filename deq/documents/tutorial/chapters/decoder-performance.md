@@ -168,32 +168,47 @@ and per-gadget async tasks: its window plans are fixed before inputs arrive.
 ## Measuring latency
 
 How long does a logical readout wait for its decoder? We run each configuration
-on brickwalls of growing width W = 1, 2, 4, ..., with physical measurements
+on ladders of growing width W = 1, 2, 4, ..., with physical measurements
 delivered at their scheduled times (70 ms per block of d=7 rounds, `p=0.001`).
 A readout's latency is the time from its last scheduled input to the moment its
 window commits, so it counts queueing, compilation, and graph preparation as
-well as the solver. Each curve stops once its mean latency exceeds a threshold
-(10 s for this figure) or W reaches 1024.
+well as the solver. Each curve stops once its mean latency exceeds 1 s or W
+reaches 1024.
 
 ![Native PROGRAM timing latency through overload or the W=1024 width limit](../examples/decoder-performance/performance.png)
 
 Two lessons stand out. First, the solver is not the whole story: the same MWPM
-solver overloads at W=512 with JIT compilation, but stays near 17 ms at W=1024
-on the block coordinator, which moves compilation and window bookkeeping off
-the critical path. Second, once that overhead is gone, the solver decides: MWPF's
-more expensive search saturates the decoder pools from W=256 even there.
+solver overloads at W=64 with JIT compilation and at W=512 with a static program,
+but reaches W=1024 on the block coordinator, which moves compilation and window
+bookkeeping off the critical path. MWPF's more expensive search overloads earlier
+in every configuration.
+
+Second, the circuit's classical dependencies cost latency too. Each XX readout
+needs the Pauli frame of its target, which depends on the decoded XX readout of
+the next CNOT along the ladder, and so on to its end. A layer's readouts are
+therefore ready one after another: at W=256 on the block coordinator, mean
+latency rises from 2 ms at the last pair to 80 ms at the first. That is why
+latency grows with width even where the decoders keep up (289 ms at W=1024).
 
 ## Logical error rate
 
 Speed is only useful if the answers are right. `deq simulate ler` runs the same
-program without wall-clock delays until each width collects 20 logical errors.
+program without wall-clock delays until each width collects 50 logical errors.
+Each decoder decodes two kinds of samples: Stim's, from simulating the physical
+circuit, and fast-DEM's, drawn from the program's error model with the
+assertions as the noiseless reference. A third curve per decoder decodes
+fast-DEM samples with the block coordinator, checking that its fixed windows
+are as accurate as the window coordinator's. Widths stop at W=32 to bound the
+sweep's time.
 
-![Whole-program logical error rate versus width for MWPM and MWPF, both measured through the 80% stopping threshold](../examples/decoder-performance/logical-error-rate.png)
+![Whole-program logical error rate versus width for MWPM and MWPF, with Stim and fast-DEM samples and with the block coordinator](../examples/decoder-performance/logical-error-rate.png)
 
 The plotted rate is the probability that *any* assertion in the whole program
 fails, so it grows with width simply because there are more patches and gates.
 Compare decoders at the same width instead: MWPF, which also corrects the
-hyperedge errors that MWPM drops, has the lower rate at every width.
+hyperedge errors that MWPM drops, has about half MWPM's rate at every width.
+The two samplers agree within their error bars, so fast-DEM samples, which also
+scale to programs far beyond Stim's reach, measure the same error rates.
 
 ## Explore further
 
