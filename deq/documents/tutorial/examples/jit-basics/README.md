@@ -116,6 +116,19 @@ conditional-Pauli references. The JIT tools need no decoder-performance files.
 The decoder-performance tools reuse this helper for the same workload, keeping
 decoder execution, timing, and resource monitoring outside the JIT example.
 
+All generated gadgets and compositions carry explicit ACTION contracts.
+Syndrome rounds preserve the logical state; preparations specify their basis
+and sign; `MZZ` and `MXX` retain the measured parity branch. Merge/split
+subgadgets specify the logical encoding changes between the two patches and
+the merged code. This replaces implicit signs and composition-level byproduct
+overrides, without changing physical operations or timing.
+
+The timed `PROGRAM CNOT` keeps its three explicit decoded-readout corrections.
+PROGRAM blocks do not accept ACTION, and combining its calls into one gadget
+would change the scheduling boundaries measured here. Regenerate compiled
+fixtures after changing contracts; their frame equations and projected error
+models need not match earlier inferred conventions.
+
 ### Measurement-based syndrome extraction
 
 The helper also supports `use_3aux=True` on `surgery_library`, `circuit_source`,

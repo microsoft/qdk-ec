@@ -233,7 +233,18 @@ diagnostic runs short and compare them with an uninstrumented run.
 | `generate_circuits.py`, `draw_circuits.py` | Workload circuits and the chapter's diagrams |
 
 The circuits themselves come from the shared
-[lattice-surgery helper](../jit-basics/lattice_surgery.py). Run the tests with:
+[lattice-surgery helper](../jit-basics/lattice_surgery.py). Every generated gadget
+and composition declares an ACTION, including signed preparations and the
+branch-preserving joint measurements. The timed CNOT program retains its explicit
+feed-forward between gadgets; ACTION validation runs offline before benchmarking.
+
+Regenerate compiled templates and samples after updating the generator. Physical
+gates and timing are unchanged by these contracts, but frame equations and
+projected error models can change; saved measurements should not be mixed with
+a different compiled library. Recorded performance figures are not remeasurements
+of each source revision.
+
+Run the tests with:
 
 ```bash
 (cd deq && python -m pytest documents/tutorial/examples/decoder-performance -q)
