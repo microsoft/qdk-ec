@@ -298,9 +298,8 @@ For variadic instructions with caller-supplied Paulis, the boundary range depend
 
 ### Map the whole action over groups
 
-Use `map: true` for an instruction that supports applying the same action to
-corresponding blocks in operand groups. For example, `transversal_cx` applies
-CX between corresponding blocks in two groups. Here `q` encodes one qubit:
+Use `map: true` when an instruction supports applying its action to
+corresponding blocks in operand groups. Here `q` encodes one qubit:
 
 ```yaml
 mnemonic: transversal_cx
@@ -314,18 +313,17 @@ action:
       Z_1: Z_0 Z_1
 ```
 
-In an inline YAML circuit, supply **one list per operand position**:
+Pass one list per operand position:
 
 ```yaml
 - transversal_cx: [[a, b, c], [u, v, w]]
 ```
 
-This is one call with three **stripes**: `(a, u)`, `(b, v)`, and `(c, w)`.
-A stripe contains the block at the same position in each operand group.
-In each stripe, action index 0 is the control and index 1 is the target.
+This call has three **stripes**: `(a, u)`, `(b, v)`, and `(c, w)`. A stripe
+contains the blocks at the same index in each group. Here index 0 is the
+control and index 1 is the target.
 
-Its action semantics are the same as these three calls to an unmapped `cx`
-declared with `in: [q, q]`, `out: [q, q]`, and the same action:
+Only the action semantics match three ordinary `cx` calls:
 
 ```yaml
 - cx: [a, u]
@@ -333,35 +331,16 @@ declared with `in: [q, q]`, `out: [q, q]`, and the same action:
 - cx: [c, w]
 ```
 
-That equivalence is only about the declared action. A mapped instruction also
-conveys that it inherently supports coalescing simultaneous applications into
-one call; it is not merely shorthand for a loop. At the bottom layer, one
-mapped call may correspond to one hardware or intrinsic operation. Its noise
-model may include errors correlated across stripes, and its scheduling and
-parallelism may differ from those of separate calls. Do not assume that
-splitting or combining calls preserves these properties.
+`map` also signals support for coalescing simultaneous applications. A
+bottom-layer call may be one hardware or intrinsic operation, with noise
+(including cross-stripe correlations) and scheduling that differ from separate
+calls. Stripe order defines semantics; independent stripes may run in parallel,
+but `map` gives no timing guarantee.
 
-The [c4c6](../../examples/c4c6/) example declares its block CNOT,
-`controlled_x_all`, with `map: true`. Each C6 gadget applies the transversal
-CNOT across its three C4 sub-blocks with one call, such as
-`controlled_x_all: [[0, 1, 2], [3, 4, 5]]`, so the C4 layer sees one
-transversal step instead of three unrelated CNOTs.
-
-`map` does not specify a duration, a noise model, or a hardware schedule, and
-does not guarantee that all stripes execute simultaneously. Stripe order
-defines the action semantics. Independent stripes can run in parallel when
-the implementation supports it; dependent stripes must preserve that order.
-
-All mapped operands must be variadic, and their lists must have equal lengths.
-Fixed inputs do not broadcast. Omitting `map` (or setting it to `false`) keeps
-the ordinary flat, whole-call meaning.
-
-The first entry of `in` and the first entry of `out` describe the same operand
-position, as do the second entries, and so on. A position present on both
-sides passes the same block through, but its type may change. For example,
-`in: [[foo]]` and `out: [[bar]]` are valid even if `foo` encodes one logical
-qubit and `bar` encodes two. The action for one stripe can prepare the extra
-output qubit:
+Declare every input and output operand as variadic. Each call must supply
+equal-length groups; fixed operands do not broadcast. Omitting `map` keeps the
+ordinary flat-call meaning. At a position declared on both sides, the same
+block passes through, but its type and width may change:
 
 ```yaml
 mnemonic: grow
@@ -372,34 +351,24 @@ action:
   - stabilize: Z_1
 ```
 
-For `grow: [[a, b]]`, the action runs once on `a` and once on `b`. As in any
-instruction, input action indices are laid out using input block widths, while
-output indices use output block widths. A width change can therefore shift
-the indices of later operand positions between the input and output layouts.
+Here, `grow: [[a, b]]` applies the action once to each block. Input and output
+indices use their respective block widths, so a width change can shift later
+indices. Extra output positions are fresh; extra inputs are consumed. A mapped
+instruction needs at least one operand position.
 
-Extra output positions are fresh, and extra input positions are consumed.
-For example, `in: [[q]]`, `out: [[q], [q]]`, and
-`action: [{stabilize: Z_1}]` keep the first block and prepare the second in
-each stripe. An output-only instruction gets its stripe count from its output
-lists. A mapped instruction with no operand positions has no stripe count and
-is invalid.
+The action runs in order within each stripe, using indices local to that
+application. Guards see its earlier outcomes; parameters are shared, and
+temporary qubits do not survive it. A block cannot fill two positions in one
+stripe. A label can recur in later stripes only at a position whose input and
+output block types match.
 
-The whole action applies in order within each stripe. Its indices count the
-qubits in one block per position, not all the blocks in a group. Guards can use
-only earlier outcomes in that application; parameters are shared, and temporary
-qubits do not survive the application. A block cannot fill two positions in one
-stripe. A block label may recur in later stripes only at a position whose input
-and output block types are identical; if the types differ, it cannot be reused.
-
-`InstructionCall.stripes` returns these block labels. A gadget for a mapped
-instruction implements the action for one stripe: its readouts are that
-application's outcomes, then its flags. So `observe_count` counts outcomes for
-one application, and `Circuit.readouts` counts the bits of the concrete call.
-For example, if each application produces one outcome and one flag, a
-three-stripe call records six bits: each stripe's outcome followed by its flag.
-The CX example above produces no readouts. Empty groups produce no stripes
-and no readouts. Each choice in a mapped call's `select` gives one pattern per
-stripe; see [per-call `select`](../representations/yaml.md#per-call-select).
+A gadget defines one stripe's outcomes and flags. `observe_count` counts
+outcomes per stripe; `Circuit.readouts` lists outcomes then flags per stripe.
+Empty groups produce no stripes or readouts. Each mapped `select` choice gives
+one pattern per stripe; see
+[per-call `select`](../representations/yaml.md#per-call-select).
+The [c4c6](../../examples/c4c6/) example uses one mapped call for the C6
+transversal CNOT across its three C4 sub-blocks.
 
 ## A Complete Example: the Carbon Code
 
