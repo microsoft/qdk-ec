@@ -18,6 +18,10 @@ The `annotate` tool rewrites your `.deq` file into an annotated form that mirror
 compiled JIT structure. It shows you **exactly what the transpiler derived** from your
 circuit — checks, propagated errors, measurement counts — all at the source level.
 
+For a compact logical-circuit view instead, use
+[`deq logical-action`](logical-action.md). It preserves a validated authored
+ACTION or infers one from the compiled frame convention.
+
 ```sh
 deq annotate 03_with_idle.deq
 ```

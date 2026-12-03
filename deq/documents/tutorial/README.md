@@ -140,6 +140,7 @@ Once you become comfortable with the basics, let's look at some advanced topics:
 - [Loss-aware simulation with the QDK backend](chapters/qdk-loss-simulation.md)
 - [Non-Clifford gates and adaptive decoding](chapters/non-clifford-gates.md)
 - [Pauli-envelope loss decoding](chapters/pauli-envelope-loss-decoding.md)
+- [Inspecting and Inferring Logical Actions](chapters/logical-action.md)
 - [Debugging your .deq program](chapters/debug-deq-program.md)
 - [Steane-style syndrome extraction](chapters/steane-style-ec.md)
 - [Speed-accuracy trade-off with .deq program]

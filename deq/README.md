@@ -114,6 +114,13 @@ the `DeqDecoder` trait and the `declare_decoder!` macro from the
 using its header [`deq_decoder.h`](deq_decoder_abi/include/deq_decoder.h)
 (C/C++). See that crate's documentation for the full contract.
 
+## Licensing
+
+The project's own material is MIT-licensed. Stim-derived gate-registry material
+retains its Apache-2.0 attribution and license in
+[ThirdPartyNotices.txt](ThirdPartyNotices.txt). This notice is at the DEQ source
+distribution root and included in the wheel's license metadata.
+
 ## Install from source
 
 ### Prerequisites

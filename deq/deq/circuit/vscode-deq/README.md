@@ -6,6 +6,9 @@ Syntax highlighting for `.deq` quantum error correction files.
 
 - Syntax highlighting for all DEQ constructs:
   - `CODE`, `GADGET`, `COMPOSE`, `PROGRAM` blocks
+  - Logical `ACTION` blocks and `READOUT AUTO`, `_`, and `FLIP`
+  - Bare and multiline decorators, including nested object/array arguments,
+    strings, booleans, null, and numeric values; decorators inside `CODE` blocks
   - `LOGICAL`, `STABILIZER` declarations with Pauli products
   - `INPUT`, `OUTPUT`, `CHECK`, `READOUT` statements
   - `ERROR(prob)` and `MEASURE(count)` statements

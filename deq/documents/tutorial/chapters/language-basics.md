@@ -416,6 +416,10 @@ keeps the annotation's explicit error metadata in the same frame convention.
 Without an authored action, annotation emits propagation but does not invent
 an `ACTION` declaration. Noise injection modifies only the physical body.
 
+To inspect a gadget's compiled logical operation or obtain a candidate ACTION
+for a gadget without one, see
+[Inspecting and Inferring Logical Actions](logical-action.md).
+
 ### Choosing or Inferring a Readout
 
 The action can invert a logical measurement without changing the physical
