@@ -41,10 +41,12 @@ bash qodec/bindings/c/regenerate.sh
 qodec is pre-1.0: each `0.x` minor may break the API or on-disk format. Use a
 patch release only for compatible changes. Consumers should pin an exact version.
 
-Install the version driver with `cargo install cargo-release --locked`. From
-the qdk-ec repository root, preview the next bump before executing it:
+Install the version driver with `cargo install cargo-release --locked`. Run the
+commands from the qodec workspace root to update only the three qodec crates.
+Preview the next bump before executing it:
 
 ```bash
+cd qodec
 cargo release version minor -p qodec -p qodec-python -p qodec-c
 cargo release version minor -p qodec -p qodec-python -p qodec-c --execute
 ```
@@ -74,15 +76,70 @@ python qodec/tools/check.py all
 ```
 
 The gates cover Rust, C, Python, documentation, coverage, example audits, and
-source-distribution rebuilding. Example audits require a compatible QDK build
-with its `ec` dependencies. Check the release artifacts outside the source
-checkout and require CI to pass for the release commit.
+source-distribution rebuilding. Example audits require a
+compatible QDK build with its `ec` dependencies. Check the release artifacts
+outside the source checkout and require CI to pass for the release commit.
 
-Publication uses the parent [release pipeline](../.ado/publish.yaml), not the
-version-bump command. Keep the binding crates unpublished as Rust packages.
-Create release tags only on reviewed, merged commits.
+Python package publication uses the parent
+[release pipeline](../.ado/publish.yaml), not the version-bump command. Keep the
+binding crates unpublished as Rust packages. Create release tags only on
+reviewed, merged commits.
 
 Before publication, the pipeline's `testQdk` gate runs QDK's Python tests
 against the release wheels with the latest stable and dev QDK. QDK's version
 pins still apply, so a version outside them is not tested. If a patch release
 fails this gate, it breaks QDK: release a minor version instead.
+
+## vcpkg Source Port
+
+The [qodec port](../ports/qodec) builds the C static library from a pinned
+qdk-ec source commit with Cargo. There are no binary releases. Consumers need
+a current stable Rust toolchain, Cargo, a native x64 C/C++ toolchain, and
+network access to download Rust dependencies from crates.io. The port supports
+native x64 Linux, macOS, and Windows/MSVC with the dynamic C runtime; it does
+not cross-compile.
+
+The port pins qdk-ec source and builds with the qodec workspace's
+`Cargo.lock` using `--locked`. To update qodec, set `REF` in
+[portfile.cmake](../ports/qodec/portfile.cmake) to a source commit containing
+the updated lockfile, then update `version` in
+[vcpkg.json](../ports/qodec/vcpkg.json) to match. For a port-only change,
+increase `port-version` instead.
+
+The repository acts as a vcpkg Git registry. Add the package and registry to
+the consuming project's `vcpkg.json`:
+
+```json
+{
+  "dependencies": ["qodec"],
+  "configuration": {
+    "registries": [
+      {
+        "kind": "git",
+        "repository": "https://github.com/microsoft/qdk-ec",
+        "baseline": "<registry-commit-sha>",
+        "packages": ["qodec"]
+      }
+    ]
+  }
+}
+```
+
+Omitting `reference` makes vcpkg use `HEAD`, the repository's default branch.
+Set `baseline` to a commit on `main` containing the port's version metadata.
+
+After changing the port, regenerate the Git registry metadata from the qdk-ec
+root. Stage the port first so vcpkg can record its tree:
+
+```bash
+git add ports/qodec
+<vcpkg>/vcpkg x-add-version \
+  --x-builtin-ports-root=ports \
+  --x-builtin-registry-versions-dir=versions \
+  qodec
+```
+
+Commit `ports/qodec` and `versions/` together through a pull request. Build and
+test the package locally with the C/C++ consumer in
+[bindings/c/tests/cmake-consumer](bindings/c/tests/cmake-consumer); the
+`qodec-vcpkg` CI job does the same on x64 Linux, Windows, and macOS.

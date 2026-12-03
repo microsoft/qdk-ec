@@ -110,12 +110,14 @@ jobs:
           # The reference-plugin cdylib is loaded by path in the ABI integration
           # tests and the deq-runtime dynlib test; `cargo test` does not build a
           # cdylib artifact, so build it before any test that loads it.
-          cargo build --profile ci-test -p deq-decoder-reference-plugin -p qodec-c
+          cargo build --profile ci-test -p deq-decoder-reference-plugin
+          cargo build --locked --manifest-path qodec/Cargo.toml --profile ci-test -p qodec-c
 
       - name: Test workspace crates
         shell: bash
         run: |
-          cargo test --workspace --exclude deq-runtime --exclude binar-python --exclude paulimer-bindings --exclude deqagram-python --exclude qodec-python --all-features --profile ci-test
+          cargo test --workspace --exclude deq-runtime --exclude binar-python --exclude paulimer-bindings --exclude deqagram-python --all-features --profile ci-test
+          cargo test --locked --manifest-path qodec/Cargo.toml --workspace --exclude qodec-python --all-features --profile ci-test
 
       - name: Test deq-runtime without optional features
         shell: bash
@@ -322,6 +324,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Check qodec formatting
+        run: cargo fmt --manifest-path qodec/Cargo.toml --all -- --check
+
       - name: Install protoc
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
@@ -351,6 +356,7 @@ jobs:
         run: |
           cargo clippy --profile ci-test --workspace --exclude deq-runtime --all-targets --all-features -- -D clippy::pedantic
           cargo clippy --profile ci-test --package deq-runtime --all-targets --features "$DEQ_RUNTIME_TEST_FEATURES" -- -D warnings
+          cargo clippy --locked --manifest-path qodec/Cargo.toml --profile ci-test --workspace --all-targets --all-features -- -D clippy::pedantic
 
       - name: Build benchmarks
         run: |
@@ -429,3 +435,65 @@ jobs:
       - name: qodec packaging gates
         if: matrix.full
         run: python qodec/tools/check.py packaging
+
+  qodec-vcpkg:
+    name: qodec vcpkg - ${{ matrix.triplet }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { triplet: x64-linux, os: ubuntu-latest }
+          - { triplet: x64-windows, os: windows-latest }
+          - { triplet: x64-osx, os: macos-15-intel }
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/vcpkg-src
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microsoft/vcpkg
+          ref: 9eec002df1cd109f8f104cd966a763daf9751489 # 2026.10.16
+          path: vcpkg-src
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: stable
+
+      - name: Bootstrap vcpkg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\vcpkg-src\bootstrap-vcpkg.bat -disableMetrics
+
+      - name: Bootstrap vcpkg
+        if: runner.os != 'Windows'
+        run: ./vcpkg-src/bootstrap-vcpkg.sh -disableMetrics
+
+      - name: Install qodec through the source port
+        run: |
+          vcpkg="$VCPKG_ROOT/vcpkg"
+          if [[ "$RUNNER_OS" == Windows ]]; then vcpkg="$vcpkg.exe"; fi
+          "$vcpkg" install "qodec:${{ matrix.triplet }}" \
+            --overlay-ports="$GITHUB_WORKSPACE/ports" \
+            --x-install-root="$RUNNER_TEMP/installed"
+
+      - name: Build and test C and C++ consumers
+        run: |
+          build="$RUNNER_TEMP/qodec-consumer"
+          cmake -S qodec/bindings/c/tests/cmake-consumer -B "$build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET="${{ matrix.triplet }}" \
+            -DVCPKG_INSTALLED_DIR="$RUNNER_TEMP/installed" \
+            -DVCPKG_MANIFEST_MODE=OFF
+          cmake --build "$build" --config Release
+          ctest --test-dir "$build" -C Release --output-on-failure

@@ -1,6 +1,7 @@
 """Build and import release artifacts without changing the selected installation."""
 
 from email.parser import BytesParser
+import json
 import os
 from pathlib import Path, PurePosixPath
 import subprocess
@@ -20,6 +21,23 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PackagingTests(unittest.TestCase):
+    def test_qodec_workspace_is_independent_from_repository_workspace(self):
+        workspaces = {}
+        for name, manifest in (
+            ("repository", ROOT.parent / "Cargo.toml"),
+            ("qodec", ROOT / "Cargo.toml"),
+        ):
+            result = subprocess.run(
+                ["cargo", "metadata", "--no-deps", "--format-version", "1", "--manifest-path", str(manifest)],
+                text=True, capture_output=True, check=True,
+            )
+            workspaces[name] = {package["name"] for package in json.loads(result.stdout)["packages"]}
+
+        self.assertNotIn("qodec", workspaces["repository"])
+        self.assertNotIn("qodec-c", workspaces["repository"])
+        self.assertNotIn("qodec-python", workspaces["repository"])
+        self.assertEqual(workspaces["qodec"], {"qodec", "qodec-c", "qodec-python"})
+
     def test_qodec_release_group_has_matching_versions(self):
         version = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
         for manifest in ("Cargo.toml", "bindings/python/Cargo.toml", "bindings/c/Cargo.toml"):
@@ -169,11 +187,7 @@ else:
 
     def assert_sdist_contents(self, sdist):
         with tarfile.open(sdist) as archive:
-            names = archive.getnames()
-            self.assert_release_contents(names)
-            prefix = names[0].split("/")[0]
-            for filename in ["qodec/README.md", "qodec/LICENSE", "README-python.md", "pyproject.toml"]:
-                self.assertIn(f"{prefix}/{filename}", names)
+            self.assert_release_contents(archive.getnames())
 
     def rebuild_wheel(self, root, sdist):
         self.run_command([

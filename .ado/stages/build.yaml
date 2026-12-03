@@ -90,14 +90,21 @@ stages:
             env:
               RUSTFLAGS: $(rustflagsPortable)
 
-          - script: cargo build -p qodec-c --profile ci-test
+          - script: cargo build --locked --manifest-path qodec/Cargo.toml -p qodec-c --profile ci-test
             displayName: Build qodec C libraries
             env:
+              CARGO_TARGET_DIR: $(System.DefaultWorkingDirectory)/target
               RUSTFLAGS: $(rustflagsPortable)
 
           - script: cargo test --workspace --exclude deq-runtime --exclude binar-python --exclude paulimer-bindings --profile ci-test --all-features --timings
             displayName: Build and test all Rust crates (except deq-runtime + Python shims)
             env:
+              RUSTFLAGS: $(rustflagsPortable)
+
+          - script: cargo test --locked --manifest-path qodec/Cargo.toml --workspace --exclude qodec-python --profile ci-test --all-features --timings
+            displayName: Build and test qodec Rust crates
+            env:
+              CARGO_TARGET_DIR: $(System.DefaultWorkingDirectory)/target
               RUSTFLAGS: $(rustflagsPortable)
 
           # The Python cdylib crates (binar-python, paulimer-bindings) are
