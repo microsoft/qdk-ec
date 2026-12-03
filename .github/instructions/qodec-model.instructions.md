@@ -71,8 +71,10 @@ in [validation.rs](../../qodec/src/validation.rs).
 - In a `map: true` call, each operand is a group of labels for one position.
   Bind equal-length groups by stripe: a stripe has one label at the same index
   in each group. Do not broadcast or flatten. Each action application raises its
-  own flags. A gadget implements one application, so `observe_count` and readout
-  roles describe one stripe, not the whole call.
+  own flags. Matching input and output positions may declare different block
+  types and widths. A reused label must be retained with the same block type at
+  that position. A gadget implements one application, so `observe_count` and
+  readout roles describe one stripe, not the whole call.
 - Scalar `true` and `false` are `Argument::Boolean(bool)`, distinct from integers,
   in both call forms. Quoted values remain strings. Reject booleans in arrays,
   block operands, and selection bits. `select` is an OR list of choices, never

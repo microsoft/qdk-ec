@@ -221,24 +221,17 @@ impl InstructionSet {
         if instruction.inputs.is_empty() && instruction.outputs.is_empty() {
             return Err(invalid("at least one operand group is required"));
         }
-        let width = |operand: &crate::BlockOperand| {
+        let validate_operand = |operand: &crate::BlockOperand| {
             if !operand.is_variadic {
                 return Err(invalid("all operands must be variadic groups"));
             }
-            self.blocks
-                .iter()
-                .find(|block| block.name == operand.block)
-                .map(|block| block.encodes)
-                .ok_or_else(|| invalid(&format!("unknown block type '{}'", operand.block)))
-        };
-        for i in 0..instruction.inputs.len().max(instruction.outputs.len()) {
-            let input = instruction.inputs.get(i).map(width).transpose()?;
-            let output = instruction.outputs.get(i).map(width).transpose()?;
-            if let (Some(input), Some(output)) = (input, output)
-                && input != output
-            {
-                return Err(invalid(&format!("input and output widths differ at operand {i}")));
+            if !self.blocks.iter().any(|block| block.name == operand.block) {
+                return Err(invalid(&format!("unknown block type '{}'", operand.block)));
             }
+            Ok(())
+        };
+        for operand in instruction.inputs.iter().chain(&instruction.outputs) {
+            validate_operand(operand)?;
         }
         Ok(())
     }

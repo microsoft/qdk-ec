@@ -78,11 +78,10 @@ fn map_requires_equal_explicit_groups_and_nonaliased_stripe_positions() {
 }
 
 #[test]
-fn map_checks_shared_widths_and_does_not_broadcast() {
+fn map_allows_width_changes_and_does_not_broadcast() {
     for (inputs, outputs, message) in [
         ("[]", "[]", "at least one operand group"),
         ("[q]", "[[q]]", "all operands must be variadic"),
-        ("[[wide]]", "[[q]]", "widths differ at operand 0"),
         ("[[q]]", "[[q], [missing]]", "unknown block type 'missing'"),
         ("[[q], [missing]]", "[[q]]", "unknown block type 'missing'"),
     ] {
@@ -94,9 +93,21 @@ fn map_checks_shared_widths_and_does_not_broadcast() {
                 .contains(message)
         );
     }
+    let width_change = circuit("[[q]]", "[[wide]]", "- pair: [[a, b]]");
+    assert!(width_change.instruction_set.validate().is_ok());
+    assert_eq!(
+        width_change.readouts().unwrap().len(),
+        6,
+        "each stripe applies the action once even when the block width changes"
+    );
     let prep = circuit("[[q]]", "[[q], [q]]", "- pair: [[a, a], [b, c]]");
     assert!(prep.readouts().is_ok());
-    for (inputs, outputs) in [("[]", "[[q]]"), ("[[q]]", "[]"), ("[[q]]", "[[other]]")] {
+    for (inputs, outputs) in [
+        ("[]", "[[q]]"),
+        ("[[q]]", "[]"),
+        ("[[q]]", "[[other]]"),
+        ("[[q]]", "[[wide]]"),
+    ] {
         let repeated = circuit(inputs, outputs, "- pair: [[a, a]]");
         assert!(repeated.readouts().unwrap_err().contains("cannot be reused"));
         let distinct = circuit(inputs, outputs, "- pair: [[a, b]]");

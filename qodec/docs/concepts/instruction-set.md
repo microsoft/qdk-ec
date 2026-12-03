@@ -357,12 +357,25 @@ Fixed inputs do not broadcast. Omitting `map` (or setting it to `false`) keeps
 the ordinary flat, whole-call meaning.
 
 The first entry of `in` and the first entry of `out` describe the same operand
-position, as do the second entries, and so on. When a position appears on both
-sides, its input and output block types must encode the same number of logical
-qubits **per block**. For example, `in: [[q]]` and `out: [[carbon]]` are invalid
-when `q` encodes one qubit and `carbon` encodes two: a stripe cannot replace
-one qubit with two at that position. Different operand positions need not
-have the same block size.
+position, as do the second entries, and so on. A position present on both
+sides passes the same block through, but its type may change. For example,
+`in: [[foo]]` and `out: [[bar]]` are valid even if `foo` encodes one logical
+qubit and `bar` encodes two. The action for one stripe can prepare the extra
+output qubit:
+
+```yaml
+mnemonic: grow
+map: true
+in: [[foo]]
+out: [[bar]]
+action:
+  - stabilize: Z_1
+```
+
+For `grow: [[a, b]]`, the action runs once on `a` and once on `b`. As in any
+instruction, input action indices are laid out using input block widths, while
+output indices use output block widths. A width change can therefore shift
+the indices of later operand positions between the input and output layouts.
 
 Extra output positions are fresh, and extra input positions are consumed.
 For example, `in: [[q]]`, `out: [[q], [q]]`, and
@@ -375,8 +388,8 @@ The whole action applies in order within each stripe. Its indices count the
 qubits in one block per position, not all the blocks in a group. Guards can use
 only earlier outcomes in that application; parameters are shared, and temporary
 qubits do not survive the application. A block cannot fill two positions in one
-stripe. Stripes may reuse a block if every use retains it with the same block
-type; later stripes see its updated state.
+stripe. A block label may recur in later stripes only at a position whose input
+and output block types are identical; if the types differ, it cannot be reused.
 
 `InstructionCall.stripes` returns these block labels. A gadget for a mapped
 instruction implements the action for one stripe: its readouts are that
