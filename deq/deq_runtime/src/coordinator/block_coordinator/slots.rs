@@ -91,6 +91,9 @@ pub(super) struct Slots {
     pub task_nodes: Box<[[TaskNode; 3]]>,
     /// Each slot's decode reply, until its frame finishes.
     pub replies: Box<[Mutex<Option<Reply>>]>,
+    /// An identifier of each slot's check type (see [`Self::check_type_id`]),
+    /// read when its syndrome task is queued without locking the slot.
+    check_types: Box<[AtomicUsize]>,
     /// Reasons to keep each slot's gadget: the planner's, its own unfinished
     /// tasks, and the unfinished tasks of other gadgets reading it.
     holds: Box<[Holds]>,
@@ -115,6 +118,7 @@ impl Slots {
             clean: AtomicBool::new(true),
             task_nodes: (0..slots).map(|_| Default::default()).collect(),
             replies: (0..slots).map(|_| Mutex::new(None)).collect(),
+            check_types: (0..slots).map(|_| AtomicUsize::new(0)).collect(),
             holds: (0..slots).map(|_| Holds::default()).collect(),
             freed: Mutex::new(Vec::new()),
             freed_count: AtomicUsize::new(0),
@@ -152,10 +156,10 @@ impl Slots {
         self.measurements[index].load(Ordering::Relaxed)
     }
 
-    /// Store `length` measurements of `bits`, from bit `offset` on, in `slot`.
-    /// Nothing reads them before they are released to the tasks waiting for them.
-    pub(super) fn write_measurements(&self, slot: usize, bits: &BitVector, offset: usize, length: usize) {
-        let bytes = length.div_ceil(8);
+    /// Store a gadget's measurements `bits` in `slot`. Nothing reads them
+    /// before they are released to the tasks waiting for them.
+    pub(super) fn write_measurements(&self, slot: usize, bits: &BitVector) {
+        let bytes = crate::misc::bit_vector::bit_vector_len(bits.size);
         if bytes == 0 {
             return;
         }
@@ -163,19 +167,7 @@ impl Slots {
         // or writes them until they are released, so plain writes do not race.
         let region = &self.measurements[slot * self.stride..][..bytes];
         let target = unsafe { std::slice::from_raw_parts_mut(region.as_ptr().cast::<u8>().cast_mut(), bytes) };
-        let source = &bits.data[offset / 8..];
-        let shift = offset % 8;
-        if shift == 0 {
-            target.copy_from_slice(&source[..bytes]);
-            return;
-        }
-        let paired = bytes.min(source.len() - 1);
-        for ((byte, &high), &low) in target[..paired].iter_mut().zip(source).zip(&source[1..]) {
-            *byte = (high << shift) | (low >> (8 - shift));
-        }
-        if paired < bytes {
-            target[paired] = source[paired] << shift;
-        }
+        target.copy_from_slice(&bits.data[..bytes]);
     }
 
     /// Decoded readout `index` of the shot.
@@ -218,8 +210,7 @@ impl Slots {
 
     /// An identifier of the check type of the gadget in `slot`, equal for gadgets sharing it.
     pub fn check_type_id(&self, slot: usize) -> usize {
-        self.gadget(slot)
-            .map_or(0, |live| Arc::as_ptr(&live.check_plan.kind) as usize)
+        self.check_types[slot].load(Ordering::Relaxed)
     }
 
     /// Names a task in errors.
@@ -302,6 +293,8 @@ impl Slots {
 
     /// Put a newly registered gadget in `slot`.
     pub fn place(&self, slot: usize, gadget: LiveGadget) {
+        // Tasks registered later read it, ordered by their prerequisite counts.
+        self.check_types[slot].store(Arc::as_ptr(&gadget.check_plan.kind) as usize, Ordering::Relaxed);
         *self.gadgets[slot].write().unwrap() = Some(Arc::new(gadget));
     }
 

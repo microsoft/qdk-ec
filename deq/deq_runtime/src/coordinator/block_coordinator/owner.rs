@@ -6,7 +6,7 @@
 //! and satisfies the tasks waiting for them, hands the windows that need the
 //! decoder to it, and reuses the slots nothing keeps any more.
 
-use super::constants::{ENTRIES_PER_PASS, FRAME, NO_SOURCE, SYNDROME, WINDOW};
+use super::constants::{ENTRIES_PER_PASS, ENTRY_GROUP, FRAME, NO_SOURCE, SYNDROME, WINDOW};
 use super::dataflow::Dataflow;
 use super::executor::Executor;
 use super::planner::{BlockEntry, Entry, Prerequisite, WindowEntry};
@@ -22,13 +22,11 @@ use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use tonic::Status;
 
-/// The measurements of consecutive gadgets from `first` on, and each gadget's
-/// measurement count and decode reply.
+/// The measurements and decode reply of each of the consecutive gadgets from
+/// `first` on.
 pub(super) struct MeasurementBatch {
     pub first: usize,
-    pub sizes: Vec<usize>,
-    pub bits: BitVector,
-    pub replies: Vec<Reply>,
+    pub gadgets: Vec<(BitVector, Reply)>,
     pub seed: Option<u64>,
     #[cfg_attr(not(feature = "cli"), allow(dead_code))]
     pub sent: std::time::Instant,
@@ -56,14 +54,11 @@ impl std::task::Wake for DecodeWake {
     }
 }
 
-/// The measurements of consecutive gadgets, concatenated by the submitting
-/// thread so the owner frees one buffer, with each gadget's measurement count
-/// and decode reply, until each is written.
+/// The measurements and decode reply of each of consecutive gadgets, until
+/// each is written. Each gadget keeps the buffer it arrived in: copying them
+/// into one would cost the submitter more than the owner saves freeing one.
 struct PendingBatch {
-    bits: BitVector,
-    /// Where the next gadget's measurements start in `bits`.
-    offset: usize,
-    gadgets: VecDeque<(usize, Reply)>,
+    gadgets: VecDeque<(BitVector, Reply)>,
 }
 
 struct Owner<'a> {
@@ -185,7 +180,7 @@ impl Owner<'_> {
         if let Some(prerequisites) = entry.syndrome_prerequisites {
             self.add_task(3 * slot + SYNDROME, prerequisites, false)?;
         }
-        self.write_received()
+        Ok(())
     }
 
     /// Attach a gadget's planned window and register its window and frame tasks.
@@ -268,13 +263,13 @@ impl Owner<'_> {
         if input.first != self.received {
             let error = "decoded gadgets must arrive in program order";
             // Answer the requests here: dropped unanswered, they would not carry the error.
-            for reply in input.replies {
+            for (_, reply) in input.gadgets {
                 reply.send(Err(Status::aborted(error)));
             }
             return Err(error.into());
         }
         self.dataflow.set_seed(input.seed);
-        self.received += input.replies.len();
+        self.received += input.gadgets.len();
         #[cfg(feature = "cli")]
         let mut trace = crate::misc::fastrace::system_diagnostics_enabled()
             .then(|| crate::misc::fastrace::LatencySpan::new("block_input"))
@@ -282,12 +277,13 @@ impl Owner<'_> {
         #[cfg(feature = "cli")]
         if let Some(trace) = trace.as_mut() {
             trace.property("queued_ns", input.sent.elapsed().as_nanos().to_string());
-            trace.property("measurements", input.bits.size.to_string());
+            trace.property(
+                "measurements",
+                input.gadgets.iter().map(|(bits, _)| bits.size).sum::<u64>().to_string(),
+            );
         }
         self.pending_batches.push_back(PendingBatch {
-            bits: input.bits,
-            offset: 0,
-            gadgets: input.sizes.into_iter().zip(input.replies).collect(),
+            gadgets: input.gadgets.into(),
         });
         self.write_received()?;
         #[cfg(feature = "cli")]
@@ -314,7 +310,8 @@ impl Owner<'_> {
                 .pop_front()
                 .ok_or("a registered gadget has no slot")?;
             let received = self.pending_batches.front_mut().unwrap();
-            let (size, reply) = received.gadgets.pop_front().unwrap();
+            let (bits, reply) = received.gadgets.pop_front().unwrap();
+            let size = usize::try_from(bits.size).unwrap();
             if size != measurements {
                 let error = format!(
                     "gadget {} carries {size} measurements, but its type has {measurements}",
@@ -323,8 +320,7 @@ impl Owner<'_> {
                 reply.send(Err(Status::invalid_argument(error.clone())));
                 return Err(error);
             }
-            self.slots.write_measurements(slot, &received.bits, received.offset, size);
-            received.offset += size;
+            self.slots.write_measurements(slot, &bits);
             *self.slots.replies[slot].lock().unwrap() = Some(reply);
             if let Some(mut profile) = self.profile() {
                 profile.arrive(gid);
@@ -424,13 +420,18 @@ fn try_receive<T>(receiver: &mpsc::Receiver<T>) -> Result<Option<T>, ()> {
 
 /// The owner's planned gadgets and inputs.
 pub(super) struct OwnerChannels {
-    pub entries: mpsc::Receiver<Entry>,
+    pub entries: mpsc::Receiver<Vec<Entry>>,
     pub inputs: mpsc::Receiver<MeasurementBatch>,
 }
 
 impl Owner<'_> {
     /// Run the shot until a reset stops it or it fails.
-    fn run(&mut self, entries: &mpsc::Receiver<Entry>, inputs: &mpsc::Receiver<MeasurementBatch>) -> Result<(), String> {
+    fn run(
+        &mut self,
+        entries: &mpsc::Receiver<Vec<Entry>>,
+        inputs: &mpsc::Receiver<MeasurementBatch>,
+    ) -> Result<(), String> {
+        let mut received = VecDeque::new();
         let mut idle_since = None;
         loop {
             if self.state.cancelled.load(Ordering::Acquire) {
@@ -471,12 +472,24 @@ impl Owner<'_> {
             }
             // Reuse freed slots as they free up, rather than many at once.
             self.reuse_freed_slots();
-            // Register in bounded steps, so that inputs and decodes are not held back.
-            for _ in 0..ENTRIES_PER_PASS {
-                let Ok(Some(entry)) = try_receive(entries) else { break };
+            // Register in bounded steps, so that inputs and decodes are not held
+            // back, unless received measurements wait for their gadgets' blocks.
+            let waiting = self.pending_batches.iter().any(|batch| !batch.gadgets.is_empty());
+            let limit = if waiting { ENTRY_GROUP } else { ENTRIES_PER_PASS };
+            let mut blocks = false;
+            for _ in 0..limit {
+                if received.is_empty()
+                    && let Ok(Some(group)) = try_receive(entries)
+                {
+                    received = VecDeque::from(group);
+                }
+                let Some(entry) = received.pop_front() else { break };
                 progressed = true;
                 let registered = match entry {
-                    Entry::Block(block) => self.register_block(block),
+                    Entry::Block(block) => {
+                        blocks = true;
+                        self.register_block(block)
+                    }
                     Entry::Window(window) => self.register_window(window),
                     Entry::Release(gid) => self.slot_of(gid).map(|slot| self.slots.release(slot)),
                 };
@@ -484,6 +497,10 @@ impl Owner<'_> {
                     self.state.fail(error);
                     break;
                 }
+            }
+            // Publish the measurements that waited for the new blocks together.
+            if blocks && let Err(error) = self.write_received() {
+                self.state.fail(error);
             }
             if let (Some(mut profile), Some(started)) = (self.profile(), phase.as_mut()) {
                 profile.phase(2, started);

@@ -50,7 +50,14 @@ pub(super) const READOUT_LOOKBACK: usize = 1 << 20;
 /// Any positive value is correct. Larger: a backlog of entries registers
 /// sooner, while measurements and decodes wait longer behind it. Zero would
 /// stall every shot, so it is rejected at compile time.
-pub(super) const ENTRIES_PER_PASS: usize = 32;
+pub(super) const ENTRIES_PER_PASS: usize = 8;
+
+/// Most planner entries sent to the owner at once; the planner also sends
+/// what it has after each program batch and before loading a new decoding graph.
+///
+/// Any positive value is correct. Larger: fewer channel operations, while the
+/// first entries of a group wait for the planner to plan the rest.
+pub(super) const ENTRY_GROUP: usize = 64;
 
 /// Most syndrome tasks of one check type computed together, one gadget per bit
 /// of a word: about a block's gadgets of one type in brickwall-like programs
@@ -83,7 +90,7 @@ pub(super) const NO_SOURCE: usize = usize::MAX;
 
 const _: () = {
     assert!(DEFAULT_MAX_TEMPLATES > 0 && DEFAULT_SLOTS > 0);
-    assert!(ENTRIES_PER_PASS > 0);
+    assert!(ENTRIES_PER_PASS > 0 && ENTRY_GROUP > 0);
     assert!(SYNDROME_BATCH > 0 && SYNDROME_BATCH <= 16);
     assert!(PROFILE_ARRIVALS > 0);
     assert!(SYNDROME == 0 && WINDOW == 1 && FRAME == 2);

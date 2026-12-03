@@ -44,3 +44,29 @@ fn shots_are_byte_aligned_and_the_end_is_detected_in_plain_and_gzip_files() {
         assert!(stream.take(1).is_err());
     }
 }
+
+#[test]
+fn reads_spanning_chunks_return_consecutive_measurements() {
+    let bytes: Vec<u8> = (0..SampleStream::CHUNK * 2 + 3)
+        .map(|index| u8::try_from(index * 7 % 251).unwrap())
+        .collect();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("samples.b8");
+    std::fs::write(&path, &bytes).unwrap();
+    let measurement = |index: usize| bytes[index / 8] >> (index % 8) & 1 == 1;
+    let mut stream = SampleStream::open(&path, 1 << 20, None).unwrap();
+    let total = bytes.len() * 8;
+    let mut position = 0;
+    // Odd lengths cross both chunk boundaries at different bit offsets.
+    for length in std::iter::repeat([3_usize, 1_000_003, 777_777]).flatten() {
+        let length = length.min(total - position);
+        let bits = stream.take(length).unwrap();
+        let expected: Vec<bool> = (position..position + length).map(measurement).collect();
+        assert_eq!(crate::misc::bit_vector::unpack_bits(&bits.data, bits.size), expected);
+        position += length;
+        if position == total {
+            break;
+        }
+    }
+    assert!(stream.finished().unwrap());
+}

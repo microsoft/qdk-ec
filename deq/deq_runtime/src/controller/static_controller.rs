@@ -50,6 +50,11 @@ const DECODE_TASK_BATCH_SIZE: usize = 16;
 /// Maximum program instructions per `ExecuteBatch` call.
 const EXECUTE_BATCH_SIZE: usize = 1024;
 
+/// `ExecuteBatch` calls a streamed program is read ahead of its execution:
+/// tens of blocks of a wide brickwall, so that a reader paused for a few
+/// milliseconds does not delay a timed client executing a few blocks ahead.
+const READ_AHEAD_BATCHES: usize = 64;
+
 fn default_decode_task_batch_size() -> usize {
     DECODE_TASK_BATCH_SIZE
 }
@@ -158,7 +163,7 @@ impl Batches {
         match source {
             ProgramSource::Memory(library) => Self::Memory { library, next: 0 },
             ProgramSource::File(path) => {
-                let (sender, receiver) = tokio::sync::mpsc::channel(4);
+                let (sender, receiver) = tokio::sync::mpsc::channel(READ_AHEAD_BATCHES);
                 tokio::task::spawn_blocking(move || {
                     let read = || -> Result<(), String> {
                         let mut stream = crate::misc::program_stream::ProgramStream::open(&path)?;
@@ -166,7 +171,7 @@ impl Batches {
                             let mut batch = Vec::with_capacity(EXECUTE_BATCH_SIZE);
                             let mut last = false;
                             while batch.len() < EXECUTE_BATCH_SIZE {
-                                let Some(create) = stream.next_instruction()? else {
+                                let Some(create) = stream.next_instruction_without_metadata()? else {
                                     last = true;
                                     break;
                                 };
@@ -531,8 +536,9 @@ impl Shot {
 
     /// Split the received measurements into the decode requests of every
     /// executed gadget they complete, up to `limit` gadgets, after each
-    /// executed measurement-free gadget.
-    fn ready_gadgets(&mut self, limit: Option<usize>) -> Vec<coordinator::Outcomes> {
+    /// executed measurement-free gadget. Each request is sliced as it is
+    /// taken, so the first go out before the last are sliced.
+    fn ready_gadgets(&mut self, limit: Option<usize>) -> ReadyGadgets {
         let mut ready = Vec::new();
         let mut offset = 0;
         let available = usize::try_from(self.outcomes.size).unwrap();
@@ -558,29 +564,53 @@ impl Shot {
             self.next_index += 1;
         }
         self.decoded_measurements += offset;
-        let seed = self.decoder_seed.flatten();
-        let window = |source: &BitVector, start: usize, length: usize| {
-            if length == 0 {
-                BitVector::default()
-            } else {
-                bit_vector::slice(source, start, length)
-            }
+        // Keep the measurements after the last complete gadget for the next batch.
+        let split = |bits: &mut BitVector| {
+            let rest = window(bits, offset, available - offset);
+            std::mem::replace(bits, rest)
         };
-        let requests = ready
-            .into_iter()
-            .map(|(index, start, length)| coordinator::Outcomes {
-                gid: u64::try_from(index + 1).unwrap(),
-                outcomes: Some(window(&self.outcomes, start, length)),
-                modifiers: vec![],
-                loss_mask: self.loss_mask.as_ref().map(|mask| window(mask, start, length)),
-                decoder_seed: seed,
-            })
-            .collect();
-        self.outcomes = window(&self.outcomes, offset, available - offset);
-        if let Some(mask) = &mut self.loss_mask {
-            *mask = window(mask, offset, available - offset);
+        ReadyGadgets {
+            ready: ready.into_iter(),
+            outcomes: split(&mut self.outcomes),
+            loss_mask: self.loss_mask.as_mut().map(split),
+            seed: self.decoder_seed.flatten(),
         }
-        requests
+    }
+}
+
+/// `length` bits of `source` from bit `start` on.
+#[cfg(feature = "cli")]
+fn window(source: &BitVector, start: usize, length: usize) -> BitVector {
+    if length == 0 {
+        BitVector::default()
+    } else {
+        bit_vector::slice(source, start, length)
+    }
+}
+
+/// The decode requests of gadgets whose measurements were received, each
+/// `(index, start, length)` in the measurements received.
+#[cfg(feature = "cli")]
+struct ReadyGadgets {
+    ready: std::vec::IntoIter<(usize, usize, usize)>,
+    outcomes: BitVector,
+    loss_mask: Option<BitVector>,
+    seed: Option<u64>,
+}
+
+#[cfg(feature = "cli")]
+impl Iterator for ReadyGadgets {
+    type Item = coordinator::Outcomes;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (index, start, length) = self.ready.next()?;
+        Some(coordinator::Outcomes {
+            gid: u64::try_from(index + 1).unwrap(),
+            outcomes: Some(window(&self.outcomes, start, length)),
+            modifiers: vec![],
+            loss_mask: self.loss_mask.as_ref().map(|mask| window(mask, start, length)),
+            decoder_seed: self.seed,
+        })
     }
 }
 
@@ -616,7 +646,7 @@ impl StaticController {
         &self,
         coordinator: &CoordinatorClient,
         shot: &mut Shot,
-        requests: Vec<coordinator::Outcomes>,
+        requests: ReadyGadgets,
     ) -> Result<(), Status> {
         use futures_util::StreamExt as _;
         let batch_size = self.config.decode_task_batch_size;
@@ -777,7 +807,7 @@ impl StaticController {
 
         let requests = shot.ready_gadgets(completed_gadgets);
         if let Some(subscriber) = &shot.subscriber {
-            let mut requests = requests.into_iter().peekable();
+            let mut requests = requests.peekable();
             while requests.peek().is_some() {
                 let group = requests.by_ref().take(self.config.decode_task_batch_size).collect();
                 subscriber

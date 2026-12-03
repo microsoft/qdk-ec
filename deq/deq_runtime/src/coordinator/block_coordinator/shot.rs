@@ -18,6 +18,7 @@
 //! program's length. `ExecuteBatch` never waits: a program with more live
 //! gadgets than slots fails the shot.
 
+use super::constants::ENTRY_GROUP;
 use super::executor::Executor;
 use super::owner::{MeasurementBatch, OwnerChannels, run_owner};
 use super::planner::{Entry, Planner, zero_based};
@@ -25,7 +26,6 @@ use super::plans::TemplateCache;
 use super::slots::Slots;
 use super::types::LibraryTypes;
 use crate::decoder::DynDecoder;
-use crate::misc::bit_vector;
 use crate::util::BitVector;
 use crate::{bin, coordinator};
 use std::collections::BTreeMap;
@@ -113,27 +113,41 @@ fn run_planner(
     decoder: &DynDecoder,
     runtime: &tokio::runtime::Handle,
     program: &mpsc::Receiver<Vec<bin::instruction::Create>>,
-    entries: &mpsc::Sender<Entry>,
+    entries: &mpsc::Sender<Vec<Entry>>,
 ) -> Result<(), String> {
     let mut planner = Planner::new(Arc::clone(&config.types), config.max_templates, Arc::clone(templates));
-    let mut emit = |entry: Entry| {
+    // Entries go to the owner in groups, sparing it a channel operation per entry.
+    let flush = |pending: &mut Vec<Entry>| {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        entries
+            .send(std::mem::replace(pending, Vec::with_capacity(ENTRY_GROUP)))
+            .map_err(|_| "the decoder stopped before planning finished".to_string())?;
+        state.wake();
+        Ok::<(), String>(())
+    };
+    let emit = |entry: Entry, pending: &mut Vec<Entry>| {
         // Load each new decoding graph here rather than in the owner, which
-        // polls the decodings a load may wait for.
+        // polls the decodings a load may wait for. The entries before it go
+        // first, so that they do not wait for the load.
         if let Entry::Window(window) = &entry
             && let Some(window) = &window.plans.window
             && window.template.hypergraph_id.get().is_none()
         {
+            flush(pending)?;
             let loaded = runtime
                 .block_on(decoder.load_hypergraph(window.template.graph.graph().clone()))
                 .map_err(|status| status.message().to_string())?;
             let _ = window.template.hypergraph_id.set(loaded.hid);
         }
-        entries
-            .send(entry)
-            .map_err(|_| "the decoder stopped before planning finished".to_string())?;
-        state.wake();
+        pending.push(entry);
+        if pending.len() == ENTRY_GROUP {
+            flush(pending)?;
+        }
         Ok(())
     };
+    let mut pending = Vec::with_capacity(ENTRY_GROUP);
     loop {
         if state.cancelled.load(Ordering::Acquire) {
             return Ok(());
@@ -145,8 +159,9 @@ fn run_planner(
         };
         for create in batch {
             planner.add(create)?;
-            planner.advance(&mut emit)?;
+            planner.advance(&mut |entry| emit(entry, &mut pending))?;
         }
+        flush(&mut pending)?;
     }
 }
 
@@ -431,23 +446,12 @@ impl Shot {
             return Ok(());
         }
         feed.next += gadgets.len();
-        let total: u64 = gadgets.iter().map(|(outcomes, _)| outcomes.size).sum();
-        let mut input = MeasurementBatch {
+        let input = MeasurementBatch {
             first,
-            sizes: Vec::with_capacity(gadgets.len()),
-            bits: BitVector {
-                size: 0,
-                data: Vec::with_capacity(bit_vector::bit_vector_len(total)),
-            },
-            replies: Vec::with_capacity(gadgets.len()),
+            gadgets,
             seed: seed.flatten(),
             sent: std::time::Instant::now(),
         };
-        for (outcomes, reply) in gadgets {
-            input.sizes.push(usize::try_from(outcomes.size).unwrap());
-            bit_vector::append(&mut input.bits, &outcomes);
-            input.replies.push(reply);
-        }
         let sent = feed.sender.as_ref().is_some_and(|sender| sender.send(input).is_ok());
         drop(feed);
         if !sent {

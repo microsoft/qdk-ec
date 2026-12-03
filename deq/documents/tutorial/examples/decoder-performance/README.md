@@ -206,6 +206,19 @@ GLIBC_TUNABLES=glibc.malloc.mxfast=0 numactl --localalloc deq-runtime-cli server
 Check where threads run with `ps -L -p <PID> -o tid,comm,psr`; pool workers are
 named `deq-p...`.
 
+Coordinators free memory that other threads allocated, so the allocator
+matters. To replace glibc's, install one (`apt install libjemalloc2` or
+`libmimalloc2.0`) and start the server with it preloaded, for example
+`LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libmimalloc.so.2`. On a 48-CPU, two-node
+Xeon 6973P-C host, the block coordinator fell behind a W=128 brickwall with
+0.7 ms blocks using glibc or mimalloc, but kept up with jemalloc
+(`libjemalloc.so.2`, with `MALLOC_CONF=dirty_decay_ms:-1,muzzy_decay_ms:-1`
+so that it keeps freed memory rather than return it to the system). In a
+100-million-CNOT shot, readouts then came 150 to 157 µs after their latest
+input on average, and within 250 µs at p99. Six
+block workers (`worker_threads`) on the frontend's node beat sixteen, which
+contend for the shared task queues; a pool on the same node used its other CPUs.
+
 ### Measure the load you will deploy
 
 A fast solver does not guarantee a fast system. On that 120-CPU host, the

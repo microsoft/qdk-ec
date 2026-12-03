@@ -146,6 +146,32 @@ pub(crate) fn bit_vector_to_binar_bitvec(bit_vector: &BitVector) -> binar::BitVe
     binar::BitVec::from_words(length, &words)
 }
 
+/// Fill `target` with the bytes of the MSB-first bit stream `source` starting
+/// `shift` bits (1 to 7) into it, so that byte `j` is
+/// `source[j] << shift | source[j + 1] >> (8 - shift)`, with bytes past the end
+/// of `source` read as 0.
+///
+/// `target` may be at most as long as `source`. Eight bytes are shifted at a
+/// time, since measurements are sliced and appended this way on the decoding path.
+pub(crate) fn shift_left_into(target: &mut [u8], source: &[u8], shift: usize) {
+    debug_assert!((1..8).contains(&shift) && target.len() <= source.len());
+    let (chunks, _) = target.as_chunks_mut::<8>();
+    let mut index = 0;
+    for chunk in chunks {
+        let Some(&next) = source.get(index + 8) else {
+            break;
+        };
+        let word = u64::from_be_bytes(source[index..index + 8].try_into().unwrap());
+        chunk.copy_from_slice(&(word << shift | u64::from(next >> (8 - shift))).to_be_bytes());
+        index += 8;
+    }
+    for (offset, byte) in target[index..].iter_mut().enumerate() {
+        let position = index + offset;
+        let low = source.get(position + 1).map_or(0, |&low| low >> (8 - shift));
+        *byte = source[position] << shift | low;
+    }
+}
+
 /// Extract a contiguous slice of bits from a BitVector
 pub fn slice(bit_vector: &BitVector, start: usize, length: usize) -> BitVector {
     debug_assert!(start + length <= bit_vector.size as usize);
@@ -162,14 +188,8 @@ pub fn slice_bytes(source: &[u8], start: usize, length: usize) -> BitVector {
         source[byte_start..byte_start + byte_count].to_vec()
     } else {
         let end = (byte_start + byte_count + 1).min(source.len());
-        let window = &source[byte_start..end];
-        let mut data: Vec<u8> = window
-            .windows(2)
-            .map(|pair| (pair[0] << shift) | (pair[1] >> (8 - shift)))
-            .collect();
-        if data.len() < byte_count {
-            data.push(window[window.len() - 1] << shift);
-        }
+        let mut data = vec![0; byte_count];
+        shift_left_into(&mut data, &source[byte_start..end], shift);
         data
     };
     if let Some(last) = data.last_mut()
@@ -202,12 +222,7 @@ pub fn append(bit_vector: &mut BitVector, other: &BitVector) {
     } else {
         let target = &mut bit_vector.data[byte_start..];
         target[0] = (target[0] & (u8::MAX << (8 - shift))) | (source[0] >> shift);
-        for (byte, pair) in target[1..].iter_mut().zip(source.windows(2)) {
-            *byte = (pair[0] << (8 - shift)) | (pair[1] >> shift);
-        }
-        if target.len() > source.len() {
-            target[source.len()] = source[source.len() - 1] << (8 - shift);
-        }
+        shift_left_into(&mut target[1..], source, 8 - usize::try_from(shift).unwrap());
     }
     if !bit_vector.size.is_multiple_of(8) {
         *bit_vector.data.last_mut().unwrap() &= u8::MAX << (8 - bit_vector.size % 8);
