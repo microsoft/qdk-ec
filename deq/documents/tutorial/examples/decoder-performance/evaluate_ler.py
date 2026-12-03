@@ -1,4 +1,4 @@
-"""Evaluate whole-program LER with `deq simulate ler`, sampling with Stim and with fast-DEM."""
+"""Evaluate whole-program LER with `deq simulate ler` for each decoder, sampler and coordinator."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import importlib
 import importlib.metadata
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -22,11 +23,29 @@ DECODERS = {"mwpm": "MWPM", "mwpf": "MWPF c=10"}
 # Stim simulates the circuit; fast-DEM samples the program's error model and
 # takes its noiseless reference from the assertions (``--fast-dem``).
 SAMPLERS = {"stim": "Stim", "fast-dem": "fast-DEM"}
-CURVES = [(decoder, sampler) for decoder in DECODERS for sampler in SAMPLERS]
+# The window coordinator decodes with both samplers; the block coordinator,
+# which needs a static program, checks its decoding with fast-DEM samples.
+CURVES = [
+    *((decoder, sampler, "window") for decoder in DECODERS for sampler in SAMPLERS),
+    *((decoder, "fast-dem", "block") for decoder in DECODERS),
+]
 WORKLOAD = dict(distance=7, probability=0.001, layers=50, basis="Z", seed=42, circuit="ladder")
-TARGET_ERRORS = 20
+TARGET_ERRORS = 50
 STOP_RATE = 0.8
+MAX_WIDTH = 32
 MAX_SHOTS = 10_000_000
+
+
+def parallelism(width: int, cpus: int) -> tuple[int, int, int]:
+    """Return parallel jobs, decoder threads per job, and shots per batch at ``width``.
+
+    Each batch simulates its shots one after another, so several batches run in
+    parallel, each still decoding a shot's windows concurrently. Wide programs
+    need few shots per error, but each batch also pays a startup cost that grows
+    with width, so batches keep at least eight shots.
+    """
+    jobs = max(1, cpus // 3)
+    return jobs, max(1, cpus // jobs), max(8, 100 // width)
 
 
 def parse_result(log: str) -> dict:
@@ -80,23 +99,23 @@ def identity() -> dict:
 
 
 def evaluate(
-    output: Path, *, jobs: int, threads: int, memory_gib: float, resume: bool
+    output: Path, *, cpus: int, memory_gib: float, resume: bool
 ) -> dict:
-    if jobs < 1 or threads < 1:
-        raise ValueError("jobs and threads must be positive")
+    if cpus < 1:
+        raise ValueError("cpus must be positive")
     output = output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     settings = {
         **WORKLOAD,
-        "jobs": jobs,
-        "threads_per_job": threads,
+        "cpus": cpus,
         "memory_gib": memory_gib,
         "target_errors": TARGET_ERRORS,
         "stop_rate": STOP_RATE,
+        "max_width": MAX_WIDTH,
         "max_shots": MAX_SHOTS,
         "buffer_radius": 1,
         "lookahead_radius": 0,
-        "persistent_decoder": False,
+        "persistent_decoder": True,
     }
     provenance = identity()
     if output.exists():
@@ -107,7 +126,7 @@ def evaluate(
             raise ValueError("resume requires identical code, binaries and settings")
     else:
         result = {
-            "input_protocol": "fresh Stim and fast-DEM samples; native completion-ordered DEQ",
+            "input_protocol": "fresh Stim and fast-DEM samples; window and block coordinators",
             "settings": settings,
             "provenance": provenance,
             "points": [],
@@ -116,12 +135,8 @@ def evaluate(
     save_json(output, result)
     width = 1
     try:
-        while True:
-            stopped = {
-                (point["decoder"], point["sampler"])
-                for point in result["points"]
-                if point["rate"] > STOP_RATE
-            }
+        while width <= MAX_WIDTH:
+            stopped = {curve(point) for point in result["points"] if point["rate"] > STOP_RATE}
             if stopped == set(CURVES):
                 break
             case = output.parent / "ler-work" / f"w{width}"
@@ -131,14 +146,16 @@ def evaluate(
             if source_path.exists() and source_path.read_text() != source:
                 raise ValueError(f"workload changed: {source_path}")
             source_path.write_text(source)
-            for decoder, sampler in CURVES:
-                if (decoder, sampler) in stopped or any(
-                    p["width"] == width and (p["decoder"], p["sampler"]) == (decoder, sampler)
+            for decoder, sampler, coordinator in CURVES:
+                if (decoder, sampler, coordinator) in stopped or any(
+                    p["width"] == width and curve(p) == (decoder, sampler, coordinator)
                     for p in result["points"]
                 ):
                     continue
-                run = case / f"{decoder}-{sampler}"
+                block = coordinator == "block"
+                run = case / (f"{decoder}-{sampler}" + ("-block" if block else ""))
                 run.mkdir()  # A failed attempt must be inspected, not silently overwritten.
+                jobs, threads, batch = parallelism(width, cpus)
                 decoder_config = {"parallel": threads}
                 if decoder == "mwpf":
                     decoder_config["cluster_node_limit"] = 10
@@ -156,7 +173,7 @@ def evaluate(
                     "--shots",
                     str(MAX_SHOTS),
                     "--batch-size",
-                    "100",
+                    str(batch),
                     "--jobs",
                     str(jobs),
                     "--decoder",
@@ -164,18 +181,21 @@ def evaluate(
                     "--decoder-config",
                     json.dumps(decoder_config),
                     "--coordinator",
-                    "window",
+                    coordinator,
                     "--coordinator-config",
                     json.dumps(
-                        {
+                        # Parallel jobs share the CPUs, so block workers neither pin nor poll.
+                        {"worker_threads": 1, "cpus": "inherit", "idle_spin_us": 0}
+                        if block
+                        else {
                             "buffer_radius": 1,
                             "lookahead_radius": 0,
-                            "persistent_decoder": False,
+                            "persistent_decoder": True,
                             "assert_parity_factor": True,
                         }
                     ),
                     "--simulator",
-                    "jit-static",
+                    "static" if block else "jit-static",
                     "--loss-model",
                     "none",
                     "--seed",
@@ -190,7 +210,7 @@ def evaluate(
                     command.append("--fast-dem")
                 save_json(run / "command.json", command)
                 print(
-                    f"W={width} {decoder} with {SAMPLERS[sampler]} samples: "
+                    f"W={width} {label(decoder, sampler, coordinator)}: "
                     f"collecting at least {TARGET_ERRORS} errors",
                     flush=True,
                 )
@@ -205,6 +225,10 @@ def evaluate(
                     "width": width,
                     "decoder": decoder,
                     "sampler": sampler,
+                    "coordinator": coordinator,
+                    "jobs": jobs,
+                    "threads_per_job": threads,
+                    "batch_size": batch,
                     **parse_result((run / "cli.log").read_text()),
                     **resources,
                     "source_sha256": hashlib.sha256(source.encode()).hexdigest(),
@@ -228,6 +252,15 @@ def evaluate(
     return result
 
 
+def curve(point: dict) -> tuple[str, str, str]:
+    return point["decoder"], point["sampler"], point["coordinator"]
+
+
+def label(decoder: str, sampler: str, coordinator: str) -> str:
+    block = ", block coordinator" if coordinator == "block" else ""
+    return f"{DECODERS[decoder]}{block}, {SAMPLERS[sampler]} samples"
+
+
 def wilson(errors: int, shots: int) -> tuple[float, float]:
     rate = errors / shots
     z = 1.959963984540054
@@ -248,11 +281,15 @@ def plot(document: dict, output: Path, *, allow_incomplete: bool = False) -> Non
     if document["status"] != "complete" and not allow_incomplete:
         raise ValueError("only completed evaluations can be published")
     colors = {"mwpm": "#e67e00", "mwpf": "#8b45b4"}
-    styles = {"stim": ("o", "-"), "fast-dem": ("s", "--")}
+    styles = {
+        ("stim", "window"): ("o", "-"),
+        ("fast-dem", "window"): ("s", "--"),
+        ("fast-dem", "block"): ("^", ":"),
+    }
     curves = []
-    for decoder, sampler in CURVES:
+    for decoder, sampler, coordinator in CURVES:
         points = sorted(
-            (p for p in document["points"] if (p["decoder"], p["sampler"]) == (decoder, sampler)),
+            (p for p in document["points"] if curve(p) == (decoder, sampler, coordinator)),
             key=lambda p: p["width"],
         )
         if [p["width"] for p in points] != [
@@ -269,13 +306,13 @@ def plot(document: dict, output: Path, *, allow_incomplete: bool = False) -> Non
                 raise ValueError("invalid or insufficiently sampled LER point")
             if point["rate"] > STOP_RATE and index != len(points) - 1:
                 raise ValueError("each curve must end at its first rate above 80%")
-        incomplete = points[-1]["rate"] <= STOP_RATE
+        incomplete = points[-1]["rate"] <= STOP_RATE and points[-1]["width"] < MAX_WIDTH
         if incomplete and (not allow_incomplete or document["status"] == "complete"):
-            raise ValueError("each completed curve must end above 80%")
-        curves.append((decoder, sampler, points, incomplete))
+            raise ValueError(f"each completed curve must end above 80% or at W={MAX_WIDTH}")
+        curves.append((decoder, sampler, coordinator, points, incomplete))
     figure, axis = plt.subplots(figsize=(8, 4.5))
-    for decoder, sampler, points, incomplete in curves:
-        marker, line = styles[sampler]
+    for decoder, sampler, coordinator, points, incomplete in curves:
+        marker, line = styles[sampler, coordinator]
         bounds = [wilson(p["errors"], p["shots"]) for p in points]
         axis.errorbar(
             [p["width"] for p in points],
@@ -287,8 +324,7 @@ def plot(document: dict, output: Path, *, allow_incomplete: bool = False) -> Non
             marker=marker,
             linestyle=line,
             color=colors[decoder],
-            label=f"{DECODERS[decoder]}, {SAMPLERS[sampler]} samples"
-            + (" (incomplete)" if incomplete else ""),
+            label=label(decoder, sampler, coordinator) + (" (incomplete)" if incomplete else ""),
             capsize=3,
         )
     widths = sorted({point["width"] for point in document["points"]})
@@ -307,11 +343,11 @@ def plot(document: dict, output: Path, *, allow_incomplete: bool = False) -> Non
     )
     axis.grid(alpha=0.2)
     axis.legend(frameon=False)
-    if any(incomplete for _, _, _, incomplete in curves):
+    if any(incomplete for *_, incomplete in curves):
         figure.text(
             0.5,
             0.01,
-            "Incomplete curves end at measured points, not at an 80% crossing.",
+            f"Incomplete curves end at measured points, not at an 80% crossing or W={MAX_WIDTH}.",
             ha="center",
             fontsize=9,
         )
@@ -325,8 +361,7 @@ def plot(document: dict, output: Path, *, allow_incomplete: bool = False) -> Non
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--results", type=Path, default=HERE / "ler-results.json")
-    parser.add_argument("--jobs", type=int, default=4)
-    parser.add_argument("--threads", type=int, default=6)
+    parser.add_argument("--cpus", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--memory-gib", type=float, default=24)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--plot-only", action="store_true")
@@ -343,8 +378,7 @@ def main() -> None:
         if args.plot_only
         else evaluate(
             args.results,
-            jobs=args.jobs,
-            threads=args.threads,
+            cpus=args.cpus,
             memory_gib=args.memory_gib,
             resume=args.resume,
         )
