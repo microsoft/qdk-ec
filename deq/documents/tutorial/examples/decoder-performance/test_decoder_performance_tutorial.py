@@ -59,13 +59,13 @@ def test_tutorial_deq_examples_compile_with_the_evaluated_surgery_library():
     chapter = EXAMPLE.parents[1] / "chapters" / "decoder-performance.md"
     examples = re.findall(r"```deq\n(.*?)\n```", chapter.read_text(), re.DOTALL)
     assert len(examples) == 2
-    brickwall, cnot = examples
-    library = surgery_library(distance=7, probability=0.001, block_seconds=0.07)
-    reference = compiled_program(library + "\n" + brickwall)
+    ladder, cnot = examples
+    library = surgery_library(distance=7, probability=0.001, block_seconds=0.07, circuit="ladder")
+    reference = compiled_program(library + "\n" + ladder)
     library_without_cnot = library[: library.index("\nPROGRAM CNOT {")]
     assert reference
     assert (
-        compiled_program(library_without_cnot + "\n" + cnot + "\n" + brickwall)
+        compiled_program(library_without_cnot + "\n" + cnot + "\n" + ladder)
         == reference
     )
 
@@ -510,7 +510,7 @@ def test_task_timeout_covers_sampling_and_scheduled_shots():
     job["width"] = 1
     assert (
         runner.task_timeout(job)
-        > 100 * (3 * settings.layers + 2) * settings.interval_ms / 1000
+        > 100 * (2 * settings.layers + 2) * settings.interval_ms / 1000
     )
     job["settings"]["task_timeout_seconds"] = 14_400
     job["width"] = 2048

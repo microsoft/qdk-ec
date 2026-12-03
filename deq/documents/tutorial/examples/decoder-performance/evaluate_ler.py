@@ -23,7 +23,7 @@ DECODERS = {"mwpm": "MWPM", "mwpf": "MWPF c=10"}
 # takes its noiseless reference from the assertions (``--fast-dem``).
 SAMPLERS = {"stim": "Stim", "fast-dem": "fast-DEM"}
 CURVES = [(decoder, sampler) for decoder in DECODERS for sampler in SAMPLERS]
-WORKLOAD = dict(distance=7, probability=0.001, layers=50, basis="Z", seed=42)
+WORKLOAD = dict(distance=7, probability=0.001, layers=50, basis="Z", seed=42, circuit="ladder")
 TARGET_ERRORS = 20
 STOP_RATE = 0.8
 MAX_SHOTS = 10_000_000
@@ -150,7 +150,7 @@ def evaluate(
                     "ler",
                     str(source_path),
                     "--program",
-                    "Brickwall",
+                    "Ladder",
                     "--errors",
                     str(TARGET_ERRORS),
                     "--shots",

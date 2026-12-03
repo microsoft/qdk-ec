@@ -306,16 +306,20 @@ def start_annotation(start_ns: int, duration_ns: int = 0) -> str:
 
 
 NOISE_MODELS = ("circuit", "measurement")
+CIRCUITS = ("brickwall", "ladder")
+PROGRAM_NAMES = {"brickwall": "Brickwall", "ladder": "Ladder"}
 
 
 def surgery_library(
     distance: int, probability: float, block_seconds: float | None = None,
-    *, use_3aux: bool = False, noise: str = "circuit",
+    *, use_3aux: bool = False, noise: str = "circuit", circuit: str = "brickwall",
 ) -> str:
     """Build the surgery library, optionally using pairwise 3aux extraction.
 
     ``noise="circuit"`` applies ``probability`` to resets, gates, idles, and
     measurements; ``noise="measurement"`` keeps only measurement flips.
+    ``circuit="ladder"`` adds ``RX1_MZZ`` and ``MXX_MZ0``, which prepare and
+    measure the CNOT ancilla inside the merges, and a two-block ``CNOT``.
     """
     if distance < 3 or distance % 2 != 1:
         raise ValueError("distance must be odd and at least 3")
@@ -323,6 +327,8 @@ def surgery_library(
         raise ValueError("probability must be in [0, 0.5)")
     if noise not in NOISE_MODELS:
         raise ValueError(f"noise must be one of {NOISE_MODELS}")
+    if circuit not in CIRCUITS:
+        raise ValueError(f"circuit must be one of {CIRCUITS}")
     gate_probability = probability if noise == "circuit" else None
     count = distance**2
     first = list(range(count))
@@ -454,9 +460,10 @@ def surgery_library(
             for measurement in measurements
         ]
         seam_basis = "X" if basis == "Z" else "Z"
+        parity_readout = f"READOUT {targets(f'M{index}' for index in parity)}"
         body = reset(seam, seam_basis, gate_probability)
         body += merged_round
-        body += [f"READOUT {targets(f'M{index}' for index in parity)}"]
+        body += [parity_readout]
         correcting_pauli = "X" if basis == "Z" else "Z"
         merged_port = list(range(rows * columns))
         parts.append(
@@ -503,9 +510,85 @@ def surgery_library(
                 2,
             )
         )
+        if circuit != "ladder":
+            continue
+        if basis == "Z":
+            # The ancilla patch starts in |+>, like the seam qubits joining it.
+            parts.append(
+                gadget(
+                    f"RX1_{code_name}Begin",
+                    [first],
+                    [
+                        *reset(second + seam, seam_basis, gate_probability),
+                        *merged_round,
+                        parity_readout,
+                    ],
+                    [merged_port],
+                    output_code=code_name,
+                    syndrome_checks=not use_3aux,
+                )
+            )
+            parts.append(
+                compose(
+                    "RX1_MZZ",
+                    [
+                        f"RX1_{code_name}Begin 0",
+                        *([f"{code_name}Round 0"] * (distance - 1)),
+                        f"{code_name}End 0 1",
+                        "CONDITIONAL rec[-1] X0 1",
+                    ],
+                    1,
+                    2,
+                )
+            )
+        else:
+            # The split also measures out the ancilla patch, reading its logical Z.
+            ancilla_z = first[::distance]
+            parts.append(
+                gadget(
+                    f"{code_name}End_MZ0",
+                    [merged_port],
+                    [
+                        f"M{seam_basis}({probability}) {targets(seam)}",
+                        f"MZ({probability}) {targets(first)}",
+                        f"READOUT {' '.join(f'rec[-{count - qubit}]' for qubit in ancilla_z)}",
+                    ],
+                    [second],
+                    input_code=code_name,
+                    syndrome_checks=False,
+                )
+            )
+            parts.append(
+                compose(
+                    "MXX_MZ0",
+                    [
+                        f"{code_name}Begin 0 1",
+                        *([f"{code_name}Round 0"] * (distance - 1)),
+                        f"{code_name}End_MZ0 0",
+                        "CONDITIONAL rec[-2] Z0 0",
+                    ],
+                    2,
+                    1,
+                )
+            )
 
     block_ns = block_duration_ns(distance, block_seconds)
     round_ns = block_ns // distance
+    if circuit == "ladder":
+        parts.append(f"""PROGRAM CNOT {{
+    INPUT SurfaceCode 0
+    INPUT SurfaceCode 1
+    {start_annotation(0, block_ns)}
+    RX1_MZZ 0 2
+    {start_annotation(block_ns, block_ns)}
+    MXX_MZ0 IN(2 1) OUT(1)
+    # MXX_MZ0 already applies the ancilla's Z readout to the target's frame.
+    CONDITIONAL rec[-2] Z0 0
+    CONDITIONAL rec[-3] X0 1
+    OUTPUT SurfaceCode 0
+    OUTPUT SurfaceCode 1
+}}""")
+        return "\n\n".join(parts) + "\n"
     parts.append(f"""PROGRAM CNOT {{
     INPUT SurfaceCode 0
     INPUT SurfaceCode 1
@@ -584,6 +667,61 @@ def brickwall_program(
     return "PROGRAM Brickwall {\n" + "\n".join(body) + "\n}\n"
 
 
+def ladder_program(
+    width: int, layers: int, basis: str, seed: int, wire_stride: int = 1,
+    *, distance: int = 7, block_seconds: float | None = None,
+) -> str:
+    """Write ``layers`` CNOT ladders ``CX 0 1, CX 1 2, ...`` with data qubit ``i`` on wire ``wire_stride * i``.
+
+    Every layer takes two blocks: all ZZ merges, then all XX merges. Each patch
+    acts as a control before it acts as a target, so a layer applies the CNOTs
+    from the last pair to the first: every target receives its control's value
+    from before the layer.
+    """
+    if width < 1 or layers < 1 or basis not in ("X", "Z") or wire_stride < 1:
+        raise ValueError(
+            "require width >= 1, layers >= 1, basis X or Z, and wire_stride >= 1"
+        )
+    rng = random.Random(seed)
+    block_ns = block_duration_ns(distance, block_seconds)
+    round_ns = block_ns // distance
+    bits = [rng.randrange(2) for _ in range(width)]
+    body = [
+        f"    {start_annotation(0, block_ns)}\n"
+        f"    Prepare{basis}{bit} {wire * wire_stride}"
+        for wire, bit in enumerate(bits)
+    ]
+    for layer in range(layers):
+        layer_start = (2 * layer + 1) * block_ns
+        body.append(
+            f"    {start_annotation(layer_start, block_ns)}\n"
+            f"    Syndrome {(width - 1) * wire_stride}"
+        )
+        for control in reversed(range(width - 1)):
+            target = control + 1
+            body.append(
+                f"    {start_annotation(layer_start, 2 * block_ns)}\n"
+                f"    CNOT {control * wire_stride} {target * wire_stride}"
+            )
+            if basis == "Z":
+                bits[target] ^= bits[control]
+            else:
+                bits[control] ^= bits[target]
+        body.append(
+            f"    {start_annotation(layer_start + block_ns, block_ns)}\n"
+            f"    Syndrome 0"
+        )
+    final_start = (2 * layers + 1) * block_ns
+    body.extend(
+        f"    {start_annotation(final_start, round_ns)}\n"
+        f"    Measure{basis} {wire * wire_stride}" for wire in range(width)
+    )
+    body.extend(
+        f"    ASSERT_EQ rec[-{width - wire}] {bit}" for wire, bit in enumerate(bits)
+    )
+    return "PROGRAM Ladder {\n" + "\n".join(body) + "\n}\n"
+
+
 def circuit_source(
     distance: int,
     probability: float,
@@ -596,13 +734,16 @@ def circuit_source(
     block_seconds: float | None = None,
     use_3aux: bool = False,
     noise: str = "circuit",
+    circuit: str = "brickwall",
 ) -> str:
+    program = ladder_program if circuit == "ladder" else brickwall_program
     return (
         surgery_library(
-            distance, probability, block_seconds, use_3aux=use_3aux, noise=noise
+            distance, probability, block_seconds, use_3aux=use_3aux, noise=noise,
+            circuit=circuit,
         )
         + "\n"
-        + brickwall_program(
+        + program(
             width, layers, basis, seed, wire_stride, distance=distance,
             block_seconds=block_seconds,
         )
@@ -629,6 +770,7 @@ def compile_case(
     max_file_bytes: int | None = None,
     use_3aux: bool = False,
     noise: str = "circuit",
+    circuit: str = "brickwall",
 ) -> dict:
     directory.mkdir(parents=True, exist_ok=True)
     if not export_physical and (directory / "circuit.stim").exists():
@@ -638,8 +780,9 @@ def compile_case(
     block_ns = block_duration_ns(distance, block_seconds)
     source = circuit_source(
         distance, probability, width, layers, basis, seed, block_seconds=block_seconds,
-        use_3aux=use_3aux, noise=noise,
+        use_3aux=use_3aux, noise=noise, circuit=circuit,
     )
+    program_name = PROGRAM_NAMES[circuit]
     _write_case_artifact(directory / "circuit.deq", source.encode(), max_file_bytes)
     parsed = parse(source)
     library = build_jit_library(parsed, jobs=1, loss_model=NoLossModel())
@@ -655,7 +798,7 @@ def compile_case(
     }
     program_defs: dict[str, object] = dict(programs)
     compiled, assertions = compile_program_for_jit(
-        library, programs["Brickwall"], program_defs, codes=codes
+        library, programs[program_name], program_defs, codes=codes
     )
     by_type = {item.base.gtype: item.base for item in library.gadget_types}
     epochs = {}
@@ -669,7 +812,7 @@ def compile_case(
     _write_case_artifact(
         directory / "circuit.deq.jit", library.SerializeToString(), max_file_bytes
     )
-    circuit = None
+    physical_circuit = None
     if export_physical:
         gadgets = {
             definition.name: definition
@@ -692,12 +835,12 @@ def compile_case(
             gadgets,
             {key: value.name for key, value in by_type.items()},
             flatten_body,
-            programs["Brickwall"],
+            programs[program_name],
             [application for _, application in compiled],
             assertions,
         )
         _write_case_artifact(directory / "circuit.stim", physical.encode(), max_file_bytes)
-        circuit = stim.Circuit(physical)
+        physical_circuit = stim.Circuit(physical)
     configuration = {
         "distance": distance,
         "probability": probability,
@@ -707,9 +850,10 @@ def compile_case(
         "layers": layers,
         "basis": basis,
         "seed": seed,
-        "blocks_per_layer": 3,
+        "circuit": circuit,
+        "blocks_per_layer": 2 if circuit == "ladder" else 3,
         "block_ns": block_ns,
-        "ancilla_preparation_rounds": 1,
+        "ancilla_preparation_rounds": 0 if circuit == "ladder" else 1,
         "epochs": epochs,
         "gadgets": len(compiled),
         "measurements": sum(
@@ -729,14 +873,14 @@ def compile_case(
         "physical_circuit_exported": export_physical,
         "input_kind": "physical_stim_sampling" if export_physical else "metadata_only",
         "cnot_count": sum(
-            by_type[instruction.gadget.gtype].name == "MZZ"
+            by_type[instruction.gadget.gtype].name in ("MZZ", "RX1_MZZ")
             for instruction, _ in compiled
         ),
     }
-    if circuit is not None:
-        if circuit.num_measurements != configuration["measurements"]:
+    if physical_circuit is not None:
+        if physical_circuit.num_measurements != configuration["measurements"]:
             raise ValueError("physical and logical measurement counts disagree")
-        configuration["qubits"] = circuit.num_qubits
+        configuration["qubits"] = physical_circuit.num_qubits
     _write_case_artifact(
         directory / "configuration.json",
         (json.dumps(configuration, indent=2) + "\n").encode(),

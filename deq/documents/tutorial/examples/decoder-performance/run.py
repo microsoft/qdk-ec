@@ -38,7 +38,7 @@ class Series:
 
 
 BASIS = "Z"
-INPUT_PROTOCOL = "fresh fast-DEM samples at every width; native PROGRAM timing"
+INPUT_PROTOCOL = "CNOT ladder; fresh fast-DEM samples at every width; native PROGRAM timing"
 SERIES = (
     Series("mwpf", "MWPF c=10", "mwpf"),
     Series("mwpm", "MWPM", "mwpm"),
@@ -138,7 +138,7 @@ def prepare_point(result: dict, series: Series, expected: dict) -> dict:
 def task_timeout(job: dict) -> float:
     settings = Settings(**job["settings"])
     plan = sampling_plan([job["width"]], settings.layers)[0]
-    scheduled = (3 * settings.layers + 2) * settings.interval_ms / 1000
+    scheduled = (2 * settings.layers + 2) * settings.interval_ms / 1000
     return max(
         settings.task_timeout_seconds,
         4 * plan["shots"] * (scheduled + settings.stop_mean_ms / 1000),
@@ -161,6 +161,7 @@ def perform_task(job: dict) -> dict:
             seed=settings.seed,
             block_seconds=settings.interval_ms / 1000,
             export_physical=False,
+            circuit="ladder",
         )
     series = next(item for item in SERIES if item.key == job["task"])
     shots = job["plan"]["shots"]

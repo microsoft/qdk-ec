@@ -15,24 +15,30 @@ def test_generated_circuits_share_the_interleaved_layout(tmp_path: Path):
     expanded_text = expanded.read_text()
     assert "    CNOT 0 2\n" in original_text and "    CNOT 2 4\n" in original_text
     assert "    MeasureZ 10\n" in original_text
+    assert "    RX1_MZZ 0 2\n" in original_text
     assert "PROGRAM CNOT" not in expanded_text
     for control in (0, 2, 4, 6, 8):
-        assert f"    PrepareXNonFT {control + 1}\n" in expanded_text
-    assert expanded_text.count("    MZZ ") == 8
+        assert f"    RX1_MZZ {control} {control + 1}\n" in expanded_text
+        assert f"    MXX_MZ0 IN({control + 1} {control + 2}) OUT({control + 2})\n" in expanded_text
+    assert expanded_text.count("    RX1_MZZ ") == 15
     for text in (original_text, expanded_text):
-        assert "IN(" not in text and "OUT(" not in text
-    assert "    MZZ 0 2\n" in original_text
+        assert all(
+            line.lstrip().startswith("MXX_MZ0 ")
+            for line in text.splitlines()
+            if "IN(" in line or "OUT(" in line
+        )
 
 
-def test_source_and_expansion_use_positional_calls_directly():
+def test_expansion_keeps_explicit_bindings_only_where_positional_ones_differ():
     from deqagram import GadgetApplication, Instruction
 
-    source = circuit_source(3, 0.001, 4, 2, "Z", 42, wire_stride=2)
-    assert "IN(" not in source and "OUT(" not in source
+    source = circuit_source(3, 0.001, 4, 2, "Z", 42, wire_stride=2, circuit="ladder")
     statements = expand(source, {0, 2, 4, 6})
-    assert not any(isinstance(statement, GadgetApplication) for statement in statements)
+    explicit = [statement for statement in statements if isinstance(statement, GadgetApplication)]
+    assert {statement.gadget_name for statement in explicit} == {"MXX_MZ0"}
+    assert all(statement.out_indices == statement.in_indices[1:] for statement in explicit)
     assert any(
-        isinstance(statement, Instruction) and statement.name == "MZZ"
+        isinstance(statement, Instruction) and statement.name == "RX1_MZZ"
         and [target.index for target in statement.targets] == [0, 1]
         for statement in statements
     )
@@ -44,7 +50,7 @@ def test_circuit_diagrams_are_png_only(tmp_path: Path):
 
     diagrams = draw(tmp_path)
     assert {path.name for path in diagrams} == {
-        "brickwall-circuit.png",
+        "ladder-circuit.png",
         "lattice-surgery-cnot.png",
     }
     for path in diagrams:

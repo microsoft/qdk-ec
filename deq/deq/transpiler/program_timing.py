@@ -190,27 +190,45 @@ def order_program(
         timing = schedule.statements[id(application)]
         by_gid[gid] = timing
         old_readouts.extend((gid, index) for index in range(count))
+    # Conditional Paulis only update the frame, so successors wait for their inputs, not their conditions.
+    ready: dict[int, int] = {}
     for instruction, application, _ in instructions:
         gadget = instruction.gadget
         timing = by_gid[gadget.gid]
-        predecessors = [connector.gid for connector in gadget.connectors]
-        predecessors.extend(
+        connectors = [connector.gid for connector in gadget.connectors]
+        remote = [
             readout.gid
             for readout in gadget.modifier.remote_conditional_correction.remote_readouts
-        )
-        if application.gadget_name.startswith("__identity_"):
+        ]
+        correction = application.gadget_name.startswith("__identity_")
+        if correction:
             timing = Timing(
-                max([timing.start, *(by_gid[gid].end for gid in predecessors)]),
+                max([timing.start, *(by_gid[gid].end for gid in [*connectors, *remote])]),
                 deadline=timing.deadline,
             )
             by_gid[gadget.gid] = timing
         timing.end
-        for gid in predecessors:
+        for gid in remote:
             if by_gid[gid].end > timing.start:
                 raise ValueError(
                     f"invalid schedule: gadget {gadget.gid} ({application.gadget_name}) starts at "
-                    f"{timing.start} ns before predecessor {gid} finishes at {by_gid[gid].end} ns"
+                    f"{timing.start} ns before readout source {gid} finishes at {by_gid[gid].end} ns"
                 )
+        for gid in connectors:
+            if ready[gid] > timing.start:
+                raise ValueError(
+                    f"invalid schedule: gadget {gadget.gid} ({application.gadget_name}) starts at "
+                    f"{timing.start} ns before predecessor {gid} finishes at {ready[gid]} ns"
+                )
+            if by_gid[gid].end > timing.end:
+                raise ValueError(
+                    f"invalid schedule: gadget {gadget.gid} ({application.gadget_name}) finishes at "
+                    f"{timing.end} ns before the correction {gid} it consumes is known at "
+                    f"{by_gid[gid].end} ns"
+                )
+        ready[gadget.gid] = (
+            max([0, *(ready[gid] for gid in connectors)]) if correction else timing.end
+        )
         set_gadget_timing(gadget, timing)
     ordered = sorted(instructions, key=lambda item: by_gid[item[0].gadget.gid].end)
     mapping = {

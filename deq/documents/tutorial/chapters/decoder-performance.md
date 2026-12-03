@@ -5,23 +5,24 @@ quickly. Compilation, graph preparation, and scheduling all contribute to the
 time before a logical result is available. This chapter uses a growing
 lattice-surgery circuit to show where those costs matter.
 
-## The workload: a brickwall of logical CNOTs
+## The workload: a ladder of logical CNOTs
 
-Imagine a row of surface-code patches. One layer applies CNOTs to pairs
-`(0,1), (2,3), ...`; the next shifts the pairs to `(1,2), (3,4), ...`.
-The alternating pattern looks like a brick wall:
+Imagine a row of surface-code patches. Every layer applies the same ladder of
+CNOTs, `CX 0 1, CX 1 2, CX 2 3, ...`, where each patch controls the next:
 
-![Two brickwall layers on four logical patches, with CNOTs alternating between neighboring pairs](../examples/decoder-performance/brickwall-circuit.png)
+![Three CNOT-ladder layers on four logical patches, each CNOT skewed from its control to its target](../examples/decoder-performance/ladder-circuit.png)
 
 Filled dots mark controls and circled plus signs mark targets. Each wire represents a **logical
-patch**, not a physical qubit. Idle patches still perform syndrome extraction
-so that errors remain detectable.
+patch**, not a physical qubit. The CNOTs are drawn slightly skewed: on every
+patch, the control (dot) comes before the target (⊕). A layer therefore applies
+its CNOTs from the last pair to the first, so every target receives its
+control's value from *before* the layer. W patches have W−1 CNOTs per layer.
 
-This small DEQ program illustrates two layers on four patches. It uses the
+This small DEQ program shows two layers on four patches. It uses the
 gadget definitions from the [workload library](../examples/jit-basics/lattice_surgery.py):
 
 ```deq
-PROGRAM Brickwall {
+PROGRAM Ladder {
     @START(at=0,duration=0.07)
     PrepareZ0 0
     @START(at=0,duration=0.07)
@@ -31,40 +32,45 @@ PROGRAM Brickwall {
     @START(at=0,duration=0.07)
     PrepareZ0 3
 
-    # Ancilla preparation overlaps the preceding data block.
-    @START(at=0.06,duration=0.22)
-    CNOT 0 1
-    @START(at=0.06,duration=0.22)
+    # Layer 1: the ZZ merges take 0.07-0.14 s, the XX merges 0.14-0.21 s.
+    @START(at=0.07,duration=0.07)
+    Syndrome 3
+    @START(at=0.07,duration=0.14)
     CNOT 2 3
-
-    @START(at=0.27,duration=0.22)
+    @START(at=0.07,duration=0.14)
     CNOT 1 2
-    @START(at=0.28)
-    REPEAT 3 {
-        @DELAY(0.07)
-        Syndrome 0
-    }
-    @START(at=0.28)
-    REPEAT 3 {
-        @DELAY(0.07)
-        Syndrome 3
-    }
+    @START(at=0.07,duration=0.14)
+    CNOT 0 1
+    @START(at=0.14,duration=0.07)
+    Syndrome 0
 
-    @START(at=0.49,duration=0.01)
+    # Layer 2
+    @START(at=0.21,duration=0.07)
+    Syndrome 3
+    @START(at=0.21,duration=0.14)
+    CNOT 2 3
+    @START(at=0.21,duration=0.14)
+    CNOT 1 2
+    @START(at=0.21,duration=0.14)
+    CNOT 0 1
+    @START(at=0.28,duration=0.07)
+    Syndrome 0
+
+    @START(at=0.35,duration=0.01)
     MeasureZ 0
-    @START(at=0.49,duration=0.01)
+    @START(at=0.35,duration=0.01)
     MeasureZ 1
-    @START(at=0.49,duration=0.01)
+    @START(at=0.35,duration=0.01)
     MeasureZ 2
-    @START(at=0.49,duration=0.01)
+    @START(at=0.35,duration=0.01)
     MeasureZ 3
 }
 ```
 
-Each REPEAT sets the PROGRAM cursor to 0.28 s once, then advances it by 0.07 s
-before each syndrome call. These zero-duration calls deliver at 0.35, 0.42,
-and 0.49 s. Use explicit call durations when execution intervals, rather than
-only measurement delivery times, need to be modeled.
+Because each patch is a control before it is a target, the CNOTs of a layer are
+listed from the last pair to the first: the source order is the order in which
+each patch is used. The two `Syndrome` calls cover the ends of the ladder, which
+have only one neighbor each.
 
 The evaluation scales this to **W data patches and 50 layers**, with random
 computational-basis inputs. Ancilla patches used during surgery are additional
@@ -72,62 +78,56 @@ to W.
 
 ## What one CNOT becomes
 
-Lattice surgery implements the logical CNOT through joint measurements.
-An ancilla is prepared in `|+>`, coupled first to the control through a ZZ
+Lattice surgery implements the logical CNOT through joint measurements: an
+ancilla is prepared in `|+>`, coupled first to the control through a ZZ
 measurement, then to the target through an XX measurement, and finally measured
-in Z. Each stage includes syndrome extraction:
+in Z. The ladder folds the ancilla's preparation and readout into the merges, so
+a CNOT is just two gadgets:
 
-![A logical CNOT expanded into ancilla preparation, ZZ surgery, XX surgery, and ancilla measurement](../examples/decoder-performance/lattice-surgery-cnot.png)
+- **`RX1_MZZ`** prepares the ancilla (port 1) in `|+>` as part of the ZZ merge,
+  just like the seam qubits between the patches.
+- **`MXX_MZ0`** measures the ancilla (port 0) in Z as part of the XX split,
+  just as the split measures out the seam qubits.
 
-The ancilla's **PrepareXNonFT uses one SE round**, overlapped with the final round
-of the preceding data block. It does not add a separate time block. 
-Every idle **SE block lasts d rounds**. The ZZ and XX gadgets merge neighboring
-patches, measure their joint parity for d rounds, and split them again.
-The readout **MeasureZ is a single transversal measurement layer**, timed as
-one round: its checks compare the measured data with the last syndrome round.
-Initial data-patch preparation is unchanged and still takes d rounds.
-`NonFT` makes explicit that this preparation is not independently fault-tolerant;
-the following merge supplies the additional syndrome history.
+![A ladder CNOT: a ZZ merge that prepares the ancilla, then an XX merge that measures it](../examples/decoder-performance/lattice-surgery-cnot.png)
 
-The library expresses that expansion as a reusable DEQ subprogram:
+Each merge and split lasts **d rounds**. While the control merges with its
+ancilla, the target merges with *its* next ancilla; while the target merges with
+its ancilla, the control merges with its previous one. Apart from the two ends of
+the ladder, no patch is ever idle, and a layer takes 2d rounds (14 for d=7).
+The library keeps the separate `PrepareXNonFT`, `MZZ`, `MXX`, and `MeasureZ`
+gadgets as well.
+
+The library expresses the CNOT as a reusable DEQ subprogram:
 
 ```deq
 PROGRAM CNOT {
     INPUT SurfaceCode 0
     INPUT SurfaceCode 1
-    @START(at=0,duration=0.01)
-    PrepareXNonFT 2
-    @START(at=0.01,duration=0.07)
-    MZZ 0 2
-    @START(at=0.01,duration=0.07)
-    Syndrome 1
-    @START(at=0.08,duration=0.07)
-    MXX 2 1
-    @START(at=0.08,duration=0.07)
-    Syndrome 0
-    @START(at=0.15,duration=0.01)
-    MeasureZ 2
-    @START(at=0.15,duration=0.07)
-    Syndrome 0
-    @START(at=0.15,duration=0.07)
-    Syndrome 1
+    @START(at=0,duration=0.07)
+    RX1_MZZ 0 2
+    @START(at=0.07,duration=0.07)
+    MXX_MZ0 IN(2 1) OUT(1)
+    # MXX_MZ0 already applies the ancilla's Z readout to the target's frame.
     CONDITIONAL rec[-2] Z0 0
     CONDITIONAL rec[-3] X0 1
-    CONDITIONAL rec[-1] X0 1
     OUTPUT SurfaceCode 0
     OUTPUT SurfaceCode 1
 }
 ```
 
 `INPUT` and `OUTPUT` explicitly declare the subprogram's interface, in call
-argument order. 
-The numbers name patch wires: `PrepareXNonFT 2` creates the temporary ancilla on wire 2. `MZZ 0 2` measures the joint Z parity of wires
-0 and 2.
-The three `CONDITIONAL` statements use the
-decoded XX, ZZ, and ancilla-Z readouts to update the Pauli frame; they do not
-require extra physical correction gates but are just virtual Pauli frame corrections.
-They complete automatically at the latest required dependency time, with zero
-duration; do not annotate corrections directly.
+argument order. The numbers name patch wires: `RX1_MZZ 0 2` creates the
+temporary ancilla on wire 2 and measures the joint Z parity of wires 0 and 2.
+`MXX_MZ0` consumes the ancilla, so its explicit `IN(2 1) OUT(1)` binding keeps
+the target on wire 1.
+
+The two `CONDITIONAL` statements use the decoded XX and ZZ readouts to update
+the Pauli frame; they need no physical gates. The control's correction depends
+on the XX readout, which arrives only when the control is already in its next
+merge. That merge does not wait: a correction completes at its latest
+dependency, and the next gadget on its wire may run meanwhile, because the
+decoder propagates the pending correction through it.
 
 These annotations author the physical schedule, not a post-export timing pass.
 `@START` sets the local source cursor and the duration of that call only.
@@ -138,10 +138,11 @@ The native compiler sorts by completion time with source-order ties, remapping
 logical references and physical measurement order together. See
 [timed simulation](timed-simulation.md#scheduling-a-program) for the full rules.
 
-This explains two features of the benchmark: there are **intermediate readouts**
-during surgery as well as **final readouts** of the data patches, and each
-logical layer now occupies three timed blocks. With initial data preparation
-and final measurement, 50 layers therefore produce **152 blocks**.
+For W patches and L layers, the program has (W−1)·L CNOTs, so (W−1)·L
+`RX1_MZZ` and (W−1)·L `MXX_MZ0` gadgets. Every CNOT produces three
+**intermediate readouts** (ZZ, XX, and the ancilla's Z), and each patch has a
+**final readout**. With initial data preparation and final measurement, 50
+layers produce **102 blocks** of d rounds.
 
 ## Six decoder configurations to run the same circuit
 

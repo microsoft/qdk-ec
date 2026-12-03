@@ -1,15 +1,15 @@
-"""Extend a compiled brickwall ``.deq.jit`` to many layers without recompiling.
+"""Extend a compiled CNOT-ladder ``.deq.jit`` to many layers without recompiling.
 
 Compiling a PROGRAM in Python costs memory and time per gadget, which rules out
-programs with hundreds of millions of gadgets. The brickwall alternates two
-layer patterns, and the timed compiler orders gadgets by completion time, so
-its compiled program repeats with a period of two layers (``6 * block_ns``).
+programs with hundreds of millions of gadgets. Every ladder layer is the same,
+and the timed compiler orders gadgets by completion time, so its compiled
+program repeats with a period of one layer (``2 * block_ns``).
 This tool compiles a small template, splits its program by completion time
 into a prefix, one period, and a suffix, and writes the prefix, ``copies``
 shifted periods, and the shifted suffix. Gadget IDs, connectors, remote
 conditional-correction sources, timing, and assertion readouts are remapped,
 and the asserted final bits are recomputed for the new depth. The result is
-the program that compiling ``TEMPLATE_LAYERS + 2 * (copies - 1)`` layers would
+the program that compiling ``TEMPLATE_LAYERS + copies - 1`` layers would
 produce; the tests check this equality on small widths.
 
 The output is streamed: copies are encoded in worker processes and appended
@@ -45,7 +45,9 @@ from deq.transpiler.program_timing import gadget_timing
 from lattice_surgery import NOISE_MODELS, compile_case
 
 TEMPLATE_LAYERS = 8
-PERIOD_LAYERS = 2
+PERIOD_LAYERS = 1
+CUT_LAYERS = 3
+BLOCKS_PER_LAYER = 2
 PROGRAM_FIELD_KEY = b"\x2a"
 STATIC_PROGRAM_FIELD_KEY = b"\x32"
 EXTERNAL_CHECK_MODEL = 2**64 - 3
@@ -74,11 +76,11 @@ def _static_entry(instruction: bin_pb.Instruction) -> bytes:
 
 
 def final_bits(width: int, layers: int, basis: str, seed: int) -> list[int]:
-    """Asserted final bits, following ``lattice_surgery.brickwall_program``."""
+    """Asserted final bits, following ``lattice_surgery.ladder_program``."""
     rng = random.Random(seed)
     bits = [rng.randrange(2) for _ in range(width)]
-    for layer in range(layers):
-        for control in range(layer % 2, width - 1, 2):
+    for _ in range(layers):
+        for control in reversed(range(width - 1)):
             if basis == "Z":
                 bits[control + 1] ^= bits[control]
             else:
@@ -140,8 +142,8 @@ def load_template(directory: Path) -> Template:
     if configuration["layers"] != TEMPLATE_LAYERS:
         raise ValueError(f"template must have {TEMPLATE_LAYERS} layers")
     block_ns = configuration["block_ns"]
-    shift_ns = 3 * PERIOD_LAYERS * block_ns
-    cut_ns = (3 * 3 + 1) * block_ns
+    shift_ns = BLOCKS_PER_LAYER * PERIOD_LAYERS * block_ns
+    cut_ns = (BLOCKS_PER_LAYER * CUT_LAYERS + 1) * block_ns
     timings = [gadget_timing(instruction.gadget) for instruction in library.program]
     if any(timing is None for timing in timings):
         raise ValueError("template gadgets need timing metadata")
@@ -201,7 +203,7 @@ def load_template(directory: Path) -> Template:
     for readouts, _bit, source in configuration["assertions"]:
         match = re.fullmatch(r"ASSERT_EQ rec\[-(\d+)\] [01]", source)
         if match is None or len(readouts) != 1:
-            raise ValueError(f"unexpected brickwall assertion {source!r}")
+            raise ValueError(f"unexpected ladder assertion {source!r}")
         final_wire[readouts[0]] = width - int(match[1])
     return Template(
         library, configuration, prefix, suffix, shift_ns, sigma, tau, period_readouts, readout_start, final_wire
@@ -413,14 +415,14 @@ def write_program(
     compress: bool = True,
     static: bool = False,
 ) -> dict:
-    """Write the brickwall program with ``layers`` layers; ``layers - TEMPLATE_LAYERS`` must be even.
+    """Write the ladder program with ``layers >= TEMPLATE_LAYERS`` layers.
 
     With ``compress``, the file is a multi-member gzip stream of the serialized library.
     With ``static``, it is the compact static ``deq.bin`` library instead, with each
     gadget's check and error models following the gadget.
     """
-    if layers < TEMPLATE_LAYERS or (layers - TEMPLATE_LAYERS) % PERIOD_LAYERS:
-        raise ValueError(f"layers must be {TEMPLATE_LAYERS} plus a multiple of {PERIOD_LAYERS}")
+    if layers < TEMPLATE_LAYERS:
+        raise ValueError(f"layers must be at least {TEMPLATE_LAYERS}")
     template = load_template(template_directory)
     configuration = template.configuration
     copies = 1 + (layers - TEMPLATE_LAYERS) // PERIOD_LAYERS
@@ -497,7 +499,7 @@ def write_program(
         "use_3aux": configuration.get("use_3aux", False),
         "noise": configuration.get("noise", "circuit"),
         "layers": layers,
-        "cnots": sum(len(range(layer % 2, width - 1, 2)) for layer in range(layers)),
+        "cnots": (width - 1) * layers,
         "gadgets": gadgets,
         "measurements": prefix_totals[0] + copies * period_totals[0] + suffix_totals[0],
         "readouts": prefix_totals[1] + copies * period_totals[1] + suffix_totals[1],
@@ -545,11 +547,13 @@ def main() -> None:
         "block_ns": round(arguments.block_seconds * 1e9),
         "use_3aux": arguments.use_3aux,
         "noise": arguments.noise,
+        "circuit": "ladder",
     }
     if (template / "configuration.json").exists():
         existing = json.loads((template / "configuration.json").read_text())
         existing.setdefault("use_3aux", False)
         existing.setdefault("noise", "circuit")
+        existing.setdefault("circuit", "brickwall")
         mismatched = sorted(key for key, value in requested.items() if existing[key] != value)
         if mismatched:
             raise ValueError(f"existing template differs in {mismatched}; use a fresh --directory")
@@ -566,6 +570,7 @@ def main() -> None:
             block_seconds=arguments.block_seconds,
             use_3aux=arguments.use_3aux,
             noise=arguments.noise,
+            circuit="ladder",
         )
     compress = not arguments.uncompressed
     output = arguments.directory / ("circuit.deq.jit.gz" if compress else "circuit.deq.jit")
