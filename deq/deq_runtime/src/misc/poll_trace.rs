@@ -1,6 +1,6 @@
 //! Sampled wake-to-poll diagnostics. Pending input time is not runnable-queue time.
 
-use crate::decoder::worker_trace::{WorkerTrace, sampled_pipeline_gid};
+use crate::decoder::worker_trace::{PIPELINE_SAMPLE_RATE, WorkerTrace, sampled_pipeline_gid};
 use futures_util::task::AtomicWaker;
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -127,7 +127,7 @@ impl<F> TracedPolls<F> {
         let statistics = if crate::misc::fastrace::system_diagnostics_enabled() && sampled_pipeline_gid(gid) {
             let mut trace = WorkerTrace::root("gadget_polls", true);
             trace.property("gid", || gid.to_string());
-            trace.property("sample_rate", || "64".into());
+            trace.property("sample_rate", || PIPELINE_SAMPLE_RATE.to_string());
             trace.property("cpu_observation", || {
                 if cfg!(target_os = "linux") {
                     "sched_getcpu"

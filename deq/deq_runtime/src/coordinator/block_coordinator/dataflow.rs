@@ -10,11 +10,12 @@
 //! that window waits for) are taken before all others. The owner keeps
 //! registration, measurement input, decoder calls, and slot reuse.
 
+use super::constants::{FRAME, SYNDROME, SYNDROME_BATCH, WINDOW};
 use super::executor::Executor;
 use super::profile::{Cause, Profile};
 use super::shot::ShotState;
 use super::slots::Slots;
-use super::tasks::{self, FRAME, PendingDecode, SYNDROME, SYNDROME_BATCH, WINDOW};
+use super::tasks::{self, PendingDecode};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};

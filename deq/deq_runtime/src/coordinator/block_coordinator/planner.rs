@@ -20,19 +20,18 @@
 //! one patch. Feed-forward reads earlier readouts from a history of the last
 //! [`READOUT_LOOKBACK`] readouts instead.
 
+use super::constants::{FRAME, READOUT_LOOKBACK, SYNDROME, WINDOW};
 use super::frame::FrameType;
 use super::plans::{
     CheckPlan, ErrorPattern, ErrorPlan, FrameInput, GadgetPlan, RemoteReadout, Template, TemplateCache, WindowKey,
     WindowPlan,
 };
-use super::tasks::{FRAME, SYNDROME, WINDOW};
 use super::types::{LibraryTypes, PortLayout};
 use crate::bin;
 use hashbrown::HashMap;
 use prost::Message;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-
 
 /// What a task waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,7 +151,7 @@ pub(super) struct Planner {
     readout_starts: VecDeque<(usize, usize, usize)>,
     /// Windows whose remote checks are known, by the last gadget they read.
     ready_windows: BTreeMap<usize, Vec<usize>>,
-    /// WindowPlans windows waiting for earlier windows to be handed over, and how many.
+    /// Planned windows waiting for earlier windows to be handed over, and how many.
     held_windows: HashMap<usize, (WindowEntry, usize)>,
     /// The windows waiting for each gadget's window.
     held_by_window: HashMap<usize, Vec<usize>>,
@@ -543,7 +542,7 @@ impl Planner {
                 continue;
             };
             let remote = if let Some(cid) = path.absolute_cid {
-                if cid == EXTERNAL_CHECK_MODEL {
+                if cid == crate::misc::index::FUTURE_CHECK_CID {
                     RemoteCheck::Absent
                 } else {
                     self.check_target(gid, zero_based(cid)?, path.check_bias)?

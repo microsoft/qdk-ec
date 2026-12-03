@@ -1,4 +1,19 @@
-//! Optional worker telemetry; no clocks or property formatting without a sampled trace and reporter.
+//! Optional sampled or explicitly enabled lossless diagnostics; inactive traces do no timing work.
+
+/// With diagnostics enabled, one in this many gadgets gets a poll trace.
+#[cfg(feature = "cli")]
+pub(crate) const PIPELINE_SAMPLE_RATE: u64 = 64;
+
+/// Whether gadget `gid` gets a poll trace. Gadgets are chosen by a hash of
+/// their ID rather than every Nth one, so that the sample does not follow the
+/// program's periodic structure.
+#[cfg(feature = "cli")]
+pub(crate) fn sampled_pipeline_gid(gid: u64) -> bool {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    gid.hash(&mut hasher);
+    hasher.finish().is_multiple_of(PIPELINE_SAMPLE_RATE)
+}
 
 #[cfg(feature = "cli")]
 use crate::misc::fastrace::{Event, Span, SpanContext};

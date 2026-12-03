@@ -5,6 +5,7 @@
 //! A window that needs the decoder returns a [`PendingDecode`] rather than
 //! waiting for it, so CPU workers never block on a solver.
 
+use super::constants::WINDOW;
 use super::frame::FrameType;
 use super::slots::{ResolvedWindow, Slots};
 use super::types::CompiledCheckType;
@@ -64,12 +65,6 @@ pub(super) fn readout_bits(readouts: &BitVec) -> BitVector {
     bits
 }
 
-/// Task kinds: a gadget in slot `s` has tasks `3 * s + SYNDROME`, `3 * s + WINDOW`,
-/// and `3 * s + FRAME`.
-pub(super) const SYNDROME: usize = 0;
-pub(super) const WINDOW: usize = 1;
-pub(super) const FRAME: usize = 2;
-
 /// A window's decoding problem, to be completed by [`finish_window`].
 pub(super) struct PendingDecode {
     slot: usize,
@@ -95,11 +90,6 @@ impl PendingDecode {
     }
 }
 
-/// The most syndrome tasks of one check type computed together: about a
-/// block's gadgets of one type in brickwall-like programs some tens of patches
-/// wide. Together they cost little more than one, but none finishes before all.
-pub(super) const SYNDROME_BATCH: usize = 16;
-
 /// Transpose an 8x8 bit matrix: bit `8 * row + column` moves to `8 * column + row`.
 fn transpose8(mut word: u64) -> u64 {
     let swap = (word ^ (word >> 7)) & 0x00AA_00AA_00AA_00AA;
@@ -110,8 +100,9 @@ fn transpose8(mut word: u64) -> u64 {
     word ^ swap ^ (swap << 28)
 }
 
-/// Run the syndrome tasks of the gadgets in `batch`, up to [`SYNDROME_BATCH`]
-/// gadgets of one check type, together.
+/// Run the syndrome tasks of the gadgets in `batch`, up to
+/// [`SYNDROME_BATCH`](super::constants::SYNDROME_BATCH) gadgets of one check
+/// type, together.
 ///
 /// # Errors
 /// Fails when a gadget is not live or its syndrome task already ran.
@@ -133,7 +124,8 @@ pub(super) fn syndromes(slots: &Slots, batch: &[usize]) -> Result<(), Status> {
     Ok(())
 }
 
-/// Compute the syndromes of up to [`SYNDROME_BATCH`] gadgets of one check type at once,
+/// Compute the syndromes of up to
+/// [`SYNDROME_BATCH`](super::constants::SYNDROME_BATCH) gadgets of one check type at once,
 /// gadget `j` reading source `s` from measurement `bases[j][s]` on: lay out
 /// each gadget's measurements in bit `j` of one word per position, so that
 /// each check is one XOR of words per term. The word is as narrow as the

@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex};
 use structdoc::StructDoc;
 use tonic::{Request, Response, Status};
 
+mod constants;
 mod dataflow;
 mod executor;
 mod frame;
@@ -50,6 +51,8 @@ mod shot;
 mod slots;
 mod tasks;
 mod types;
+
+pub use constants::{DEDICATED_IDLE_SPIN_US, DEFAULT_MAX_TEMPLATES, DEFAULT_SLOTS};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -94,24 +97,11 @@ impl Default for BlockCoordinatorConfig {
     }
 }
 
-/// Distinct decoder templates allowed by default. Templates are never evicted,
-/// so this bounds their memory for programs whose windows do not repeat.
-pub const DEFAULT_MAX_TEMPLATES: usize = 2048;
-
-/// Gadgets live at once by default: a brickwall executed two blocks ahead of
-/// its measurements keeps about 8 live gadgets per patch of width.
-pub const DEFAULT_SLOTS: usize = 1 << 16;
-
-/// Idle polling on dedicated CPUs: longer than the gaps between a running
-/// program's measurements, so busy workers never sleep, yet an idle
-/// coordinator stops using its CPUs within a second.
-pub const DEDICATED_IDLE_SPIN_US: u64 = 1_000_000;
-
 /// A readout history for conditional corrections reading up to
-/// [`planner::READOUT_LOOKBACK`] readouts back, while `slots` live gadgets of
+/// [`constants::READOUT_LOOKBACK`] readouts back, while `slots` live gadgets of
 /// up to `readouts` readouts each may record theirs.
 fn readout_history(slots: usize, readouts: usize) -> usize {
-    (planner::READOUT_LOOKBACK + slots.saturating_mul(readouts)).next_power_of_two()
+    (constants::READOUT_LOOKBACK + slots.saturating_mul(readouts)).next_power_of_two()
 }
 
 pub struct BlockCoordinator {

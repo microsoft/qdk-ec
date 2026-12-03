@@ -6,12 +6,13 @@
 //! and satisfies the tasks waiting for them, hands the windows that need the
 //! decoder to it, and reuses the slots nothing keeps any more.
 
+use super::constants::{ENTRIES_PER_PASS, FRAME, NO_SOURCE, SYNDROME, WINDOW};
 use super::dataflow::Dataflow;
 use super::executor::Executor;
 use super::planner::{BlockEntry, Entry, Prerequisite, WindowEntry};
 use super::shot::{Reply, ShotConfig, ShotState};
-use super::slots::{LiveGadget, NO_SOURCE, ResolvedWindow, Slots};
-use super::tasks::{self, FRAME, SYNDROME, WINDOW};
+use super::slots::{LiveGadget, ResolvedWindow, Slots};
+use super::tasks;
 use crate::decoder::DynDecoder;
 use crate::util::BitVector;
 use hashbrown::HashMap;
@@ -32,7 +33,6 @@ pub(super) struct MeasurementBatch {
     #[cfg_attr(not(feature = "cli"), allow(dead_code))]
     pub sent: std::time::Instant,
 }
-
 
 /// A window's decoding, finished by the owner once the decoder answers: the
 /// window task, its result, and how long the decoder took.

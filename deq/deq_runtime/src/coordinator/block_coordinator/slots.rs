@@ -7,11 +7,12 @@
 //! shot's readouts for conditional corrections, are allocated once and reused
 //! by every shot.
 
+use super::constants::{NO_SOURCE, SYNDROME, WINDOW};
 use super::dataflow::TaskNode;
 use super::planner::WindowPlans;
 use super::plans::{CheckPlan, ErrorPlan, GadgetPlan, WindowPlan};
 use super::shot::Reply;
-use super::tasks::{Correction, Frame, SYNDROME, Syndrome, WINDOW, readout_bits};
+use super::tasks::{Correction, Frame, Syndrome, readout_bits};
 use crate::coordinator;
 use crate::util::BitVector;
 use binar::{BitVec, Bitwise};
@@ -65,9 +66,6 @@ impl LiveGadget {
         Ok(self.resolved_window()?.plans.window.as_ref())
     }
 }
-
-/// The address of a check source without a gadget, which no check reads.
-pub(super) const NO_SOURCE: usize = usize::MAX;
 
 /// A slot's reasons to keep its gadget, on a cache line of its own: the owner
 /// and the workers update the counts of consecutive slots concurrently.

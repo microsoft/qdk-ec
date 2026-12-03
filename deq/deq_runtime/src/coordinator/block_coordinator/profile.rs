@@ -8,7 +8,7 @@
 //! back from the readout's frame to that arrival gives its critical path,
 //! whose tasks' times from ready to done are summed by kind.
 
-use super::tasks::{FRAME, SYNDROME, WINDOW};
+use super::constants::{FRAME, PROFILE_ARRIVALS, SYNDROME, WINDOW};
 use std::time::{Duration, Instant};
 
 /// Whether the shot records a profile: with `DEQ_TRACE_DIAGNOSTICS=1`.
@@ -36,9 +36,6 @@ const PARTS: [&str; 7] = [
     "path decoder solves",
 ];
 
-/// Recent gadgets whose input arrival times are kept, by gid.
-const ARRIVALS: usize = 1 << 20;
-
 pub(super) struct Profile {
     /// Each recent gadget's input arrival time, by gid.
     arrived: Vec<Option<(usize, Instant)>>,
@@ -63,7 +60,7 @@ fn nanoseconds(duration: Duration) -> u32 {
 impl Profile {
     pub fn new(slots: usize) -> Self {
         Self {
-            arrived: vec![None; ARRIVALS],
+            arrived: vec![None; PROFILE_ARRIVALS],
             released: vec![[None; 3]; slots],
             completed: vec![[None; 3]; slots],
             solve: vec![None; slots],
@@ -107,7 +104,7 @@ impl Profile {
     }
 
     pub fn arrive(&mut self, gid: usize) {
-        self.arrived[gid % ARRIVALS] = Some((gid, Instant::now()));
+        self.arrived[gid % PROFILE_ARRIVALS] = Some((gid, Instant::now()));
     }
 
     pub fn ready(&mut self, task: usize, cause: Cause) {
@@ -126,7 +123,7 @@ impl Profile {
     /// Record the readouts of the gadget in `slot`, whose frame just completed
     /// and depends on the input of gadget `input`.
     pub fn readout(&mut self, slot: usize, input: usize) {
-        let Some((_, origin)) = self.arrived[input % ARRIVALS].filter(|&(gid, _)| gid == input) else {
+        let Some((_, origin)) = self.arrived[input % PROFILE_ARRIVALS].filter(|&(gid, _)| gid == input) else {
             return;
         };
         let Some(done) = self.completed[slot][FRAME] else {
