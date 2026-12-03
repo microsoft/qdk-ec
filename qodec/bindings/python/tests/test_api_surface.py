@@ -145,7 +145,7 @@ def test_pauli_letter_builders_are_gone() -> None:
 PINNED_MEMBERS: list[tuple[type, set[str]]] = [
         (qodec.Qodec, {"name", "description", "schema_version", "manifest_filename", "metadata", "layers", "instruction_sets", "codes", "load", "loads", "save", "dumps", "slice", "validate", "resolve"}),
         (qodec.Layer, {"instruction_set", "codes", "gadgets"}),
-        (qodec.instructions.InstructionCall, {"mnemonic", "operands", "arguments", "select", "action_rows"}),
+        (qodec.instructions.InstructionCall, {"mnemonic", "operands", "arguments", "select", "stripes"}),
         (qodec.gadgets.Circuit, {"instruction_set", "source", "format", "effective_format", "calls", "blocks", "readouts"}),
         (qodec.gadgets.Readout, {"position", "name", "is_flag", "equation"}),
         (qodec.Reference, {"path", "segments", "expand", "Field", "Key", "Index", "Slice", "Union"}),

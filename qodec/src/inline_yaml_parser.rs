@@ -207,12 +207,12 @@ fn parse_select(mnemonic: &str, value: &serde_yaml::Value) -> Result<Vec<SelectC
         .map(|(i, item)| {
             let context = format!("inline source for {mnemonic:?}: `select:` entry {i}");
             match item.as_sequence() {
-                Some(rows) => rows
+                Some(patterns) => patterns
                     .iter()
                     .enumerate()
-                    .map(|(row, pattern)| parse_select_pattern(&format!("{context}, row {row}"), pattern))
+                    .map(|(stripe, pattern)| parse_select_pattern(&format!("{context}, stripe {stripe}"), pattern))
                     .collect::<Result<_, _>>()
-                    .map(SelectChoice::Rows),
+                    .map(SelectChoice::PerStripe),
                 None => parse_select_pattern(&context, item).map(SelectChoice::Pattern),
             }
         })
@@ -389,7 +389,9 @@ fn select_to_yaml(select: &[SelectChoice]) -> serde_yaml::Value {
         .iter()
         .map(|choice| match choice {
             SelectChoice::Pattern(pattern) => pattern_to_yaml(pattern),
-            SelectChoice::Rows(rows) => serde_yaml::Value::Sequence(rows.iter().map(pattern_to_yaml).collect()),
+            SelectChoice::PerStripe(patterns) => {
+                serde_yaml::Value::Sequence(patterns.iter().map(pattern_to_yaml).collect())
+            }
         })
         .collect();
     serde_yaml::Value::Sequence(sequence)
@@ -550,14 +552,14 @@ mod tests {
     }
 
     #[test]
-    fn per_row_select_keeps_its_shape() {
+    fn per_stripe_select_keeps_its_shape() {
         let src = "- measure: {operands: [[a, b]], select: [[{reject: 0}, {}], [], {reject: 1}]}\n";
         let calls = parse_inline_yaml(src).unwrap();
         assert_eq!(
             calls[0].select,
             [
-                SelectChoice::Rows(vec![atoms(&[("reject", 0)]), atoms(&[])]),
-                SelectChoice::Rows(Vec::new()),
+                SelectChoice::PerStripe(vec![atoms(&[("reject", 0)]), atoms(&[])]),
+                SelectChoice::PerStripe(Vec::new()),
                 SelectChoice::Pattern(atoms(&[("reject", 1)])),
             ]
         );
@@ -662,9 +664,10 @@ mod tests {
         assert!(error("- gate: {select: 1}\n").contains("must be a YAML sequence"));
         assert!(error("- gate: {select: [1]}\n").contains("must be a `{name: 0|1, ...}` mapping"));
         assert!(
-            error("- gate: {select: [[{f: 0}, 1]]}\n").contains("entry 0, row 1 must be a `{name: 0|1, ...}` mapping")
+            error("- gate: {select: [[{f: 0}, 1]]}\n")
+                .contains("entry 0, stripe 1 must be a `{name: 0|1, ...}` mapping")
         );
-        assert!(error("- gate: {select: [[{f: 2}]]}\n").contains("entry 0, row 0: atom \"f\" bit must be 0 or 1"));
+        assert!(error("- gate: {select: [[{f: 2}]]}\n").contains("entry 0, stripe 0: atom \"f\" bit must be 0 or 1"));
         assert!(error("- gate: {select: [{f: -1}]}\n").contains("must be a non-negative integer"));
         assert!(error("- gate: {select: [{1: 0}]}\n").contains("atom name must be a string"));
         assert!(error("- gate: {select: [], select: [{g: 1}]}\n").contains("duplicate"));

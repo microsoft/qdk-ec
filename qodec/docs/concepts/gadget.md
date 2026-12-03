@@ -335,8 +335,9 @@ only a label. Inside the gadget, entry `i` is `readouts[i]`. A calling circuit
 receives it at that call's offset in the caller's `circuit.readouts` record.
 
 A gadget for a [mapped](instruction-set.md#map-the-whole-action-over-groups)
-instruction implements one row. Its readouts are that row's outcomes, then that
-row's flags. A caller receives one copy per row, in row order.
+instruction implements one application of the action. Its readouts are that
+application's outcomes, then its flags. A caller receives one copy per stripe,
+in stripe order.
 
 [deq](https://github.com/microsoft/qdk-ec/tree/main/deq) uses the same word for
 the same thing: its `READOUT` names the measurement-record bits a gadget hands

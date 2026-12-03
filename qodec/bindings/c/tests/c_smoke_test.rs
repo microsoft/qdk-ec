@@ -209,8 +209,8 @@ fn rust_argument_layout() -> String {
     assert_eq!(tag, 7);
     format!(
         "value size={} align={} payload={payload_offset}; argument size={} align={} value={}; Boolean tag={tag}; \
-         label size={} align={} name={} index={}; column size={} align={} count={} items={}; \
-         select size={} items={}; choice size={} per_row={} count={} total={}; \
+         label size={} align={} name={} index={}; group size={} align={} count={} items={}; \
+         select size={} items={}; choice size={} per_stripe={} count={} total={}; \
          instruction size={} map={}; gadget size={}",
         size_of::<QodecArgumentValue>(),
         align_of::<QodecArgumentValue>(),
@@ -228,7 +228,7 @@ fn rust_argument_layout() -> String {
         size_of::<QodecSelect>(),
         offset_of!(QodecSelect, items),
         size_of::<QodecSelectChoice>(),
-        offset_of!(QodecSelectChoice, per_row),
+        offset_of!(QodecSelectChoice, per_stripe),
         offset_of!(QodecSelectChoice, count),
         offset_of!(QodecSelectChoice, total),
         size_of::<QodecInstruction>(),

@@ -670,7 +670,10 @@ class Instruction:
 
     @property
     def map(self) -> bool:
-        """Apply the whole action once per zipped row of variadic operands."""
+        """Apply the whole action once per stripe of variadic operand groups.
+
+        A stripe has the blocks at the same position in each group.
+        """
         ...
     @map.setter
     def map(self, value: bool) -> None: ...
@@ -689,7 +692,7 @@ class Instruction:
 
     @property
     def observe_count(self) -> int:
-        """Number of outcomes in one application of the action (one row if mapped)."""
+        """Number of outcomes in one application of the action."""
         ...
 
     @property

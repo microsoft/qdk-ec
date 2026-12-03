@@ -444,10 +444,10 @@ values must be the integers `0` or `1`, not booleans. Inside `arguments`, `selec
 is an ordinary parameter name, independent of this selection field.
 
 A [mapped](../concepts/instruction-set.md#map-the-whole-action-over-groups) call
-raises its flags once per row. Each `select` entry is then a list of patterns,
-exactly one per row, in row order. An entry matches when every row matches its
-pattern, and `{}` puts no constraint on its row. As before, at least one entry
-in the outer list must match:
+raises its flags once per stripe. Each `select` entry is then a list of patterns,
+exactly one per stripe, in stripe order. An entry matches when each stripe's
+flags match its pattern, and `{}` puts no constraint on that stripe. As before,
+at least one entry in the outer list must match:
 
 ```yaml
 circuit:
@@ -457,9 +457,9 @@ circuit:
         select: [[{reject: 0}, {}, {reject: 0}]]
 ```
 
-This says that rows 0 and 2 do not reject without noise; row 1 is free. A per-row
-entry on an unmapped call, a bare pattern on a mapped call, or the wrong number of
-row patterns is an error when the call is bound to its rows.
+This says that stripes 0 and 2 do not reject without noise; stripe 1 is free. A
+per-stripe entry on an unmapped call, a bare pattern on a mapped call, or the
+wrong number of stripe patterns is an error when the call is bound to its stripes.
 
 ### Forwarded parameters
 

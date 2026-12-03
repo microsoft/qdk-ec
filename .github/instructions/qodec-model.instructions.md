@@ -69,14 +69,15 @@ in [validation.rs](../../qodec/src/validation.rs).
   names. Per-call selection exists only in the object form. Save preserves the
   authored form.
 - In a `map: true` call, each operand is a group of labels for one position.
-  Bind equal-length groups by row; do not broadcast or flatten. Each row raises
-  its own flags. A gadget implements one row, so `observe_count` and readout
-  roles describe one row, not the whole call.
+  Bind equal-length groups by stripe: a stripe has one label at the same index
+  in each group. Do not broadcast or flatten. Each action application raises its
+  own flags. A gadget implements one application, so `observe_count` and readout
+  roles describe one stripe, not the whole call.
 - Scalar `true` and `false` are `Argument::Boolean(bool)`, distinct from integers,
   in both call forms. Quoted values remain strings. Reject booleans in arrays,
   block operands, and selection bits. `select` is an OR list of choices, never
   a bare map. An unmapped choice is one pattern; a mapped choice lists one
-  pattern per row. Each pattern is an AND of integer `0`/`1` flag values.
+  pattern per stripe. Each pattern is an AND of integer `0`/`1` flag values.
 
 ## References and Navigation
 

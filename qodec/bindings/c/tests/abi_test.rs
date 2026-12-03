@@ -114,7 +114,7 @@ fn arguments(run: &QodecArguments) -> &[QodecArgument] {
 
 fn group_labels(operand: &QodecArgument) -> &[QodecBlockLabel] {
     let QodecArgumentValue::Group { labels } = &operand.value else {
-        panic!("expected a mapped column");
+        panic!("expected a mapped operand group");
     };
     if labels.count == 0 {
         assert!(labels.items.is_null());
@@ -159,7 +159,7 @@ fn select_choices(view: QodecSelect) -> Vec<(bool, Vec<Pattern>)> {
     }
     unsafe { std::slice::from_raw_parts(view.items, view.count) }
         .iter()
-        .map(|choice| (choice.per_row, choice_patterns(choice)))
+        .map(|choice| (choice.per_stripe, choice_patterns(choice)))
         .collect()
 }
 
@@ -167,8 +167,8 @@ fn select_choices(view: QodecSelect) -> Vec<(bool, Vec<Pattern>)> {
 fn select_patterns(view: QodecSelect) -> Vec<Pattern> {
     select_choices(view)
         .into_iter()
-        .map(|(per_row, mut patterns)| {
-            assert!(!per_row && patterns.len() == 1, "expected one unmapped pattern");
+        .map(|(per_stripe, mut patterns)| {
+            assert!(!per_stripe && patterns.len() == 1, "expected one unmapped pattern");
             patterns.remove(0)
         })
         .collect()
@@ -255,7 +255,7 @@ fn write_projection_bundle(documents: [serde_json::Value; 4]) -> (tempfile::Temp
 }
 
 #[test]
-fn mapped_columns_borrow_their_labels_from_the_loaded_root() {
+fn mapped_groups_borrow_their_labels_from_the_loaded_root() {
     const FIXTURE: &str = "tests/fixtures/mapped.qodec.yaml";
     with_view(FIXTURE, |root| {
         assert!(instruction(&layers(root)[1], "pair").map);
@@ -265,17 +265,17 @@ fn mapped_columns_borrow_their_labels_from_the_loaded_root() {
             panic!("expected two calls");
         };
         let [left, right] = arguments(&pair.operands) else {
-            panic!("expected two columns");
+            panic!("expected two operand groups");
         };
         let (left, right) = (group_labels(left), group_labels(right));
-        let empty_columns = arguments(&empty.operands);
-        assert_eq!(empty_columns.len(), 2);
-        assert!(empty_columns.iter().all(|column| group_labels(column).is_empty()));
+        let empty_groups = arguments(&empty.operands);
+        assert_eq!(empty_groups.len(), 2);
+        assert!(empty_groups.iter().all(|group| group_labels(group).is_empty()));
 
-        // Loading and unloading a second root must not invalidate either column.
+        // Loading and unloading a second root must not invalidate either group.
         drop(LoadedView::load(FIXTURE));
         let ([seven, name], [x, zero]) = (left, right) else {
-            panic!("expected two rows");
+            panic!("expected two stripes");
         };
         assert!(seven.name.is_null() && zero.name.is_null());
         assert_eq!((seven.index, zero.index), (7, 0));
@@ -285,7 +285,7 @@ fn mapped_columns_borrow_their_labels_from_the_loaded_root() {
 }
 
 #[test]
-fn a_mapped_call_projects_one_select_pattern_per_row() {
+fn a_mapped_call_projects_one_select_pattern_per_stripe() {
     with_view("tests/fixtures/mapped.qodec.yaml", |root| {
         let circuit = &find(&layers(root)[0], "walk").circuit;
         let [pair, empty] = calls(&circuit.calls) else {

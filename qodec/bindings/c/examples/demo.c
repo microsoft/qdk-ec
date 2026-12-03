@@ -76,9 +76,9 @@ static void print_argument(const QodecArgument *a) {
     }
 }
 
-/* An unmapped choice prints as select{flag=bit}; a mapped one as select[{row 0} {row 1} ...]. */
+/* An unmapped choice prints as select{flag=bit}; a mapped one as select[{stripe 0} {stripe 1} ...]. */
 static void print_select_choice(const QodecSelectChoice *choice) {
-    printf(" select%s", choice->per_row ? "[" : "");
+    printf(" select%s", choice->per_stripe ? "[" : "");
     for (size_t p = 0; p < choice->count; ++p) {
         printf("%s{", p ? " " : "");
         for (size_t c = choice->offsets[p]; c < choice->offsets[p + 1]; ++c) {
@@ -87,7 +87,7 @@ static void print_select_choice(const QodecSelectChoice *choice) {
         }
         printf("}");
     }
-    if (choice->per_row) {
+    if (choice->per_stripe) {
         printf("]");
     }
 }

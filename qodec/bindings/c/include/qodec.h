@@ -426,7 +426,8 @@ typedef struct {
    */
   const char *metadata_json;
   /**
-   * Apply the action once per zipped row, in order.
+   * Apply the action once per stripe, in order. A stripe contains the block
+   * at the same position in each operand group.
    */
   bool map;
 } QodecInstruction;
@@ -477,15 +478,15 @@ typedef struct {
 } QodecBlockLabel;
 
 /**
- * One mapped column of labels, in row order.
+ * One mapped operand group of labels, in stripe order.
  */
 typedef struct {
   /**
-   * Number of rows.
+   * Number of labels.
    */
   size_t count;
   /**
-   * The labels; null for an empty column.
+   * The labels; null for an empty group.
    */
   const QodecBlockLabel *items;
 } QodecBlockLabels;
@@ -539,7 +540,7 @@ enum QodecArgumentValue_Tag
    */
   QodecArgumentValue_Boolean,
   /**
-   * A mapped operand column, in row order.
+   * A mapped operand group, one label per stripe.
    */
   QodecArgumentValue_Group,
 };
@@ -651,14 +652,15 @@ typedef struct {
  * `constraints[offsets[pattern_index] .. offsets[pattern_index + 1]]`.
  * A pattern matches when every constraint matches. An unmapped call's choice
  * holds one pattern over its flags. A mapped call's choice holds one pattern
- * per row, in row order, and matches when every row matches its pattern.
+ * per stripe, in stripe order, and matches when every stripe's flags match
+ * its pattern.
  * Do not read offsets when `count == 0` or constraints when `total == 0`.
  */
 typedef struct {
   /**
-   * Whether this choice lists one pattern per row, the form a mapped call uses.
+   * Whether this choice lists one pattern per stripe, the form a mapped call uses.
    */
-  bool per_row;
+  bool per_stripe;
   /**
    * How many patterns there are.
    */
@@ -930,10 +932,11 @@ typedef struct {
   QodecStrings readout_names;
   /**
    * Number of `observe` outcomes declared by the implemented instruction.
-   * For a mapped instruction, the gadget implements one row, so this counts
-   * one row's outcomes. `readout_index >= observe_count` identifies a flag.
-   * An incomplete draft may declare fewer readouts than outcomes, so this
-   * can exceed `readouts.count`.
+   * For a mapped instruction, the gadget implements one application of the
+   * action, so this counts one stripe's outcomes. A readout at an index
+   * greater than or equal to `observe_count` is a flag. An incomplete draft
+   * may declare fewer readouts than outcomes, so this can exceed
+   * `readouts.count`.
    */
   size_t observe_count;
   /**

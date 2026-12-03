@@ -71,7 +71,7 @@ def test_repetition3_has_no_flags() -> None:
     assert all(isinstance(readout, Outcome) for readout in readouts)
 
 
-def test_mapped_readouts_use_bound_rows_not_declaration_count(tmp_path: pathlib.Path) -> None:
+def test_mapped_readouts_use_bound_stripes_not_declaration_count(tmp_path: pathlib.Path) -> None:
     from qodec.actions import Observe
     from qodec.gadgets import Circuit, Encoding
     from qodec.instructions import Block, BlockOperand, InstructionCall
@@ -89,7 +89,8 @@ def test_mapped_readouts_use_bound_rows_not_declaration_count(tmp_path: pathlib.
     source = Circuit(restored, "- measure: {operands: [[a, 2]]}\n- measure: [[]]")
     call = source.calls()[0]
     assert call.operands == [["a", 2]]
-    assert call.action_rows(restored) == [["a"], [2]]
+    assert call.stripes(restored) == [["a"], [2]]
+    assert source.calls()[1].stripes(restored) == []
     assert source.calls(parser=lambda text, target: [InstructionCall("measure", operands=[["a", 2]])]) == [call]
     assert source.blocks == ["a", "2"]
     assert measure.observe_count == 1
@@ -100,7 +101,7 @@ def test_mapped_readouts_use_bound_rows_not_declaration_count(tmp_path: pathlib.
     assert [r.is_flag for r in gadget.readouts] == [False, True]
 
 
-def test_mapped_select_lists_one_pattern_per_row() -> None:
+def test_mapped_select_lists_one_pattern_per_stripe() -> None:
     from qodec.gadgets import Circuit
     from qodec.instructions import Block, BlockOperand, InstructionCall
 
@@ -109,15 +110,15 @@ def test_mapped_select_lists_one_pattern_per_row() -> None:
     isa = qodec.InstructionSet("example", blocks=[Block("q", 1)], instructions=[measure])
     call = Circuit(isa, "- measure: {operands: [[a, b]], select: [[{reject: 0}, {}]]}").calls()[0]
     assert call.select == [[{"reject": 0}, {}]]
-    rows = call.select[0]
-    assert isinstance(rows, MutableSequence)
-    rows[1]["reject"] = 1
+    patterns = call.select[0]
+    assert isinstance(patterns, MutableSequence)
+    patterns[1]["reject"] = 1
     assert call.select == [[{"reject": 0}, {"reject": 1}]]
-    assert call.action_rows(isa) == [["a"], ["b"]]
+    assert call.stripes(isa) == [["a"], ["b"]]
 
-    with pytest.raises(ValueError, match="one pattern per row"):
-        InstructionCall("measure", operands=[["a", "b"]], select=[{"reject": 0}]).action_rows(isa)
-    with pytest.raises(ValueError, match="expected 2 row patterns, got 1"):
-        InstructionCall("measure", operands=[["a", "b"]], select=[[{}]]).action_rows(isa)
-    with pytest.raises(TypeError, match="a mapping or a list of per-row mappings"):
+    with pytest.raises(ValueError, match="one pattern per stripe"):
+        InstructionCall("measure", operands=[["a", "b"]], select=[{"reject": 0}]).stripes(isa)
+    with pytest.raises(ValueError, match="expected 2 stripe patterns, got 1"):
+        InstructionCall("measure", operands=[["a", "b"]], select=[[{}]]).stripes(isa)
+    with pytest.raises(TypeError, match="a mapping or a list of per-stripe mappings"):
         InstructionCall("measure", select=["reject"])  # type: ignore[list-item]

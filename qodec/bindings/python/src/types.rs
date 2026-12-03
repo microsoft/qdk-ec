@@ -1416,15 +1416,15 @@ fn select_from_py(choices: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<qodec::SelectC
             }
             if choice.cast::<pyo3::types::PySequence>().is_err() || choice.is_instance_of::<pyo3::types::PyString>() {
                 return Err(pyo3::exceptions::PyTypeError::new_err(format!(
-                    "select: an entry must be a mapping or a list of per-row mappings, not {}",
+                    "select: an entry must be a mapping or a list of per-stripe mappings, not {}",
                     choice.get_type().name()?
                 )));
             }
             choice
                 .try_iter()?
-                .map(|row| select_pattern_from_py(&row?))
+                .map(|pattern| select_pattern_from_py(&pattern?))
                 .collect::<PyResult<_>>()
-                .map(qodec::SelectChoice::Rows)
+                .map(qodec::SelectChoice::PerStripe)
         })
         .collect()
 }
@@ -1453,7 +1453,7 @@ fn select_pattern_from_py(pattern: &Bound<'_, PyAny>) -> PyResult<qodec::SelectP
 fn select_choice_to_py(py: Python<'_>, choice: &qodec::SelectChoice) -> PyResult<Py<PyAny>> {
     match choice {
         qodec::SelectChoice::Pattern(pattern) => pattern.clone().into_py_any(py),
-        qodec::SelectChoice::Rows(rows) => rows.clone().into_py_any(py),
+        qodec::SelectChoice::PerStripe(patterns) => patterns.clone().into_py_any(py),
     }
 }
 
@@ -1532,14 +1532,14 @@ impl PyInstructionCall {
         self.operands = values;
     }
 
-    fn action_rows(&self, py: Python<'_>, instruction_set: &PyInstructionSet) -> PyResult<Vec<Vec<Py<PyAny>>>> {
+    fn stripes(&self, py: Python<'_>, instruction_set: &PyInstructionSet) -> PyResult<Vec<Vec<Py<PyAny>>>> {
         let call = self.record_call(py)?;
-        let rows = call
-            .action_rows(&instruction_set.to_arc(py))
+        let stripes = call
+            .stripes(&instruction_set.to_arc(py))
             .map_err(PyValueError::new_err)?;
-        Ok(rows
+        Ok(stripes
             .into_iter()
-            .map(|row| row.into_iter().map(|label| block_label_to_py(py, label)).collect())
+            .map(|stripe| stripe.into_iter().map(|label| block_label_to_py(py, label)).collect())
             .collect())
     }
 

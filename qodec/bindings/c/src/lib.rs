@@ -334,7 +334,8 @@ pub struct QodecInstruction {
     pub action: QodecActionSteps,
     /// Free-form annotations as JSON object text, including `{}` when empty.
     pub metadata_json: *const c_char,
-    /// Apply the action once per zipped row, in order.
+    /// Apply the action once per stripe, in order. A stripe contains the block
+    /// at the same position in each operand group.
     pub map: bool,
 }
 
@@ -406,13 +407,13 @@ pub struct QodecBlockLabel {
     pub index: u64,
 }
 
-/// One mapped column of labels, in row order.
+/// One mapped operand group of labels, in stripe order.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct QodecBlockLabels {
-    /// Number of rows.
+    /// Number of labels.
     pub count: usize,
-    /// The labels; null for an empty column.
+    /// The labels; null for an empty group.
     pub items: *const QodecBlockLabel,
 }
 
@@ -444,7 +445,7 @@ pub enum QodecArgumentValue {
     Readout { index: u64 },
     /// A Boolean literal, distinct from integer literals 0 and 1.
     Boolean { value: bool },
-    /// A mapped operand column, in row order.
+    /// A mapped operand group, one label per stripe.
     Group { labels: QodecBlockLabels },
 }
 
@@ -484,13 +485,14 @@ pub struct QodecSelectConstraint {
 /// `constraints[offsets[pattern_index] .. offsets[pattern_index + 1]]`.
 /// A pattern matches when every constraint matches. An unmapped call's choice
 /// holds one pattern over its flags. A mapped call's choice holds one pattern
-/// per row, in row order, and matches when every row matches its pattern.
+/// per stripe, in stripe order, and matches when every stripe's flags match
+/// its pattern.
 /// Do not read offsets when `count == 0` or constraints when `total == 0`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct QodecSelectChoice {
-    /// Whether this choice lists one pattern per row, the form a mapped call uses.
-    pub per_row: bool,
+    /// Whether this choice lists one pattern per stripe, the form a mapped call uses.
+    pub per_stripe: bool,
     /// How many patterns there are.
     pub count: usize,
     /// `count + 1` offsets delimiting `constraints`; null when `count` is zero.
@@ -578,10 +580,11 @@ pub struct QodecGadget {
     /// anonymous readout. Names are labels, not reference indices.
     pub readout_names: QodecStrings,
     /// Number of `observe` outcomes declared by the implemented instruction.
-    /// For a mapped instruction, the gadget implements one row, so this counts
-    /// one row's outcomes. `readout_index >= observe_count` identifies a flag.
-    /// An incomplete draft may declare fewer readouts than outcomes, so this
-    /// can exceed `readouts.count`.
+    /// For a mapped instruction, the gadget implements one application of the
+    /// action, so this counts one stripe's outcomes. A readout at an index
+    /// greater than or equal to `observe_count` is a flag. An incomplete draft
+    /// may declare fewer readouts than outcomes, so this can exceed
+    /// `readouts.count`.
     pub observe_count: usize,
     /// Instruction parameter names forwarded into the circuit source, parallel
     /// to `parameter_targets`.
@@ -1123,7 +1126,7 @@ fn build_select(arena: &mut Arena, choices: &[SelectChoice]) -> Result<QodecSele
         .iter()
         .map(|choice| match choice {
             SelectChoice::Pattern(pattern) => build_select_choice(arena, false, std::slice::from_ref(pattern)),
-            SelectChoice::Rows(patterns) => build_select_choice(arena, true, patterns),
+            SelectChoice::PerStripe(patterns) => build_select_choice(arena, true, patterns),
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(run!(arena, select_choices, built, QodecSelect))
@@ -1131,12 +1134,12 @@ fn build_select(arena: &mut Arena, choices: &[SelectChoice]) -> Result<QodecSele
 
 fn build_select_choice(
     arena: &mut Arena,
-    per_row: bool,
+    per_stripe: bool,
     patterns: &[SelectPattern],
 ) -> Result<QodecSelectChoice, NulError> {
     if patterns.is_empty() {
         return Ok(QodecSelectChoice {
-            per_row,
+            per_stripe,
             count: 0,
             offsets: std::ptr::null(),
             constraints: std::ptr::null(),
@@ -1158,7 +1161,7 @@ fn build_select_choice(
 
     let owned = Select { offsets, constraints };
     let view = QodecSelectChoice {
-        per_row,
+        per_stripe,
         count: owned.offsets.len() - 1,
         offsets: owned.offsets.as_ptr(),
         constraints: owned.constraints.as_ptr(),

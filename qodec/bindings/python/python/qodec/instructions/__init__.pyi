@@ -190,8 +190,13 @@ class InstructionCall:
     @operands.setter
     def operands(self, value: Sequence[int | str | list[int | str]]) -> None: ...
 
-    def action_rows(self, instruction_set: InstructionSet) -> list[list[int | str]]:
-        """Bind the block labels for each application of the action, in execution order."""
+    def stripes(self, instruction_set: InstructionSet) -> list[list[int | str]]:
+        """Return the block labels for each application of the action, in order.
+
+        A stripe has the labels at the same position in each mapped operand
+        group. An unmapped call has one stripe containing its flat operands.
+        Invalid operand or selection shapes raise ``ValueError``.
+        """
         ...
 
     @property
@@ -227,9 +232,9 @@ class InstructionCall:
         instruction's flag list. Empty means no selection is applied.
 
         For a mapped instruction, each entry is instead a list with one
-        dictionary per row, in row order; it matches when every row matches
-        its dictionary. :meth:`action_rows` rejects an entry whose shape does
-        not match the call.
+        dictionary per stripe, in stripe order; it matches when every stripe's
+        flags match its dictionary. :meth:`stripes` rejects an entry whose
+        shape does not match the call.
         """
         ...
     @select.setter

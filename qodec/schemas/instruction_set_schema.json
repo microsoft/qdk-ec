@@ -45,7 +45,7 @@
         "map": {
           "type": "boolean",
           "default": false,
-          "description": "Apply the whole action once per zipped row of equal-length variadic operand groups, in row order. Omitted or false means one action on the whole call."
+          "description": "Apply the whole action once per stripe, in order. A stripe contains the blocks at the same position in all equal-length variadic operand groups. Omitted or false means one action on the whole call."
         },
         "flags": {
           "type": "array",

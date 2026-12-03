@@ -52,7 +52,7 @@ _Static_assert(sizeof(QodecArgument) == 48, "QodecArgument size changed");
 _Static_assert(sizeof(QodecArgumentValue) == 40, "QodecArgumentValue size changed");
 _Static_assert(offsetof(QodecArgumentValue, group.labels) == 8, "Group payload moved");
 _Static_assert(sizeof(QodecBlockLabel) == 16 && offsetof(QodecBlockLabel, index) == 8, "Block label changed");
-_Static_assert(sizeof(QodecBlockLabels) == 16 && offsetof(QodecBlockLabels, items) == 8, "Label column changed");
+_Static_assert(sizeof(QodecBlockLabels) == 16 && offsetof(QodecBlockLabels, items) == 8, "Label group changed");
 
 _Static_assert(offsetof(QodecStrings, count) == 0, "QodecStrings.count moved");
 _Static_assert(offsetof(QodecStrings, offsets) == 8, "QodecStrings.offsets moved");
@@ -76,14 +76,14 @@ int main(void) {
            sizeof(QodecArgumentValue), _Alignof(QodecArgumentValue), offsetof(QodecArgumentValue, boolean.value),
            sizeof(QodecArgument), _Alignof(QodecArgument), offsetof(QodecArgument, value),
            (unsigned)QodecArgumentValue_Boolean);
-    printf("label size=%zu align=%zu name=%zu index=%zu; column size=%zu align=%zu count=%zu items=%zu; ",
+    printf("label size=%zu align=%zu name=%zu index=%zu; group size=%zu align=%zu count=%zu items=%zu; ",
            sizeof(QodecBlockLabel), _Alignof(QodecBlockLabel),
            offsetof(QodecBlockLabel, name), offsetof(QodecBlockLabel, index),
            sizeof(QodecBlockLabels), _Alignof(QodecBlockLabels),
            offsetof(QodecBlockLabels, count), offsetof(QodecBlockLabels, items));
-    printf("select size=%zu items=%zu; choice size=%zu per_row=%zu count=%zu total=%zu; ",
+    printf("select size=%zu items=%zu; choice size=%zu per_stripe=%zu count=%zu total=%zu; ",
            sizeof(QodecSelect), offsetof(QodecSelect, items), sizeof(QodecSelectChoice),
-           offsetof(QodecSelectChoice, per_row), offsetof(QodecSelectChoice, count),
+           offsetof(QodecSelectChoice, per_stripe), offsetof(QodecSelectChoice, count),
            offsetof(QodecSelectChoice, total));
     printf("instruction size=%zu map=%zu; gadget size=%zu\n",
            sizeof(QodecInstruction), offsetof(QodecInstruction, map), sizeof(QodecGadget));

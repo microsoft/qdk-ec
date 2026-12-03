@@ -14,15 +14,16 @@ fn circuit(inputs: &str, outputs: &str, source: &str) -> Circuit {
 }
 
 #[test]
-fn map_zips_by_position_and_records_each_rows_outcomes_and_flags_before_the_next() {
+fn map_zips_by_position_and_records_each_stripes_outcomes_and_flags_before_the_next() {
     let source = circuit("[[q], [q]]", "[[q], [q]]", "- pair: [[0, b], [b, c]]\n- pair: [[], []]");
     let calls = source.calls().unwrap();
-    let rows = calls[0].action_rows(&source.instruction_set).unwrap();
-    let rows: Vec<Vec<_>> = rows
+    let stripes = calls[0].stripes(&source.instruction_set).unwrap();
+    let stripes: Vec<Vec<_>> = stripes
         .into_iter()
-        .map(|row| row.iter().map(|label| label.label()).collect())
+        .map(|stripe| stripe.iter().map(|label| label.label()).collect())
         .collect();
-    assert_eq!(rows, [["0", "b"], ["b", "c"]]);
+    assert_eq!(stripes, [["0", "b"], ["b", "c"]]);
+    assert!(calls[1].stripes(&source.instruction_set).unwrap().is_empty());
     assert_eq!(source.blocks().unwrap(), ["0", "b", "c"]);
     let record: Vec<_> = source
         .readouts()
@@ -51,13 +52,25 @@ fn map_zips_by_position_and_records_each_rows_outcomes_and_flags_before_the_next
 }
 
 #[test]
-fn map_requires_equal_explicit_groups_and_nonaliased_row_positions() {
+fn stripes_include_one_block_from_each_operand_group_in_order() {
+    let source = circuit("[[q], [q], [q]]", "[[q], [q], [q]]", "- pair: [[a, b], [c, d], [e, f]]");
+    let calls = source.calls().unwrap();
+    let stripes = calls[0].stripes(&source.instruction_set).unwrap();
+    let labels: Vec<Vec<_>> = stripes
+        .into_iter()
+        .map(|stripe| stripe.iter().map(|label| label.label()).collect())
+        .collect();
+    assert_eq!(labels, [["a", "c", "e"], ["b", "d", "f"]]);
+}
+
+#[test]
+fn map_requires_equal_explicit_groups_and_nonaliased_stripe_positions() {
     for (operands, message) in [
         ("[[a]]", "expected 2 operand groups"),
         ("[a, [b]]", "must be a group"),
         ("[[a, b], [c]]", "equal lengths"),
         ("[[7], ['7']]", "cannot be reused"),
-        ("[[a, a], [a, b]]", "row 0, operand 1"),
+        ("[[a, a], [a, b]]", "stripe 0, operand 1"),
     ] {
         let source = circuit("[[q], [q]]", "[[q], [q]]", &format!("- pair: {operands}"));
         assert!(source.readouts().unwrap_err().contains(message));
@@ -92,7 +105,7 @@ fn map_checks_shared_widths_and_does_not_broadcast() {
 }
 
 #[test]
-fn select_on_a_mapped_call_lists_one_pattern_per_row() {
+fn select_on_a_mapped_call_lists_one_pattern_per_stripe() {
     let with_select = |select: &str| {
         let source = format!("- pair: {{operands: [[a, b], [c, d]], select: {select}}}");
         circuit("[[q], [q]]", "[[q], [q]]", &source).readouts()
@@ -100,10 +113,10 @@ fn select_on_a_mapped_call_lists_one_pattern_per_row() {
     assert!(with_select("[[{reject: 0}, {}], [{}, {reject: 0}]]").is_ok());
     assert!(with_select("[]").is_ok());
     for (select, message) in [
-        ("[{reject: 0}]", "select entry 0 must list one pattern per row"),
+        ("[{reject: 0}]", "select entry 0 must list one pattern per stripe"),
         (
             "[[{}, {}], [{reject: 0}]]",
-            "select entry 1: expected 2 row patterns, got 1",
+            "select entry 1: expected 2 stripe patterns, got 1",
         ),
     ] {
         let error = with_select(select).unwrap_err();

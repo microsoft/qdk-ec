@@ -236,13 +236,18 @@ Check `circuit.error` before using the calls. `format` is the resolved
 source-format tag (possibly `NULL`); `effective_format` is the format selected
 for parsing, even if no parser is available for it.
 
+A mapped call's **stripe** contains the block at the same position in each
+operand group. For groups `[a, b]` and `[u, v]`, the stripes are `(a, u)` and
+`(b, v)`. The action applies once per stripe.
+
 A call's `select` is a run of `QodecSelectChoice` items; selection matches
 any choice, and `count == 0` means no selection constraint. Each choice stores
 patterns as flat `constraints` with offsets, and a pattern matches when all its
-constraints match. When `per_row` is false, the choice holds one pattern over the
-call's flags. When `per_row` is true, the choice holds one pattern per row of a
-mapped call, in row order, and matches when every row matches its pattern. Do
-not read offsets when `count == 0` or constraints when `total == 0`.
+constraints match. When `per_stripe` is false, the choice holds one pattern
+over the call's flags. When `per_stripe` is true, the choice holds one pattern
+per stripe of a mapped call, in stripe order, and matches when every stripe's
+flags match its pattern. Do not read offsets when `count == 0` or constraints
+when `total == 0`.
 
 Inline YAML calls use `{mnemonic: {operands: [...], arguments: {name: value},
 select: [{flag: 0}]}}`. Each inner field is optional and defaults to empty.
@@ -259,9 +264,10 @@ Both calls project a named `select` argument independently of selection.
 Only the first has a pattern in `QodecInstructionCall.select`.
 
 For `QodecInstruction.map`, each positional operand has the `Group` tag.
-`group.labels.items[row]` names the block at that position in that row: a null
-`name` selects `index`; otherwise use `name`. Apply the action once per row
-in order. Each row raises its own flags. Empty groups have count zero.
+`group.labels.items[stripe_index]` names that operand's block in the stripe: a
+null `name` selects `index`; otherwise use `name`. Apply the action once per
+stripe in order. Each application raises its own flags. Empty groups have count
+zero.
 
 ## Parity and references
 
@@ -276,9 +282,9 @@ Both gadget checks and readouts use this storage. Checks declare zero parity;
 readouts define output bits and are not all zero-parity checks. Readouts are
 ordered with the instruction's `observe` outcomes first, followed by its flags.
 `observe_count` is the split point. A gadget for a mapped instruction implements
-one row, so its readouts are one row's outcomes and flags. `readout_names`
-contains labels, with an empty string for each anonymous readout; references use
-positions, not those labels.
+one application of the action, so its readouts are one stripe's outcomes and
+flags. `readout_names` contains labels, with an empty string for each anonymous
+readout; references use positions, not those labels.
 
 `QodecGadget.frames` uses the same parity storage. `frame_targets` contains one
 output logical-sign path per equation, in sorted key order. Missing entries and
