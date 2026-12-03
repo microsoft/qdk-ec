@@ -1,0 +1,8 @@
+{
+  "name": "qodec",
+  "version": "0.2.2",
+  "description": "C library for loading and querying qodec models of quantum error correction protocols.",
+  "homepage": "https://github.com/microsoft/qdk-ec",
+  "license": "MIT",
+  "supports": "(linux | osx | (windows & !uwp & !mingw & !staticcrt)) & x64"
+}

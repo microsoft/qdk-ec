@@ -304,7 +304,7 @@ impl PyBitMatrix {
     pub fn column(&self, index: isize) -> PyResult<PyBitVec> {
         let index = try_py_index(index, self.column_count())?;
         let column = BitMatrix::column(self, index);
-        Ok(BitVec::from_iter(column.iter()).into())
+        Ok(column.iter().collect::<BitVec>().into())
     }
 
     pub fn copy(&self) -> PyBitMatrix {
