@@ -7,8 +7,10 @@
 Consider one instruction, `pairwise_xz`, that applies X to the left qubit and
 Z to the right qubit of each pair. The block types `left` and `right` each
 encode one logical qubit. A call with groups `[a, b, c]` and `[u, v, w]`
-acts on the pairs `(a,u)`, `(b,v)`, and `(c,w)`. The selected `map` design
-applies the whole action once to each pair. It does not specify timing.
+acts on the pairs `(a,u)`, `(b,v)`, and `(c,w)`. Each pair is a **stripe**:
+it contains the block at the same position in each operand group. The selected
+`map` design applies the whole action once to each stripe. It does not specify
+timing.
 
 The distinction matters for measurements. An MPP instruction with one
 variadic group measures one caller-supplied Pauli product and returns one bit.
@@ -26,10 +28,10 @@ This rule prevents a group at a shared position from changing width, variadic
 status, length, or flat start. All variadic groups must have equal lengths for
 `map`.
 
-## Chosen design: `map` — repeat the whole action over zipped rows
+## Chosen design: `map` — repeat the whole action over stripes
 
-`map: true` applies the whole action once to each zipped row of the variadic
-groups. Omitted or false preserves the current whole-call action over the flat,
+`map: true` applies the whole action once to each stripe of the variadic groups.
+Omitted or false preserves the current whole-call action over the flat,
 group-major index space. All variadic groups must have equal lengths.
 
 ```yaml
@@ -41,21 +43,22 @@ action:
   - pauli: X_0 Z_1
 ```
 
-Indices 0 and 1 are local to each pair. The action runs in row order. Guards
-see only outcomes from the current row, and temporary qubits are local to that
-row; parameters are shared by all rows. A call remains one instruction; `map`
-does not describe timing or physical overlap.
+Indices 0 and 1 are local to each stripe. The action runs in stripe order.
+Guards see only outcomes from the current application, and temporary qubits
+are local to that application; parameters are shared by all stripes. A call
+remains one instruction; `map` does not describe timing or physical overlap.
 
-Each row raises its own flags. The call's record is, for each row in order,
-that row's outcomes and then that row's flags. With empty groups there are no
-rows, so the call records nothing. A gadget for a mapped instruction implements
-one row: its readouts are one row's outcomes and flags, and `observe_count`
-counts one row. So every readout's role is known from the declaration.
+Each application raises its own flags. The call's record is, for each stripe
+in order, its outcomes and then its flags. With empty groups there are no
+stripes, so the call records nothing. A gadget for a mapped instruction
+implements one application: its readouts are one stripe's outcomes and flags,
+and `observe_count` counts outcomes for one application. So every readout's
+role is known from the declaration.
 
 A mapped call's `select` keeps the outer OR list, but each entry lists one
-pattern per row, in row order. An entry matches when every row matches its
-pattern; `{}` puts no constraint on its row. For a mapped `pair_parity` that
-observes `Z_0 Z_1` and declares `flags: [reject]`:
+pattern per stripe, in stripe order. An entry matches when every stripe's flags
+match its pattern; `{}` puts no constraint on that stripe. For a mapped
+`pair_parity` that observes `Z_0 Z_1` and declares `flags: [reject]`:
 
 ```yaml
 - pair_parity:
@@ -63,29 +66,29 @@ observes `Z_0 Z_1` and declares `flags: [reject]`:
     select: [[{reject: 0}, {}, {reject: 0}]]
 ```
 
-Rows 0 and 2 must not reject; row 1 is free. A bare pattern on a mapped call,
-a per-row entry on an unmapped call, or the wrong number of row patterns is an
-error when the call is bound to its rows.
+Stripes 0 and 2 must not reject; stripe 1 is free. A bare pattern on a mapped
+call, a per-stripe entry on an unmapped call, or the wrong number of stripe
+patterns is an error when the call is bound to its stripes.
 
 **Benefits**
 
 - One field selects zipped indexing and repetition across pairs.
 - The action remains an ordinary list. Repeating the whole list keeps each
-  row's measurement outcomes, guards, and temporary qubits together.
+  application's measurement outcomes, guards, and temporary qubits together.
 
 **Tradeoffs**
 
 - Mapping requires grouped call operands and strict shape checks. Fixed
   operands must not be silently broadcast.
 - If an action observes or the instruction declares flags, the call's bit
-  count depends on its row count. Consumers count bits per call. Gadget
-  readout roles stay static, because a gadget implements one row.
-- Per-row flags keep which row rejected. The cost is that patterns combine by
-  OR only across whole entries: allowing any one of N rows to reject needs one
-  entry per allowed combination. This is acceptable because mapped
+  count depends on its stripe count. Consumers count bits per call. Gadget
+  readout roles stay static, because a gadget implements one application.
+- Per-stripe flags show which stripe rejected. Patterns combine by OR only
+  across whole entries, so allowing each of N stripes to match one of k
+  patterns can require k^N entries. This is acceptable because mapped
   instructions rarely declare flags.
-- Mapping applies the action once per row; it cannot express one joint action
-  over multiple zipped rows.
+- Mapping applies the action once per stripe; it cannot express one joint action
+  over multiple stripes.
 
 ## Declined alternative: step-level `batch`
 
@@ -125,8 +128,8 @@ outcomes in member order, before the call's flags.
   lengths.
 
 This was declined because repetition applies step by step, not to one complete
-action per row. That makes row-local outcomes, guards, and temporary qubits
-harder to keep together.
+action per stripe. That makes each application's outcomes, guards, and
+temporary qubits harder to keep together.
 
 ## Declined alternative: step-level `over`
 
