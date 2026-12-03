@@ -43,9 +43,29 @@ action:
 
 Indices 0 and 1 are local to each pair. The action runs in row order. Guards
 see only outcomes from the current row, and temporary qubits are local to that
-row; parameters are shared by all rows. Outcomes are concatenated row by row
-before the call's flags. A call remains one instruction; `map` does not
-describe timing or physical overlap.
+row; parameters are shared by all rows. A call remains one instruction; `map`
+does not describe timing or physical overlap.
+
+Each row raises its own flags. The call's record is, for each row in order,
+that row's outcomes and then that row's flags. With empty groups there are no
+rows, so the call records nothing. A gadget for a mapped instruction implements
+one row: its readouts are one row's outcomes and flags, and `observe_count`
+counts one row. So every readout's role is known from the declaration.
+
+A mapped call's `select` keeps the outer OR list, but each entry lists one
+pattern per row, in row order. An entry matches when every row matches its
+pattern; `{}` puts no constraint on its row. For a mapped `pair_parity` that
+observes `Z_0 Z_1` and declares `flags: [reject]`:
+
+```yaml
+- pair_parity:
+    operands: [[a, b, c], [u, v, w]]
+    select: [[{reject: 0}, {}, {reject: 0}]]
+```
+
+Rows 0 and 2 must not reject; row 1 is free. A bare pattern on a mapped call,
+a per-row entry on an unmapped call, or the wrong number of row patterns is an
+error when the call is bound to its rows.
 
 **Benefits**
 
@@ -57,9 +77,13 @@ describe timing or physical overlap.
 
 - Mapping requires grouped call operands and strict shape checks. Fixed
   operands must not be silently broadcast.
-- If an action observes, its outcome count depends on the concrete call size.
-  Consumers must count outcomes per call; gadgets cannot resolve declaration-
-  only readout roles without the bound group lengths.
+- If an action observes or the instruction declares flags, the call's bit
+  count depends on its row count. Consumers count bits per call. Gadget
+  readout roles stay static, because a gadget implements one row.
+- Per-row flags keep which row rejected. The cost is that patterns combine by
+  OR only across whole entries: allowing any one of N rows to reject needs one
+  entry per allowed combination. This is acceptable because mapped
+  instructions rarely declare flags.
 - Mapping applies the action once per row; it cannot express one joint action
   over multiple zipped rows.
 
@@ -96,8 +120,9 @@ outcomes in member order, before the call's flags.
   first batched step before the next action step.
 - Guards and parameters are shared across members; a result from one member
   cannot directly guard a correction on that same member.
-- Batched observations have call-dependent counts, with the same gadget
-  readout-role limitation as `map`.
+- Batched observations have call-dependent counts. Unlike `map`, a gadget
+  cannot implement one member, so its readout roles need the bound group
+  lengths.
 
 This was declined because repetition applies step by step, not to one complete
 action per row. That makes row-local outcomes, guards, and temporary qubits
@@ -149,9 +174,3 @@ including observations.
   acceptable, but the instruction set no longer declares one call on both groups.
 - **Add a general `foreach`:** permits per-member variation, but requires a
   loop variable and a larger expression language.
-
-## Open questions
-
-- How should `map` define empty groups and temporary qubits?
-- Should declaration-only `observe_count` remain available for instructions
-  with repeated observations, or must counts be computed from each call?
