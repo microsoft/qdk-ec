@@ -266,8 +266,8 @@ pub struct Readout {
     /// Optional name copied from the authored entry.
     pub name: Option<String>,
     /// Whether this realizes one of the instruction's declared `flags:` rather
-    /// than an `observe:` outcome, or `None` when the split depends on a mapped call.
-    pub is_flag: Option<bool>,
+    /// than an `observe:` outcome.
+    pub is_flag: bool,
     /// The parity equation: a flat array of references and literal bits whose XOR
     /// gives the bit.
     pub equation: ParityEquation,
@@ -276,19 +276,18 @@ pub struct Readout {
 impl Readout {
     /// Assign positions and roles to an authored list.
     ///
-    /// Pass [`Instruction::static_observe_count`](crate::Instruction::static_observe_count):
-    /// entries before a known split are observables; the rest are flags.
+    /// Pass [`Instruction::observe_count`](crate::Instruction::observe_count)
+    /// as `observe_count`: entries before it are observables; the rest are flags.
     /// This method does not validate the number or content of entries.
     #[must_use]
-    pub fn resolve_list(specs: &[ReadoutSpec], observe_count: impl Into<Option<usize>>) -> Vec<Self> {
-        let observe_count = observe_count.into();
+    pub fn resolve_list(specs: &[ReadoutSpec], observe_count: usize) -> Vec<Self> {
         specs
             .iter()
             .enumerate()
             .map(|(position, spec)| Self {
                 position,
                 name: spec.name.clone(),
-                is_flag: observe_count.map(|count| position >= count),
+                is_flag: position >= observe_count,
                 equation: spec.equation.clone(),
             })
             .collect()
@@ -1266,7 +1265,7 @@ mod resolved_readout_tests {
         let resolved = Readout::resolve_list(&specs(), 2);
         assert_eq!(
             resolved.iter().map(|r| r.is_flag).collect::<Vec<_>>(),
-            vec![Some(false), Some(false), Some(true)]
+            vec![false, false, true]
         );
         assert_eq!(resolved.iter().map(|r| r.position).collect::<Vec<_>>(), vec![0, 1, 2]);
     }
@@ -1282,13 +1281,13 @@ mod resolved_readout_tests {
             1,
         );
         assert_eq!(resolved[0].name.as_deref(), Some("alias"));
-        assert_eq!(resolved[0].is_flag, Some(false));
+        assert!(!resolved[0].is_flag);
     }
 
     #[test]
     fn an_instruction_with_no_observes_makes_every_entry_a_flag() {
         let resolved = Readout::resolve_list(&specs(), 0);
-        assert!(resolved.iter().all(|r| r.is_flag == Some(true)));
+        assert!(resolved.iter().all(|r| r.is_flag));
     }
 
     /// Resolution adds only derived facts, so the authored form comes back.

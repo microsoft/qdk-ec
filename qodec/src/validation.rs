@@ -338,9 +338,9 @@ impl Gadget {
     }
 
     fn validate_readout_roles(&self) -> Result<(), String> {
-        let observe_count = self.implements.static_observe_count();
+        let observe_count = self.implements.observe_count();
         for (position, readout) in self.readouts.iter().enumerate() {
-            if readout.position != position || readout.is_flag != observe_count.map(|count| position >= count) {
+            if readout.position != position || readout.is_flag != (position >= observe_count) {
                 return Err(format!(
                     "gadget readout {position} has an inconsistent position or flag role"
                 ));

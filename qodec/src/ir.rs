@@ -17,18 +17,30 @@ pub struct InstructionCall {
     pub operands: Vec<Operand>,
     /// Map from parameter names to argument values; contains only supplied bindings.
     pub arguments: BTreeMap<String, Argument>,
-    /// Requested postselection on this call's flags, matching any listed pattern.
+    /// Requested postselection on this call's flags, matching any listed choice.
     /// References use declared flag names or `flags[i]`, where `i` is the
     /// zero-based index in the called instruction's flag list. An empty list
     /// imposes no selection constraint.
-    pub select: Vec<SelectPattern>,
+    pub select: Vec<SelectChoice>,
 }
 
 /// A sparse map from flag references to expected bits (`0` or `1`).
 ///
-/// One pattern in [`InstructionCall::select`]. It matches when all its
-/// constraints hold; omitted flags are unconstrained.
+/// It matches when all its constraints hold; omitted flags are unconstrained.
 pub type SelectPattern = BTreeMap<String, u8>;
+
+/// One alternative in [`InstructionCall::select`].
+///
+/// The shape must agree with the called instruction's `map`; see
+/// [`InstructionCall::action_rows`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectChoice {
+    /// One pattern over an unmapped call's flags.
+    Pattern(SelectPattern),
+    /// One pattern per row of a mapped call, in row order. It matches when
+    /// every row's flags match that row's pattern.
+    Rows(Vec<SelectPattern>),
+}
 
 /// A positional call operand. A group binds one column, not one row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,13 +94,14 @@ impl From<String> for Operand {
 
 impl InstructionCall {
     /// Bind one set of blocks for each application of the action, in execution
-    /// order. Indices in the action start at zero in each row. Parameters and
-    /// flags still belong to the call, not to an individual row.
+    /// order. Indices in the action start at zero in each row. Parameters
+    /// belong to the call; each row raises its own flags.
     ///
     /// # Errors
     ///
-    /// Rejects unknown instructions, incompatible group shapes and aliased
-    /// blocks that cannot be used together. Unmapped calls retain their flat order.
+    /// Rejects unknown instructions, incompatible group shapes, aliased
+    /// blocks that cannot be used together, and a `select` whose shape does not
+    /// match the call. Unmapped calls retain their flat order.
     pub fn action_rows(&self, isa: &crate::InstructionSet) -> Result<Vec<Vec<&BlockLabel>>, String> {
         let instruction = declaration_of(isa, &self.mnemonic).map_err(|error| error.to_string())?;
         let row_count = self.row_count(instruction, isa)?;
@@ -101,6 +114,12 @@ impl InstructionCall {
         if !instruction.map {
             if self.operands.iter().any(|op| matches!(op, Operand::Group(_))) {
                 return Err(format!("call '{}': operand groups require map: true", self.mnemonic));
+            }
+            if self.select.iter().any(|choice| matches!(choice, SelectChoice::Rows(_))) {
+                return Err(format!(
+                    "call '{}': per-row select lists require map: true",
+                    self.mnemonic
+                ));
             }
             return Ok(1);
         }
@@ -124,7 +143,30 @@ impl InstructionCall {
             ));
         }
         self.check_mapped_labels(instruction, rows)?;
+        self.check_mapped_select(rows)?;
         Ok(rows)
+    }
+
+    fn check_mapped_select(&self, rows: usize) -> Result<(), String> {
+        for (i, choice) in self.select.iter().enumerate() {
+            match choice {
+                SelectChoice::Pattern(_) => {
+                    return Err(format!(
+                        "call '{}': select entry {i} must list one pattern per row",
+                        self.mnemonic
+                    ));
+                }
+                SelectChoice::Rows(patterns) if patterns.len() != rows => {
+                    return Err(format!(
+                        "call '{}': select entry {i}: expected {rows} row patterns, got {}",
+                        self.mnemonic,
+                        patterns.len()
+                    ));
+                }
+                SelectChoice::Rows(_) => {}
+            }
+        }
+        Ok(())
     }
 
     fn check_mapped_labels(&self, instruction: &crate::Instruction, rows: usize) -> Result<(), String> {
@@ -302,10 +344,11 @@ pub enum CircuitReadout {
 
 /// The readout record declared by `calls`, in record order.
 ///
-/// Each call contributes all `Observe` outcomes in row and action order, then
-/// one copy of its flags in declaration order. Conditional observations are rejected because their
-/// record size depends on execution. Position `i` is the zero-based index
-/// used by `circuit.readouts[i]`, cumulative across calls.
+/// Each row of a call contributes its `Observe` outcomes in action order, then
+/// its flags in declaration order. An unmapped call has one row; a mapped call
+/// with no rows contributes nothing. Conditional observations are rejected
+/// because their record size depends on execution. Position `i` is the
+/// zero-based index used by `circuit.readouts[i]`, cumulative across calls.
 ///
 /// # Errors
 ///
@@ -318,8 +361,8 @@ pub fn circuit_readouts(
     let mut readouts = Vec::new();
     for (instruction, call) in calls.iter().enumerate() {
         let declaration = declaration_of(instruction_set, &call.mnemonic).map_err(|error| error.to_string())?;
-        let repetitions = call.row_count(declaration, instruction_set)?;
-        for _ in 0..repetitions {
+        let rows = call.row_count(declaration, instruction_set)?;
+        for _ in 0..rows {
             for step in &declaration.action {
                 if let crate::Action::Observe(observables) = &step.action {
                     if step.condition.is_some() {
@@ -334,11 +377,11 @@ pub fn circuit_readouts(
                     }));
                 }
             }
+            readouts.extend(declaration.flags.iter().map(|name| CircuitReadout::Flag {
+                instruction,
+                name: name.clone(),
+            }));
         }
-        readouts.extend(declaration.flags.iter().map(|name| CircuitReadout::Flag {
-            instruction,
-            name: name.clone(),
-        }));
     }
     Ok(readouts)
 }
@@ -359,7 +402,7 @@ fn declaration_of<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Argument, InstructionCall, Operand, UndeclaredMnemonic, require_declared_mnemonics};
+    use super::{Argument, InstructionCall, Operand, SelectChoice, UndeclaredMnemonic, require_declared_mnemonics};
     use crate::InstructionSet;
     use crate::Metadata;
     use crate::PauliString;
@@ -436,12 +479,22 @@ mod tests {
         for mnemonic in ["h", "z"] {
             let supplied = InstructionCall {
                 arguments: BTreeMap::from([("flag".to_owned(), Argument::Boolean(true))]),
-                select: vec![BTreeMap::from([("reject".to_owned(), 1)])],
+                select: vec![SelectChoice::Pattern(BTreeMap::from([("reject".to_owned(), 1)]))],
                 ..call(mnemonic, &[Operand::from("data".to_owned())])
             };
             let calls = vec![call("measure", &[Operand::from(4)]), supplied];
             assert_eq!(require_declared_mnemonics(&calls, &declaring_instruction_set()), Ok(()));
         }
+    }
+
+    #[test]
+    fn per_row_select_requires_a_mapped_instruction() {
+        let supplied = InstructionCall {
+            select: vec![SelectChoice::Rows(Vec::new())],
+            ..call("h", &[])
+        };
+        let error = supplied.action_rows(&declaring_instruction_set()).unwrap_err();
+        assert!(error.contains("per-row select lists require map: true"), "{error}");
     }
 
     #[test]

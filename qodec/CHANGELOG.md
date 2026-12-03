@@ -4,9 +4,12 @@
 
 - Add instruction-level `map` for ordered, whole-action repetition over zipped
   operand groups. Existing flat calls and schema version `1` are unchanged.
-- C ABI `2` exposes `map` and grouped labels. Rust `Operand` now distinguishes
-  a single `BlockLabel` from a group. Gadget readout roles are optional in Rust
-  and Python when a mapped measurement has an unknown row count.
+- A mapped call raises its flags once per row, and a gadget for a mapped
+  instruction implements one row. Its `select` lists one pattern per row in
+  each choice; Rust adds `SelectChoice` for the two shapes.
+- C ABI `2` exposes `map`, grouped labels, and per-row selection through
+  `QodecSelectChoice`. Rust `Operand` now distinguishes a single `BlockLabel`
+  from a group.
 
 ## 0.2.2 - 2026-11-18
 

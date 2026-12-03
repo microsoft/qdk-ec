@@ -277,12 +277,11 @@ class Readout:
         ...
 
     @property
-    def is_flag(self) -> bool | None:
+    def is_flag(self) -> bool:
         """Whether this entry realizes one of the instruction's declared flags.
 
         Outcomes come first, then flags, so this is fixed by position against
         the implemented instruction rather than by anything in the equation.
-        ``None`` means that a mapped measurement needs a bound row count.
         """
         ...
 

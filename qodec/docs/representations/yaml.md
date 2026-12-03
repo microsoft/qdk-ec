@@ -411,7 +411,7 @@ a parameter of another type is an error.
 An inline YAML call object may include `select:` to describe its expected flag
 values without noise. It applies to that call, not to the gadget as a whole.
 
-The value is always a list of patterns. All flag values within one pattern must match;
+For an unmapped call, the value is a list of patterns. All flag values within one pattern must match;
 at least one pattern in the list must match. A key names a flag declared by the
 called instruction, such as `reject`, or refers to it by position as `flags[i]`.
 An undeclared flag is an error. Omitting `select` or using `[]` imposes no
@@ -442,6 +442,24 @@ circuit:
 This says that the `prepare_x_all` call's `reject` flag is 0 without noise. Flag
 values must be the integers `0` or `1`, not booleans. Inside `arguments`, `select`
 is an ordinary parameter name, independent of this selection field.
+
+A [mapped](../concepts/instruction-set.md#map-the-whole-action-over-groups) call
+raises its flags once per row. Each `select` entry is then a list of patterns,
+exactly one per row, in row order. An entry matches when every row matches its
+pattern, and `{}` puts no constraint on its row. As before, at least one entry
+in the outer list must match:
+
+```yaml
+circuit:
+  source:
+    - pair_parity:
+        operands: [[a, b, c], [u, v, w]]
+        select: [[{reject: 0}, {}, {reject: 0}]]
+```
+
+This says that rows 0 and 2 do not reject without noise; row 1 is free. A per-row
+entry on an unmapped call, a bare pattern on a mapped call, or the wrong number of
+row patterns is an error when the call is bound to its rows.
 
 ### Forwarded parameters
 

@@ -45,6 +45,7 @@ const SURFACE: &[&str] = &[
     "CircuitReadout",
     "InstructionCall",
     "Operand",
+    "SelectChoice",
     "SelectPattern",
     // errors
     "LoadError",

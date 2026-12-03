@@ -87,10 +87,15 @@ fn a_c_program_can_drive_the_abi() {
     assert_demo_preserves_argument_shapes(&binary);
     let mapped = successful_output(run_demo(&binary, "tests/fixtures/mapped.qodec.yaml"));
     assert!(
-        mapped.lines().any(|line| line.trim() == "pair [q7 seven] [x q0]"),
+        mapped
+            .lines()
+            .any(|line| line.trim() == "pair [q7 seven] [x q0] select[{reject=0} {}]"),
         "{mapped}"
     );
-    assert!(mapped.lines().any(|line| line.trim() == "pair [] []"), "{mapped}");
+    assert!(
+        mapped.lines().any(|line| line.trim() == "pair [] [] select[]"),
+        "{mapped}"
+    );
     assert_demo_reports_unparsable_circuit(&binary);
     assert_demo_rejects_directory(&binary);
 }
@@ -192,6 +197,7 @@ fn argument_layout_matches_between_c_and_rust() {
 fn rust_argument_layout() -> String {
     use qodec_c::{
         QodecArgument, QodecArgumentValue, QodecBlockLabel, QodecBlockLabels, QodecGadget, QodecInstruction,
+        QodecSelect, QodecSelectChoice,
     };
     use std::mem::{align_of, offset_of, size_of};
     let argument = QodecArgumentValue::Boolean { value: true };
@@ -204,6 +210,7 @@ fn rust_argument_layout() -> String {
     format!(
         "value size={} align={} payload={payload_offset}; argument size={} align={} value={}; Boolean tag={tag}; \
          label size={} align={} name={} index={}; column size={} align={} count={} items={}; \
+         select size={} items={}; choice size={} per_row={} count={} total={}; \
          instruction size={} map={}; gadget size={}",
         size_of::<QodecArgumentValue>(),
         align_of::<QodecArgumentValue>(),
@@ -218,6 +225,12 @@ fn rust_argument_layout() -> String {
         align_of::<QodecBlockLabels>(),
         offset_of!(QodecBlockLabels, count),
         offset_of!(QodecBlockLabels, items),
+        size_of::<QodecSelect>(),
+        offset_of!(QodecSelect, items),
+        size_of::<QodecSelectChoice>(),
+        offset_of!(QodecSelectChoice, per_row),
+        offset_of!(QodecSelectChoice, count),
+        offset_of!(QodecSelectChoice, total),
         size_of::<QodecInstruction>(),
         offset_of!(QodecInstruction, map),
         size_of::<QodecGadget>(),

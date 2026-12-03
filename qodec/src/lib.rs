@@ -103,7 +103,7 @@ pub use instruction::{
     Action, ActionStep, BlockOperand, Condition, Instruction, Observable, Parameter, ParameterKind, Scalar,
 };
 pub use instruction_set::{Block, InstructionSet};
-pub use ir::{Argument, BlockLabel, CircuitReadout, InstructionCall, Operand, SelectPattern};
+pub use ir::{Argument, BlockLabel, CircuitReadout, InstructionCall, Operand, SelectChoice, SelectPattern};
 pub(crate) use ir::{circuit_blocks, circuit_readouts, require_declared_mnemonics};
 pub use manifest::CURRENT_SCHEMA_VERSION;
 pub(crate) use manifest::{LayerSpec, Manifest};

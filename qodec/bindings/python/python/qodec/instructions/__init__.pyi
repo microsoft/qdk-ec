@@ -163,13 +163,14 @@ class InstructionCall:
         *,
         operands: Sequence[int | str | list[int | str]] | None = ...,
         arguments: Mapping[str, "InstructionCall.Argument"] | None = None,
-        select: Sequence[Mapping[str, int]] | None = None,
+        select: Sequence[Mapping[str, int] | Sequence[Mapping[str, int]]] | None = None,
     ) -> Self:
         """Store a call without checking it against an instruction set.
 
         All optional arguments default to ``None``, producing empty
         collections. ``select`` values must be integers 0 or 1. Booleans
         raise ``TypeError``; invalid integers raise ``ValueError`` or ``OverflowError``.
+        A ``select`` entry that is neither a mapping nor a sequence raises ``TypeError``.
         """
         ...
 
@@ -217,17 +218,22 @@ class InstructionCall:
     def arguments(self, value: Mapping[str, "InstructionCall.Argument"]) -> None: ...
 
     @property
-    def select(self) -> MutableSequence[MutableMapping[str, int]]:
+    def select(self) -> MutableSequence[MutableMapping[str, int] | MutableSequence[MutableMapping[str, int]]]:
         """Accepted flag patterns for this call, returned as a live sequence.
 
         Each sparse ``{flag: 0|1}`` dictionary requires all its entries to
-        match; the list accepts any matching pattern. Keys are declared
+        match; the list accepts any matching entry. Keys are declared
         flag names or ``flags[i]``, where ``i`` indexes the called
         instruction's flag list. Empty means no selection is applied.
+
+        For a mapped instruction, each entry is instead a list with one
+        dictionary per row, in row order; it matches when every row matches
+        its dictionary. :meth:`action_rows` rejects an entry whose shape does
+        not match the call.
         """
         ...
     @select.setter
-    def select(self, value: Sequence[Mapping[str, int]]) -> None: ...
+    def select(self, value: Sequence[Mapping[str, int] | Sequence[Mapping[str, int]]]) -> None: ...
     def __copy__(self) -> Self: ...
     def __deepcopy__(self, memo: dict[int, Any]) -> Self: ...
     def __replace__(self, **changes: Any) -> Self: ...

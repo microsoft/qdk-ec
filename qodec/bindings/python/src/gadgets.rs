@@ -281,7 +281,7 @@ impl PyReadout {
 
     /// Whether this position follows the implemented instruction's observe outcomes.
     #[getter]
-    fn is_flag(&self) -> Option<bool> {
+    fn is_flag(&self) -> bool {
         self.inner.is_flag
     }
 
@@ -312,11 +312,7 @@ impl PyReadout {
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        let is_flag = match self.inner.is_flag {
-            Some(true) => "True",
-            Some(false) => "False",
-            None => "None",
-        };
+        let is_flag = if self.inner.is_flag { "True" } else { "False" };
         let name = match &self.inner.name {
             Some(name) => PyString::new(py, name).repr()?.extract::<String>()?,
             None => "None".to_owned(),
@@ -346,7 +342,7 @@ impl PyReadout {
 fn readouts_to_py<'py>(
     py: Python<'py>,
     readouts: &[qodec::ReadoutSpec],
-    observe_count: Option<usize>,
+    observe_count: usize,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let values = qodec::Readout::resolve_list(readouts, observe_count)
         .into_iter()
@@ -617,7 +613,7 @@ impl PyGadget {
             format: circuit_ref.format.clone(),
         };
         let implements = self.implements.borrow(py).inner.clone();
-        let readouts = qodec::Readout::resolve_list(&self.readouts, implements.static_observe_count());
+        let readouts = qodec::Readout::resolve_list(&self.readouts, implements.observe_count());
         qodec::Gadget {
             implements,
             circuit,
@@ -925,7 +921,7 @@ impl PyGadget {
 
     #[pyo3(name = "_get_readouts")]
     fn get_readouts<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let observe = self.implements.borrow(py).inner.static_observe_count();
+        let observe = self.implements.borrow(py).inner.observe_count();
         readouts_to_py(py, &self.readouts, observe)
     }
 

@@ -1253,7 +1253,7 @@ pub struct PyInstructionCall {
     mnemonic: String,
     operands: Vec<Py<PyAny>>,
     arguments: BTreeMap<String, Py<PyAny>>,
-    select: Vec<qodec::SelectPattern>,
+    select: Vec<qodec::SelectChoice>,
 }
 
 impl PyInstructionCall {
@@ -1407,30 +1407,54 @@ fn argument_to_py(py: Python<'_>, argument: &qodec::Argument) -> Py<PyAny> {
     }
 }
 
-fn select_from_py(patterns: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<qodec::SelectPattern>> {
-    patterns
+fn select_from_py(choices: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<qodec::SelectChoice>> {
+    choices
         .into_iter()
-        .map(|pattern| {
-            crate::collections::mapping(&pattern)?
-                .extract::<BTreeMap<String, Bound<'_, PyAny>>>()?
-                .into_iter()
-                .map(|(flag, value)| {
-                    if value.is_instance_of::<pyo3::types::PyBool>() {
-                        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
-                            "select: atom {flag:?} bit must be an integer 0 or 1, not bool"
-                        )));
-                    }
-                    let bit = value.extract::<u8>()?;
-                    if bit > 1 {
-                        return Err(PyValueError::new_err(format!(
-                            "select: atom {flag:?} bit must be 0 or 1, got {bit}"
-                        )));
-                    }
-                    Ok((flag, bit))
-                })
-                .collect()
+        .map(|choice| {
+            if choice.cast::<pyo3::types::PyMapping>().is_ok() {
+                return select_pattern_from_py(&choice).map(qodec::SelectChoice::Pattern);
+            }
+            if choice.cast::<pyo3::types::PySequence>().is_err() || choice.is_instance_of::<pyo3::types::PyString>() {
+                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    "select: an entry must be a mapping or a list of per-row mappings, not {}",
+                    choice.get_type().name()?
+                )));
+            }
+            choice
+                .try_iter()?
+                .map(|row| select_pattern_from_py(&row?))
+                .collect::<PyResult<_>>()
+                .map(qodec::SelectChoice::Rows)
         })
         .collect()
+}
+
+fn select_pattern_from_py(pattern: &Bound<'_, PyAny>) -> PyResult<qodec::SelectPattern> {
+    crate::collections::mapping(pattern)?
+        .extract::<BTreeMap<String, Bound<'_, PyAny>>>()?
+        .into_iter()
+        .map(|(flag, value)| {
+            if value.is_instance_of::<pyo3::types::PyBool>() {
+                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    "select: atom {flag:?} bit must be an integer 0 or 1, not bool"
+                )));
+            }
+            let bit = value.extract::<u8>()?;
+            if bit > 1 {
+                return Err(PyValueError::new_err(format!(
+                    "select: atom {flag:?} bit must be 0 or 1, got {bit}"
+                )));
+            }
+            Ok((flag, bit))
+        })
+        .collect()
+}
+
+fn select_choice_to_py(py: Python<'_>, choice: &qodec::SelectChoice) -> PyResult<Py<PyAny>> {
+    match choice {
+        qodec::SelectChoice::Pattern(pattern) => pattern.clone().into_py_any(py),
+        qodec::SelectChoice::Rows(rows) => rows.clone().into_py_any(py),
+    }
 }
 
 #[pymethods]
@@ -1496,8 +1520,11 @@ impl PyInstructionCall {
     }
 
     #[pyo3(name = "_get_select")]
-    fn get_select(&self) -> Vec<BTreeMap<String, u8>> {
-        self.select.clone()
+    fn get_select(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        self.select
+            .iter()
+            .map(|choice| select_choice_to_py(py, choice))
+            .collect()
     }
 
     #[setter]

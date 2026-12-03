@@ -33,7 +33,7 @@ pub(super) enum Value<'model> {
     ReadoutSpec {
         spec: &'model super::model::ReadoutSpec,
         position: usize,
-        observe_count: Option<usize>,
+        observe_count: usize,
     },
     Reference(&'model Reference),
     Sequence(Sequence<'model>),
@@ -51,7 +51,7 @@ macro_rules! sequence_views {
         pub(super) enum Sequence<'model> {
             $($variant(&'model [$item]),)*
             #[allow(dead_code, reason = "This shared view is constructed by the Python navigation adapter.")]
-            ReadoutSpecs(&'model [super::model::ReadoutSpec], Option<usize>),
+            ReadoutSpecs(&'model [super::model::ReadoutSpec], usize),
         }
 
         impl<'model> Sequence<'model> {
@@ -332,7 +332,7 @@ impl<'model> Value<'model> {
             (Self::Condition(value), "invert") => Self::Bool(value.invert),
             (Self::Readout(value), "position") => Self::Int(value.position as i128),
             (Self::Readout(value), "name") => Self::optional(value.name.as_deref()),
-            (Self::Readout(value), "is_flag") => value.is_flag.map_or(Self::None, Self::Bool),
+            (Self::Readout(value), "is_flag") => Self::Bool(value.is_flag),
             (Self::Readout(value), "equation") => Self::Sequence(Sequence::Terms(&value.equation)),
             (Self::ReadoutSpec { position, .. }, "position") => Self::Int(*position as i128),
             (Self::ReadoutSpec { spec, .. }, "name") => Self::optional(spec.name.as_deref()),
@@ -343,7 +343,7 @@ impl<'model> Value<'model> {
                     ..
                 },
                 "is_flag",
-            ) => observe_count.map_or(Self::None, |count| Self::Bool(*position >= count)),
+            ) => Self::Bool(position >= observe_count),
             (Self::ReadoutSpec { spec, .. }, "equation") => Self::Sequence(Sequence::Terms(&spec.equation)),
             (Self::Reference(value), "path") => Self::Str(value.path()),
             _ => return None,

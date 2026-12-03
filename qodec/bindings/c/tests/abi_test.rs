@@ -133,13 +133,14 @@ fn indices(run: &QodecIndices) -> &[u64] {
 /// One `select` pattern: an AND-conjunction of `(flag, expected bit)`.
 type Pattern = Vec<(String, u8)>;
 
-/// Expand an `select` CSR into its patterns, each a list of `(flag, bit)`.
-fn select_patterns(view: QodecSelect) -> Vec<Pattern> {
-    if view.count == 0 {
+/// Expand one `select` choice's CSR into its patterns, each a list of `(flag, bit)`.
+fn choice_patterns(choice: &QodecSelectChoice) -> Vec<Pattern> {
+    if choice.count == 0 {
+        assert!(choice.offsets.is_null() && choice.constraints.is_null());
         return Vec::new();
     }
-    let offsets = unsafe { std::slice::from_raw_parts(view.offsets, view.count + 1) };
-    let constraints = unsafe { std::slice::from_raw_parts(view.constraints, view.total) };
+    let offsets = unsafe { std::slice::from_raw_parts(choice.offsets, choice.count + 1) };
+    let constraints = unsafe { std::slice::from_raw_parts(choice.constraints, choice.total) };
     offsets
         .windows(2)
         .map(|window| {
@@ -147,6 +148,28 @@ fn select_patterns(view: QodecSelect) -> Vec<Pattern> {
                 .iter()
                 .map(|constraint| (string_at(constraint.flag).expect("a flag is named"), constraint.bit))
                 .collect()
+        })
+        .collect()
+}
+
+fn select_choices(view: QodecSelect) -> Vec<(bool, Vec<Pattern>)> {
+    if view.count == 0 {
+        assert!(view.items.is_null());
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(view.items, view.count) }
+        .iter()
+        .map(|choice| (choice.per_row, choice_patterns(choice)))
+        .collect()
+}
+
+/// The patterns of an unmapped call's `select`, one per choice.
+fn select_patterns(view: QodecSelect) -> Vec<Pattern> {
+    select_choices(view)
+        .into_iter()
+        .map(|(per_row, mut patterns)| {
+            assert!(!per_row && patterns.len() == 1, "expected one unmapped pattern");
+            patterns.remove(0)
         })
         .collect()
 }
@@ -258,6 +281,19 @@ fn mapped_columns_borrow_their_labels_from_the_loaded_root() {
         assert_eq!((seven.index, zero.index), (7, 0));
         assert_eq!(string_at(name.name).as_deref(), Some("seven"));
         assert_eq!(string_at(x.name).as_deref(), Some("x"));
+    });
+}
+
+#[test]
+fn a_mapped_call_projects_one_select_pattern_per_row() {
+    with_view("tests/fixtures/mapped.qodec.yaml", |root| {
+        let circuit = &find(&layers(root)[0], "walk").circuit;
+        let [pair, empty] = calls(&circuit.calls) else {
+            panic!("expected two calls");
+        };
+        let reject = vec![("reject".to_owned(), 0)];
+        assert_eq!(select_choices(pair.select), [(true, vec![reject, vec![]])]);
+        assert_eq!(select_choices(empty.select), [(true, vec![])]);
     });
 }
 
@@ -610,7 +646,7 @@ fn assert_gadget_storage_readable(gadget: &QodecGadget) {
         for argument in arguments(&call.operands).iter().chain(arguments(&call.arguments)) {
             read_argument_storage(argument);
         }
-        let _ = select_patterns(call.select);
+        let _ = select_choices(call.select);
     }
     for encoding in encodings(&gadget.inputs).iter().chain(encodings(&gadget.outputs)) {
         assert!(string_at(encoding.code.name).is_some_and(|name| !name.is_empty()));

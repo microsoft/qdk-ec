@@ -58,7 +58,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use qodec::{Action, ActionStep, BlockOperand, Instruction, Parameter, ParameterKind, Scalar};
-use qodec::{Argument, BlockLabel, InstructionCall, Operand, SelectPattern};
+use qodec::{Argument, BlockLabel, InstructionCall, Operand, SelectChoice, SelectPattern};
 use qodec::{Circuit, Encoding, Gadget};
 use qodec::{ParityTerm, ReferenceSegment};
 
@@ -478,16 +478,19 @@ pub struct QodecSelectConstraint {
     pub bit: u8,
 }
 
-/// Selection patterns over a call's own flags, in compressed-sparse-row form.
+/// One choice in a call's `select`, in compressed-sparse-row form.
 ///
 /// Pattern `pattern_index` uses the borrowed range
 /// `constraints[offsets[pattern_index] .. offsets[pattern_index + 1]]`.
-/// A pattern matches when every constraint matches; selection matches when any
-/// pattern matches. `count == 0` imposes no constraint.
+/// A pattern matches when every constraint matches. An unmapped call's choice
+/// holds one pattern over its flags. A mapped call's choice holds one pattern
+/// per row, in row order, and matches when every row matches its pattern.
 /// Do not read offsets when `count == 0` or constraints when `total == 0`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct QodecSelect {
+pub struct QodecSelectChoice {
+    /// Whether this choice lists one pattern per row, the form a mapped call uses.
+    pub per_row: bool,
     /// How many patterns there are.
     pub count: usize,
     /// `count + 1` offsets delimiting `constraints`; null when `count` is zero.
@@ -496,6 +499,17 @@ pub struct QodecSelect {
     pub constraints: *const QodecSelectConstraint,
     /// Total number of constraints. Zero when `count == 0`; otherwise `offsets[count]`.
     pub total: usize,
+}
+
+/// Selection choices over a call's own flags. Selection matches when any
+/// choice matches; `count == 0` imposes no constraint.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QodecSelect {
+    /// How many choices there are.
+    pub count: usize,
+    /// The choices; null when `count` is zero.
+    pub items: *const QodecSelectChoice,
 }
 
 /// One invocation of a `QodecInstruction` in a circuit.
@@ -510,7 +524,7 @@ pub struct QodecInstructionCall {
     /// Arguments supplied to the instruction's declared parameters, each carrying
     /// the parameter name in `name`.
     pub arguments: QodecArguments,
-    /// Selection patterns over this call's flags; empty when no selection is specified.
+    /// Selection choices over this call's flags; empty when no selection is specified.
     pub select: QodecSelect,
 }
 
@@ -564,10 +578,10 @@ pub struct QodecGadget {
     /// anonymous readout. Names are labels, not reference indices.
     pub readout_names: QodecStrings,
     /// Number of `observe` outcomes declared by the implemented instruction.
-    /// Per row if `implements.map`. If mapped and nonzero, the outcome/flag
-    /// split cannot be inferred without call operands. Otherwise, `readout_index >= observe_count`
-    /// identifies a flag. An incomplete draft may declare fewer readouts than
-    /// outcomes, so this can exceed `readouts.count`.
+    /// For a mapped instruction, the gadget implements one row, so this counts
+    /// one row's outcomes. `readout_index >= observe_count` identifies a flag.
+    /// An incomplete draft may declare fewer readouts than outcomes, so this
+    /// can exceed `readouts.count`.
     pub observe_count: usize,
     /// Instruction parameter names forwarded into the circuit source, parallel
     /// to `parameter_targets`.
@@ -931,7 +945,7 @@ impl Strings {
     }
 }
 
-/// One `select` expectation, flattened to CSR.
+/// One `select` choice, flattened to CSR.
 struct Select {
     offsets: Vec<usize>,
     constraints: Vec<QodecSelectConstraint>,
@@ -950,6 +964,7 @@ struct Arena {
     strings: Vec<Strings>,
     parities: Vec<Parity>,
     selects: Vec<Select>,
+    select_choices: Vec<Vec<QodecSelectChoice>>,
     indices: Vec<Vec<u64>>,
     blocks: Vec<Vec<QodecBlock>>,
     operands: Vec<Vec<QodecBlockOperand>>,
@@ -1103,9 +1118,25 @@ fn build_argument(arena: &mut Arena, name: &str, argument: &Argument) -> Result<
     })
 }
 
-fn build_select(arena: &mut Arena, patterns: &[SelectPattern]) -> Result<QodecSelect, NulError> {
+fn build_select(arena: &mut Arena, choices: &[SelectChoice]) -> Result<QodecSelect, NulError> {
+    let built = choices
+        .iter()
+        .map(|choice| match choice {
+            SelectChoice::Pattern(pattern) => build_select_choice(arena, false, std::slice::from_ref(pattern)),
+            SelectChoice::Rows(patterns) => build_select_choice(arena, true, patterns),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(run!(arena, select_choices, built, QodecSelect))
+}
+
+fn build_select_choice(
+    arena: &mut Arena,
+    per_row: bool,
+    patterns: &[SelectPattern],
+) -> Result<QodecSelectChoice, NulError> {
     if patterns.is_empty() {
-        return Ok(QodecSelect {
+        return Ok(QodecSelectChoice {
+            per_row,
             count: 0,
             offsets: std::ptr::null(),
             constraints: std::ptr::null(),
@@ -1126,7 +1157,8 @@ fn build_select(arena: &mut Arena, patterns: &[SelectPattern]) -> Result<QodecSe
     offsets.push(constraints.len());
 
     let owned = Select { offsets, constraints };
-    let view = QodecSelect {
+    let view = QodecSelectChoice {
+        per_row,
         count: owned.offsets.len() - 1,
         offsets: owned.offsets.as_ptr(),
         constraints: owned.constraints.as_ptr(),

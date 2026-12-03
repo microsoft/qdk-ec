@@ -76,6 +76,22 @@ static void print_argument(const QodecArgument *a) {
     }
 }
 
+/* An unmapped choice prints as select{flag=bit}; a mapped one as select[{row 0} {row 1} ...]. */
+static void print_select_choice(const QodecSelectChoice *choice) {
+    printf(" select%s", choice->per_row ? "[" : "");
+    for (size_t p = 0; p < choice->count; ++p) {
+        printf("%s{", p ? " " : "");
+        for (size_t c = choice->offsets[p]; c < choice->offsets[p + 1]; ++c) {
+            printf("%s%s=%u", c == choice->offsets[p] ? "" : " ", choice->constraints[c].flag,
+                   (unsigned)choice->constraints[c].bit);
+        }
+        printf("}");
+    }
+    if (choice->per_row) {
+        printf("]");
+    }
+}
+
 /* The parsed circuit: a C consumer never writes a stim or YAML parser. */
 static void print_program(const QodecCircuit *circuit) {
     if (circuit->error) {
@@ -92,13 +108,8 @@ static void print_program(const QodecCircuit *circuit) {
         for (size_t o = 0; o < call->arguments.count; ++o) {
             print_argument(&call->arguments.items[o]);
         }
-        for (size_t p = 0; p < call->select.count; ++p) {
-            printf(" select{");
-            for (size_t c = call->select.offsets[p]; c < call->select.offsets[p + 1]; ++c) {
-                printf("%s%s=%u", c == call->select.offsets[p] ? "" : " ", call->select.constraints[c].flag,
-                       (unsigned)call->select.constraints[c].bit);
-            }
-            printf("}");
+        for (size_t k = 0; k < call->select.count; ++k) {
+            print_select_choice(&call->select.items[k]);
         }
         printf("\n");
     }

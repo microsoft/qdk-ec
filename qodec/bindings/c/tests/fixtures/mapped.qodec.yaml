@@ -14,9 +14,9 @@ bottom:
   name: bottom
   blocks: {q: 1}
   instructions:
-    - {mnemonic: pair, description: Bind two columns., map: true, in: [[q], [q]], out: [[q], [q]]}
+    - {mnemonic: pair, description: Bind two columns., map: true, in: [[q], [q]], out: [[q], [q]], flags: [reject]}
 ---
 body:
   circuit:
-    - pair: [[7, seven], [x, 0]]
-    - pair: [[], []]
+    - pair: {operands: [[7, seven], [x, 0]], select: [[{reject: 0}, {}]]}
+    - pair: {operands: [[], []], select: [[]]}

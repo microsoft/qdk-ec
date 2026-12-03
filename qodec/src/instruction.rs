@@ -80,14 +80,6 @@ impl Instruction {
             })
             .sum()
     }
-
-    /// The outcome/flag split when no call operands are available. A mapped
-    /// measurement has no fixed split until the number of rows is known.
-    #[must_use]
-    pub fn static_observe_count(&self) -> Option<usize> {
-        let count = self.observe_count();
-        (!self.map || count == 0).then_some(count)
-    }
 }
 
 /// A positional block operand in an instruction's `in:` / `out:` list.

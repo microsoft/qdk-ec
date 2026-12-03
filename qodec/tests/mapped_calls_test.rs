@@ -14,7 +14,7 @@ fn circuit(inputs: &str, outputs: &str, source: &str) -> Circuit {
 }
 
 #[test]
-fn map_zips_by_position_and_finishes_each_rows_action_before_the_next() {
+fn map_zips_by_position_and_records_each_rows_outcomes_and_flags_before_the_next() {
     let source = circuit("[[q], [q]]", "[[q], [q]]", "- pair: [[0, b], [b, c]]\n- pair: [[], []]");
     let calls = source.calls().unwrap();
     let rows = calls[0].action_rows(&source.instruction_set).unwrap();
@@ -41,10 +41,10 @@ fn map_zips_by_position_and_finishes_each_rows_action_before_the_next() {
         [
             (0, "Z_0"),
             (0, "X_1"),
+            (0, "reject"),
             (0, "Z_0"),
             (0, "X_1"),
-            (0, "reject"),
-            (1, "reject")
+            (0, "reject")
         ]
         .map(|(i, s)| (i, s.to_owned()))
     );
@@ -88,5 +88,25 @@ fn map_checks_shared_widths_and_does_not_broadcast() {
         assert!(repeated.readouts().unwrap_err().contains("cannot be reused"));
         let distinct = circuit(inputs, outputs, "- pair: [[a, b]]");
         assert!(distinct.readouts().is_ok());
+    }
+}
+
+#[test]
+fn select_on_a_mapped_call_lists_one_pattern_per_row() {
+    let with_select = |select: &str| {
+        let source = format!("- pair: {{operands: [[a, b], [c, d]], select: {select}}}");
+        circuit("[[q], [q]]", "[[q], [q]]", &source).readouts()
+    };
+    assert!(with_select("[[{reject: 0}, {}], [{}, {reject: 0}]]").is_ok());
+    assert!(with_select("[]").is_ok());
+    for (select, message) in [
+        ("[{reject: 0}]", "select entry 0 must list one pattern per row"),
+        (
+            "[[{}, {}], [{reject: 0}]]",
+            "select entry 1: expected 2 row patterns, got 1",
+        ),
+    ] {
+        let error = with_select(select).unwrap_err();
+        assert!(error.contains(message), "{error}");
     }
 }

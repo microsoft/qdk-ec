@@ -317,10 +317,11 @@ In an inline YAML circuit, supply **one list per operand position**:
 - pair_parity: [[a, b, c], [u, v, w]]
 ```
 
-This is one call. It measures `(a,u)`, then `(b,v)`, then `(c,w)`, and
-returns the three outcomes followed by one `reject` bit. With `[[], []]`
-there are no rows or outcomes, but the call still has its flag. Omitting
-`map` (or setting it to `false`) keeps the ordinary flat, whole-call meaning.
+This is one call. It measures `(a,u)`, then `(b,v)`, then `(c,w)`. Each row
+raises its own `reject` flag, so the call returns six bits: for each row, its
+outcome and then its `reject`. With `[[], []]` there are no rows, so the call
+returns no bits. Omitting `map` (or setting it to `false`) keeps the ordinary
+flat, whole-call meaning.
 
 All mapped operands must be variadic. Their lists must have equal lengths;
 fixed inputs do not broadcast. At a shared input/output position, the block
@@ -337,11 +338,11 @@ not survive the row. A block cannot fill two positions in one row. Rows may
 reuse a block if every use retains it with the same block type; later rows
 see its updated state. Row order is logical, not a hardware timing constraint.
 
-`InstructionCall.action_rows` binds a call to these rows. `observe_count`
-counts one application of the action; `Circuit.readouts` counts the outcomes
-of the concrete call. Without a row count, a gadget implementing a mapped
-measurement preserves its readout equations but cannot assign their roles:
-`Readout.is_flag` is `None`.
+`InstructionCall.action_rows` binds a call to these rows. A gadget for a
+mapped instruction implements one row: its readouts are one row's outcomes,
+then that row's flags. So `observe_count` counts one row, and `Circuit.readouts`
+counts the bits of the concrete call. A mapped call's `select` gives one
+pattern per row; see [per-call `select`](../representations/yaml.md#per-call-select).
 
 ## A Complete Example: the Carbon Code
 

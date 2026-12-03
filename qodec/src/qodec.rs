@@ -708,7 +708,7 @@ mod tests {
                 layers[0].gadgets.get_mut("measure_z").unwrap().readouts[0].position = 1;
             }),
             ("inconsistent position or flag role", |layers| {
-                layers[0].gadgets.get_mut("measure_z").unwrap().readouts[0].is_flag = Some(true);
+                layers[0].gadgets.get_mut("measure_z").unwrap().readouts[0].is_flag = true;
             }),
         ]
     }

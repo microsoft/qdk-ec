@@ -9,6 +9,7 @@ pin that, since counting only observations silently shifts every later
 from __future__ import annotations
 
 import pathlib
+from collections.abc import MutableSequence
 
 import pytest
 
@@ -92,11 +93,31 @@ def test_mapped_readouts_use_bound_rows_not_declaration_count(tmp_path: pathlib.
     assert source.calls(parser=lambda text, target: [InstructionCall("measure", operands=[["a", 2]])]) == [call]
     assert source.blocks == ["a", "2"]
     assert measure.observe_count == 1
-    assert [type(r) for r in source.readouts] == [Outcome, Outcome, Flag, Flag]
+    assert [type(r) for r in source.readouts] == [Outcome, Flag, Outcome, Flag]
 
     encoding = Encoding(qodec.Code("one", [], ["X_0"], ["Z_0"]), support=["a"])
     gadget = qodec.Gadget(measure, source, inputs=[encoding], outputs=[encoding], readouts=[[], []])
-    assert [r.is_flag for r in gadget.readouts] == [None, None]
-    assert gadget.resolve("readouts[0].is_flag").value() is None
-    measure.map = False
     assert [r.is_flag for r in gadget.readouts] == [False, True]
+
+
+def test_mapped_select_lists_one_pattern_per_row() -> None:
+    from qodec.gadgets import Circuit
+    from qodec.instructions import Block, BlockOperand, InstructionCall
+
+    q = BlockOperand("q", is_variadic=True)
+    measure = qodec.Instruction("measure", map=True, inputs=[q], outputs=[q], flags=["reject"])
+    isa = qodec.InstructionSet("example", blocks=[Block("q", 1)], instructions=[measure])
+    call = Circuit(isa, "- measure: {operands: [[a, b]], select: [[{reject: 0}, {}]]}").calls()[0]
+    assert call.select == [[{"reject": 0}, {}]]
+    rows = call.select[0]
+    assert isinstance(rows, MutableSequence)
+    rows[1]["reject"] = 1
+    assert call.select == [[{"reject": 0}, {"reject": 1}]]
+    assert call.action_rows(isa) == [["a"], ["b"]]
+
+    with pytest.raises(ValueError, match="one pattern per row"):
+        InstructionCall("measure", operands=[["a", "b"]], select=[{"reject": 0}]).action_rows(isa)
+    with pytest.raises(ValueError, match="expected 2 row patterns, got 1"):
+        InstructionCall("measure", operands=[["a", "b"]], select=[[{}]]).action_rows(isa)
+    with pytest.raises(TypeError, match="a mapping or a list of per-row mappings"):
+        InstructionCall("measure", select=["reject"])  # type: ignore[list-item]

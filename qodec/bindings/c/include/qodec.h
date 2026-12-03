@@ -645,15 +645,20 @@ typedef struct {
 } QodecSelectConstraint;
 
 /**
- * Selection patterns over a call's own flags, in compressed-sparse-row form.
+ * One choice in a call's `select`, in compressed-sparse-row form.
  *
  * Pattern `pattern_index` uses the borrowed range
  * `constraints[offsets[pattern_index] .. offsets[pattern_index + 1]]`.
- * A pattern matches when every constraint matches; selection matches when any
- * pattern matches. `count == 0` imposes no constraint.
+ * A pattern matches when every constraint matches. An unmapped call's choice
+ * holds one pattern over its flags. A mapped call's choice holds one pattern
+ * per row, in row order, and matches when every row matches its pattern.
  * Do not read offsets when `count == 0` or constraints when `total == 0`.
  */
 typedef struct {
+  /**
+   * Whether this choice lists one pattern per row, the form a mapped call uses.
+   */
+  bool per_row;
   /**
    * How many patterns there are.
    */
@@ -670,6 +675,21 @@ typedef struct {
    * Total number of constraints. Zero when `count == 0`; otherwise `offsets[count]`.
    */
   size_t total;
+} QodecSelectChoice;
+
+/**
+ * Selection choices over a call's own flags. Selection matches when any
+ * choice matches; `count == 0` imposes no constraint.
+ */
+typedef struct {
+  /**
+   * How many choices there are.
+   */
+  size_t count;
+  /**
+   * The choices; null when `count` is zero.
+   */
+  const QodecSelectChoice *items;
 } QodecSelect;
 
 /**
@@ -691,7 +711,7 @@ typedef struct {
    */
   QodecArguments arguments;
   /**
-   * Selection patterns over this call's flags; empty when no selection is specified.
+   * Selection choices over this call's flags; empty when no selection is specified.
    */
   QodecSelect select;
 } QodecInstructionCall;
@@ -910,10 +930,10 @@ typedef struct {
   QodecStrings readout_names;
   /**
    * Number of `observe` outcomes declared by the implemented instruction.
-   * Per row if `implements.map`. If mapped and nonzero, the outcome/flag
-   * split cannot be inferred without call operands. Otherwise, `readout_index >= observe_count`
-   * identifies a flag. An incomplete draft may declare fewer readouts than
-   * outcomes, so this can exceed `readouts.count`.
+   * For a mapped instruction, the gadget implements one row, so this counts
+   * one row's outcomes. `readout_index >= observe_count` identifies a flag.
+   * An incomplete draft may declare fewer readouts than outcomes, so this
+   * can exceed `readouts.count`.
    */
   size_t observe_count;
   /**

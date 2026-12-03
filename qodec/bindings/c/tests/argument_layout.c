@@ -81,6 +81,10 @@ int main(void) {
            offsetof(QodecBlockLabel, name), offsetof(QodecBlockLabel, index),
            sizeof(QodecBlockLabels), _Alignof(QodecBlockLabels),
            offsetof(QodecBlockLabels, count), offsetof(QodecBlockLabels, items));
+    printf("select size=%zu items=%zu; choice size=%zu per_row=%zu count=%zu total=%zu; ",
+           sizeof(QodecSelect), offsetof(QodecSelect, items), sizeof(QodecSelectChoice),
+           offsetof(QodecSelectChoice, per_row), offsetof(QodecSelectChoice, count),
+           offsetof(QodecSelectChoice, total));
     printf("instruction size=%zu map=%zu; gadget size=%zu\n",
            sizeof(QodecInstruction), offsetof(QodecInstruction, map), sizeof(QodecGadget));
     return 0;
