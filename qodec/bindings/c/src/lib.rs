@@ -58,7 +58,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use qodec::{Action, ActionStep, BlockOperand, Instruction, Parameter, ParameterKind, Scalar};
-use qodec::{Argument, InstructionCall, Operand, SelectPattern};
+use qodec::{Argument, BlockLabel, InstructionCall, Operand, SelectPattern};
 use qodec::{Circuit, Encoding, Gadget};
 use qodec::{ParityTerm, ReferenceSegment};
 
@@ -1055,43 +1055,32 @@ fn empty_strings() -> QodecStrings {
 }
 
 fn build_operand(arena: &mut Arena, operand: &Operand) -> Result<QodecArgument, NulError> {
-    match operand {
-        Operand::Block(label) => Ok(QodecArgument {
-            name: std::ptr::null(),
-            value: match label {
-                qodec::BlockLabel::Index(index) => QodecArgumentValue::Qubit { index: *index as u64 },
-                qodec::BlockLabel::Name(name) => QodecArgumentValue::Text {
-                    value: arena.text(name)?,
-                },
-            },
-        }),
+    let value = match operand {
+        Operand::Block(BlockLabel::Index(index)) => QodecArgumentValue::Qubit { index: *index as u64 },
+        Operand::Block(BlockLabel::Name(name)) => QodecArgumentValue::Text {
+            value: arena.text(name)?,
+        },
         Operand::Group(group) => {
-            let labels = group
-                .iter()
-                .map(|label| {
-                    Ok::<_, NulError>(match label {
-                        qodec::BlockLabel::Index(index) => QodecBlockLabel {
-                            name: std::ptr::null(),
-                            index: *index as u64,
-                        },
-                        qodec::BlockLabel::Name(name) => QodecBlockLabel {
-                            name: arena.text(name)?,
-                            index: 0,
-                        },
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(QodecArgument {
-                name: std::ptr::null(),
-                value: QodecArgumentValue::Group {
-                    labels: run!(arena, labels, labels, QodecBlockLabels),
-                },
-            })
+            let mut labels = Vec::with_capacity(group.len());
+            for label in group {
+                let (name, index) = match label {
+                    BlockLabel::Index(index) => (std::ptr::null(), *index as u64),
+                    BlockLabel::Name(name) => (arena.text(name)?, 0),
+                };
+                labels.push(QodecBlockLabel { name, index });
+            }
+            QodecArgumentValue::Group {
+                labels: run!(arena, labels, labels, QodecBlockLabels),
+            }
         }
-    }
+    };
+    Ok(QodecArgument {
+        name: std::ptr::null(),
+        value,
+    })
 }
 
-fn build_argument(arena: &mut Arena, name: Option<&str>, argument: &Argument) -> Result<QodecArgument, NulError> {
+fn build_argument(arena: &mut Arena, name: &str, argument: &Argument) -> Result<QodecArgument, NulError> {
     let value = match argument {
         Argument::Qubit(qubit) => QodecArgumentValue::Qubit { index: *qubit as u64 },
         Argument::QubitList(qubits) => QodecArgumentValue::QubitList {
@@ -1109,10 +1098,7 @@ fn build_argument(arena: &mut Arena, name: Option<&str>, argument: &Argument) ->
         Argument::Readout(index) => QodecArgumentValue::Readout { index: *index as u64 },
     };
     Ok(QodecArgument {
-        name: match name {
-            Some(name) => arena.text(name)?,
-            None => std::ptr::null(),
-        },
+        name: arena.text(name)?,
         value,
     })
 }
@@ -1161,7 +1147,7 @@ fn build_call(arena: &mut Arena, call: &InstructionCall) -> Result<QodecInstruct
     let arguments_built: Vec<QodecArgument> = call
         .arguments
         .iter()
-        .map(|(name, argument)| build_argument(arena, Some(name), argument))
+        .map(|(name, argument)| build_argument(arena, name, argument))
         .collect::<Result<_, _>>()?;
     let arguments = run!(arena, arguments, arguments_built, QodecArguments);
 

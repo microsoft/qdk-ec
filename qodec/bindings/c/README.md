@@ -19,9 +19,8 @@ Run from the qodec directory, the one containing `examples/` and `tools/`:
 cargo build -p qodec-c --release
 ```
 
-Produces both linkable forms in the qdk-ec workspace's `target/release/`
-(`../target/release/` from the qodec directory), unless `CARGO_TARGET_DIR`
-selects another location:
+This produces both linkable forms in `target/release/` under the qodec
+directory, unless `CARGO_TARGET_DIR` selects another location:
 
 | Artifact | Use |
 | --- | --- |
@@ -34,20 +33,15 @@ custom target directory:
 
 ```bash
 cc -std=c11 -pedantic -Wall -Wextra -Werror -I bindings/c/include \
-    bindings/c/examples/demo.c ../target/release/libqodec_c.a \
+    bindings/c/examples/demo.c target/release/libqodec_c.a \
     -lpthread -ldl -lm -o /tmp/qodec-demo
 /tmp/qodec-demo examples/repetition3/repetition3.qodec.yaml
 ```
 
 For dynamic linking on Linux, replace the archive with
-`-L ../target/release -lqodec_c` and make `../target/release` available to the runtime
+`-L target/release -lqodec_c` and make `target/release` available to the runtime
 loader, for example through `LD_LIBRARY_PATH`. Native system libraries and
 loader settings differ by platform.
-
-The source CI runs the C compiler smoke test on Linux. Its current compiler
-flags and system libraries are Unix-style; passing it does not qualify the
-Windows/MSVC build or other platforms. The vcpkg consumer test checks x64 Linux,
-Windows/MSVC, and macOS.
 
 ### CMake package and vcpkg
 
@@ -358,22 +352,23 @@ independent of the package version and the on-disk `schema_version`.
 
 ## Testing
 
-From the repository root, build the static library before running the tests:
+From the qodec directory, build the C libraries before running the tests.
+Use the same Cargo target and profile for both commands:
 
 ```bash
 cargo build -p qodec-c
 cargo test -p qodec-c
 ```
 
-[tests/abi_test.rs](tests/abi_test.rs) traverses the projection from Rust.
-[tests/c_smoke_test.rs](tests/c_smoke_test.rs) runs on Linux and compiles the demo with
-`-std=c11 -pedantic -Wall -Wextra -Werror`, runs it on fixtures and checks the
-output, exercising agreement between the header and library.
+[tests/c_smoke_test.rs](tests/c_smoke_test.rs) compiles and runs the demo on
+Linux and macOS with `cc` (or `CC`) and the static library, and on Windows
+with MSVC and the DLL. It checks mixed numeric/text labels and empty groups
+through the generated header, and compares C sizes and field offsets with Rust.
+[tests/abi_test.rs](tests/abi_test.rs) also checks that unloading a second
+qodec leaves the first qodec's grouped labels readable.
 [tests/header_test.rs](tests/header_test.rs) checks that the cbindgen output
-matches the checked-in header. The Rust ABI and header tests run on every CI
-platform; they do not qualify a compiled C caller outside Linux. On Linux the
-smoke test requires a C compiler and the static library; the header check always
-requires `cbindgen`. Missing prerequisites fail rather than skip these checks.
+matches the checked-in header. These tests require a C compiler and `cbindgen`;
+missing prerequisites fail the checks.
 
 The `qodec-vcpkg` CI job builds qodec from the port's pinned source, installs it,
 then builds and runs [tests/cmake-consumer](tests/cmake-consumer) as C and C++ on

@@ -113,40 +113,29 @@ impl InstructionCall {
                 self.operands.len()
             ));
         }
-        let groups = self
-            .operands
-            .iter()
-            .enumerate()
-            .map(|(i, operand)| match operand {
-                Operand::Group(group) => Ok(group.as_slice()),
-                Operand::Block(_) => Err(format!("call '{}': operand {i} must be a group", self.mnemonic)),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let len = groups[0].len();
-        if groups.iter().any(|g| g.len() != len) {
+        if let Some(i) = self.operands.iter().position(|op| matches!(op, Operand::Block(_))) {
+            return Err(format!("call '{}': operand {i} must be a group", self.mnemonic));
+        }
+        let rows = self.operands[0].labels().len();
+        if self.operands.iter().any(|op| op.labels().len() != rows) {
             return Err(format!(
                 "call '{}': mapped groups must have equal lengths",
                 self.mnemonic
             ));
         }
-        self.check_mapped_labels(instruction, &groups, len)?;
-        Ok(len)
+        self.check_mapped_labels(instruction, rows)?;
+        Ok(rows)
     }
 
-    fn check_mapped_labels(
-        &self,
-        instruction: &crate::Instruction,
-        groups: &[&[BlockLabel]],
-        rows: usize,
-    ) -> Result<(), String> {
+    fn check_mapped_labels(&self, instruction: &crate::Instruction, rows: usize) -> Result<(), String> {
         let mut seen = BTreeMap::new();
         for row in 0..rows {
-            for (position, group) in groups.iter().enumerate() {
+            for (position, operand) in self.operands.iter().enumerate() {
                 let retained = instruction
                     .inputs
                     .get(position)
                     .filter(|input| Some(*input) == instruction.outputs.get(position));
-                let label = &group[row];
+                let label = &operand.labels()[row];
                 if let Some((previous_row, previous_type)) = seen.insert(label.label(), (row, retained))
                     && (row == previous_row || retained.is_none() || previous_type != retained)
                 {

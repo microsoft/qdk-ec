@@ -127,19 +127,18 @@ directory; its own `Cargo.lock` keeps dependency resolution separate from the
 repository workspace:
 
 ```bash
-cargo fmt --workspace -- --check
+cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D clippy::pedantic
 cargo build --locked -p qodec-c
 cargo test --locked --workspace --exclude qodec-python --all-features
 ```
 
 Run formatting and Clippy across all three crates. The Python binding has no
-Rust test target; its behavior is covered by the Python checks below. Build the
-C static library before its Linux smoke tests, using the same profile and target
-as the tests. The Rust ABI and generated
-[header](../../qodec/bindings/c/include/qodec.h) checks run on all CI platforms;
-compiled C callers are qualified only on Linux. Python runtime behavior is
-tested through `pytest`, not the Rust suite.
+Rust test target; `pytest` checks its runtime behavior. Build the C libraries
+with the same profile and target as the tests. The native C caller uses the
+static library on Linux and macOS, and the DLL and its import library on
+Windows/MSVC. Each platform checks the C and Rust layouts against the generated
+[header](../../qodec/bindings/c/include/qodec.h).
 
 From [qodec/bindings/python/](../../qodec/bindings/python), with the Python environment set:
 

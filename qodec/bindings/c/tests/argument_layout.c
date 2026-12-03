@@ -50,6 +50,9 @@ _Static_assert(sizeof(QodecParity) == 32, "QodecParity size changed");
 _Static_assert(sizeof(QodecReference) == 24, "QodecReference size changed");
 _Static_assert(sizeof(QodecArgument) == 48, "QodecArgument size changed");
 _Static_assert(sizeof(QodecArgumentValue) == 40, "QodecArgumentValue size changed");
+_Static_assert(offsetof(QodecArgumentValue, group.labels) == 8, "Group payload moved");
+_Static_assert(sizeof(QodecBlockLabel) == 16 && offsetof(QodecBlockLabel, index) == 8, "Block label changed");
+_Static_assert(sizeof(QodecBlockLabels) == 16 && offsetof(QodecBlockLabels, items) == 8, "Label column changed");
 
 _Static_assert(offsetof(QodecStrings, count) == 0, "QodecStrings.count moved");
 _Static_assert(offsetof(QodecStrings, offsets) == 8, "QodecStrings.offsets moved");
@@ -69,9 +72,16 @@ _Static_assert(offsetof(QodecAction, tag) == 0, "QodecAction.tag moved");
 #endif
 
 int main(void) {
-    printf("value size=%zu align=%zu payload=%zu; argument size=%zu align=%zu value=%zu; Boolean tag=%u\n",
+    printf("value size=%zu align=%zu payload=%zu; argument size=%zu align=%zu value=%zu; Boolean tag=%u; ",
            sizeof(QodecArgumentValue), _Alignof(QodecArgumentValue), offsetof(QodecArgumentValue, boolean.value),
            sizeof(QodecArgument), _Alignof(QodecArgument), offsetof(QodecArgument, value),
            (unsigned)QodecArgumentValue_Boolean);
+    printf("label size=%zu align=%zu name=%zu index=%zu; column size=%zu align=%zu count=%zu items=%zu; ",
+           sizeof(QodecBlockLabel), _Alignof(QodecBlockLabel),
+           offsetof(QodecBlockLabel, name), offsetof(QodecBlockLabel, index),
+           sizeof(QodecBlockLabels), _Alignof(QodecBlockLabels),
+           offsetof(QodecBlockLabels, count), offsetof(QodecBlockLabels, items));
+    printf("instruction size=%zu map=%zu; gadget size=%zu\n",
+           sizeof(QodecInstruction), offsetof(QodecInstruction, map), sizeof(QodecGadget));
     return 0;
 }

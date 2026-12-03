@@ -57,6 +57,7 @@ fn map_requires_equal_explicit_groups_and_nonaliased_row_positions() {
         ("[a, [b]]", "must be a group"),
         ("[[a, b], [c]]", "equal lengths"),
         ("[[7], ['7']]", "cannot be reused"),
+        ("[[a, a], [a, b]]", "row 0, operand 1"),
     ] {
         let source = circuit("[[q], [q]]", "[[q], [q]]", &format!("- pair: {operands}"));
         assert!(source.readouts().unwrap_err().contains(message));
@@ -65,8 +66,20 @@ fn map_requires_equal_explicit_groups_and_nonaliased_row_positions() {
 
 #[test]
 fn map_checks_shared_widths_and_does_not_broadcast() {
-    for (inputs, outputs) in [("[]", "[]"), ("[q]", "[[q]]"), ("[[wide]]", "[[q]]")] {
-        assert!(circuit(inputs, outputs, "[]").instruction_set.validate().is_err());
+    for (inputs, outputs, message) in [
+        ("[]", "[]", "at least one operand group"),
+        ("[q]", "[[q]]", "all operands must be variadic"),
+        ("[[wide]]", "[[q]]", "widths differ at operand 0"),
+        ("[[q]]", "[[q], [missing]]", "unknown block type 'missing'"),
+        ("[[q], [missing]]", "[[q]]", "unknown block type 'missing'"),
+    ] {
+        assert!(
+            circuit(inputs, outputs, "[]")
+                .instruction_set
+                .validate()
+                .unwrap_err()
+                .contains(message)
+        );
     }
     let prep = circuit("[[q]]", "[[q], [q]]", "- pair: [[a, a], [b, c]]");
     assert!(prep.readouts().is_ok());

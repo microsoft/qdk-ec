@@ -112,11 +112,15 @@ fn arguments(run: &QodecArguments) -> &[QodecArgument] {
     unsafe { std::slice::from_raw_parts(run.items, run.count) }
 }
 
-fn group_labels(run: &QodecBlockLabels) -> &[QodecBlockLabel] {
-    if run.count == 0 {
+fn group_labels(operand: &QodecArgument) -> &[QodecBlockLabel] {
+    let QodecArgumentValue::Group { labels } = &operand.value else {
+        panic!("expected a mapped column");
+    };
+    if labels.count == 0 {
+        assert!(labels.items.is_null());
         return &[];
     }
-    unsafe { std::slice::from_raw_parts(run.items, run.count) }
+    unsafe { std::slice::from_raw_parts(labels.items, labels.count) }
 }
 
 fn indices(run: &QodecIndices) -> &[u64] {
@@ -228,26 +232,32 @@ fn write_projection_bundle(documents: [serde_json::Value; 4]) -> (tempfile::Temp
 }
 
 #[test]
-fn mapped_call_preserves_column_boundaries_and_label_kinds() {
-    let mut docs = projection_documents();
-    docs[2]["bottom"] = serde_json::json!({"name":"bottom","blocks":{"q":1},"instructions":[
-        {"mnemonic":"pair","description":"","map":true,"in":[["q"],["q"]],"out":[["q"],["q"]]}
-    ]});
-    docs[3]["body"]["circuit"] = serde_json::json!([{"pair":[[7,"seven"],["x",0]]}]);
-    let (_directory, path) = write_projection_bundle(docs);
-    with_view(path.to_str().unwrap(), |root| {
+fn mapped_columns_borrow_their_labels_from_the_loaded_root() {
+    const FIXTURE: &str = "tests/fixtures/mapped.qodec.yaml";
+    with_view(FIXTURE, |root| {
         assert!(instruction(&layers(root)[1], "pair").map);
-        let circuit = &gadgets(&layers(root)[0])[0].circuit;
-        let columns = arguments(&calls(&circuit.calls)[0].operands);
-        assert_eq!(columns.len(), 2);
-        let QodecArgumentValue::Group { labels } = &columns[0].value else {
-            panic!("expected a mapped column")
+        let circuit = &find(&layers(root)[0], "walk").circuit;
+        assert!(circuit.error.is_null(), "{:?}", string_at(circuit.error));
+        let [pair, empty] = calls(&circuit.calls) else {
+            panic!("expected two calls");
         };
-        let labels = group_labels(labels);
-        assert_eq!(labels.len(), 2);
-        assert!(labels[0].name.is_null());
-        assert_eq!(labels[0].index, 7);
-        assert_eq!(string_at(labels[1].name).as_deref(), Some("seven"));
+        let [left, right] = arguments(&pair.operands) else {
+            panic!("expected two columns");
+        };
+        let (left, right) = (group_labels(left), group_labels(right));
+        let empty_columns = arguments(&empty.operands);
+        assert_eq!(empty_columns.len(), 2);
+        assert!(empty_columns.iter().all(|column| group_labels(column).is_empty()));
+
+        // Loading and unloading a second root must not invalidate either column.
+        drop(LoadedView::load(FIXTURE));
+        let ([seven, name], [x, zero]) = (left, right) else {
+            panic!("expected two rows");
+        };
+        assert!(seven.name.is_null() && zero.name.is_null());
+        assert_eq!((seven.index, zero.index), (7, 0));
+        assert_eq!(string_at(name.name).as_deref(), Some("seven"));
+        assert_eq!(string_at(x.name).as_deref(), Some("x"));
     });
 }
 
@@ -621,8 +631,8 @@ fn read_argument_storage(argument: &QodecArgument) {
         QodecArgumentValue::QubitList { qubits } => {
             let _ = indices(&qubits);
         }
-        QodecArgumentValue::Group { labels } => {
-            for label in group_labels(&labels) {
+        QodecArgumentValue::Group { .. } => {
+            for label in group_labels(argument) {
                 let _ = string_at(label.name);
             }
         }
