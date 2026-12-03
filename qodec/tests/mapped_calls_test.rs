@@ -1,0 +1,79 @@
+use qodec::{Circuit, CircuitReadout, InstructionSet};
+
+fn circuit(inputs: &str, outputs: &str, source: &str) -> Circuit {
+    let isa = format!(
+        "name: example\nblocks: {{q: 1, other: 1, wide: 2}}\ninstructions:\n\
+         - mnemonic: pair\n  description: Test instruction\n  map: true\n  in: {inputs}\n  out: {outputs}\n  \
+         action: [{{observe: Z_0}}, {{observe: X_1}}]\n  flags: [reject]\n"
+    );
+    Circuit {
+        instruction_set: serde_yaml::from_str::<InstructionSet>(&isa).unwrap().into(),
+        source: source.into(),
+        format: Some("yaml".into()),
+    }
+}
+
+#[test]
+fn map_zips_by_position_and_finishes_each_rows_action_before_the_next() {
+    let source = circuit("[[q], [q]]", "[[q], [q]]", "- pair: [[0, b], [b, c]]\n- pair: [[], []]");
+    let calls = source.calls().unwrap();
+    let rows = calls[0].action_rows(&source.instruction_set).unwrap();
+    let rows: Vec<Vec<_>> = rows
+        .into_iter()
+        .map(|row| row.iter().map(|label| label.label()).collect())
+        .collect();
+    assert_eq!(rows, [["0", "b"], ["b", "c"]]);
+    assert_eq!(source.blocks().unwrap(), ["0", "b", "c"]);
+    let record: Vec<_> = source
+        .readouts()
+        .unwrap()
+        .into_iter()
+        .map(|r| match r {
+            CircuitReadout::Outcome {
+                instruction,
+                observable,
+            } => (instruction, observable.0),
+            CircuitReadout::Flag { instruction, name } => (instruction, name),
+        })
+        .collect();
+    assert_eq!(
+        record,
+        [
+            (0, "Z_0"),
+            (0, "X_1"),
+            (0, "Z_0"),
+            (0, "X_1"),
+            (0, "reject"),
+            (1, "reject")
+        ]
+        .map(|(i, s)| (i, s.to_owned()))
+    );
+}
+
+#[test]
+fn map_requires_equal_explicit_groups_and_nonaliased_row_positions() {
+    for (operands, message) in [
+        ("[[a]]", "expected 2 operand groups"),
+        ("[a, [b]]", "must be a group"),
+        ("[[a, b], [c]]", "equal lengths"),
+        ("[[7], ['7']]", "cannot be reused"),
+    ] {
+        let source = circuit("[[q], [q]]", "[[q], [q]]", &format!("- pair: {operands}"));
+        assert!(source.readouts().unwrap_err().contains(message));
+    }
+}
+
+#[test]
+fn map_checks_shared_widths_and_does_not_broadcast() {
+    for (inputs, outputs) in [("[]", "[]"), ("[q]", "[[q]]"), ("[[wide]]", "[[q]]")] {
+        assert!(circuit(inputs, outputs, "[]").instruction_set.validate().is_err());
+    }
+    let prep = circuit("[[q]]", "[[q], [q]]", "- pair: [[a, a], [b, c]]");
+    assert!(prep.readouts().is_ok());
+    for (inputs, outputs) in [("[]", "[[q]]"), ("[[q]]", "[]"), ("[[q]]", "[[other]]")] {
+        let repeated = circuit(inputs, outputs, "- pair: [[a, a]]");
+        assert!(repeated.readouts().unwrap_err().contains("cannot be reused"));
+        let distinct = circuit(inputs, outputs, "- pair: [[a, b]]");
+        assert!(distinct.readouts().is_ok());
+    }
+}

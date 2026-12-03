@@ -33,7 +33,7 @@ pub(super) enum Value<'model> {
     ReadoutSpec {
         spec: &'model super::model::ReadoutSpec,
         position: usize,
-        observe_count: usize,
+        observe_count: Option<usize>,
     },
     Reference(&'model Reference),
     Sequence(Sequence<'model>),
@@ -51,7 +51,7 @@ macro_rules! sequence_views {
         pub(super) enum Sequence<'model> {
             $($variant(&'model [$item]),)*
             #[allow(dead_code, reason = "This shared view is constructed by the Python navigation adapter.")]
-            ReadoutSpecs(&'model [super::model::ReadoutSpec], usize),
+            ReadoutSpecs(&'model [super::model::ReadoutSpec], Option<usize>),
         }
 
         impl<'model> Sequence<'model> {
@@ -269,6 +269,7 @@ impl<'model> Value<'model> {
             (Self::Instruction(value), "description") => Self::Str(&value.description),
             (Self::Instruction(value), "in") => Self::Sequence(Sequence::Operands(&value.inputs)),
             (Self::Instruction(value), "out") => Self::Sequence(Sequence::Operands(&value.outputs)),
+            (Self::Instruction(value), "map") => Self::Bool(value.map),
             (Self::Instruction(value), "parameters") => Self::Sequence(Sequence::Parameters(&value.parameters)),
             (Self::Instruction(value), "flags") => Self::strings(&value.flags),
             (Self::Instruction(value), "action") => Self::Sequence(Sequence::Actions(&value.action)),
@@ -331,7 +332,7 @@ impl<'model> Value<'model> {
             (Self::Condition(value), "invert") => Self::Bool(value.invert),
             (Self::Readout(value), "position") => Self::Int(value.position as i128),
             (Self::Readout(value), "name") => Self::optional(value.name.as_deref()),
-            (Self::Readout(value), "is_flag") => Self::Bool(value.is_flag),
+            (Self::Readout(value), "is_flag") => value.is_flag.map_or(Self::None, Self::Bool),
             (Self::Readout(value), "equation") => Self::Sequence(Sequence::Terms(&value.equation)),
             (Self::ReadoutSpec { position, .. }, "position") => Self::Int(*position as i128),
             (Self::ReadoutSpec { spec, .. }, "name") => Self::optional(spec.name.as_deref()),
@@ -342,7 +343,7 @@ impl<'model> Value<'model> {
                     ..
                 },
                 "is_flag",
-            ) => Self::Bool(position >= observe_count),
+            ) => observe_count.map_or(Self::None, |count| Self::Bool(*position >= count)),
             (Self::ReadoutSpec { spec, .. }, "equation") => Self::Sequence(Sequence::Terms(&spec.equation)),
             (Self::Reference(value), "path") => Self::Str(value.path()),
             _ => return None,

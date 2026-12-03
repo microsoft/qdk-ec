@@ -295,6 +295,54 @@ Example call sites (illustrative pseudocode):
 
 For variadic instructions with caller-supplied Paulis, the boundary range depends on the number of blocks actually passed. If the caller passes 2 carbon blocks (4 qubits, indices 0–3), index 4 is outside that range and may be used only after an unconditional `stabilize` introduces it. The `mpp` action above has no such preparation, so its supplied Pauli cannot reference index 4. The schema cannot check the actual call statically; consumers must validate its indices and temporary-qubit preparation order.
 
+### Map the whole action over groups
+
+To measure each pair rather than one product across all blocks, declare
+`map: true`. Here `q` encodes one qubit:
+
+```yaml
+mnemonic: pair_parity
+description: Measure the Z parity of each pair.
+in:  [[q], [q]]
+out: [[q], [q]]
+map: true
+action:
+  - observe: Z_0 Z_1
+flags: [reject]
+```
+
+In an inline YAML circuit, supply **one list per operand position**:
+
+```yaml
+- pair_parity: [[a, b, c], [u, v, w]]
+```
+
+This is one call. It measures `(a,u)`, then `(b,v)`, then `(c,w)`, and
+returns the three outcomes followed by one `reject` bit. With `[[], []]`
+there are no rows or outcomes, but the call still has its flag. Omitting
+`map` (or setting it to `false`) keeps the ordinary flat, whole-call meaning.
+
+All mapped operands must be variadic. Their lists must have equal lengths;
+fixed inputs do not broadcast. At a shared input/output position, the block
+width must match. Extra output positions are fresh, and extra input positions
+are consumed. For example, `in: [[q]]`, `out: [[q], [q]]`, and
+`action: [{stabilize: Z_1}]` keep the first block and prepare the second in
+each row. An output-only instruction gets its row count from its output lists.
+A mapped instruction with no operand positions has no row count and is invalid.
+
+The whole action runs in order for each row. Its indices count the qubits in
+one block per position, not all the blocks in a group. Guards can use only
+earlier outcomes in that row; parameters are shared, and temporary qubits do
+not survive the row. A block cannot fill two positions in one row. Rows may
+reuse a block if every use retains it with the same block type; later rows
+see its updated state. Row order is logical, not a hardware timing constraint.
+
+`InstructionCall.action_rows` binds a call to these rows. `observe_count`
+counts one application of the action; `Circuit.readouts` counts the outcomes
+of the concrete call. Without a row count, a gadget implementing a mapped
+measurement preserves its readout equations but cannot assign their roles:
+`Readout.is_flag` is `None`.
+
 ## A Complete Example: the Carbon Code
 
 The [[12,2,4]] carbon code encodes 2 logical qubits per block. Here is an instruction set for it:

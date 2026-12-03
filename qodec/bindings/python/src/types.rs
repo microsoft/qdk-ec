@@ -328,6 +328,7 @@ impl PyInstruction {
         description = String::new(),
         inputs = Vec::new(),
         outputs = Vec::new(),
+        map = false,
         flags = Vec::new(),
         parameters = Vec::new(),
         action = Vec::new(),
@@ -339,6 +340,7 @@ impl PyInstruction {
         description: String,
         inputs: Vec<PyRef<'_, PyBlockOperand>>,
         outputs: Vec<PyRef<'_, PyBlockOperand>>,
+        map: bool,
         flags: Vec<String>,
         parameters: Vec<PyRef<'_, PyParameter>>,
         action: Vec<Bound<'_, PyAny>>,
@@ -357,6 +359,7 @@ impl PyInstruction {
                 description,
                 inputs: inputs.iter().map(|operand| operand.inner.clone()).collect(),
                 outputs: outputs.iter().map(|operand| operand.inner.clone()).collect(),
+                map,
                 flags,
                 parameters,
                 action: action_steps,
@@ -378,6 +381,16 @@ impl PyInstruction {
     #[setter]
     fn set_description(&mut self, value: String) {
         self.inner.description = value;
+    }
+
+    #[getter]
+    fn map(&self) -> bool {
+        self.inner.map
+    }
+
+    #[setter]
+    fn set_map(&mut self, value: bool) {
+        self.inner.map = value;
     }
 
     #[getter]
@@ -435,7 +448,7 @@ impl PyInstruction {
         Ok(())
     }
 
-    /// How many outcome bits this instruction's ``observe:`` actions produce.
+    /// How many outcome bits one application of the action produces.
     #[getter]
     fn observe_count(&self) -> usize {
         self.inner.observe_count()
@@ -1257,15 +1270,14 @@ impl PyInstructionCall {
             .operands
             .iter()
             .map(|value| {
-                if value.bind(py).is_instance_of::<pyo3::types::PyBool>() {
-                    return Err(PyValueError::new_err(
-                        "operands must be non-negative integers or strings",
-                    ));
-                }
-                if let Ok(index) = value.extract::<usize>(py) {
-                    Ok(qodec::Operand::Index(index))
+                if let Ok(group) = value.bind(py).cast::<pyo3::types::PyList>() {
+                    group
+                        .iter()
+                        .map(|item| block_label_from_py(&item))
+                        .collect::<PyResult<_>>()
+                        .map(qodec::Operand::Group)
                 } else {
-                    value.extract::<String>(py).map(qodec::Operand::Name)
+                    block_label_from_py(value.bind(py)).map(qodec::Operand::Block)
                 }
             })
             .collect::<PyResult<_>>()?;
@@ -1276,6 +1288,20 @@ impl PyInstructionCall {
             select: self.select.clone(),
         })
     }
+}
+
+fn block_label_from_py(value: &Bound<'_, PyAny>) -> PyResult<qodec::BlockLabel> {
+    if !value.is_instance_of::<pyo3::types::PyBool>() {
+        if let Ok(index) = value.extract::<usize>() {
+            return Ok(qodec::BlockLabel::Index(index));
+        }
+        if let Ok(name) = value.extract::<String>() {
+            return Ok(qodec::BlockLabel::Name(name));
+        }
+    }
+    Err(PyValueError::new_err(
+        "operands must be non-negative integers or strings (or groups of these labels)",
+    ))
 }
 
 fn argument_from_py(value: &Bound<'_, PyAny>) -> PyResult<qodec::Argument> {
@@ -1332,8 +1358,20 @@ pub(crate) fn instruction_call_to_py(call: &qodec::InstructionCall) -> PyInstruc
 /// an `int`, a block name stays a `str`.
 fn operand_to_py(py: Python<'_>, operand: &qodec::Operand) -> Py<PyAny> {
     match operand {
-        qodec::Operand::Index(index) => (*index).into_py_any(py).expect("usize into Python should not fail"),
-        qodec::Operand::Name(name) => name
+        qodec::Operand::Block(label) => block_label_to_py(py, label),
+        qodec::Operand::Group(group) => group
+            .iter()
+            .map(|label| block_label_to_py(py, label))
+            .collect::<Vec<_>>()
+            .into_py_any(py)
+            .expect("Python labels into list"),
+    }
+}
+
+fn block_label_to_py(py: Python<'_>, label: &qodec::BlockLabel) -> Py<PyAny> {
+    match label {
+        qodec::BlockLabel::Index(index) => (*index).into_py_any(py).expect("usize into Python should not fail"),
+        qodec::BlockLabel::Name(name) => name
             .clone()
             .into_py_any(py)
             .expect("String into Python should not fail"),
@@ -1347,7 +1385,7 @@ fn operand_to_py(py: Python<'_>, operand: &qodec::Operand) -> Py<PyAny> {
 /// becomes `bool`; `Text(String)`
 /// becomes `str`; `StringList(Vec<String>)` becomes `list[str]`.
 /// Callback scalar integers become `Integer`; numeric block operands become
-/// `Operand::Index` independently of arguments.
+/// `BlockLabel::Index` independently of arguments.
 fn argument_to_py(py: Python<'_>, argument: &qodec::Argument) -> Py<PyAny> {
     match argument {
         qodec::Argument::Qubit(q) => (*q).into_py_any(py).expect("usize into Python should not fail"),
@@ -1465,6 +1503,17 @@ impl PyInstructionCall {
     #[setter]
     fn set_operands(&mut self, values: Vec<Py<PyAny>>) {
         self.operands = values;
+    }
+
+    fn action_rows(&self, py: Python<'_>, instruction_set: &PyInstructionSet) -> PyResult<Vec<Vec<Py<PyAny>>>> {
+        let call = self.record_call(py)?;
+        let rows = call
+            .action_rows(&instruction_set.to_arc(py))
+            .map_err(PyValueError::new_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| row.into_iter().map(|label| block_label_to_py(py, label)).collect())
+            .collect())
     }
 
     #[setter]

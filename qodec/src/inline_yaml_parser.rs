@@ -16,10 +16,11 @@
 //! - tick: []
 //! ```
 //!
-//! An operand is a scalar block label (an integer or a name).
+//! An operand is a scalar block label (an integer or a name), or an ordered
+//! group of such labels for one position of a mapped instruction.
 //! The list shorthand starts with block operands, followed by named argument
 //! values. No argument name is reserved; selection uses the object form.
-use crate::{Argument, InstructionCall, Operand, SelectPattern};
+use crate::{Argument, BlockLabel, InstructionCall, Operand, SelectPattern};
 use std::collections::BTreeMap;
 
 /// Parse a YAML-sequence source string into a sequence of [`InstructionCall`]s.
@@ -171,15 +172,25 @@ fn parse_arguments(
     Ok(())
 }
 
-/// Parse one positional operand: a scalar block id (an integer index or a block name).
 fn parse_operand_value(mnemonic: &str, value: &serde_yaml::Value) -> Result<Operand, String> {
+    if let Some(group) = value.as_sequence() {
+        return group
+            .iter()
+            .map(|member| parse_label(mnemonic, member))
+            .collect::<Result<_, _>>()
+            .map(Operand::Group);
+    }
+    parse_label(mnemonic, value).map(Operand::Block)
+}
+
+fn parse_label(mnemonic: &str, value: &serde_yaml::Value) -> Result<BlockLabel, String> {
     if let Some(i) = value.as_u64() {
         let index = usize::try_from(i)
             .map_err(|_| format!("inline source for {mnemonic:?}: operand index {i} out of range"))?;
-        return Ok(Operand::Index(index));
+        return Ok(BlockLabel::Index(index));
     }
     if let Some(s) = value.as_str() {
-        return Ok(Operand::Name(s.to_owned()));
+        return Ok(BlockLabel::Name(s.to_owned()));
     }
     Err(format!(
         "inline source for {mnemonic:?}: an operand must be an integer index or a block name"
@@ -318,9 +329,13 @@ fn emit_inline_yaml(calls: &[InstructionCall]) -> Result<String, String> {
 
 #[cfg(test)]
 fn operand_to_yaml(operand: &Operand) -> serde_yaml::Value {
+    let label_to_yaml = |label: &BlockLabel| match label {
+        BlockLabel::Index(index) => serde_yaml::Value::Number((*index as u64).into()),
+        BlockLabel::Name(name) => serde_yaml::Value::String(name.clone()),
+    };
     match operand {
-        Operand::Index(index) => serde_yaml::Value::Number((*index as u64).into()),
-        Operand::Name(name) => serde_yaml::Value::String(name.clone()),
+        Operand::Block(label) => label_to_yaml(label),
+        Operand::Group(group) => serde_yaml::Value::Sequence(group.iter().map(label_to_yaml).collect()),
     }
 }
 
@@ -376,10 +391,10 @@ mod tests {
         let calls = parse_inline_yaml(src).unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].mnemonic, "cx");
-        assert_eq!(calls[0].operands, vec![Operand::Index(0), Operand::Index(1)]);
+        assert_eq!(calls[0].operands, vec![Operand::from(0), Operand::from(1)]);
         assert!(calls[0].arguments.is_empty());
         assert_eq!(calls[1].mnemonic, "rotate_z");
-        assert_eq!(calls[1].operands, vec![Operand::Index(2)]);
+        assert_eq!(calls[1].operands, vec![Operand::from(2)]);
         assert_eq!(calls[1].arguments["theta"], Argument::Text("pi".to_owned()));
     }
 
@@ -394,7 +409,7 @@ mod tests {
     fn multiple_argument_pairs() {
         let calls = parse_inline_yaml("- gate: [0, alpha: a, beta: b]\n").unwrap();
         let call = &calls[0];
-        assert_eq!(call.operands, vec![Operand::Index(0)]);
+        assert_eq!(call.operands, vec![Operand::from(0)]);
         assert_eq!(call.arguments["alpha"], Argument::Text("a".to_owned()));
         assert_eq!(call.arguments["beta"], Argument::Text("b".to_owned()));
     }
@@ -410,7 +425,7 @@ mod tests {
         let src = "- measure_z: [1]\n- correct_z: [0, c: \"circuit.readouts[0]\"]\n";
         let calls = parse_inline_yaml(src).unwrap();
         let call = &calls[1];
-        assert_eq!(call.operands, vec![Operand::Index(0)]);
+        assert_eq!(call.operands, vec![Operand::from(0)]);
         assert_eq!(call.arguments["c"], Argument::Readout(0));
         let emitted = emit_inline_yaml(&calls).unwrap();
         let reparsed = parse_inline_yaml(&emitted).unwrap();
@@ -481,7 +496,7 @@ mod tests {
         let calls = parse_inline_yaml(src).unwrap();
         assert_eq!(calls.len(), 1);
         let call = &calls[0];
-        assert_eq!(call.operands, vec![Operand::Index(3)]);
+        assert_eq!(call.operands, vec![Operand::from(3)]);
         assert_eq!(call.select.len(), 1);
         assert_eq!(call.select[0]["ancilla1_reject"], 0);
     }
@@ -546,7 +561,7 @@ mod tests {
     fn a_block_operand_may_be_a_name() {
         assert_eq!(
             only_call("- gate: [c4]\n").operands,
-            vec![Operand::Name("c4".to_owned())]
+            vec![Operand::from("c4".to_owned())]
         );
     }
 
@@ -657,7 +672,7 @@ mod tests {
         let source = "- select: {operands: [3], arguments: {select: 1}, select: [{select: 0}]}";
         let call = only_call(source);
         assert_eq!(call.mnemonic, "select");
-        assert_eq!(call.operands, vec![Operand::Index(3)]);
+        assert_eq!(call.operands, vec![Operand::from(3)]);
         assert_eq!(call.arguments["select"], Argument::Integer(1));
         assert_eq!(call.select, vec![BTreeMap::from([("select".to_owned(), 0)])]);
         let emitted = emit_inline_yaml(std::slice::from_ref(&call)).unwrap();

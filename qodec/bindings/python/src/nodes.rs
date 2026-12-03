@@ -287,7 +287,7 @@ impl Query<'_> {
                             object,
                             Value::Sequence(Sequence::ReadoutSpecs(
                                 &gadget.readouts,
-                                gadget.implements.borrow(py).inner.observe_count(),
+                                gadget.implements.borrow(py).inner.static_observe_count(),
                             )),
                             start,
                         );
@@ -502,7 +502,7 @@ fn native_to_py(py: Python<'_>, value: Value<'_>) -> PyResult<Py<PyAny>> {
         } => PyReadout {
             inner: model::Readout {
                 position,
-                is_flag: position >= observe_count,
+                is_flag: observe_count.map(|count| position >= count),
                 name: spec.name.clone(),
                 equation: spec.equation.clone(),
             },

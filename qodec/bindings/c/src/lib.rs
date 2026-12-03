@@ -64,7 +64,7 @@ use qodec::{ParityTerm, ReferenceSegment};
 
 /// ABI revision. Bump for any breaking change to a signature, symbol, struct
 /// layout or calling convention below.
-pub const QODEC_ABI_VERSION: u32 = 1;
+pub const QODEC_ABI_VERSION: u32 = 2;
 
 /// The call succeeded.
 pub const QODEC_STATUS_OK: i32 = 0;
@@ -334,6 +334,8 @@ pub struct QodecInstruction {
     pub action: QodecActionSteps,
     /// Free-form annotations as JSON object text, including `{}` when empty.
     pub metadata_json: *const c_char,
+    /// Apply the action once per zipped row, in order.
+    pub map: bool,
 }
 
 /// A borrowed run of instructions, in declaration order.
@@ -394,6 +396,26 @@ pub struct QodecEncodings {
     pub items: *const QodecEncoding,
 }
 
+/// One label in a mapped operand group. A null name selects the numeric index.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QodecBlockLabel {
+    /// The text label, or null for a numeric label.
+    pub name: *const c_char,
+    /// The numeric label when name is null.
+    pub index: u64,
+}
+
+/// One mapped column of labels, in row order.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QodecBlockLabels {
+    /// Number of rows.
+    pub count: usize,
+    /// The labels; null for an empty column.
+    pub items: *const QodecBlockLabel,
+}
+
 /// A block label or an argument value supplied at a call site.
 ///
 /// Used by both `QodecInstructionCall.operands` and
@@ -422,6 +444,8 @@ pub enum QodecArgumentValue {
     Readout { index: u64 },
     /// A Boolean literal, distinct from integer literals 0 and 1.
     Boolean { value: bool },
+    /// A mapped operand column, in row order.
+    Group { labels: QodecBlockLabels },
 }
 
 /// One block operand or parameter argument at a call site.
@@ -481,7 +505,7 @@ pub struct QodecInstructionCall {
     /// The mnemonic invoked, naming an instruction in the circuit's instruction set.
     pub mnemonic: *const c_char,
     /// Blocks in the instruction's declared operand order. Each `name` is null;
-    /// its value is a numeric label (`Qubit`) or a named label (`Text`).
+    /// its value is a label (`Qubit` or `Text`) or a mapped operand column (`Group`).
     pub operands: QodecArguments,
     /// Arguments supplied to the instruction's declared parameters, each carrying
     /// the parameter name in `name`.
@@ -540,7 +564,8 @@ pub struct QodecGadget {
     /// anonymous readout. Names are labels, not reference indices.
     pub readout_names: QodecStrings,
     /// Number of `observe` outcomes declared by the implemented instruction.
-    /// For `readout_index < readouts.count`, `readout_index >= observe_count`
+    /// Per row if `implements.map`. If mapped and nonzero, the outcome/flag
+    /// split cannot be inferred without call operands. Otherwise, `readout_index >= observe_count`
     /// identifies a flag. An incomplete draft may declare fewer readouts than
     /// outcomes, so this can exceed `readouts.count`.
     pub observe_count: usize,
@@ -932,6 +957,7 @@ struct Arena {
     steps: Vec<Vec<QodecActionStep>>,
     instructions: Vec<Vec<QodecInstruction>>,
     arguments: Vec<Vec<QodecArgument>>,
+    labels: Vec<Vec<QodecBlockLabel>>,
     calls: Vec<Vec<QodecInstructionCall>>,
     encodings: Vec<Vec<QodecEncoding>>,
     gadgets: Vec<Vec<QodecGadget>>,
@@ -1029,16 +1055,40 @@ fn empty_strings() -> QodecStrings {
 }
 
 fn build_operand(arena: &mut Arena, operand: &Operand) -> Result<QodecArgument, NulError> {
-    let value = match operand {
-        Operand::Index(index) => QodecArgumentValue::Qubit { index: *index as u64 },
-        Operand::Name(name) => QodecArgumentValue::Text {
-            value: arena.text(name)?,
-        },
-    };
-    Ok(QodecArgument {
-        name: std::ptr::null(),
-        value,
-    })
+    match operand {
+        Operand::Block(label) => Ok(QodecArgument {
+            name: std::ptr::null(),
+            value: match label {
+                qodec::BlockLabel::Index(index) => QodecArgumentValue::Qubit { index: *index as u64 },
+                qodec::BlockLabel::Name(name) => QodecArgumentValue::Text {
+                    value: arena.text(name)?,
+                },
+            },
+        }),
+        Operand::Group(group) => {
+            let labels = group
+                .iter()
+                .map(|label| {
+                    Ok::<_, NulError>(match label {
+                        qodec::BlockLabel::Index(index) => QodecBlockLabel {
+                            name: std::ptr::null(),
+                            index: *index as u64,
+                        },
+                        qodec::BlockLabel::Name(name) => QodecBlockLabel {
+                            name: arena.text(name)?,
+                            index: 0,
+                        },
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(QodecArgument {
+                name: std::ptr::null(),
+                value: QodecArgumentValue::Group {
+                    labels: run!(arena, labels, labels, QodecBlockLabels),
+                },
+            })
+        }
+    }
 }
 
 fn build_argument(arena: &mut Arena, name: Option<&str>, argument: &Argument) -> Result<QodecArgument, NulError> {
@@ -1245,6 +1295,7 @@ fn build_instruction(arena: &mut Arena, instruction: &Instruction) -> Result<Qod
 
     Ok(QodecInstruction {
         mnemonic,
+        map: instruction.map,
         description,
         inputs,
         outputs,

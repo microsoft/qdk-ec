@@ -41,6 +41,7 @@ const SURFACE: &[&str] = &[
     "ReferenceSegment",
     // lowering IR
     "Argument",
+    "BlockLabel",
     "CircuitReadout",
     "InstructionCall",
     "Operand",

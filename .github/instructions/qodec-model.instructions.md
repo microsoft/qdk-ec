@@ -68,6 +68,9 @@ in [validation.rs](../../qodec/src/validation.rs).
   for block operands followed by named arguments, with no reserved argument
   names. Per-call selection exists only in the object form. Save preserves the
   authored form.
+- In a `map: true` call, each operand is a group of labels for one position.
+  Bind equal-length groups by row; do not broadcast, flatten, or repeat flags.
+  The instruction's `observe_count` describes one row, not the whole call.
 - Scalar `true` and `false` are `Argument::Boolean(bool)`, distinct from integers,
   in both call forms. Quoted values remain strings. Reject booleans in arrays,
   block operands, and selection bits. `select` is an OR list of patterns, never

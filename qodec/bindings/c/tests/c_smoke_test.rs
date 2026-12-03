@@ -202,7 +202,7 @@ fn argument_layout_matches_between_c_and_rust() {
     assert!(run.status.success());
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert_eq!(stdout.trim(), rust_argument_layout());
-    eprintln!("ABI 1 argument layout: {}", stdout.trim());
+    eprintln!("ABI 2 argument layout: {}", stdout.trim());
     std::fs::remove_dir_all(directory).expect("remove temp dir");
 }
 

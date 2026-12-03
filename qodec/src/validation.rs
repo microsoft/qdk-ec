@@ -209,6 +209,35 @@ impl InstructionSet {
         )?;
         for instruction in &self.instructions {
             Instruction::validate_parameters(&instruction.parameters)?;
+            if instruction.map {
+                self.validate_map(instruction)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_map(&self, instruction: &Instruction) -> Result<(), String> {
+        let invalid = |reason: &str| format!("mapped instruction '{}': {reason}", instruction.mnemonic);
+        if instruction.inputs.is_empty() && instruction.outputs.is_empty() {
+            return Err(invalid("at least one operand group is required"));
+        }
+        let width = |operand: &crate::BlockOperand| {
+            self.blocks
+                .iter()
+                .find(|block| block.name == operand.block)
+                .map(|block| block.encodes)
+                .ok_or_else(|| invalid(&format!("unknown block type '{}'", operand.block)))
+        };
+        for operand in instruction.inputs.iter().chain(&instruction.outputs) {
+            if !operand.is_variadic {
+                return Err(invalid("all operands must be variadic groups"));
+            }
+            width(operand)?;
+        }
+        for (i, (input, output)) in instruction.inputs.iter().zip(&instruction.outputs).enumerate() {
+            if width(input)? != width(output)? {
+                return Err(invalid(&format!("input and output widths differ at operand {i}")));
+            }
         }
         Ok(())
     }
@@ -308,9 +337,9 @@ impl Gadget {
     }
 
     fn validate_readout_roles(&self) -> Result<(), String> {
-        let observe_count = self.implements.observe_count();
+        let observe_count = self.implements.static_observe_count();
         for (position, readout) in self.readouts.iter().enumerate() {
-            if readout.position != position || readout.is_flag != (position >= observe_count) {
+            if readout.position != position || readout.is_flag != observe_count.map(|count| position >= count) {
                 return Err(format!(
                     "gadget readout {position} has an inconsistent position or flag role"
                 ));

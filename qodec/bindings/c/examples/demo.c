@@ -57,6 +57,19 @@ static void print_argument(const QodecArgument *a) {
         print_strings(&a->value.string_list.strings);
         printf("]");
         break;
+    case QodecArgumentValue_Group:
+        printf("[");
+        for (size_t i = 0; i < a->value.group.labels.count; ++i) {
+            const QodecBlockLabel *label = &a->value.group.labels.items[i];
+            if (i) printf(" ");
+            if (label->name) {
+                printf("%s", label->name);
+            } else {
+                printf("q%llu", (unsigned long long)label->index);
+            }
+        }
+        printf("]");
+        break;
     default:
         printf("<unknown argument tag %u>", (unsigned)a->value.tag);
         break;

@@ -88,6 +88,20 @@ fn instruction_file_entries_and_documents_match_their_schemas() {
 }
 
 #[test]
+fn map_requires_at_least_one_position_and_only_variadic_entries() {
+    let validator = load_schema("instruction_schema.json");
+    for (input, output, valid) in [
+        (serde_json::json!([]), serde_json::json!([["q"]]), true),
+        (serde_json::json!([["q"]]), serde_json::json!([]), true),
+        (serde_json::json!([]), serde_json::json!([]), false),
+        (serde_json::json!(["q"]), serde_json::json!([["q"]]), false),
+    ] {
+        let definition = serde_json::json!({"mnemonic":"op","description":"","map":true,"in":input,"out":output});
+        assert_eq!(validator.is_valid(&definition), valid, "{definition}");
+    }
+}
+
+#[test]
 fn layer_file_entries_and_documents_match_their_schemas() {
     let layer = serde_json::json!({"instruction_set": "isa", "codes": {"qubit": "code"}});
     let manifest = serde_json::json!({"layers": ["nested/layer.layer.yaml", layer]});

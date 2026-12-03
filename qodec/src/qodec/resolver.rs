@@ -173,7 +173,7 @@ fn build_one_gadget(
     )
     .map_err(invalid)?;
     let readouts = resolve_gadget_readouts(gadget_path, gadget, artifacts.readout_lists).map_err(invalid)?;
-    let readouts = crate::Readout::resolve_list(readouts, instruction.observe_count());
+    let readouts = crate::Readout::resolve_list(readouts, instruction.static_observe_count());
     let checks = resolve_gadget_checks(gadget_path, gadget, artifacts.check_lists)
         .map_err(invalid)?
         .to_vec();

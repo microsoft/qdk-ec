@@ -145,7 +145,7 @@ def test_pauli_letter_builders_are_gone() -> None:
 PINNED_MEMBERS: list[tuple[type, set[str]]] = [
         (qodec.Qodec, {"name", "description", "schema_version", "manifest_filename", "metadata", "layers", "instruction_sets", "codes", "load", "loads", "save", "dumps", "slice", "validate", "resolve"}),
         (qodec.Layer, {"instruction_set", "codes", "gadgets"}),
-        (qodec.instructions.InstructionCall, {"mnemonic", "operands", "arguments", "select"}),
+        (qodec.instructions.InstructionCall, {"mnemonic", "operands", "arguments", "select", "action_rows"}),
         (qodec.gadgets.Circuit, {"instruction_set", "source", "format", "effective_format", "calls", "blocks", "readouts"}),
         (qodec.gadgets.Readout, {"position", "name", "is_flag", "equation"}),
         (qodec.Reference, {"path", "segments", "expand", "Field", "Key", "Index", "Slice", "Union"}),
@@ -155,7 +155,7 @@ PINNED_MEMBERS: list[tuple[type, set[str]]] = [
         (qodec.Reference.Slice, {"start", "stop", "step"}),
         (qodec.Reference.Union, {"indices"}),
         (qodec.InstructionSet, {"name", "description", "blocks", "instructions", "metadata", "load", "save"}),
-        (qodec.Instruction, {"mnemonic", "description", "inputs", "outputs", "flags", "observe_count", "parameters", "action", "metadata"}),
+        (qodec.Instruction, {"mnemonic", "description", "inputs", "outputs", "map", "flags", "observe_count", "parameters", "action", "metadata"}),
         (qodec.Code, {"name", "description", "stabilizers", "x", "z", "logical_count", "physical_qubit_count", "metadata", "load", "save"}),
         (qodec.Gadget, {"implements", "circuit", "inputs", "outputs", "checks", "readouts", "frames", "parameter_bindings", "metadata", "resolve"}),
         (qodec.Node, {"path", "source_location", "resolve", "value", "sequence_nodes", "mapping_nodes"}),

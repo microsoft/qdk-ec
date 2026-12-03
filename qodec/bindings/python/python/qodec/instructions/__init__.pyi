@@ -161,7 +161,7 @@ class InstructionCall:
         cls,
         mnemonic: str,
         *,
-        operands: Sequence[int | str] | None = ...,
+        operands: Sequence[int | str | list[int | str]] | None = ...,
         arguments: Mapping[str, "InstructionCall.Argument"] | None = None,
         select: Sequence[Mapping[str, int]] | None = None,
     ) -> Self:
@@ -177,17 +177,21 @@ class InstructionCall:
     def mnemonic(self) -> str: ...
 
     @property
-    def operands(self) -> MutableSequence[int | str]:
+    def operands(self) -> MutableSequence[int | str | list[int | str]]:
         """The blocks this call acts on, in the instruction's declared order.
 
-        An entry is a block index (``int``) or label (``str``); an integer
+        An entry is a block index (``int``), label (``str``), or a mapped group of labels. An integer
         becomes its decimal text in :attr:`qodec.gadgets.Circuit.blocks`.
         The returned sequence is live within this standalone call.
         """
         ...
 
     @operands.setter
-    def operands(self, value: Sequence[int | str]) -> None: ...
+    def operands(self, value: Sequence[int | str | list[int | str]]) -> None: ...
+
+    def action_rows(self, instruction_set: InstructionSet) -> list[list[int | str]]:
+        """Bind the block labels for each application of the action, in execution order."""
+        ...
 
     @property
     def arguments(self) -> MutableMapping[str, "InstructionCall.Argument"]:

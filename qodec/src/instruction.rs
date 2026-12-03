@@ -47,6 +47,9 @@ pub struct Instruction {
     /// Output block operands, in order, sharing the input flat index space.
     #[serde(rename = "out", default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<BlockOperand>,
+    /// Apply the whole action once per zipped row of the variadic operand groups.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub map: bool,
     /// Classical parameters a call supplies arguments for, in declaration order.
     #[serde(default, with = "parameters_serde", skip_serializing_if = "Vec::is_empty")]
     pub parameters: Vec<Parameter>,
@@ -63,7 +66,7 @@ pub struct Instruction {
 }
 
 impl Instruction {
-    /// The total number of outcomes declared by all `Observe` actions.
+    /// The number of outcomes in one application of the action (one row if mapped).
     ///
     /// In a gadget's `readouts` list, outcomes precede [`flags`](Self::flags).
     /// This method does not validate the action.
@@ -76,6 +79,14 @@ impl Instruction {
                 _ => 0,
             })
             .sum()
+    }
+
+    /// The outcome/flag split when no call operands are available. A mapped
+    /// measurement has no fixed split until the number of rows is known.
+    #[must_use]
+    pub fn static_observe_count(&self) -> Option<usize> {
+        let count = self.observe_count();
+        (!self.map || count == 0).then_some(count)
     }
 }
 

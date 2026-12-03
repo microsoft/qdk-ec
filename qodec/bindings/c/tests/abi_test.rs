@@ -112,6 +112,13 @@ fn arguments(run: &QodecArguments) -> &[QodecArgument] {
     unsafe { std::slice::from_raw_parts(run.items, run.count) }
 }
 
+fn group_labels(run: &QodecBlockLabels) -> &[QodecBlockLabel] {
+    if run.count == 0 {
+        return &[];
+    }
+    unsafe { std::slice::from_raw_parts(run.items, run.count) }
+}
+
 fn indices(run: &QodecIndices) -> &[u64] {
     if run.count == 0 {
         return &[];
@@ -194,9 +201,9 @@ fn find<'view>(layer: &'view QodecLayer, mnemonic: &str) -> &'view QodecGadget {
 #[test]
 fn abi_version_is_reported() {
     // Comparing the accessor with the constant it returns proves nothing; the
-    // literal is what a consumer compiled against ABI 1 actually depends on.
-    assert_eq!(QODEC_ABI_VERSION, 1);
-    assert_eq!(qodec_abi_version(), 1);
+    // literal is what a consumer compiled against ABI 2 actually depends on.
+    assert_eq!(QODEC_ABI_VERSION, 2);
+    assert_eq!(qodec_abi_version(), 2);
 }
 
 fn projection_documents() -> [serde_json::Value; 4] {
@@ -218,6 +225,30 @@ fn write_projection_bundle(documents: [serde_json::Value; 4]) -> (tempfile::Temp
     let path = directory.path().join("entry");
     std::fs::write(&path, documents.map(|document| document.to_string()).join("\n---\n")).unwrap();
     (directory, path)
+}
+
+#[test]
+fn mapped_call_preserves_column_boundaries_and_label_kinds() {
+    let mut docs = projection_documents();
+    docs[2]["bottom"] = serde_json::json!({"name":"bottom","blocks":{"q":1},"instructions":[
+        {"mnemonic":"pair","description":"","map":true,"in":[["q"],["q"]],"out":[["q"],["q"]]}
+    ]});
+    docs[3]["body"]["circuit"] = serde_json::json!([{"pair":[[7,"seven"],["x",0]]}]);
+    let (_directory, path) = write_projection_bundle(docs);
+    with_view(path.to_str().unwrap(), |root| {
+        assert!(instruction(&layers(root)[1], "pair").map);
+        let circuit = &gadgets(&layers(root)[0])[0].circuit;
+        let columns = arguments(&calls(&circuit.calls)[0].operands);
+        assert_eq!(columns.len(), 2);
+        let QodecArgumentValue::Group { labels } = &columns[0].value else {
+            panic!("expected a mapped column")
+        };
+        let labels = group_labels(labels);
+        assert_eq!(labels.len(), 2);
+        assert!(labels[0].name.is_null());
+        assert_eq!(labels[0].index, 7);
+        assert_eq!(string_at(labels[1].name).as_deref(), Some("seven"));
+    });
 }
 
 fn assert_projection_rejected(path: &std::path::Path, value: &str) {
@@ -589,6 +620,11 @@ fn read_argument_storage(argument: &QodecArgument) {
         }
         QodecArgumentValue::QubitList { qubits } => {
             let _ = indices(&qubits);
+        }
+        QodecArgumentValue::Group { labels } => {
+            for label in group_labels(&labels) {
+                let _ = string_at(label.name);
+            }
         }
         QodecArgumentValue::Qubit { .. }
         | QodecArgumentValue::Integer { .. }

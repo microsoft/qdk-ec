@@ -68,3 +68,35 @@ def test_repetition3_has_no_flags() -> None:
     ]
     assert readouts
     assert all(isinstance(readout, Outcome) for readout in readouts)
+
+
+def test_mapped_readouts_use_bound_rows_not_declaration_count(tmp_path: pathlib.Path) -> None:
+    from qodec.actions import Observe
+    from qodec.gadgets import Circuit, Encoding
+    from qodec.instructions import Block, BlockOperand, InstructionCall
+
+    q = BlockOperand("q", is_variadic=True)
+    measure = qodec.Instruction(
+        "measure", map=True, inputs=[q], outputs=[q],
+        action=[Observe(["Z_0"])], flags=["reject"],
+    )
+    isa = qodec.InstructionSet("example", blocks=[Block("q", 1)], instructions=[measure])
+    path = tmp_path / "isa.yaml"
+    isa.save(path)
+    restored = qodec.InstructionSet.load(path)
+    assert restored.instructions["measure"].map
+    source = Circuit(restored, "- measure: {operands: [[a, 2]]}\n- measure: [[]]")
+    call = source.calls()[0]
+    assert call.operands == [["a", 2]]
+    assert call.action_rows(restored) == [["a"], [2]]
+    assert source.calls(parser=lambda text, target: [InstructionCall("measure", operands=[["a", 2]])]) == [call]
+    assert source.blocks == ["a", "2"]
+    assert measure.observe_count == 1
+    assert [type(r) for r in source.readouts] == [Outcome, Outcome, Flag, Flag]
+
+    encoding = Encoding(qodec.Code("one", [], ["X_0"], ["Z_0"]), support=["a"])
+    gadget = qodec.Gadget(measure, source, inputs=[encoding], outputs=[encoding], readouts=[[], []])
+    assert [r.is_flag for r in gadget.readouts] == [None, None]
+    assert gadget.resolve("readouts[0].is_flag").value() is None
+    measure.map = False
+    assert [r.is_flag for r in gadget.readouts] == [False, True]

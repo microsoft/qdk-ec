@@ -128,7 +128,7 @@ an arbitrary key. Remaining entries are looked up by normalized reference
 paths, preserving leading `..` components. Referenced circuit sources may
 be bundle entries or separate files on disk; circuit, check, and readout
 paths are relative to their gadget document. An explicit `schema_version`
-must be 1; other versions are rejected. The C ABI is 1.
+must be 1; other versions are rejected. The C ABI is 2.
 
 Directory paths return `QODEC_STATUS_ERROR`, even when they contain a manifest;
 `qodec_last_error` reports "expected a manifest file path". The path must be a
@@ -261,6 +261,11 @@ with an integer parameter and a flag also named `select`:
 Both calls project a named `select` argument independently of selection.
 Only the first has a pattern in `QodecInstructionCall.select`.
 
+For `QodecInstruction.map`, each positional operand has the `Group` tag.
+`group.labels.items[row]` names the block at that position in that row: a null
+`name` selects `index`; otherwise use `name`. Apply the action once per row
+in order. Empty groups have count zero.
+
 ## Parity and references
 
 `QodecParity` stores equations in compressed-sparse-row form: one flat
@@ -273,7 +278,8 @@ nonempty collection, there are `count + 1` offsets. Never read offsets when
 Both gadget checks and readouts use this storage. Checks declare zero parity;
 readouts define output bits and are not all zero-parity checks. Readouts are
 ordered with the instruction's `observe` outcomes first, followed by its flags.
-`observe_count` is the split point. `readout_names` contains labels, with an empty
+`observe_count` is the split point except for a mapped measurement: then it
+counts one row, and the split needs the bound row count. `readout_names` contains labels, with an empty
 string for each anonymous readout; references use positions, not those labels.
 
 `QodecGadget.frames` uses the same parity storage. `frame_targets` contains one

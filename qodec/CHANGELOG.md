@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Add instruction-level `map` for ordered, whole-action repetition over zipped
+  operand groups. Existing flat calls and schema version `1` are unchanged.
+- C ABI `2` exposes `map` and grouped labels. Rust `Operand` now distinguishes
+  a single `BlockLabel` from a group. Gadget readout roles are optional in Rust
+  and Python when a mapped measurement has an unknown row count.
+
 ## 0.2.2 - 2026-11-18
 
 On-disk schema and C ABI versions remain `1`.

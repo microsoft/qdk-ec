@@ -44,7 +44,7 @@
  * ABI revision. Bump for any breaking change to a signature, symbol, struct
  * layout or calling convention below.
  */
-#define QODEC_ABI_VERSION 1
+#define QODEC_ABI_VERSION 2
 
 /**
  * The call succeeded.
@@ -425,6 +425,10 @@ typedef struct {
    * Free-form annotations as JSON object text, including `{}` when empty.
    */
   const char *metadata_json;
+  /**
+   * Apply the action once per zipped row, in order.
+   */
+  bool map;
 } QodecInstruction;
 
 /**
@@ -457,6 +461,34 @@ typedef struct {
    */
   const uint64_t *items;
 } QodecIndices;
+
+/**
+ * One label in a mapped operand group. A null name selects the numeric index.
+ */
+typedef struct {
+  /**
+   * The text label, or null for a numeric label.
+   */
+  const char *name;
+  /**
+   * The numeric label when name is null.
+   */
+  uint64_t index;
+} QodecBlockLabel;
+
+/**
+ * One mapped column of labels, in row order.
+ */
+typedef struct {
+  /**
+   * Number of rows.
+   */
+  size_t count;
+  /**
+   * The labels; null for an empty column.
+   */
+  const QodecBlockLabel *items;
+} QodecBlockLabels;
 
 /**
  * A block label or an argument value supplied at a call site.
@@ -506,6 +538,10 @@ enum QodecArgumentValue_Tag
    * A Boolean literal, distinct from integer literals 0 and 1.
    */
   QodecArgumentValue_Boolean,
+  /**
+   * A mapped operand column, in row order.
+   */
+  QodecArgumentValue_Group,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -548,6 +584,10 @@ typedef struct {
 } QodecArgumentValue_Boolean_Body;
 
 typedef struct {
+  QodecBlockLabels labels;
+} QodecArgumentValue_Group_Body;
+
+typedef struct {
   QodecArgumentValue_Tag tag;
   union {
     QodecArgumentValue_Qubit_Body qubit;
@@ -558,6 +598,7 @@ typedef struct {
     QodecArgumentValue_StringList_Body string_list;
     QodecArgumentValue_Readout_Body readout;
     QodecArgumentValue_Boolean_Body boolean;
+    QodecArgumentValue_Group_Body group;
   };
 } QodecArgumentValue;
 
@@ -641,7 +682,7 @@ typedef struct {
   const char *mnemonic;
   /**
    * Blocks in the instruction's declared operand order. Each `name` is null;
-   * its value is a numeric label (`Qubit`) or a named label (`Text`).
+   * its value is a label (`Qubit` or `Text`) or a mapped operand column (`Group`).
    */
   QodecArguments operands;
   /**
@@ -869,7 +910,8 @@ typedef struct {
   QodecStrings readout_names;
   /**
    * Number of `observe` outcomes declared by the implemented instruction.
-   * For `readout_index < readouts.count`, `readout_index >= observe_count`
+   * Per row if `implements.map`. If mapped and nonzero, the outcome/flag
+   * split cannot be inferred without call operands. Otherwise, `readout_index >= observe_count`
    * identifies a flag. An incomplete draft may declare fewer readouts than
    * outcomes, so this can exceed `readouts.count`.
    */
