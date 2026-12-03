@@ -773,6 +773,7 @@ def _synthesize(
         (
             pb.GadgetType.Readout(
                 tag=readout.tag,
+                metadata=readout.metadata if readout.HasField("metadata") else None,
                 measurement_indices=sorted(
                     column - input_count
                     for column in readout_rows[index]

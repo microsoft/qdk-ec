@@ -12,6 +12,24 @@ use sorted_iter::assume::AssumeSortedByItemExt;
 use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;
 
+#[test]
+fn matrix_hashing_uses_logical_row_order() {
+    for column_count in [0, 1, 63, 64, 65, 511, 512, 513] {
+        let mut matrix = AlignedBitMatrix::zeros(2, column_count);
+        if column_count != 0 {
+            matrix.set((0, column_count - 1), true);
+        }
+        matrix.swap_rows(0, 1);
+        let matrix_ref = &matrix;
+        let equal = AlignedBitMatrix::from_iter(
+            (0..matrix.row_count()).map(|row| (0..column_count).map(move |column| matrix_ref[(row, column)])),
+            column_count,
+        );
+        assert_eq!(matrix, equal);
+        assert!(HashSet::from([matrix]).contains(&equal));
+    }
+}
+
 proptest! {
     #[test]
     fn shape(row_count in 0..100usize, column_count in 0..100usize) {
@@ -782,6 +800,29 @@ fn test_dot_mul_transpose_and_congruence_across_size_thresholds() {
         assert_eq!(a.mul_transpose(&b), a.dot(&b.transposed()));
         assert_eq!(a.congruence(&b), b.dot(&a).dot(&b.transposed()));
     }
+}
+
+#[test]
+fn bitmatrix_constructors_clear_excess_tail_bits() {
+    use binar::vec::BIT_BLOCK_WORD_COUNT;
+    use binar::{BitBlock, BitMatrix, Bitwise};
+
+    let mut dirty_aligned = AlignedBitMatrix::zeros(1, 5);
+    dirty_aligned.row_mut(0).assign_index(10, true);
+    dirty_aligned.row_mut(0).assign_index(511, true);
+
+    for (mut matrix, expected_weight) in [
+        (BitMatrix::from_aligned(dirty_aligned.clone()), 0),
+        (BitMatrix::from(dirty_aligned), 0),
+        (BitMatrix::from_words(&[u64::MAX; BIT_BLOCK_WORD_COUNT], 5), 5),
+        (BitMatrix::from_bytes(&[0xFF; std::mem::size_of::<BitBlock>()], 5), 5),
+    ] {
+        assert_eq!(matrix.row(0).weight(), expected_weight);
+        assert_eq!(matrix.rows().next().unwrap().weight(), expected_weight);
+        assert_eq!(matrix.row_mut(0).weight(), expected_weight);
+    }
+
+    assert!(BitMatrix::from_words(&[!0b11111u64, u64::MAX, 0, 0, 0, 0, 0, u64::MAX], 5).is_zero());
 }
 
 #[test]

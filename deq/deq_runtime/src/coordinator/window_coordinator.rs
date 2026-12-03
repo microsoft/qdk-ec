@@ -130,6 +130,7 @@ use scoring::ForcedGapState;
 
 pub mod trace {
     include!("../proto/deq.coordinator.window_coordinator.rs");
+    include!("../proto/deq.coordinator.window_coordinator.fields.rs");
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -334,6 +335,9 @@ pub struct WindowCoordinator {
     pub trace_shot: Arc<Mutex<trace::Shot>>,
     /// accumulated trace across all shots
     pub trace: Mutex<trace::WindowCoordinatorTrace>,
+    /// This coordinator's own `Arc`, set by [`Self::into_shared`], so that
+    /// `DecodeBatch` can stream decodes that outlive the call.
+    this: std::sync::Weak<Self>,
 }
 
 /// Commitment and exclusive window ownership, published together.
@@ -534,7 +538,17 @@ impl WindowCoordinator {
             use_loaded_reweights,
             trace_shot: Arc::new(Mutex::new(trace::Shot::default())),
             trace: Mutex::new(trace::WindowCoordinatorTrace::default()),
+            this: std::sync::Weak::new(),
         }
+    }
+
+    /// Share the coordinator; `DecodeBatch` requires it.
+    #[must_use]
+    pub fn into_shared(self) -> Arc<Self> {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
+            ..self
+        })
     }
 
     fn gap_decoder(&self) -> &DynDecoder {

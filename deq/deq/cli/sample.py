@@ -6,6 +6,8 @@
 Samples measurement outcomes from ``.stim`` circuits or ``.deq`` source
 files.  When given ``.deq`` input, the file is first compiled through
 the JIT transpiler and static compiler to produce a ``.stim`` circuit.
+With ``--fast-dem``, ``.deq.jit`` programs (or ``.deq`` sources) are instead
+sampled from their JIT error model by the streaming runtime sampler.
 
 Examples::
 
@@ -23,19 +25,26 @@ Examples::
 
     # Sample from a .stim file and interpret against a .deq.bin
     deq sample circuit.stim --interpret --bin circuit.deq.bin --shots 5
+
+    # Stream samples of a large program to a Stim b8 file
+    deq sample circuit.deq.jit.gz --fast-dem --b8 samples.b8 --seed 1
 """
 
+import gzip
 import io
+import json
 import os
 import re
 import sys
 import tempfile
+from collections.abc import Callable, Sequence
 from contextlib import redirect_stdout
 
 import arguably
 
 import deq.proto.deq_bin_pb2 as pb
 import deq.proto.deq_jit_pb2 as jit_pb
+from deq.proto.util_pb2 import BitVector
 from deq.noise import strip_noise as _strip_noise_text
 from deq.cli.interpret import interpret_measurements
 from deq.cli.jit import transpile, compile_, jit_compile_program_to_file
@@ -45,12 +54,14 @@ from deq.circuit.body_validation import is_private
 from deqagram import GadgetDefinition
 from deq.defaults import DEFAULT_MAX_PRESELECT_ATTEMPTS
 from deq.transpiler.circuits.metadata import (
+    circuit_num_measurements,
     instruction_num_measurements,
     repeat_block_count,
     split_stim_instruction,
 )
 
 _require_target_pattern = re.compile(r"(!?)rec\[-(\d+)\]")
+_B8_BIT_REVERSE = bytes(int(f"{value:08b}"[::-1], 2) for value in range(256))
 _selection_pattern = re.compile(r"(?:SELECT|PREPARE)\s*\{", re.IGNORECASE)
 
 
@@ -191,6 +202,26 @@ def _sample_stim_text(
     simulator: Simulator | str = Simulator.qdk,
 ) -> list[str]:
     """Return one hex record per shot, followed by a loss mask when present."""
+    return [
+        _shot_to_hex(shot)
+        for shot in _sample_stim_shots(stim_text, shots, seed, simulator)
+    ]
+
+
+def _shot_to_hex(shot: ShotSample) -> str:
+    record = "0x" + shot.outcomes.data.hex()
+    if shot.HasField("loss_mask") and shot.loss_mask.size:
+        record += " 0x" + shot.loss_mask.data.hex()
+    return record
+
+
+def _sample_stim_shots(
+    stim_text: str,
+    shots: int,
+    seed: int | None,
+    simulator: Simulator | str = Simulator.qdk,
+) -> list[ShotSample]:
+    """Sample physical records, retaining loss flags through preselection."""
     stim_text = _expand_repeat_blocks(stim_text)
     stim_text, requirements = _strip_preselect_directives(stim_text)
     sampler = compile_sampler(stim_text, seed, simulator)
@@ -213,13 +244,7 @@ def _sample_stim_text(
                         f"{DEFAULT_MAX_PRESELECT_ATTEMPTS} attempts"
                     )
 
-    results: list[str] = []
-    for shot in samples:
-        record = "0x" + shot.outcomes.data.hex()
-        if shot.HasField("loss_mask") and shot.loss_mask.size:
-            record += " 0x" + shot.loss_mask.data.hex()
-        results.append(record)
-    return results
+    return samples
 
 
 def _compile_deq_to_stim_and_bin(
@@ -238,8 +263,53 @@ def _compile_deq_to_stim_and_bin(
 
     Returns ``(stim_path, bin_path)``.
     """
-    jit_out = os.path.join(tmpdir, "library.deq.jit")
+    jit_out = _compile_deq_to_jit(
+        deq_files,
+        tmpdir,
+        program=program,
+        jit=jit,
+        jobs=jobs,
+        plugin=plugin,
+        mako=mako,
+        skip_mako_warning=skip_mako_warning,
+        loss_model=loss_model,
+    )
     bin_out = os.path.join(tmpdir, "library.deq.bin")
+    _quietly(lambda: compile_(jit_out, out=bin_out))
+
+    stim_out = os.path.join(tmpdir, "library.stim")
+    if not os.path.exists(stim_out):
+        raise FileNotFoundError(
+            f"Expected Stim circuit at {stim_out} — "
+            f"does the PROGRAM '{program}' produce a .stim file?"
+        )
+    return stim_out, bin_out
+
+
+def _quietly(action: Callable[[], object]) -> None:
+    """Run ``action`` with its stdout summary redirected to stderr."""
+    captured = io.StringIO()
+    with redirect_stdout(captured):
+        action()
+    summary = captured.getvalue()
+    if summary:
+        print(summary, end="", file=sys.stderr)
+
+
+def _compile_deq_to_jit(
+    deq_files: tuple[str, ...],
+    tmpdir: str,
+    *,
+    program: str,
+    jit: str | None,
+    jobs: int,
+    plugin: list[str] | None,
+    mako: list[str] | None,
+    skip_mako_warning: bool,
+    loss_model: str | None = None,
+) -> str:
+    """Compile .deq files into a .deq.jit library with an embedded program."""
+    jit_out = os.path.join(tmpdir, "library.deq.jit")
 
     captured = io.StringIO()
     with redirect_stdout(captured):
@@ -255,13 +325,13 @@ def _compile_deq_to_stim_and_bin(
                 skip_mako_warning=skip_mako_warning,
             )
 
-            with open(jit, "rb") as f:
-                jit_library = jit_pb.JitLibrary.FromString(f.read())
+            jit_library = _read_jit_library(jit)
 
             jit_names = {gt.base.name for gt in jit_library.gadget_types}
             deq_gadget_names = {
-                d.name for d in merged.definitions if isinstance(d, GadgetDefinition)
-                and not is_private(d.decorators)
+                d.name
+                for d in merged.definitions
+                if isinstance(d, GadgetDefinition) and not is_private(d.decorators)
             }
             missing = deq_gadget_names - jit_names
             if missing:
@@ -273,7 +343,6 @@ def _compile_deq_to_stim_and_bin(
                 )
 
             jit_compile_program_to_file(jit_library, merged, jit_out, program=program)
-            compile_(jit_out, out=bin_out)
         else:
             transpile(
                 *deq_files,
@@ -285,19 +354,11 @@ def _compile_deq_to_stim_and_bin(
                 skip_mako_warning=skip_mako_warning,
                 loss_model=loss_model or "neutral-atom",
             )
-            compile_(jit_out, out=bin_out)
 
     summary = captured.getvalue()
     if summary:
         print(summary, end="", file=sys.stderr)
-
-    stim_out = os.path.join(tmpdir, "library.stim")
-    if not os.path.exists(stim_out):
-        raise FileNotFoundError(
-            f"Expected Stim circuit at {stim_out} — "
-            f"does the PROGRAM '{program}' produce a .stim file?"
-        )
-    return stim_out, bin_out
+    return jit_out
 
 
 @arguably.command
@@ -316,7 +377,8 @@ def sample(
     #: path to a pre-compiled .deq.jit file; with .deq input skips
     #: gadget-type construction; with .stim input enables --interpret
     jit: str | None = None,
-    #: number of parallel worker processes for JIT transpilation
+    #: number of parallel worker processes for JIT transpilation; with
+    #: --fast-dem, also the sampling and compression threads
     jobs: int = max((os.cpu_count() or 1) - 2, 1),
     #: register an external check plugin from a .py file
     plugin: list[str] | None = None,
@@ -327,6 +389,15 @@ def sample(
     #: physical loss model for .deq input: built-in name or .py file; cannot
     #: be combined with --jit
     loss_model: str | None = None,
+    #: sample from the JIT error model instead of simulating a Stim circuit;
+    #: logical readouts follow the program's ASSERT_EQ statements
+    fast_dem: bool = False,
+    #: write the samples to this file in Stim's b8 format instead of printing
+    #: hex strings; a .gz name gzip-compresses it
+    b8: str | None = None,
+    #: with --fast-dem, set measurements and readouts left free by the checks
+    #: and assertions to 0 instead of random bits
+    fixed_gauge: bool = False,
 ) -> list[str] | list[tuple[str, str]]:
     """Sample measurement outcomes from a .stim circuit or .deq source.
 
@@ -342,6 +413,8 @@ def sample(
       generated ``.stim`` circuit.  Requires ``--program``.
     - ``.deq`` + ``--jit PATH`` — load a pre-compiled JIT library and
       only recompile the PROGRAM block (fast iteration).
+    - ``.deq.jit`` or ``.deq.jit.gz`` — requires ``--fast-dem``; the
+      library must embed a program (``deq transpile --program``).
 
     **Flags:**
 
@@ -355,6 +428,32 @@ def sample(
       For ``.stim`` input, requires ``--bin`` or ``--jit`` to provide
       the compiled library for interpretation.
     - ``--verbose`` shows per-gadget breakdown (with ``--interpret``).
+    - ``--b8 PATH`` writes all shots to ``PATH`` in Stim's ``b8`` format
+      (measurements in order, eight per byte with the first in the least
+      significant bit, each shot padded to a whole byte) and prints a JSON
+      summary instead of hex strings. A ``PATH`` ending in ``.gz`` is
+      gzip-compressed while it is written. Loss-bearing shots are rejected
+      because ``b8`` cannot carry loss flags; use hex output to preserve them.
+    - ``--fast-dem`` samples from the gadgets' JIT error rows instead of
+      simulating the circuit. Each gadget's measurements are solved from the
+      sampled check flips, so the cost per gadget is independent of the
+      program size. With ``--b8``, the program is read and the samples are
+      written incrementally, so memory stays bounded for programs far larger
+      than RAM.
+    - ``--fixed-gauge`` (with ``--fast-dem``) sets every measurement and
+      logical readout left free by the checks and assertions to 0 instead of
+      a random bit. Errors, and hence detection events and logical errors,
+      are unchanged for a given seed, but the shots come from one branch of
+      the free outcomes. Raw measurements then repeat across rounds, so
+      ``--b8 samples.b8.gz`` compresses them by more than an order of
+      magnitude; random free bits are incompressible.
+
+    **Limitation of** ``--fast-dem``: no stabilizer simulation is run, so the
+    reference frame comes from the program. Logical readouts take the values
+    fixed by its ``ASSERT_EQ`` statements and are uniform random otherwise. An
+    incorrect assertion therefore produces samples that no circuit could
+    produce; compare against Stim sampling (without ``--fast-dem``) or check
+    the assertions with ``deq simulate ler`` on a small instance first.
 
     Examples::
 
@@ -363,9 +462,38 @@ def sample(
         deq sample circuit.deq --program Sim --noiseless --interpret
         deq sample circuit.stim --interpret --bin circuit.deq.bin
         deq sample circuit.stim --interpret --jit circuit.deq.jit
+        deq sample circuit.deq.jit.gz --fast-dem --b8 samples.b8 --seed 1
+        deq sample circuit.deq.jit.gz --fast-dem --fixed-gauge --b8 samples.b8.gz
     """
     if not files:
         raise ValueError("at least one input file is required")
+    if interpret and b8 is not None:
+        raise ValueError("--interpret cannot be combined with --b8")
+    if fixed_gauge and not fast_dem:
+        raise ValueError("--fixed-gauge requires --fast-dem")
+
+    if fast_dem:
+        return _sample_fast_dem(
+            files,
+            program=program,
+            shots=shots,
+            seed=seed,
+            noiseless=noiseless,
+            interpret=interpret,
+            verbose=verbose,
+            bin_=bin_,
+            jit=jit,
+            jobs=jobs,
+            plugin=plugin,
+            mako=mako,
+            skip_mako_warning=skip_mako_warning,
+            loss_model=loss_model,
+            b8=b8,
+            fixed_gauge=fixed_gauge,
+        )
+
+    if _is_jit_library_path(files[0]):
+        raise ValueError(f"{files[0]!r} is a JIT library; sample it with --fast-dem")
 
     is_stim = files[0].endswith(".stim")
 
@@ -382,22 +510,17 @@ def sample(
         if noiseless:
             stim_text = _strip_noise_text(stim_text)
 
-        hex_samples = _sample_stim_text(stim_text, shots, seed, simulator)
-
-        if interpret:
-            library = _load_library_for_eval(bin_=bin_, jit=jit)
-            results_eval: list[tuple[str, str]] = []
-            for i, hex_meas in enumerate(hex_samples):
-                if verbose and i > 0:
-                    print()
-                results_eval.append(
-                    interpret_measurements(library, hex_meas, verbose=verbose)
-                )
-            return results_eval
-
-        for h in hex_samples:
-            print(h)
-        return hex_samples
+        samples = _sample_stim_shots(stim_text, shots, seed, simulator)
+        return _report_samples(
+            samples,
+            measurement_count=circuit_num_measurements(
+                _expand_repeat_blocks(stim_text)
+            ),
+            b8=b8,
+            interpret=interpret,
+            verbose=verbose,
+            load_library=lambda: _load_library_for_eval(bin_=bin_, jit=jit),
+        )
 
     # .deq input — compile first
     if program is None:
@@ -422,24 +545,198 @@ def sample(
         if noiseless:
             stim_text = _strip_noise_text(stim_text)
 
-        hex_samples = _sample_stim_text(stim_text, shots, seed, simulator)
+        samples = _sample_stim_shots(stim_text, shots, seed, simulator)
+        return _report_samples(
+            samples,
+            measurement_count=circuit_num_measurements(
+                _expand_repeat_blocks(stim_text)
+            ),
+            b8=b8,
+            interpret=interpret,
+            verbose=verbose,
+            load_library=lambda: _load_library_for_eval(bin_=bin_path, jit=None),
+        )
 
-        if interpret:
-            with open(bin_path, "rb") as f:
-                library = pb.Library.FromString(f.read())
 
-            results_eval = []
-            for i, hex_meas in enumerate(hex_samples):
-                if verbose and i > 0:
-                    print()
-                results_eval.append(
-                    interpret_measurements(library, hex_meas, verbose=verbose)
+def _is_jit_library_path(path: str) -> bool:
+    return path.endswith((".deq.jit", ".deq.jit.gz"))
+
+
+def _sample_fast_dem(
+    files: tuple[str, ...],
+    *,
+    program: str | None,
+    shots: int,
+    seed: int | None,
+    noiseless: bool,
+    interpret: bool,
+    verbose: bool,
+    bin_: str | None,
+    jit: str | None,
+    jobs: int,
+    plugin: list[str] | None,
+    mako: list[str] | None,
+    skip_mako_warning: bool,
+    loss_model: str | None,
+    b8: str | None,
+    fixed_gauge: bool,
+) -> list[str] | list[tuple[str, str]]:
+    if noiseless:
+        raise ValueError(
+            "--noiseless cannot be combined with --fast-dem, which samples "
+            "the JIT error model"
+        )
+    if bin_ is not None:
+        raise ValueError("--bin cannot be combined with --fast-dem")
+    if files[0].endswith(".stim"):
+        raise ValueError("--fast-dem samples .deq.jit or .deq input, not .stim")
+
+    if _is_jit_library_path(files[0]):
+        if len(files) > 1:
+            raise ValueError("only one .deq.jit file can be given")
+        if program is not None or jit is not None or loss_model is not None:
+            raise ValueError(
+                "--program, --jit, and --loss-model only apply to .deq input; "
+                "a .deq.jit library already embeds its program"
+            )
+        return _sample_jit_library(
+            files[0],
+            shots=shots,
+            seed=seed,
+            interpret=interpret,
+            verbose=verbose,
+            b8=b8,
+            fixed_gauge=fixed_gauge,
+            jobs=jobs,
+        )
+
+    if program is None:
+        raise ValueError("--program is required for .deq input files")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        jit_path = _compile_deq_to_jit(
+            files,
+            tmpdir,
+            program=program,
+            jit=jit,
+            jobs=jobs,
+            plugin=plugin,
+            mako=mako,
+            skip_mako_warning=skip_mako_warning,
+            loss_model=loss_model,
+        )
+        return _sample_jit_library(
+            jit_path,
+            shots=shots,
+            seed=seed,
+            interpret=interpret,
+            verbose=verbose,
+            b8=b8,
+            fixed_gauge=fixed_gauge,
+            jobs=jobs,
+        )
+
+
+def _sample_jit_library(
+    jit_path: str,
+    *,
+    shots: int,
+    seed: int | None,
+    interpret: bool,
+    verbose: bool,
+    b8: str | None,
+    fixed_gauge: bool,
+    jobs: int,
+) -> list[str] | list[tuple[str, str]]:
+    import deq_runtime
+
+    if b8 is not None:
+        summary = deq_runtime.sample_jit(
+            jit_path, b8, seed=seed, shots=shots, fixed_gauge=fixed_gauge, threads=jobs
+        )
+        print(json.dumps(summary))
+        return []
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        samples_path = os.path.join(tmpdir, "samples.b8")
+        summary = deq_runtime.sample_jit(
+            jit_path,
+            samples_path,
+            seed=seed,
+            shots=shots,
+            fixed_gauge=fixed_gauge,
+            threads=jobs,
+        )
+        measurement_count = summary["measurements_per_shot"]
+        width = (measurement_count + 7) // 8
+        with open(samples_path, "rb") as source:
+            data = source.read()
+        if len(data) != width * summary["shots"]:
+            raise RuntimeError(
+                "fast-dem sample file does not match the reported shot dimensions"
+            )
+        samples = [
+            ShotSample(
+                outcomes=BitVector(
+                    size=measurement_count,
+                    data=data[index * width : (index + 1) * width].translate(
+                        _B8_BIT_REVERSE
+                    ),
                 )
-            return results_eval
+            )
+            for index in range(summary["shots"])
+        ]
+    return _report_samples(
+        samples,
+        measurement_count=measurement_count,
+        b8=None,
+        interpret=interpret,
+        verbose=verbose,
+        load_library=lambda: _load_library_for_eval(bin_=None, jit=jit_path),
+    )
 
-        for h in hex_samples:
-            print(h)
-        return hex_samples
+
+def _report_samples(
+    samples: Sequence[ShotSample],
+    *,
+    measurement_count: int,
+    b8: str | None,
+    interpret: bool,
+    verbose: bool,
+    load_library: Callable[[], pb.Library],
+) -> list[str] | list[tuple[str, str]]:
+    """Write loss-free ``b8`` or print loss-preserving hex/interpretations."""
+    if b8 is not None:
+        if any(shot.loss_mask.size and any(shot.loss_mask.data) for shot in samples):
+            raise ValueError(
+                "--b8 cannot represent measurement loss; omit --b8 to retain the hex loss mask"
+            )
+        opener = gzip.open if b8.endswith(".gz") else open
+        with opener(b8, "wb") as target:
+            for shot in samples:
+                target.write(shot.outcomes.data.translate(_B8_BIT_REVERSE))
+        print(
+            json.dumps(
+                {"shots": len(samples), "measurements_per_shot": measurement_count}
+            )
+        )
+        return []
+
+    hex_samples = [_shot_to_hex(shot) for shot in samples]
+    if interpret:
+        library = load_library()
+        results_eval: list[tuple[str, str]] = []
+        for i, hex_meas in enumerate(hex_samples):
+            if verbose and i > 0:
+                print()
+            results_eval.append(
+                interpret_measurements(library, hex_meas, verbose=verbose)
+            )
+        return results_eval
+
+    for hex_meas in hex_samples:
+        print(hex_meas)
+    return hex_samples
 
 
 def _load_library_for_eval(*, bin_: str | None, jit: str | None) -> pb.Library:
@@ -451,8 +748,7 @@ def _load_library_for_eval(*, bin_: str | None, jit: str | None) -> pb.Library:
     if jit is not None:
         from deq.compiler.jit_compiler import static_jit_compiler
 
-        with open(jit, "rb") as f:
-            jit_library = jit_pb.JitLibrary.FromString(f.read())
+        jit_library = _read_jit_library(jit)
         if not jit_library.program:
             raise ValueError(
                 f"No program found in {jit}. "
@@ -465,3 +761,12 @@ def _load_library_for_eval(*, bin_: str | None, jit: str | None) -> pb.Library:
         "--interpret with .stim input requires --bin or --jit "
         "to provide the compiled library"
     )
+
+
+def _read_jit_library(path: str) -> jit_pb.JitLibrary:
+    """Read a .deq.jit library, decompressing it when it is gzip-compressed."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    return jit_pb.JitLibrary.FromString(data)

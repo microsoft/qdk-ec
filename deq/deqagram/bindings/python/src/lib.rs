@@ -10,7 +10,8 @@ mod convert;
 
 /// Parses a `.deq` source into a `deqagram.DeqFile`.
 ///
-/// Raises `ValueError` on a parse error.
+/// Decorators attach to the following statement without interpreting their names.
+/// Raises `ValueError` on a parse error or a decorator with no following statement.
 #[pyfunction]
 fn parse<'py>(py: Python<'py>, source: &str) -> PyResult<Bound<'py, PyAny>> {
     let file: ::deqagram::ast::DeqFile = source.parse().map_err(|e| PyValueError::new_err(format!("{e}")))?;

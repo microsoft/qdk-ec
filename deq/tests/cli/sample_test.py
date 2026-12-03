@@ -164,6 +164,16 @@ def test_sample_cli_prints_measurements_and_loss_mask(tmp_path) -> None:
     assert completed.stdout.splitlines() == ["0x80 0x40"] * 2
 
 
+def test_b8_rejects_loss_without_overwriting_output(tmp_path):
+    source = tmp_path / "loss.stim"
+    source.write_text("R 0\nLOSS_ERROR(1) 0\nM 0", encoding="utf-8")
+    output = tmp_path / "loss.b8"
+    output.write_bytes(b"keep")
+    with pytest.raises(ValueError, match="cannot represent measurement loss"):
+        sample_cli.sample(str(source), shots=1, seed=3, b8=str(output))
+    assert output.read_bytes() == b"keep"
+
+
 def test_sample_interpret_marks_loss_dependent_values_unknown(tmp_path, capsys) -> None:
     from deq.cli.interpret import _load_library, interpret_measurements
 

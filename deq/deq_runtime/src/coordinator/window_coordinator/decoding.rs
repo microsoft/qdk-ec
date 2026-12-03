@@ -32,6 +32,9 @@ use tonic::{Response, Status};
 
 struct WindowSpan {
     span: Span,
+    /// Lossless latency record, used instead of `span` when latency tracing is active.
+    #[cfg(feature = "cli")]
+    direct: Option<crate::misc::fastrace::LatencySpan>,
     #[cfg(feature = "cli")]
     started: std::time::Instant,
     #[cfg(feature = "cli")]
@@ -40,9 +43,26 @@ struct WindowSpan {
 
 impl WindowSpan {
     fn new(center_gid: u64, commit_region: &HashSet<u64>, window: &HashSet<u64>) -> Self {
+        #[cfg(feature = "cli")]
+        let mut direct = crate::misc::fastrace::LatencySpan::new("decode_window");
+        #[cfg(feature = "cli")]
+        let span = if direct.is_some() {
+            Span::noop()
+        } else {
+            Span::root("decode_window", SpanContext::random())
+        };
+        #[cfg(not(feature = "cli"))]
         let span = Span::root("decode_window", SpanContext::random());
         #[cfg(feature = "cli")]
-        let started = std::time::Instant::now();
+        let started = direct
+            .as_ref()
+            .map_or_else(std::time::Instant::now, crate::misc::fastrace::LatencySpan::started);
+        #[cfg(feature = "cli")]
+        if let Some(record) = direct.as_mut() {
+            record.property("center_gid", center_gid.to_string());
+            record.property("commit_region", format!("{commit_region:?}"));
+            record.property("window", format!("{window:?}"));
+        }
         #[cfg(feature = "cli")]
         let span = span.with_properties(|| {
             [
@@ -55,6 +75,8 @@ impl WindowSpan {
         let _ = (center_gid, commit_region, window);
         Self {
             span,
+            #[cfg(feature = "cli")]
+            direct,
             #[cfg(feature = "cli")]
             started,
             #[cfg(feature = "cli")]
@@ -82,6 +104,12 @@ impl WindowSpan {
 impl Drop for WindowSpan {
     fn drop(&mut self) {
         let timings = std::mem::take(self.timings.get_mut().unwrap());
+        if let Some(mut direct) = self.direct.take() {
+            for (name, offset) in timings {
+                direct.property(format!("{name}_offset_ns"), offset.to_string());
+            }
+            return;
+        }
         let span = std::mem::replace(&mut self.span, Span::noop());
         // Submit boundaries in the root record, not separate cross-thread messages.
         drop(span.with_properties(|| {
@@ -189,6 +217,7 @@ impl WindowCoordinator {
             correction_count,
             correction_weight,
             frame_probabilities,
+            latest_input_gid: 0,
         })
         .into())
     }
@@ -903,11 +932,13 @@ impl WindowCoordinator {
         }
     }
 
-    pub(super) async fn unload_retired_prepared_windows(&self, handles: &mut Vec<u64>) {
+    /// Handles stay queued until their unloading succeeds.
+    pub(super) async fn unload_retired_prepared_windows(&self, handles: &mut Vec<u64>) -> Result<(), Status> {
         if !handles.is_empty() {
-            self.decoder.unload_hypergraphs(handles).await;
+            self.decoder.unload_hypergraphs(handles).await?;
             handles.clear();
         }
+        Ok(())
     }
 
     async fn cache_persistent_prepared_window(
@@ -915,7 +946,7 @@ impl WindowCoordinator {
         key: DecoderCacheKey,
         prepared: &Arc<PreparedWindow>,
         retired_handles: &mut Vec<u64>,
-    ) -> bool {
+    ) -> Result<bool, Status> {
         {
             let mut cached = self.persistent_prepared_windows.lock().unwrap();
             if cached.len() == cached.cap().get() {
@@ -924,7 +955,7 @@ impl WindowCoordinator {
                     .rev()
                     .find(|(_, window)| Arc::strong_count(window) == 1)
                     .map(|(key, _)| key.clone());
-                let Some(inactive) = inactive else { return false };
+                let Some(inactive) = inactive else { return Ok(false) };
                 let evicted = cached.pop(&inactive).unwrap();
                 if let Some(&hid) = evicted.loaded_hid.get() {
                     retired_handles.push(hid);
@@ -932,12 +963,12 @@ impl WindowCoordinator {
             }
         }
         // Keep the handle in coordinator-owned state across cancellation, and unload before admitting its replacement.
-        self.unload_retired_prepared_windows(retired_handles).await;
+        self.unload_retired_prepared_windows(retired_handles).await?;
         self.persistent_prepared_windows
             .lock()
             .unwrap()
             .put(key, Arc::clone(prepared));
-        true
+        Ok(true)
     }
 
     async fn decode_temporary(
@@ -1090,7 +1121,7 @@ impl WindowCoordinator {
                 (prepared, true, self.config.persistent_decoder)
             } else {
                 let mut retired_handles = self.prepared_window_preparation.lock().await;
-                self.unload_retired_prepared_windows(&mut retired_handles).await;
+                self.unload_retired_prepared_windows(&mut retired_handles).await?;
                 let cached = self.cached_prepared_window(&key);
                 if let Some(prepared) = cached {
                     (prepared, true, self.config.persistent_decoder)
@@ -1107,7 +1138,7 @@ impl WindowCoordinator {
                         .await;
                     let reuse_loaded_decoder = if self.config.persistent_decoder {
                         self.cache_persistent_prepared_window(key, &prepared, &mut retired_handles)
-                            .await
+                            .await?
                     } else {
                         self.prepared_windows.lock().unwrap().put(key, Arc::clone(&prepared));
                         false

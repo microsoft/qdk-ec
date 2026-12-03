@@ -13,9 +13,9 @@ pub struct ShotSample {
     pub outcomes: ::core::option::Option<super::util::BitVector>,
     /// Optional per-measurement loss flags, one bit per measurement in
     /// `outcomes`.  A set bit means the corresponding qubit was lost
-    /// during that measurement, so the bit in `outcomes` is a randomized
-    /// substitute filled in by the simulator and should be treated as
-    /// unreliable.  Absent (or zero-length) when the sampler cannot
+    /// during that measurement, so the bit in `outcomes` is a placeholder
+    /// and should be treated as unreliable. The coordinator applies its
+    /// configured loss-imputation policy. Absent (or zero-length) when the sampler cannot
     /// distinguish loss from a regular outcome — which is the case for
     /// every Stim-native sampler today; only loss-aware samplers such as
     /// `--simulator python` driving `qdk.stim` populate this field.

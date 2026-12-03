@@ -4,7 +4,6 @@
 //! `stim::TableauSimulator` directly with retry-from-BEGIN semantics.
 
 #[cfg(feature = "cli")]
-use crate::controller::static_controller::static_controller_client::StaticControllerClient;
 #[cfg(feature = "cli")]
 use crate::coordinator;
 #[cfg(feature = "cli")]
@@ -80,7 +79,7 @@ impl PreselectSimulator {
     }
 
     #[cfg(feature = "cli")]
-    pub async fn start(mut self, endpoint: tonic::transport::Endpoint, shutdown: Sender<()>) {
+    pub async fn start(mut self, controller: crate::controller::ControllerClient, shutdown: Sender<()>) {
         let rhai_engine = crate::simulator::rhai_assert::RhaiAssertEngine::build(
             &self.config.filepath,
             self.embedded_rhai_script.as_deref(),
@@ -94,7 +93,7 @@ impl PreselectSimulator {
         };
         let mut client = PreselectDecoderClient {
             client: None,
-            endpoint,
+            controller,
             delay_schedule,
             last_latency_secs: 0.0,
         };
@@ -112,8 +111,8 @@ impl PreselectSimulator {
 
 #[cfg(feature = "cli")]
 struct PreselectDecoderClient {
-    client: Option<StaticControllerClient<tonic::transport::Channel>>,
-    endpoint: tonic::transport::Endpoint,
+    client: Option<crate::controller::client::StaticClient>,
+    controller: crate::controller::ControllerClient,
     delay_schedule: Vec<DelayBatch>,
     last_latency_secs: f64,
 }
@@ -121,7 +120,7 @@ struct PreselectDecoderClient {
 #[cfg(feature = "cli")]
 impl DecoderClient for PreselectDecoderClient {
     async fn initialize(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.client = Some(StaticControllerClient::connect(self.endpoint.clone()).await?);
+        self.client = Some(self.controller.static_controller().await?);
         Ok(())
     }
 
@@ -144,7 +143,7 @@ impl DecoderClient for PreselectDecoderClient {
                 })
                 .await;
             self.last_latency_secs = t0.elapsed().as_secs_f64();
-            return Ok(response?.into_inner().readouts);
+            return Ok(response?);
         }
 
         let all_bits = bit_vector::unpack_bits(&sample.measurements.data, sample.measurements.size);
@@ -156,12 +155,12 @@ impl DecoderClient for PreselectDecoderClient {
 
         for (i, batch) in self.delay_schedule.iter().enumerate() {
             let sleep_duration = if i == 0 {
-                batch.delay_seconds
+                batch.delay_ns
             } else {
-                batch.delay_seconds - self.delay_schedule[i - 1].delay_seconds
+                batch.delay_ns - self.delay_schedule[i - 1].delay_ns
             };
-            if sleep_duration > 0.0 {
-                tokio::time::sleep(std::time::Duration::from_secs_f64(sleep_duration)).await;
+            if sleep_duration > 0 {
+                tokio::time::sleep(std::time::Duration::from_nanos(sleep_duration)).await;
             }
 
             let end = batch.cumulative_count.min(all_bits.len());
@@ -192,7 +191,7 @@ impl DecoderClient for PreselectDecoderClient {
             if i == n_batches - 1 {
                 self.last_latency_secs = t0.elapsed().as_secs_f64();
             }
-            gadget_readouts.extend(response.into_inner().readouts);
+            gadget_readouts.extend(response);
         }
 
         Ok(gadget_readouts)
@@ -200,7 +199,7 @@ impl DecoderClient for PreselectDecoderClient {
 
     async fn reset(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let client = self.client.as_mut().unwrap();
-        client.reset(()).await?;
+        client.reset().await?;
         Ok(())
     }
 

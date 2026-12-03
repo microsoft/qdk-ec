@@ -389,6 +389,11 @@ The first field contains outcome bits; the second flags lost measurements.
 Here bit 0 is one and bit 1 is lost. A zero in a lost slot is only a placeholder,
 not an observed zero. Loss-free output keeps the single-field format above.
 
+For loss-free circuits, `--b8 samples.b8` writes Stim's compact binary format;
+use a `.gz` suffix for compression. Unlike the hex format above, `b8` packs the
+first measurement into the least-significant bit. It has no loss-mask field,
+so loss-bearing shots are rejected rather than silently losing their flags.
+
 Pass the complete record as `--measurements "0x80 0x40"`, or provide the fields
 separately as `--measurements 0x80 --loss-mask 0x40`. Interpretation prints `?`
 for checks and readouts that depend on a lost result. It does not decode or

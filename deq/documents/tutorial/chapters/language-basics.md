@@ -242,6 +242,15 @@ The compiler checks both wiring and code types, including pass-through calls.
 Missing declarations mean **zero ports**, never inferred ports: using an
 undeclared input or leaving an undeclared live output raises `ValueError`.
 
+The simulation entry program is closed: it prepares its own inputs and consumes
+all outputs, so it needs no port declarations. Invoke an open subprogram from
+such a closed entry program. See the [CNOT example](decoder-performance.md#what-one-cnot-becomes)
+for a two-input, two-output subprogram with an internal ancilla.
+
+PROGRAM calls can also carry a wall-clock schedule (`@START`, `@DELAY`) and
+custom metadata (`@METADATA`). Most simulations need neither; see
+[timed simulation for decoder speed evaluation](timed-simulation.md).
+
 ### What the Transpiler Produces
 
 Run the JIT transpiler:

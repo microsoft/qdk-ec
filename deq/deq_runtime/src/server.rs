@@ -15,6 +15,7 @@ use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
 
 include!("proto/deq.server.rs");
+include!("proto/deq.server.fields.rs");
 
 #[derive(Parser, Clone, Debug)]
 pub struct ServerConfigs {
@@ -70,6 +71,10 @@ pub struct ServerConfigs {
         help = simulator::SimulatorType::config_help()
     )]
     pub simulator_config: serde_json::Value,
+    /// Let the simulator reach the controller through its gRPC service instead
+    /// of in process; timed boundaries and streamed readouts then are unavailable
+    #[clap(long, default_value_t = false)]
+    pub simulator_use_remote_client: bool,
     #[clap(long)]
     pub trace: Option<String>,
 }
@@ -81,11 +86,48 @@ fn validate_gap_decoder_config(config: serde_json::Value) -> Result<serde_json::
                 .into(),
         );
     }
+    if config.get("pools").is_some() {
+        return Err(
+            "gap decoder configuration must not contain 'pools'; configure the shared pools in decoder-config".into(),
+        );
+    }
     Ok(config)
 }
 
 impl ServerConfigs {
-    pub async fn run(self) {
+    /// Check that the selected services can work together and fill in the
+    /// defaults their combination implies: block coordinator decoders with neither
+    /// `pools` nor `parallel` use `"pools": "auto"`.
+    ///
+    /// # Errors
+    /// Returns a description of the first incompatible combination.
+    pub fn validate(&mut self) -> Result<(), String> {
+        if self.coordinator == coordinator::CoordinatorType::Block {
+            if self.controller == controller::ControllerType::Jit {
+                return Err(
+                    "block coordinator types are immutable, but the JIT controller loads and unloads \
+                            generated types and attaches terminal error models"
+                        .into(),
+                );
+            }
+            if let Some(object) = self.decoder_config.as_object_mut()
+                && !object.contains_key("pools")
+                && !object.contains_key("parallel")
+            {
+                object.insert("pools".into(), json!("auto"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Start the configured services.
+    ///
+    /// # Panics
+    /// Panics if [`Self::validate`] rejects the configuration or a service cannot start.
+    pub async fn run(mut self) {
+        if let Err(error) = self.validate() {
+            panic!("invalid server configuration: {error}");
+        }
         let addr: core::net::SocketAddr = self.addr.parse().unwrap();
         let mut server = tonic::transport::Server::builder();
         let tcp_nodelay = true; // enabled by default
@@ -111,7 +153,10 @@ impl ServerConfigs {
 
         if let Some(trace_file) = self.trace.as_ref() {
             #[cfg(feature = "cli")]
-            crate::misc::fastrace::set_reporter(FileReporter::new(trace_file), Config::default());
+            crate::misc::fastrace::set_reporter(
+                FileReporter::new(trace_file),
+                Config::default().report_interval(std::time::Duration::from_millis(10)),
+            );
             #[cfg(not(feature = "cli"))]
             eprintln!("warning: --trace requires the 'fastrace' feature; ignoring trace_file={trace_file}");
         }
@@ -142,14 +187,19 @@ impl ServerConfigs {
         let (tx, rx) = oneshot::channel::<()>();
         // lastly, create the simulator and start it. the simulator acts as a client to the services
         let simulator = self.simulator.create(self.simulator_config);
-        let simulator_task = tokio::spawn(async move { simulator.start(endpoint, tx).await });
+        let controller_client = if self.simulator_use_remote_client {
+            controller::ControllerClient::remote(endpoint)
+        } else {
+            controller::ControllerClient::Local(controller)
+        };
+        let simulator_task = tokio::spawn(simulator.start(controller_client, tx));
 
         // serve the gRPC requests
         router.serve_with_incoming_shutdown(incoming, rx.map(drop)).await.unwrap();
 
         let simulator_result = simulator_task.await;
         #[cfg(feature = "cli")]
-        fastrace::flush();
+        crate::misc::fastrace::flush();
         simulator_result.expect("simulator task failed");
     }
 
@@ -163,7 +213,7 @@ impl ServerConfigs {
             Some(
                 self.gap_decoder
                     .unwrap_or(self.decoder)
-                    .create_with_thread_pool(gap_config, hard.thread_pool().cloned()),
+                    .create_with_executor(gap_config, hard.executor().cloned()),
             )
         };
         (hard, gap)
@@ -173,7 +223,15 @@ impl ServerConfigs {
     /// a network address. The `controller_use_remote_client` flag is ignored;
     /// in-process callers have no reason to pay gRPC overhead. Use
     /// [`LocalServer::bind_grpc`] to optionally expose a network endpoint on top.
-    pub async fn build_local(self) -> Arc<LocalServer> {
+    ///
+    /// # Panics
+    /// Panics if [`Self::validate`] rejects the configuration or its workers
+    /// cannot start.
+    pub async fn build_local(mut self) -> Arc<LocalServer> {
+        self.controller_use_remote_client = false;
+        if let Err(error) = self.validate() {
+            panic!("invalid server configuration: {error}");
+        }
         let (decoder, gap_decoder) = self.create_decoders();
         let coordinator = self
             .coordinator
@@ -427,19 +485,20 @@ mod tests {
             }
             let config = ServerConfigs::try_parse_from(arguments).unwrap();
             let (hard, gap) = config.create_decoders();
-            let decoder::DynDecoder::BlackBoxRelayBP(hard) = hard else {
-                panic!("expected relay-bp hard decoder")
+            let decoder::DynDecoder::Native(hard) = hard else {
+                panic!("expected a native hard decoder")
             };
-            let Some(decoder::DynDecoder::BlackBoxRelayBP(gap)) = gap else {
-                panic!("expected relay-bp gap decoder")
+            let Some(decoder::DynDecoder::Native(gap)) = gap else {
+                panic!("expected a native gap decoder")
             };
             assert!(!Arc::ptr_eq(&hard, &gap));
-            assert!(Arc::ptr_eq(&hard.thread_pool, &gap.thread_pool));
-            assert_eq!(hard.thread_pool.current_num_threads(), 2);
-            assert_eq!(gap.thread_pool.current_num_threads(), 2);
-            assert_eq!(gap.config.parallel, 2);
-            assert_eq!(hard.original_config["seed"], 17);
-            assert_eq!(gap.original_config["seed"], 23);
+            assert!(Arc::ptr_eq(hard.executor(), gap.executor()));
+            assert_eq!(gap.executor().capacity(), 2);
+            for decoder in [&hard, &gap] {
+                assert!(decoder.backend().name().contains("RelayBPDecoderInstance"));
+            }
+            assert_eq!(hard.backend().configuration()["seed"], 17);
+            assert_eq!(gap.backend().configuration()["seed"], 23);
         }
     }
 
@@ -479,6 +538,34 @@ mod tests {
                 assert_eq!(gap.thread_pool().unwrap().current_num_threads(), 1);
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_pool_hard_and_gap_decoders_share_one_executor() {
+        let cpu = unsafe { libc::sched_getcpu() };
+        assert!(cpu >= 0);
+        let pools = serde_json::json!({"pools": [{"cpus": cpu.to_string()}]}).to_string();
+        let config = ServerConfigs::try_parse_from([
+            "server",
+            "--decoder",
+            "relay-bp",
+            "--decoder-config",
+            &pools,
+            "--gap-decoder",
+            "relay-bp-f32",
+        ])
+        .unwrap();
+        let (hard, gap) = config.create_decoders();
+        let gap = gap.unwrap();
+        let (Some(hard_executor), Some(gap_executor)) = (hard.executor(), gap.executor()) else {
+            panic!("expected native decoders");
+        };
+        assert!(matches!(hard_executor.as_ref(), decoder::DecoderExecutor::PinnedPools(_)));
+        assert!(Arc::ptr_eq(hard_executor, gap_executor));
+        assert_eq!(hard.execution_capacity(), Some(1));
+        assert_eq!(gap.execution_capacity(), Some(1));
+        assert!(validate_gap_decoder_config(serde_json::json!({"pools": []})).is_err());
     }
 
     #[test]
@@ -622,8 +709,15 @@ mod tests {
     fn omitted_gap_options_reuse_the_hard_decoder() {
         let config = ServerConfigs::try_parse_from(["server", "--decoder", "mock"]).unwrap();
         let (hard, gap) = config.create_decoders();
-        assert!(matches!(hard, decoder::DynDecoder::Mock(_)));
+        assert!(backend_name(&hard).contains("MockDecoderInstance"));
         assert!(gap.is_none());
+    }
+
+    fn backend_name(decoder: &decoder::DynDecoder) -> &'static str {
+        let decoder::DynDecoder::Native(decoder) = decoder else {
+            panic!("expected a native decoder")
+        };
+        decoder.backend().name()
     }
 
     #[cfg(feature = "relay-bp")]
@@ -640,20 +734,63 @@ mod tests {
         ])
         .unwrap();
         let (hard, gap) = config.create_decoders();
-        assert!(matches!(hard, decoder::DynDecoder::BlackBoxRelayBP(_)));
-        assert!(matches!(gap, Some(decoder::DynDecoder::Mock(_))));
+        assert!(backend_name(&hard).contains("RelayBPDecoderInstance"));
+        assert!(backend_name(&gap.unwrap()).contains("MockDecoderInstance"));
     }
 
     #[test]
     fn gap_config_only_selects_the_primary_decoder_type() {
         let config = ServerConfigs::try_parse_from(["server", "--decoder", "mock", "--gap-decoder-config", "{}"]).unwrap();
         let (hard, gap) = config.create_decoders();
-        let decoder::DynDecoder::Mock(hard) = hard else {
-            panic!("expected mock hard decoder")
-        };
-        let Some(decoder::DynDecoder::Mock(gap)) = gap else {
-            panic!("expected mock gap decoder")
+        let gap = gap.unwrap();
+        assert!(backend_name(&hard).contains("MockDecoderInstance"));
+        assert!(backend_name(&gap).contains("MockDecoderInstance"));
+        let (decoder::DynDecoder::Native(hard), decoder::DynDecoder::Native(gap)) = (hard, gap) else {
+            panic!("expected native decoders")
         };
         assert!(!Arc::ptr_eq(&hard, &gap));
+    }
+
+    #[test]
+    fn block_coordinators_accept_any_client_but_the_jit_controller() {
+        let parse = |extra: &[&str]| {
+            let mut arguments = vec!["server", "--coordinator", "block"];
+            arguments.extend_from_slice(extra);
+            ServerConfigs::try_parse_from(arguments).unwrap()
+        };
+        assert!(parse(&["--controller", "static"]).validate().is_ok());
+        assert!(parse(&[]).validate().is_ok());
+        assert!(parse(&["--controller", "jit"]).validate().is_err());
+        assert!(
+            parse(&["--controller", "static", "--controller-use-remote-client"])
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn block_coordinator_decoders_default_to_automatic_pools() {
+        let validated = |arguments: &[&str]| {
+            let mut config = ServerConfigs::try_parse_from(arguments).unwrap();
+            config.validate().unwrap();
+            config.decoder_config
+        };
+        let block = ["server", "--coordinator", "block", "--controller", "static"];
+        let with = |extra: &[&'static str]| [block.as_slice(), extra].concat();
+        assert_eq!(
+            validated(&with(&["--decoder", "black-box-relay-bp"])),
+            json!({"pools": "auto"})
+        );
+        assert_eq!(
+            validated(&with(&[
+                "--decoder",
+                "black-box-relay-bp",
+                "--decoder-config",
+                "{\"parallel\":2}"
+            ])),
+            json!({"parallel": 2})
+        );
+        assert_eq!(validated(&with(&["--decoder", "mock"])), json!({"pools": "auto"}));
+        assert_eq!(validated(&["server", "--decoder", "black-box-relay-bp"]), json!({}));
     }
 }

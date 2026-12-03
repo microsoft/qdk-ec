@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 
 def resolve_checks(inp: CheckPluginInput) -> CheckPluginOutput:
-    verify = int(inp.plugin_kwargs.pop("verify", 1))
+    verify = int(inp.plugin_kwargs.pop("verify", 1))  # type: ignore[arg-type]
     assert inp.plugin_kwargs == {}, f"unexpected plugin kwargs: {inp.plugin_kwargs}"
 
     if verify:

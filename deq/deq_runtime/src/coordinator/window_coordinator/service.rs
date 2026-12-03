@@ -23,6 +23,25 @@ use tonic::{Request, Response, Status};
 
 #[tonic::async_trait]
 impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
+    type DecodeBatchStream = crate::coordinator::ReadoutStream;
+
+    async fn execute_batch(
+        &self,
+        request: Request<crate::coordinator::InstructionBatch>,
+    ) -> Result<Response<crate::coordinator::ExecuteBatchResponse>, Status> {
+        crate::coordinator::execute_each(self, request.into_inner()).await
+    }
+
+    async fn decode_batch(
+        &self,
+        request: Request<crate::coordinator::OutcomesBatch>,
+    ) -> Result<Response<Self::DecodeBatchStream>, Status> {
+        crate::coordinator::decode_each(&self.this, request.into_inner(), |coordinator, outcomes| async move {
+            // The `Arc`-backed inherent decode keeps caller-pool scheduling.
+            coordinator.decode(Request::new(outcomes)).await
+        })
+    }
+
     async fn get_memory_stats(&self, _request: Request<()>) -> Result<Response<coordinator::MemoryStats>, Status> {
         let port_types = self.port_types.read().await.len() as u64;
         let gadget_types = self.gadget_types.read().await.len() as u64;
@@ -955,14 +974,14 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
             token.cancel();
         }
         self.task_counter.wait_for_zero().await;
-        {
-            let mut retired_handles = self.prepared_window_preparation.lock().await;
-            self.unload_retired_prepared_windows(&mut retired_handles).await;
-        }
         self.prepared_windows.lock().unwrap().clear();
         {
             let mut token = self.cancellation.write().await;
             *token = CancellationToken::new();
+        }
+        {
+            let mut retired_handles = self.prepared_window_preparation.lock().await;
+            self.unload_retired_prepared_windows(&mut retired_handles).await?;
         }
         if flags.reset_library {
             self.port_types.write().await.clear();
@@ -978,7 +997,7 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
         self.collected_gids.lock().await.clear();
         self.collected_cids.lock().await.clear();
         self.collected_eids.lock().await.clear();
-        self.collect_unused_types().await;
+        self.collect_unused_types().await?;
         self.pending_referring_by_gid.lock().await.clear();
         self.pending_referring_by_cid.lock().await.clear();
         self.pending_referring_by_port.lock().await.clear();
