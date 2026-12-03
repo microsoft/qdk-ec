@@ -771,14 +771,24 @@ def _expand_program_calls(
                 f"@PRIVATE gadget {called_name!r} may only be called from COMPOSE definitions"
             )
         if isinstance(stmt, RepeatBlock):
-            for _ in range(stmt.count):
-                result.extend(_expand_program_calls(
+            def expand_iteration() -> list[object]:
+                return _expand_program_calls(
                     stmt.body, program_defs, gtype_names, wire_counter, expanding,
                     gadget_types=gadget_types, port_types=port_types,
                     call_types=call_types,
                     private_gadgets=private_gadgets, clock=clock,
                     metadata_defaults=metadata_from(stmt.decorators),
-                ))
+                )
+
+            if has_timing(stmt.body):
+                # START and DELAY move the shared clock, so each iteration has its own
+                # times, and the schedule records them per statement object.
+                for _ in range(stmt.count):
+                    result.extend(expand_iteration())
+            else:
+                iteration = expand_iteration()
+                for _ in range(stmt.count):
+                    result.extend(iteration)
             if timing is not None and timing.declared_duration:
                 raise ValueError("REPEAT has no duration; annotate its gadget calls instead")
             continue

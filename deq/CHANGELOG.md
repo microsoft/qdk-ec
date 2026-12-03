@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** check plugins receive parser-native values, including `Decimal`.
 - The Python parser keeps decorators on corrections and rejects dangling ones.
 - Simulators call the controller in process unless `--simulator-use-remote-client`.
+- PROGRAM compilation expands a REPEAT body once unless it contains `@START` or `@DELAY`.
 - Monolithic decoding reuses error-model hashes across shots. In a 100-round
   distance-5 surface-code benchmark, MWPM decoded 1,000 shots ~6× faster.
 
