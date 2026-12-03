@@ -487,10 +487,13 @@ def simulate__ler(
 
         bin_path = os.path.join(out, f"{program}.deq.bin")
         if simulator != "jit-static":
+            # The block coordinator prepares one decoder per gadget type, so it
+            # needs the compact library's deduplicated types.
+            compact = strict_timing or coordinator == "block"
             # Reclaim the native compiler's allocator arenas before starting sampling.
             with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as compiler:
                 compiler.submit(
-                    _compile_static_binary, jit_path, bin_path, compact=strict_timing
+                    _compile_static_binary, jit_path, bin_path, compact=compact
                 ).result()
             print(f"  Static binary: {bin_path}")
 

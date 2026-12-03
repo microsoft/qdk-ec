@@ -237,6 +237,26 @@ def test_static_compilation_uses_a_fresh_process(tmp_path, monkeypatch):
     assert (output / "TestProgram.deq.bin").is_file()
 
 
+def test_block_coordinator_compiles_the_compact_static_library(tmp_path: Path) -> None:
+    from deq.compiler.jit_compiler import static_jit_compiler
+    from deq.proto import deq_bin_pb2, deq_jit_pb2
+
+    source = tmp_path / "circuit.deq"
+    source.write_text(_TEST_PROGRAM_DEQ)
+    output = tmp_path / "saved"
+    simulate__ler(
+        str(source), program="TestProgram", simulator="static", coordinator="block",
+        coordinator_config=json.dumps({"worker_threads": 1, "cpus": "inherit"}),
+        decoder="mwpm", decoder_config=json.dumps({"parallel": 1}),
+        shots=1, errors=2, jobs=1, batch_size=1, save=str(output),
+        loss_model="none", seed=17,
+    )
+    library = deq_jit_pb2.JitLibrary.FromString((output / "TestProgram.deq.jit").read_bytes())
+    compiled = deq_bin_pb2.Library.FromString((output / "TestProgram.deq.bin").read_bytes())
+    assert compiled == static_jit_compiler(library, compact=True)
+    assert compiled != static_jit_compiler(library)
+
+
 @pytest.mark.parametrize("simulator", ["static", "jit-static"])
 def test_simulate_ler_does_not_panic(tmp_path: Path, simulator: str) -> None:
     """Both simulators must run the same program to completion without panicking."""
