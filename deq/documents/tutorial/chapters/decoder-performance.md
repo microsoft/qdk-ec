@@ -89,6 +89,12 @@ Initial data-patch preparation is unchanged and still takes d rounds.
 `NonFT` makes explicit that this preparation is not independently fault-tolerant;
 the following merge supplies the additional syndrome history.
 
+Every gadget and composition in the generated library declares an ACTION.
+Preparations specify their logical basis and sign, syndrome rounds preserve the
+state, and `MZZ`/`MXX` preserve the parity branch reported by their readout.
+The compiler verifies these contracts and derives the required frame updates
+before the timed run; no manual frame overrides are needed inside those gadgets.
+
 The library expresses that expansion as a reusable DEQ subprogram:
 
 ```deq
@@ -128,6 +134,10 @@ decoded XX, ZZ, and ancilla-Z readouts to update the Pauli frame; they do not
 require extra physical correction gates but are just virtual Pauli frame corrections.
 They complete automatically at the latest required dependency time, with zero
 duration; do not annotate corrections directly.
+
+These program-level corrections are intentional: PROGRAM has no ACTION block,
+and keeping the surgery calls separate preserves their timing and decoding
+boundaries.
 
 These annotations author the physical schedule, not a post-export timing pass.
 `@START` sets the local source cursor and the duration of that call only.

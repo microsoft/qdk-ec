@@ -1,13 +1,21 @@
 """Validate the physical 3aux instrument and its compiled surgery readouts."""
 
 import hashlib
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import stim
 
+from deqagram import ComposeDefinition, ConditionalCorrection, DeqFile, GadgetDefinition, Instruction
+from deq.circuit.parser import DefinitionIndex, parse
 from deq.cli.jit import _annotate_stim_with_detectors
 from deq.proto.deq_jit_pb2 import JitLibrary
+from deq.transpiler.circuits.lowering import flatten_body
+from deq.transpiler.actions.validation import validate_compiled_action
+from deq.transpiler.compose_builder import bind_composed_readouts, compose_to_synthetic_gadget
+from deq.transpiler.jit_library_builder import build_jit_library, build_jit_library_artifacts
+from deq.transpiler.loss.model_none import NoLossModel
 from deq.transpiler.program_timing import gadget_timing
 from lattice_surgery import (
     _extraction_round_3aux,
@@ -19,14 +27,89 @@ from lattice_surgery import (
 )
 
 
-def test_default_extraction_is_unchanged():
-    source = surgery_library(3, 0.001)
-    assert source == surgery_library(3, 0.001, use_3aux=False)
-    assert hashlib.sha256(source.encode()).hexdigest() == (
-        "284e96f8d66b3f5f973e70fd6e4c86f578f3313c81a0c375ee92d9d488ab5b39"
+@pytest.mark.parametrize(
+    "use_3aux,expected",
+    [
+        (False, "2eb07df5034678efb9cbcb579ed4437f81a6612d85ad3ca588457a3e25fa7c73"),
+        (True, "117864972627719cd24c882962509d664ea08f70d3d92bfb121afd648e976d5a"),
+    ],
+)
+def test_actions_preserve_the_physical_extraction(use_3aux, expected):
+    source = surgery_library(3, 0.001, use_3aux=use_3aux)
+    if not use_3aux:
+        assert source == surgery_library(3, 0.001)
+    document = parse(source)
+    physical = "\n".join(
+        f"{definition.name}:\n" + "\n".join(
+            str(statement) for statement in flatten_body(definition.body)
+            if isinstance(statement, Instruction)
+        )
+        for definition in document.definitions if isinstance(definition, GadgetDefinition)
     )
-    assert "CX " in source
-    assert "CX " not in surgery_library(3, 0.001, use_3aux=True)
+    assert hashlib.sha256(physical.encode()).hexdigest() == expected
+    assert ("CX " in physical) is not use_3aux
+
+
+@pytest.mark.parametrize("use_3aux", [False, True])
+def test_generated_actions_are_enforced_for_surgery_and_preparation(use_3aux):
+    document = parse(surgery_library(3, 0.001, use_3aux=use_3aux))
+    for definition in document.definitions:
+        if isinstance(definition, (GadgetDefinition, ComposeDefinition)):
+            assert definition.action is not None, definition.name
+            assert not any(
+                isinstance(statement, ConditionalCorrection)
+                for statement in definition.body
+            )
+    build_jit_library(document, loss_model=NoLossModel())
+    merge = next(item for item in document.definitions if item.name == "MZZ")
+    wrong_action = [
+        replace(statement, name="MXX") if isinstance(statement, Instruction) else statement
+        for statement in merge.action
+    ]
+    invalid = replace(
+        document,
+        definitions=[
+            replace(item, action=wrong_action) if item is merge else item
+            for item in document.definitions
+        ],
+    )
+    with pytest.raises(ValueError, match="ACTION"):
+        build_jit_library(invalid, loss_model=NoLossModel())
+
+
+@pytest.mark.parametrize("use_3aux", [False, True])
+def test_program_feedforward_realizes_cnot_with_compiled_frames_fixed(use_3aux):
+    definitions = DefinitionIndex.from_file(parse(surgery_library(3, 0, use_3aux=use_3aux)))
+    protocol = ComposeDefinition(
+        "CnotAudit",
+        body=[replace(statement, decorators=[]) for statement in definitions.programs["CNOT"].body],
+    )
+    document = DeqFile(definitions=[
+        *definitions.codes.values(),
+        *definitions.gadgets.values(),
+        *definitions.composes.values(),
+        protocol,
+    ])
+    artifacts = build_jit_library_artifacts(document, loss_model=NoLossModel())
+    compiled = artifacts.gadget_artifacts_by_name[protocol.name].jit_type.base
+    expected = parse("""
+GADGET Ideal {} ACTION {
+    INPUT SurfaceCode 0
+    INPUT SurfaceCode 1
+    CX 0 1
+    REPEAT 3 { RX 2 M 2 }
+    OUTPUT SurfaceCode 0
+    OUTPUT SurfaceCode 1
+}
+""").definitions[0].action
+    physical = compose_to_synthetic_gadget(
+        protocol, definitions.gadgets, definitions.composes, definitions.codes
+    )
+    bind_composed_readouts(
+        physical, definitions.codes,
+        readouts=compiled.readouts, readout_propagation=compiled.readout_propagation,
+    )
+    validate_compiled_action(replace(physical, action=expected), definitions.codes, compiled)
 
 
 @pytest.mark.parametrize("use_3aux", [False, True])

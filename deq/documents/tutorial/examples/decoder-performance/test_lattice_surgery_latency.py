@@ -8,8 +8,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "jit-basics"))
 import pytest
 import stim
 
+from deqagram import GadgetDefinition, Instruction
+from deq.circuit.parser import parse
 from deq.proto.deq_jit_pb2 import JitLibrary
 from deq.proto.fastrace_pb2 import Property, SpanRecord
+from deq.transpiler.circuits.lowering import flatten_body
 from deq.transpiler.program_timing import gadget_timing
 from lattice_surgery import (
     brickwall_program,
@@ -83,7 +86,13 @@ def test_3aux_cnot_noiseless_truth_tables(tmp_path: Path, basis: str, seed: int)
     assert result["logical_errors"] == 0
     assert result["shots"] == 8
     source = (tmp_path / "jit-static-mwpm" / "circuit.deq").read_text()
-    assert "CX " not in source
+    assert not any(
+        statement.name == "CX"
+        for definition in parse(source).definitions
+        if isinstance(definition, GadgetDefinition)
+        for statement in flatten_body(definition.body)
+        if isinstance(statement, Instruction)
+    )
     assert "MXX(0)" in source
     assert "MZZ(0)" in source
 

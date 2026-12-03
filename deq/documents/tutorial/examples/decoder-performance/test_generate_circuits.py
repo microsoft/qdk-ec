@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+from deq.circuit.parser import parse
+from deqagram import Instruction, ProgramDefinition
 from generate_circuits import expand, generate
 from lattice_surgery import circuit_source
 from run import Settings
@@ -18,7 +20,10 @@ def test_generated_circuits_share_the_interleaved_layout(tmp_path: Path):
     assert "PROGRAM CNOT" not in expanded_text
     for control in (0, 2, 4, 6, 8):
         assert f"    PrepareXNonFT {control + 1}\n" in expanded_text
-    assert expanded_text.count("    MZZ ") == 8
+    program = next(
+        item for item in parse(expanded_text).definitions if isinstance(item, ProgramDefinition)
+    )
+    assert sum(isinstance(item, Instruction) and item.name == "MZZ" for item in program.body) == 8
     for text in (original_text, expanded_text):
         assert "IN(" not in text and "OUT(" not in text
     assert "    MZZ 0 2\n" in original_text
