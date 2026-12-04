@@ -218,9 +218,10 @@ sweep's time.
 The plotted rate is the probability that *any* assertion in the whole program
 fails, so it grows with width simply because there are more patches and gates.
 Compare decoders at the same width instead: MWPF, which also corrects the
-hyperedge errors that MWPM drops, has about half MWPM's rate at every width.
+hyperedge errors that MWPM drops, has about half MWPM's rate at most widths.
 The two samplers agree within their error bars, so fast-DEM samples, which also
-scale to programs far beyond Stim's reach, measure the same error rates.
+scale to programs far beyond Stim's reach, measure the same error rates. The
+block coordinator matches the window coordinator at every width.
 
 ## Explore further
 

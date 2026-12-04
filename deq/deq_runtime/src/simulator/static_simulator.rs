@@ -13,6 +13,9 @@ use structdoc::StructDoc;
 #[cfg(feature = "cli")]
 use tokio::sync::oneshot::Sender;
 
+/// Readout latency over time while replaying samples (`latency_series`).
+#[cfg(feature = "cli")]
+mod latency_series;
 /// Replaying offline samples of a static program too large for memory (`samples_filepath`).
 #[cfg(feature = "cli")]
 mod replay;
@@ -57,9 +60,21 @@ pub struct StaticSimulatorConfig {
     /// sample readers share the rest.
     #[serde(default = "default_cpus")]
     pub cpus: String,
-    /// With `samples_filepath`, file receiving the aggregate JSON summary.
+    /// With `samples_filepath`, file receiving the aggregate JSON summary,
+    /// whose latency distributions record their statistics and every nonempty
+    /// bucket as `[smallest_ns, largest_ns, count]`; each bucket spans at most
+    /// 6.25% of its latencies.
     #[serde(default)]
     pub output: Option<String>,
+    /// With `samples_filepath`, file receiving the `from_latest_input` latency
+    /// distribution of every `latency_series_readouts` consecutive readouts as
+    /// a JSON line, as in `output`, with its shot, the shot's readouts so far,
+    /// and the time since the shot began.
+    #[serde(default)]
+    pub latency_series: Option<String>,
+    /// Readouts summarized by each `latency_series` line.
+    #[serde(default = "default_latency_series_readouts")]
+    pub latency_series_readouts: u64,
     /// common simulation configuration
     #[serde(flatten)]
     pub common: CommonSimulatorConfig,
@@ -67,6 +82,10 @@ pub struct StaticSimulatorConfig {
 
 fn default_cpus() -> String {
     "inherit".into()
+}
+
+fn default_latency_series_readouts() -> u64 {
+    1_000_000
 }
 
 impl StaticSimulatorConfig {
@@ -81,9 +100,12 @@ impl StaticSimulatorConfig {
                 return Err("registration_lead_seconds must be finite and nonnegative");
             }
         }
+        if self.latency_series_readouts == 0 {
+            return Err("latency_series_readouts must be positive");
+        }
         if self.samples_filepath.is_none() {
-            if self.output.is_some() || self.warmup_shots != 0 {
-                return Err("warmup_shots and output require samples_filepath");
+            if self.output.is_some() || self.warmup_shots != 0 || self.latency_series.is_some() {
+                return Err("warmup_shots, output, and latency_series require samples_filepath");
             }
             return Ok(());
         }
@@ -204,6 +226,10 @@ impl StaticSimulator {
                     list => Some(crate::misc::topology::parse_cpus(list).expect("invalid replay CPU list")),
                 },
                 output: config.output.as_ref().map(std::path::PathBuf::from),
+                latency_series: config
+                    .latency_series
+                    .as_ref()
+                    .map(|path| (std::path::PathBuf::from(path), config.latency_series_readouts)),
             };
             replay::run(replay, controller, shutdown).await;
             return;

@@ -281,10 +281,11 @@ def plot(document: dict, output: Path, *, allow_incomplete: bool = False) -> Non
     if document["status"] != "complete" and not allow_incomplete:
         raise ValueError("only completed evaluations can be published")
     colors = {"mwpm": "#e67e00", "mwpf": "#8b45b4"}
+    # Marker, line, and a horizontal nudge so that curves sharing samples stay visible.
     styles = {
-        ("stim", "window"): ("o", "-"),
-        ("fast-dem", "window"): ("s", "--"),
-        ("fast-dem", "block"): ("^", ":"),
+        ("stim", "window"): ("o", "-", 0.95),
+        ("fast-dem", "window"): ("s", "--", 1.0),
+        ("fast-dem", "block"): ("^", ":", 1.05),
     }
     curves = []
     for decoder, sampler, coordinator in CURVES:
@@ -312,16 +313,17 @@ def plot(document: dict, output: Path, *, allow_incomplete: bool = False) -> Non
         curves.append((decoder, sampler, coordinator, points, incomplete))
     figure, axis = plt.subplots(figsize=(8, 4.5))
     for decoder, sampler, coordinator, points, incomplete in curves:
-        marker, line = styles[sampler, coordinator]
+        marker, line, nudge = styles[sampler, coordinator]
         bounds = [wilson(p["errors"], p["shots"]) for p in points]
         axis.errorbar(
-            [p["width"] for p in points],
+            [p["width"] * nudge for p in points],
             [p["rate"] for p in points],
             yerr=[
                 [max(0, p["rate"] - bound[0]) for p, bound in zip(points, bounds)],
                 [max(0, bound[1] - p["rate"]) for p, bound in zip(points, bounds)],
             ],
             marker=marker,
+            markerfacecolor="none" if coordinator == "block" else colors[decoder],
             linestyle=line,
             color=colors[decoder],
             label=label(decoder, sampler, coordinator) + (" (incomplete)" if incomplete else ""),
@@ -342,7 +344,7 @@ def plot(document: dict, output: Path, *, allow_incomplete: bool = False) -> Non
         label="80% stopping threshold",
     )
     axis.grid(alpha=0.2)
-    axis.legend(frameon=False)
+    axis.legend(frameon=False, loc="lower right", fontsize=9)
     if any(incomplete for *_, incomplete in curves):
         figure.text(
             0.5,

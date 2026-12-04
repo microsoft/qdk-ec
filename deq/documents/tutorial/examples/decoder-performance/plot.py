@@ -113,10 +113,6 @@ def merge_data(paths: list[Path]) -> tuple[dict, list[str]]:
                 f"Warm-only: {settings['warmup_shots']} warm-up shots excluded; "
                 f"{settings['measured_shots']} measured shots per point."
             )
-        if any(stop["reason"] == "width_limit" for stop in document["stopped"].values()):
-            notes.append(
-                f"W={settings['max_width']} is a safety cap, not an overload observation."
-            )
     if incomplete:
         notes.append(
             "Incomplete curves end at measured points; no latency is assigned to timed-out tasks."

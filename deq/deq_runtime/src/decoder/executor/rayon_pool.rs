@@ -115,7 +115,7 @@ impl RayonExecutor {
         let (response, received) = oneshot::channel();
         let source = Arc::clone(&graph.source);
         self.schedule(move || {
-            let _in_flight: InFlight = in_flight;
+            let in_flight: InFlight = in_flight;
             trace.event("worker_started");
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut solver = match cached {
@@ -139,10 +139,12 @@ impl RayonExecutor {
                 eprintln!("decoder panicked on a Rayon worker");
                 Err(DecodeError::Backend("decoder worker panicked".into()))
             });
-            // A cancelled caller releases the slot only once the worker is done.
-            let _ = response.send((result, slot));
+            // A cancelled caller releases the slot and the in-flight count only
+            // once the worker is done; otherwise the caller does, after caching
+            // the solver, so that a reset waiting for no work in flight sees it.
+            let _ = response.send((result, slot, in_flight));
         });
-        let (result, slot) = received
+        let (result, slot, in_flight) = received
             .await
             .map_err(|_| Status::internal("decoder worker stopped before returning a result"))?;
         let (result, solver) = result.map_err(|error| decode_error_status(&error))?;
@@ -152,6 +154,7 @@ impl RayonExecutor {
             self.solvers.lock().unwrap().entry(key).or_default().push(solver);
         }
         drop(slot);
+        drop(in_flight);
         Ok(result)
     }
 }
