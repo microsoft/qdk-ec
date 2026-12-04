@@ -255,7 +255,7 @@ deq server \
 | `file`                | string         | Path to your `*.py` file, or an `@name` sentinel that resolves a compile-time-embedded reference decoder (`@naive_decoder`, `@relay_bp_decoder`, `@tesseract_decoder`, `@mle_loss_decoder`). |
 | `name`                | string         | Optional. Name of the decoder class inside the file. Defaults to `"Decoder"`.                                                                                                |
 | `py_config`           | any JSON value | Forwarded to your `Decoder.__init__` as the `config` argument. Omit for `{}`.                                                                                                |
-| `parallel`            | int (optional) | Number of decoder worker threads (inherited from the thread-pooling layer).                                                                                                  |
+| `parallel`            | int (optional) | Number of worker threads in the decoder's Rayon executor; `0` uses one per logical core.                                                                                     |
 
 Optional request fields are keyword arguments declared by
 `Decoder.supported_features()`. A decoder declaring `reweights` receives
@@ -302,9 +302,9 @@ interpreter, so no additional setup is required.
 The Python bridge is great for prototyping and for decoders that only exist as
 Python packages. Each `decode()` call still crosses the GIL and pays a small
 serialization cost — deq mitigates this by parallelizing across decoder
-instances via the thread-pooling layer (`parallel` field above), but for
-production latency you'll eventually want to expose your decoder through the
-same `BlackBoxDecoder` Rust trait the built-in `relay-bp` and `tesseract`
-decoders use. By that point you already have a known-good reference
+instances on the decoder's executor (`parallel` field above), but for
+production latency you'll eventually want to implement your decoder as a Rust
+`DecoderInstance`, as the built-in `relay-bp` and `tesseract` decoders do.
+By that point you already have a known-good reference
 implementation in Python and a 32-case test suite to validate the Rust port
 against — so the Rust port becomes a refactoring exercise, not a research one.

@@ -28,9 +28,7 @@ const DEADLOCK_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(30
 async fn a_newly_connected_gadget_cannot_commit_before_its_checks_are_bound() {
     let coordinator = Arc::new(WindowCoordinator::new(
         serde_json::json!({"buffer_radius": 1, "lookahead_radius": 0, "persistent_decoder": false}),
-        DynDecoder::BlackBoxRelayBP(Arc::new(deq_runtime::decoder::RelayBPDecoder::new(
-            serde_json::json!({"parallel": 1}),
-        ))),
+        deq_runtime::decoder::DecoderType::BlackBoxRelayBP.create(serde_json::json!({"parallel": 1})),
     ));
     coordinator.load_library(Request::new(make_test_library())).await.unwrap();
     exec_gadget(&coordinator, make_gadget(1, 1, vec![])).await;
@@ -2039,13 +2037,12 @@ async fn test_forced_gap_buffer_radius_zero_returns_terminal_probability() {
 #[cfg(feature = "tesseract")]
 #[tokio::test]
 async fn radius_zero_parallel_decode_does_not_borrow_uncommitted_boundary_errors() {
-    use deq_runtime::decoder::TesseractDecoder;
+    use deq_runtime::decoder::DecoderType;
 
     for absolute in [false, true] {
         for persistent in [false, true] {
             for strategy in ["lazy", "eager"] {
-                let decoder =
-                    DynDecoder::BlackBoxTesseract(Arc::new(TesseractDecoder::new(serde_json::json!({"parallel": 1}))));
+                let decoder = DecoderType::BlackBoxTesseract.create(serde_json::json!({"parallel": 1}));
                 let coordinator = Arc::new(WindowCoordinator::new(
                     serde_json::json!({
                         "buffer_radius": 0,
