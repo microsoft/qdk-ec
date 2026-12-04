@@ -116,9 +116,17 @@ def test_mapped_select_lists_one_pattern_per_stripe() -> None:
     assert call.select == [[{"reject": 0}, {"reject": 1}]]
     assert call.stripes(isa) == [["a"], ["b"]]
 
-    with pytest.raises(ValueError, match="one pattern per stripe"):
-        InstructionCall("measure", operands=[["a", "b"]], select=[{"reject": 0}]).stripes(isa)
-    with pytest.raises(ValueError, match="expected 2 stripe patterns, got 1"):
-        InstructionCall("measure", operands=[["a", "b"]], select=[[{}]]).stripes(isa)
+    for selection, error in [
+        ([{"reject": 0}], "one pattern per stripe"),
+        ([[{}]], "expected 2 stripe patterns, got 1"),
+    ]:
+        invalid = Circuit(
+            isa,
+            f"- measure: {{operands: [[a, b]], select: {selection!r}}}",
+        )
+        invalid_call = invalid.calls()[0]
+        assert invalid_call.stripes(isa) == [["a"], ["b"]]
+        with pytest.raises(ValueError, match=error):
+            invalid.readouts
     with pytest.raises(TypeError, match="a mapping or a list of per-stripe mappings"):
         InstructionCall("measure", select=["reject"])  # type: ignore[list-item]

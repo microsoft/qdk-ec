@@ -64,15 +64,28 @@ fn stripes_include_one_block_from_each_operand_group_in_order() {
 }
 
 #[test]
-fn map_requires_equal_explicit_groups_and_nonaliased_stripe_positions() {
+fn mapped_operand_groups_must_have_valid_shapes() {
     for (operands, message) in [
         ("[[a]]", "expected 2 operand groups"),
         ("[a, [b]]", "must be a group"),
         ("[[a, b], [c]]", "equal lengths"),
+    ] {
+        let source = circuit("[[q], [q]]", "[[q], [q]]", &format!("- pair: {operands}"));
+        let calls = source.calls().unwrap();
+        assert!(calls[0].stripes(&source.instruction_set).unwrap_err().contains(message));
+        assert!(source.readouts().unwrap_err().contains(message));
+    }
+}
+
+#[test]
+fn readouts_reject_block_reuse_outside_retained_positions() {
+    for (operands, message) in [
         ("[[7], ['7']]", "cannot be reused"),
         ("[[a, a], [a, b]]", "stripe 0, operand 1"),
     ] {
         let source = circuit("[[q], [q]]", "[[q], [q]]", &format!("- pair: {operands}"));
+        let calls = source.calls().unwrap();
+        assert!(calls[0].stripes(&source.instruction_set).is_ok());
         assert!(source.readouts().unwrap_err().contains(message));
     }
 }
@@ -119,10 +132,10 @@ fn map_allows_width_changes_and_does_not_broadcast() {
 fn select_on_a_mapped_call_lists_one_pattern_per_stripe() {
     let with_select = |select: &str| {
         let source = format!("- pair: {{operands: [[a, b], [c, d]], select: {select}}}");
-        circuit("[[q], [q]]", "[[q], [q]]", &source).readouts()
+        circuit("[[q], [q]]", "[[q], [q]]", &source)
     };
-    assert!(with_select("[[{reject: 0}, {}], [{}, {reject: 0}]]").is_ok());
-    assert!(with_select("[]").is_ok());
+    assert!(with_select("[[{reject: 0}, {}], [{}, {reject: 0}]]").readouts().is_ok());
+    assert!(with_select("[]").readouts().is_ok());
     for (select, message) in [
         ("[{reject: 0}]", "select entry 0 must list one pattern per stripe"),
         (
@@ -130,7 +143,15 @@ fn select_on_a_mapped_call_lists_one_pattern_per_stripe() {
             "select entry 1: expected 2 stripe patterns, got 1",
         ),
     ] {
-        let error = with_select(select).unwrap_err();
+        let source = with_select(select);
+        let error = source.readouts().unwrap_err();
         assert!(error.contains(message), "{error}");
+        assert_eq!(
+            source.calls().unwrap()[0]
+                .stripes(&source.instruction_set)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

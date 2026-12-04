@@ -2,14 +2,15 @@
 
 ## Unreleased
 
-- Add instruction-level `map` for ordered, whole-action repetition over zipped
-  operand groups. Existing flat calls and schema version `1` are unchanged.
-- A mapped call raises its flags once per stripe, and a gadget for a mapped
-  instruction implements one application of the action. Its `select` lists one
-  pattern per stripe in each choice; Rust adds `SelectChoice` for the two shapes.
-- C ABI `2` exposes `map`, grouped labels, and per-stripe selection through
-  `QodecSelectChoice`. Rust `Operand` now distinguishes a single `BlockLabel`
-  from a group.
+- Instructions can set `map` to apply the whole action once per stripe, pairing
+  blocks at matching positions in variadic operand groups. Flat calls and schema
+  version `1` are unchanged.
+- Mapped calls produce flags once per stripe. Each gadget describes one action
+  application; each `select` choice contains one flag pattern per stripe. Rust
+  represents both selection shapes with `SelectChoice`.
+- C ABI `2` exposes mapped instructions, grouped labels, and per-stripe selection
+  through `QodecSelectChoice`. Rust `Operand` distinguishes one `BlockLabel` from
+  a group.
 
 ## 0.2.2 - 2026-11-18
 

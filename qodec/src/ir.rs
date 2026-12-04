@@ -101,9 +101,9 @@ impl InstructionCall {
     ///
     /// # Errors
     ///
-    /// Rejects unknown instructions, incompatible group shapes, aliased
-    /// blocks that cannot be used together, and a `select` whose shape does not
-    /// match the call. Unmapped calls retain their flat order.
+    /// Rejects unknown instructions, invalid map declarations, and incompatible
+    /// operand group shapes. Selection and block-reuse validation is performed
+    /// when deriving circuit readouts. Unmapped calls retain their flat order.
     pub fn stripes(&self, isa: &crate::InstructionSet) -> Result<Vec<Vec<&BlockLabel>>, String> {
         let instruction = declaration_of(isa, &self.mnemonic).map_err(|error| error.to_string())?;
         let stripe_count = self.stripe_count(instruction, isa)?;
@@ -116,16 +116,6 @@ impl InstructionCall {
         if !instruction.map {
             if self.operands.iter().any(|op| matches!(op, Operand::Group(_))) {
                 return Err(format!("call '{}': operand groups require map: true", self.mnemonic));
-            }
-            if self
-                .select
-                .iter()
-                .any(|choice| matches!(choice, SelectChoice::PerStripe(_)))
-            {
-                return Err(format!(
-                    "call '{}': per-stripe select lists require map: true",
-                    self.mnemonic
-                ));
             }
             return Ok(1);
         }
@@ -148,9 +138,25 @@ impl InstructionCall {
                 self.mnemonic
             ));
         }
-        self.check_mapped_labels(instruction, stripes)?;
-        self.check_mapped_select(stripes)?;
         Ok(stripes)
+    }
+
+    fn validate_call_constraints(&self, instruction: &crate::Instruction, stripes: usize) -> Result<(), String> {
+        if instruction.map {
+            self.check_mapped_labels(instruction, stripes)?;
+            self.check_mapped_select(stripes)
+        } else if self
+            .select
+            .iter()
+            .any(|choice| matches!(choice, SelectChoice::PerStripe(_)))
+        {
+            Err(format!(
+                "call '{}': per-stripe select lists require map: true",
+                self.mnemonic
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     fn check_mapped_select(&self, stripes: usize) -> Result<(), String> {
@@ -184,14 +190,17 @@ impl InstructionCall {
                     .get(position)
                     .filter(|input| Some(*input) == instruction.outputs.get(position));
                 let label = &operand.labels()[stripe];
-                if let Some((previous_stripe, previous_type)) = seen.insert(label.label(), (stripe, retained))
-                    && (stripe == previous_stripe || retained.is_none() || previous_type != retained)
+                if let Some((previous_stripe, previous_retained_type)) = seen.insert(label.label(), (stripe, retained))
                 {
-                    return Err(format!(
-                        "call '{}': block '{}' cannot be reused at stripe {stripe}, operand {position}",
-                        self.mnemonic,
-                        label.label()
-                    ));
+                    let can_reuse =
+                        stripe != previous_stripe && retained.is_some() && previous_retained_type == retained;
+                    if !can_reuse {
+                        return Err(format!(
+                            "call '{}': block '{}' cannot be reused at stripe {stripe}, operand {position}",
+                            self.mnemonic,
+                            label.label()
+                        ));
+                    }
                 }
             }
         }
@@ -358,8 +367,9 @@ pub enum CircuitReadout {
 ///
 /// # Errors
 ///
-/// Returns an error for an unknown instruction, invalid group binding, or a
-/// conditional observation whose record size cannot be determined.
+/// Returns an error for an unknown instruction, invalid group binding,
+/// incompatible block reuse or selection shape, or a conditional observation
+/// whose record size cannot be determined.
 pub fn circuit_readouts(
     calls: &[InstructionCall],
     instruction_set: &crate::InstructionSet,
@@ -368,6 +378,7 @@ pub fn circuit_readouts(
     for (instruction, call) in calls.iter().enumerate() {
         let declaration = declaration_of(instruction_set, &call.mnemonic).map_err(|error| error.to_string())?;
         let stripes = call.stripe_count(declaration, instruction_set)?;
+        call.validate_call_constraints(declaration, stripes)?;
         for _ in 0..stripes {
             for step in &declaration.action {
                 if let crate::Action::Observe(observables) = &step.action {
@@ -408,7 +419,10 @@ fn declaration_of<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Argument, InstructionCall, Operand, SelectChoice, UndeclaredMnemonic, require_declared_mnemonics};
+    use super::{
+        Argument, InstructionCall, Operand, SelectChoice, UndeclaredMnemonic, circuit_readouts,
+        require_declared_mnemonics,
+    };
     use crate::InstructionSet;
     use crate::Metadata;
     use crate::PauliString;
@@ -499,7 +513,9 @@ mod tests {
             select: vec![SelectChoice::PerStripe(Vec::new())],
             ..call("h", &[])
         };
-        let error = supplied.stripes(&declaring_instruction_set()).unwrap_err();
+        let isa = declaring_instruction_set();
+        assert_eq!(supplied.stripes(&isa).unwrap().len(), 1);
+        let error = circuit_readouts(&[supplied], &isa).unwrap_err();
         assert!(error.contains("per-stripe select lists require map: true"), "{error}");
     }
 

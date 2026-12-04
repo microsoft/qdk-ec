@@ -195,7 +195,8 @@ class InstructionCall:
 
         A stripe has the labels at the same position in each mapped operand
         group. An unmapped call has one stripe containing its flat operands.
-        Invalid operand or selection shapes raise ``ValueError``.
+        Invalid operand group shapes raise ``ValueError``. Selection and block
+        reuse are checked when deriving circuit readouts.
         """
         ...
 
