@@ -2,6 +2,7 @@
 
 from collections import Counter
 import importlib.util
+import math
 from pathlib import Path
 from types import ModuleType
 
@@ -12,12 +13,14 @@ import qodec
 
 from conftest import EXAMPLE_MANIFESTS, EXAMPLES_DIR
 
+T_ANGLE = math.pi / 4
 INTERLEAVED_ACTIONS = "NotImplementedError: readout verification of interleaved logical actions is not supported"
 
 
-def _unsupported_rotation(instruction: str) -> str:
+def _unsupported_rotation(instruction: str, angle: float) -> str:
     return (
-        f"TypeError: unrecognized action type 'Rotate' in instruction '{instruction}'"
+        f"TypeError: Rotate angle {angle} in instruction '{instruction}' is not a "
+        "multiple of pi/2; only Clifford rotations can be analyzed"
     )
 
 
@@ -31,17 +34,17 @@ def _unsupported_step(index: int, step: str = "Rotate") -> tuple[str, str]:
 UNSUPPORTED_WARNINGS = {
     "c422-c832-arch": {
         **{_unsupported_step(index): 1 for index in range(7)},
-        ("gadget/incomplete-output-frame", _unsupported_rotation("T")): 1,
+        ("gadget/incomplete-output-frame", _unsupported_rotation("T", T_ANGLE)): 1,
         ("gadget/readout-mismatch", INTERLEAVED_ACTIONS): 2,
     },
     "distillation-15": {
         _unsupported_step(1): 1,
-        ("gadget/flag-mismatch", _unsupported_rotation("t_dg")): 1,
+        ("gadget/flag-mismatch", _unsupported_rotation("t_dg", -T_ANGLE)): 1,
     },
     "reed-muller-15": {
         _unsupported_step(0): 1,
-        ("gadget/check-mismatch", _unsupported_rotation("Tdg")): 14,
-        ("gadget/incomplete-output-frame", _unsupported_rotation("Tdg")): 1,
+        ("gadget/check-mismatch", _unsupported_rotation("Tdg", -T_ANGLE)): 14,
+        ("gadget/incomplete-output-frame", _unsupported_rotation("Tdg", -T_ANGLE)): 1,
     },
     "repetition3": {
         _unsupported_step(0): 1,
