@@ -26,8 +26,10 @@
 //! its `ASSERT_EQ` value. Each shot prints one JSON line; the aggregate of the
 //! measured shots is printed last and written to `output`.
 
+use super::latency_series::LatencySeries;
 use crate::controller::static_controller::{StaticController, static_controller_server};
 use crate::misc::bit_vector;
+use crate::misc::log_histogram::LogHistogram;
 use crate::misc::program_stream::ProgramStream;
 use crate::misc::sample_stream::{DEFAULT_READ_AHEAD_MIB, SampleStream};
 use crate::simulator::program_timing::gadget_timing;
@@ -59,86 +61,8 @@ pub struct ReplayConfig {
     pub lead: Duration,
     pub cpus: Option<Vec<usize>>,
     pub output: Option<PathBuf>,
-}
-
-/// A latency histogram with one-microsecond buckets.
-#[derive(Clone, Debug, Default)]
-pub struct Histogram {
-    buckets: Vec<u64>,
-    count: u64,
-    total_ns: u128,
-    max_ns: u64,
-}
-
-impl Histogram {
-    const RESOLUTION_NS: u64 = 1_000;
-    const BUCKETS: usize = 1_000_000;
-
-    fn add(&mut self, nanoseconds: u64, weight: u64) {
-        if self.buckets.is_empty() {
-            self.buckets = vec![0; Self::BUCKETS + 1];
-        }
-        let bucket = usize::try_from(nanoseconds / Self::RESOLUTION_NS).map_or(Self::BUCKETS, |b| b.min(Self::BUCKETS));
-        self.buckets[bucket] += weight;
-        self.count += weight;
-        self.total_ns += u128::from(nanoseconds) * u128::from(weight);
-        self.max_ns = self.max_ns.max(nanoseconds);
-    }
-
-    pub fn merge(&mut self, other: &Self) {
-        if other.count == 0 {
-            return;
-        }
-        if self.buckets.is_empty() {
-            self.buckets = vec![0; Self::BUCKETS + 1];
-        }
-        for (target, &value) in self.buckets.iter_mut().zip(&other.buckets) {
-            *target += value;
-        }
-        self.count += other.count;
-        self.total_ns += other.total_ns;
-        self.max_ns = self.max_ns.max(other.max_ns);
-    }
-
-    /// Upper bound, in microseconds, of the bucket holding quantile `q`.
-    #[must_use]
-    pub fn quantile_us(&self, quantile: f64) -> f64 {
-        if self.count == 0 {
-            return f64::NAN;
-        }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
-        let rank = ((quantile * self.count as f64).ceil() as u64).clamp(1, self.count);
-        let mut seen = 0;
-        for (bucket, &value) in self.buckets.iter().enumerate() {
-            seen += value;
-            if seen >= rank {
-                #[allow(clippy::cast_precision_loss)]
-                return (bucket + 1) as f64 * (Self::RESOLUTION_NS as f64 / 1e3);
-            }
-        }
-        f64::INFINITY
-    }
-
-    #[must_use]
-    pub fn to_json(&self) -> serde_json::Value {
-        #[allow(clippy::cast_precision_loss)]
-        let mean = if self.count == 0 {
-            f64::NAN
-        } else {
-            self.total_ns as f64 / self.count as f64 / 1e3
-        };
-        #[allow(clippy::cast_precision_loss)]
-        let maximum = self.max_ns as f64 / 1e3;
-        serde_json::json!({
-            "samples": self.count,
-            "mean_us": mean,
-            "median_us": self.quantile_us(0.5),
-            "p90_us": self.quantile_us(0.9),
-            "p99_us": self.quantile_us(0.99),
-            "p999_us": self.quantile_us(0.999),
-            "max_us": maximum,
-        })
-    }
+    /// Where to write the latency of every so many readouts, and how many.
+    pub latency_series: Option<(PathBuf, u64)>,
 }
 
 /// The outcome of one shot, as measured by the simulator.
@@ -149,11 +73,11 @@ pub struct ShotSummary {
     pub readouts: u64,
     pub assertions: usize,
     pub failed_assertions: usize,
-    pub intermediate: Histogram,
-    pub final_readouts: Histogram,
+    pub intermediate: LogHistogram,
+    pub final_readouts: LogHistogram,
     /// Every readout, timed from the scheduled completion of the latest gadget
     /// whose measurements it depended on, when the coordinator reports it.
-    pub from_latest_input: Histogram,
+    pub from_latest_input: LogHistogram,
     pub scheduled_seconds: f64,
     pub max_late_input_us: f64,
 }
@@ -494,6 +418,7 @@ fn consume_shot(
     schedule: &Schedule,
     origin: Instant,
     spin: bool,
+    mut series: Option<(&mut LatencySeries, usize)>,
 ) -> Result<ShotSummary, String> {
     use futures_util::Stream as _;
     let mut summary = ShotSummary::default();
@@ -572,7 +497,19 @@ fn consume_shot(
             let scheduled = origin + Duration::from_nanos(schedule.completion_ns(input)?);
             let latency = u64::try_from(arrived.saturating_duration_since(scheduled).as_nanos()).unwrap_or(u64::MAX);
             summary.from_latest_input.add(latency, u64::from(count));
+            if let Some((series, shot)) = series.as_mut() {
+                series.add(
+                    *shot,
+                    latency,
+                    u64::from(count),
+                    summary.readouts,
+                    arrived.saturating_duration_since(origin),
+                );
+            }
         }
+    }
+    if let Some((series, shot)) = series.as_mut() {
+        series.end_run(*shot, summary.readouts, origin.elapsed());
     }
     let expected = schedule.total_readouts.load(Ordering::Acquire);
     if summary.readouts != expected {
@@ -638,6 +575,11 @@ fn replay(
     let mut samples = SampleStream::open(&config.samples, DEFAULT_READ_AHEAD_MIB << 20, placement.readers.clone())?;
     let lead = config.lead;
     let started = Instant::now();
+    let mut series = config
+        .latency_series
+        .as_ref()
+        .map(|(path, readouts)| LatencySeries::create(path, *readouts))
+        .transpose()?;
     let mut summaries: Vec<ShotSummary> = Vec::new();
     let mut failed = 0;
     for shot in 0.. {
@@ -661,6 +603,7 @@ fn replay(
         let origin = Instant::now() + Duration::from_millis(20);
         let (summary, delivered) = std::thread::scope(|scope| {
             let (schedule, samples, placement) = (&schedule, &mut samples, &placement);
+            let series = series.as_mut().map(|series| (series, shot));
             let program = &program;
             let scheduler = scope.spawn(move || {
                 let result =
@@ -684,7 +627,8 @@ fn replay(
             });
             let consumer = scope.spawn(move || {
                 let readout = placement.readout.as_deref();
-                let result = bind(readout).and_then(|()| consume_shot(&readouts, schedule, origin, readout.is_some()));
+                let result =
+                    bind(readout).and_then(|()| consume_shot(&readouts, schedule, origin, readout.is_some(), series));
                 if let Err(error) = &result {
                     schedule.fail(error.clone());
                 }
@@ -715,10 +659,13 @@ fn replay(
         failed += usize::from(summary.failed_assertions > 0);
         summaries.push(summary);
     }
+    if let Some(series) = series {
+        series.finish()?;
+    }
     let measured = &summaries[config.warmup_shots.min(summaries.len())..];
-    let mut intermediate = Histogram::default();
-    let mut from_latest_input = Histogram::default();
-    let mut last = Histogram::default();
+    let mut intermediate = LogHistogram::default();
+    let mut from_latest_input = LogHistogram::default();
+    let mut last = LogHistogram::default();
     for summary in measured {
         intermediate.merge(&summary.intermediate);
         from_latest_input.merge(&summary.from_latest_input);
