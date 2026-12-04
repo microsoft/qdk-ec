@@ -155,6 +155,56 @@ PROGRAM TestProgram {
 """
 
 
+def test_export_streams_chunks_and_releases_them_before_sampling(tmp_path, monkeypatch):
+    import weakref
+    from deq.cli.jit import iter_program_stim
+
+    class TrackedText(str):
+        pass
+
+    references = []
+
+    def export(*args, **kwargs):
+        for chunk in iter_program_stim(*args, **kwargs):
+            text = TrackedText(chunk)
+            references.append(weakref.ref(text))
+            yield text
+
+    def run_batch(**kwargs):
+        assert len(references) > 1 and all(reference() is None for reference in references)
+        return {"shots": kwargs["batch_size"], "logical_errors": 0, "failed_shots": 0}
+
+    source = tmp_path / "circuit.deq"
+    source.write_text(_TEST_PROGRAM_DEQ)
+    monkeypatch.setattr("deq.cli.jit.iter_program_stim", export)
+    monkeypatch.setattr("deq.cli.simulate._run_batch", run_batch)
+    simulate__ler(
+        str(source), program="TestProgram", simulator="jit-static",
+        shots=1, errors=2, jobs=1, batch_size=1, loss_model="none",
+    )
+
+
+def test_stim_override_does_not_export_the_program(tmp_path, monkeypatch):
+    def unexpected_export(*args, **kwargs):
+        pytest.fail("a supplied Stim circuit must bypass program export")
+
+    source = tmp_path / "circuit.deq"
+    source.write_text(_TEST_PROGRAM_DEQ)
+    circuit = tmp_path / "override.stim"
+    circuit.write_text("R 0\nM 0\n")
+    output = tmp_path / "saved"
+    monkeypatch.setattr("deq.cli.jit.iter_program_stim", unexpected_export)
+    monkeypatch.setattr(
+        "deq.cli.simulate._run_batch",
+        lambda **kwargs: {"shots": kwargs["batch_size"], "logical_errors": 0, "failed_shots": 0},
+    )
+    simulate__ler(
+        str(source), program="TestProgram", simulator="jit-static", stim=str(circuit),
+        shots=1, errors=2, jobs=1, batch_size=1, loss_model="none", save=str(output),
+    )
+    assert (output / "TestProgram.stim").read_bytes() == circuit.read_bytes()
+
+
 def test_jit_simulation_does_not_compile_an_unused_static_binary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
