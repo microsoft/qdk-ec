@@ -10,7 +10,7 @@ _FIELDS = {
     "Layer": ("instruction_set", "gadgets", "codes"),
     "Code": ("name", "stabilizers", "x", "z", "description", "metadata"),
     "InstructionSet": ("name", "description", "blocks", "instructions", "metadata"),
-    "Instruction": ("mnemonic", "description", "inputs", "outputs", "flags", "parameters", "action", "metadata"),
+    "Instruction": ("mnemonic", "description", "inputs", "outputs", "map", "flags", "parameters", "action", "metadata"),
     "Circuit": ("instruction_set", "source", "format"),
     "Encoding": ("code", "support", "block_types"),
     "Gadget": ("implements", "circuit", "inputs", "outputs", "checks", "readouts", "frames", "parameter_bindings", "metadata"),

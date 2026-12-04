@@ -42,6 +42,11 @@
         "description": { "type": "string" },
         "in": { "$ref": "#/$defs/OperandList" },
         "out": { "$ref": "#/$defs/OperandList" },
+        "map": {
+          "type": "boolean",
+          "default": false,
+          "description": "Apply the whole action once per stripe, in order. A stripe contains the blocks at the same position in all equal-length variadic operand groups. Omitted or false means one action on the whole call."
+        },
         "flags": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
@@ -64,6 +69,17 @@
         }
       },
       "required": ["mnemonic", "description"],
+      "if": { "required": ["map"], "properties": { "map": { "const": true } } },
+      "then": {
+        "properties": {
+          "in": { "items": { "type": "array" } },
+          "out": { "items": { "type": "array" } }
+        },
+        "anyOf": [
+          { "required": ["in"], "properties": { "in": { "minItems": 1 } } },
+          { "required": ["out"], "properties": { "out": { "minItems": 1 } } }
+        ]
+      },
       "additionalProperties": false
     },
 

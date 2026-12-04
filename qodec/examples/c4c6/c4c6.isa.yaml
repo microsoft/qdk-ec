@@ -45,8 +45,15 @@ instructions:
     of `control` to logical qubit y of `target`. This *is* a standard
     transversal operation on C4: physical CNOTs between corresponding
     qubits of the two blocks realize it directly.
-  in: [c4c6_block, c4c6_block]
-  out: [c4c6_block, c4c6_block]
+
+    Mapped: one call applies the block CNOT to each stripe of two equal-length
+    groups, for example `[[0, 1, 2], [3, 4, 5]]` for pairs (0, 3), (1, 4),
+    and (2, 5). The C6 gadgets use this for the transversal CNOT across
+    sub-blocks, so the C4 layer receives the whole transversal step as one
+    call that its implementation can run in parallel.
+  map: true
+  in: [[c4c6_block], [c4c6_block]]
+  out: [[c4c6_block], [c4c6_block]]
   action:
   - clifford:
       X_0: X_0 X_2

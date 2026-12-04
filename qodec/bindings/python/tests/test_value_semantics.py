@@ -8,7 +8,7 @@ takes effect.
 
 from __future__ import annotations
 
-from collections.abc import ItemsView, MutableSequence, ValuesView
+from collections.abc import ItemsView, MutableMapping, MutableSequence, ValuesView
 from collections import UserDict
 import importlib
 from pathlib import Path
@@ -801,7 +801,9 @@ def test_call_argument_assignment_preserves_recursive_values() -> None:
 def test_call_construction_accepts_mapping_values(use_view: bool) -> None:
     original = InstructionCall("draft", arguments={"values": [1]}, select=[{"ready": 1}])
     arguments = original.arguments if use_view else UserDict(original.arguments)
-    select = original.select if use_view else [UserDict(original.select[0])]
+    pattern = original.select[0]
+    assert isinstance(pattern, MutableMapping)
+    select = original.select if use_view else [UserDict(pattern)]
     copied = InstructionCall("draft", arguments=arguments, select=select)
     assert copied == original
     assert copied.arguments["values"] is original.arguments["values"]

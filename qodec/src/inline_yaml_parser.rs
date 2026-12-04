@@ -16,10 +16,11 @@
 //! - tick: []
 //! ```
 //!
-//! An operand is a scalar block label (an integer or a name).
+//! An operand is a scalar block label (an integer or a name), or an ordered
+//! group of such labels for one position of a mapped instruction.
 //! The list shorthand starts with block operands, followed by named argument
 //! values. No argument name is reserved; selection uses the object form.
-use crate::{Argument, InstructionCall, Operand, SelectPattern};
+use crate::{Argument, BlockLabel, InstructionCall, Operand, SelectChoice, SelectPattern};
 use std::collections::BTreeMap;
 
 /// Parse a YAML-sequence source string into a sequence of [`InstructionCall`]s.
@@ -84,7 +85,7 @@ pub fn parse_inline_yaml(source: &str) -> Result<Vec<InstructionCall>, String> {
 struct ParsedCall {
     operands: Vec<Operand>,
     arguments: BTreeMap<String, Argument>,
-    select: Vec<SelectPattern>,
+    select: Vec<SelectChoice>,
 }
 
 fn parse_call_args(mnemonic: &str, value: &serde_yaml::Value) -> Result<ParsedCall, String> {
@@ -171,55 +172,75 @@ fn parse_arguments(
     Ok(())
 }
 
-/// Parse one positional operand: a scalar block id (an integer index or a block name).
 fn parse_operand_value(mnemonic: &str, value: &serde_yaml::Value) -> Result<Operand, String> {
+    if let Some(group) = value.as_sequence() {
+        return group
+            .iter()
+            .map(|member| parse_label(mnemonic, member))
+            .collect::<Result<_, _>>()
+            .map(Operand::Group);
+    }
+    parse_label(mnemonic, value).map(Operand::Block)
+}
+
+fn parse_label(mnemonic: &str, value: &serde_yaml::Value) -> Result<BlockLabel, String> {
     if let Some(i) = value.as_u64() {
         let index = usize::try_from(i)
             .map_err(|_| format!("inline source for {mnemonic:?}: operand index {i} out of range"))?;
-        return Ok(Operand::Index(index));
+        return Ok(BlockLabel::Index(index));
     }
     if let Some(s) = value.as_str() {
-        return Ok(Operand::Name(s.to_owned()));
+        return Ok(BlockLabel::Name(s.to_owned()));
     }
     Err(format!(
         "inline source for {mnemonic:?}: an operand must be an integer index or a block name"
     ))
 }
 
-fn parse_select(mnemonic: &str, value: &serde_yaml::Value) -> Result<Vec<SelectPattern>, String> {
+fn parse_select(mnemonic: &str, value: &serde_yaml::Value) -> Result<Vec<SelectChoice>, String> {
     let sequence = value
         .as_sequence()
         .ok_or_else(|| format!("inline source for {mnemonic:?}: `select:` must be a YAML sequence"))?;
-    let mut patterns = Vec::with_capacity(sequence.len());
-    for (i, item) in sequence.iter().enumerate() {
-        let mapping = item.as_mapping().ok_or_else(|| {
-            format!("inline source for {mnemonic:?}: `select:` entry {i} must be a `{{name: 0|1, ...}}` mapping")
-        })?;
-        let mut pattern = SelectPattern::new();
-        for (key, val) in mapping {
-            let name = key
-                .as_str()
-                .ok_or_else(|| {
-                    format!("inline source for {mnemonic:?}: `select:` entry {i}: atom name must be a string")
-                })?
-                .to_owned();
-            let bit = val.as_u64().and_then(|number| u8::try_from(number).ok()).ok_or_else(|| {
-                format!("inline source for {mnemonic:?}: `select:` entry {i}: atom {name:?} bit must be a non-negative integer")
-            })?;
-            if bit > 1 {
-                return Err(format!(
-                    "inline source for {mnemonic:?}: `select:` entry {i}: atom {name:?} bit must be 0 or 1 (got {bit})",
-                ));
+    sequence
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let context = format!("inline source for {mnemonic:?}: `select:` entry {i}");
+            match item.as_sequence() {
+                Some(patterns) => patterns
+                    .iter()
+                    .enumerate()
+                    .map(|(stripe, pattern)| parse_select_pattern(&format!("{context}, stripe {stripe}"), pattern))
+                    .collect::<Result<_, _>>()
+                    .map(SelectChoice::PerStripe),
+                None => parse_select_pattern(&context, item).map(SelectChoice::Pattern),
             }
-            if pattern.insert(name.clone(), bit).is_some() {
-                return Err(format!(
-                    "inline source for {mnemonic:?}: `select:` entry {i}: duplicate atom {name:?}",
-                ));
-            }
+        })
+        .collect()
+}
+
+fn parse_select_pattern(context: &str, value: &serde_yaml::Value) -> Result<SelectPattern, String> {
+    let mapping = value
+        .as_mapping()
+        .ok_or_else(|| format!("{context} must be a `{{name: 0|1, ...}}` mapping"))?;
+    let mut pattern = SelectPattern::new();
+    for (key, val) in mapping {
+        let name = key
+            .as_str()
+            .ok_or_else(|| format!("{context}: atom name must be a string"))?
+            .to_owned();
+        let bit = val
+            .as_u64()
+            .and_then(|number| u8::try_from(number).ok())
+            .ok_or_else(|| format!("{context}: atom {name:?} bit must be a non-negative integer"))?;
+        if bit > 1 {
+            return Err(format!("{context}: atom {name:?} bit must be 0 or 1 (got {bit})"));
         }
-        patterns.push(pattern);
+        if pattern.insert(name.clone(), bit).is_some() {
+            return Err(format!("{context}: duplicate atom {name:?}"));
+        }
     }
-    Ok(patterns)
+    Ok(pattern)
 }
 
 fn parse_argument_value(mnemonic: &str, parameter: &str, value: &serde_yaml::Value) -> Result<Argument, String> {
@@ -318,9 +339,13 @@ fn emit_inline_yaml(calls: &[InstructionCall]) -> Result<String, String> {
 
 #[cfg(test)]
 fn operand_to_yaml(operand: &Operand) -> serde_yaml::Value {
+    let label_to_yaml = |label: &BlockLabel| match label {
+        BlockLabel::Index(index) => serde_yaml::Value::Number((*index as u64).into()),
+        BlockLabel::Name(name) => serde_yaml::Value::String(name.clone()),
+    };
     match operand {
-        Operand::Index(index) => serde_yaml::Value::Number((*index as u64).into()),
-        Operand::Name(name) => serde_yaml::Value::String(name.clone()),
+        Operand::Block(label) => label_to_yaml(label),
+        Operand::Group(group) => serde_yaml::Value::Sequence(group.iter().map(label_to_yaml).collect()),
     }
 }
 
@@ -349,18 +374,24 @@ fn argument_to_yaml(argument: &Argument) -> serde_yaml::Value {
 }
 
 #[cfg(test)]
-fn select_to_yaml(select: &[SelectPattern]) -> serde_yaml::Value {
+fn select_to_yaml(select: &[SelectChoice]) -> serde_yaml::Value {
+    let pattern_to_yaml = |pattern: &SelectPattern| {
+        let mut map = serde_yaml::Mapping::with_capacity(pattern.len());
+        for (atom, bit) in pattern {
+            map.insert(
+                serde_yaml::Value::String(atom.clone()),
+                serde_yaml::Value::Number(u64::from(*bit).into()),
+            );
+        }
+        serde_yaml::Value::Mapping(map)
+    };
     let sequence = select
         .iter()
-        .map(|pattern| {
-            let mut map = serde_yaml::Mapping::with_capacity(pattern.len());
-            for (atom, bit) in pattern {
-                map.insert(
-                    serde_yaml::Value::String(atom.clone()),
-                    serde_yaml::Value::Number(u64::from(*bit).into()),
-                );
+        .map(|choice| match choice {
+            SelectChoice::Pattern(pattern) => pattern_to_yaml(pattern),
+            SelectChoice::PerStripe(patterns) => {
+                serde_yaml::Value::Sequence(patterns.iter().map(pattern_to_yaml).collect())
             }
-            serde_yaml::Value::Mapping(map)
         })
         .collect();
     serde_yaml::Value::Sequence(sequence)
@@ -370,16 +401,20 @@ fn select_to_yaml(select: &[SelectPattern]) -> serde_yaml::Value {
 mod tests {
     use super::*;
 
+    fn atoms(pairs: &[(&str, u8)]) -> SelectPattern {
+        pairs.iter().map(|&(name, bit)| (name.to_owned(), bit)).collect()
+    }
+
     #[test]
     fn parses_operands_and_arguments() {
         let src = "- cx: [0, 1]\n- rotate_z: [2, theta: pi]\n";
         let calls = parse_inline_yaml(src).unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].mnemonic, "cx");
-        assert_eq!(calls[0].operands, vec![Operand::Index(0), Operand::Index(1)]);
+        assert_eq!(calls[0].operands, vec![Operand::from(0), Operand::from(1)]);
         assert!(calls[0].arguments.is_empty());
         assert_eq!(calls[1].mnemonic, "rotate_z");
-        assert_eq!(calls[1].operands, vec![Operand::Index(2)]);
+        assert_eq!(calls[1].operands, vec![Operand::from(2)]);
         assert_eq!(calls[1].arguments["theta"], Argument::Text("pi".to_owned()));
     }
 
@@ -394,7 +429,7 @@ mod tests {
     fn multiple_argument_pairs() {
         let calls = parse_inline_yaml("- gate: [0, alpha: a, beta: b]\n").unwrap();
         let call = &calls[0];
-        assert_eq!(call.operands, vec![Operand::Index(0)]);
+        assert_eq!(call.operands, vec![Operand::from(0)]);
         assert_eq!(call.arguments["alpha"], Argument::Text("a".to_owned()));
         assert_eq!(call.arguments["beta"], Argument::Text("b".to_owned()));
     }
@@ -410,7 +445,7 @@ mod tests {
         let src = "- measure_z: [1]\n- correct_z: [0, c: \"circuit.readouts[0]\"]\n";
         let calls = parse_inline_yaml(src).unwrap();
         let call = &calls[1];
-        assert_eq!(call.operands, vec![Operand::Index(0)]);
+        assert_eq!(call.operands, vec![Operand::from(0)]);
         assert_eq!(call.arguments["c"], Argument::Readout(0));
         let emitted = emit_inline_yaml(&calls).unwrap();
         let reparsed = parse_inline_yaml(&emitted).unwrap();
@@ -460,19 +495,20 @@ mod tests {
         let src = "- foo: {select: [a: 0]}\n";
         let calls = parse_inline_yaml(src).unwrap();
         assert_eq!(calls, parse_inline_yaml("- foo: {select: [{a: 0}]}\n").unwrap());
-        let call = &calls[0];
-        assert_eq!(call.select.len(), 1);
-        assert_eq!(call.select[0]["a"], 0);
+        assert_eq!(calls[0].select, [SelectChoice::Pattern(atoms(&[("a", 0)]))]);
     }
 
     #[test]
     fn select_flow_unbraced_two_patterns() {
         let src = "- foo: {select: [a: 0, b: 1]}\n";
         let calls = parse_inline_yaml(src).unwrap();
-        let call = &calls[0];
-        assert_eq!(call.select.len(), 2);
-        assert_eq!(call.select[0]["a"], 0);
-        assert_eq!(call.select[1]["b"], 1);
+        assert_eq!(
+            calls[0].select,
+            [
+                SelectChoice::Pattern(atoms(&[("a", 0)])),
+                SelectChoice::Pattern(atoms(&[("b", 1)]))
+            ]
+        );
     }
 
     #[test]
@@ -481,9 +517,8 @@ mod tests {
         let calls = parse_inline_yaml(src).unwrap();
         assert_eq!(calls.len(), 1);
         let call = &calls[0];
-        assert_eq!(call.operands, vec![Operand::Index(3)]);
-        assert_eq!(call.select.len(), 1);
-        assert_eq!(call.select[0]["ancilla1_reject"], 0);
+        assert_eq!(call.operands, vec![Operand::from(3)]);
+        assert_eq!(call.select, [SelectChoice::Pattern(atoms(&[("ancilla1_reject", 0)]))]);
     }
 
     #[test]
@@ -506,10 +541,7 @@ mod tests {
     fn select_multi_atom_pattern() {
         let src = "- foo: {select: [{a: 0, b: 1}]}\n";
         let calls = parse_inline_yaml(src).unwrap();
-        let call = &calls[0];
-        assert_eq!(call.select.len(), 1);
-        assert_eq!(call.select[0]["a"], 0);
-        assert_eq!(call.select[0]["b"], 1);
+        assert_eq!(calls[0].select, [SelectChoice::Pattern(atoms(&[("a", 0), ("b", 1)]))]);
     }
 
     #[test]
@@ -517,6 +549,21 @@ mod tests {
         let src = "- foo: {select: [{a: 2}]}\n";
         let err = parse_inline_yaml(src).unwrap_err();
         assert!(err.contains("0 or 1"));
+    }
+
+    #[test]
+    fn per_stripe_select_keeps_its_shape() {
+        let src = "- measure: {operands: [[a, b]], select: [[{reject: 0}, {}], [], {reject: 1}]}\n";
+        let calls = parse_inline_yaml(src).unwrap();
+        assert_eq!(
+            calls[0].select,
+            [
+                SelectChoice::PerStripe(vec![atoms(&[("reject", 0)]), atoms(&[])]),
+                SelectChoice::PerStripe(Vec::new()),
+                SelectChoice::Pattern(atoms(&[("reject", 1)])),
+            ]
+        );
+        assert_eq!(parse_inline_yaml(&emit_inline_yaml(&calls).unwrap()).unwrap(), calls);
     }
 
     #[test]
@@ -546,7 +593,7 @@ mod tests {
     fn a_block_operand_may_be_a_name() {
         assert_eq!(
             only_call("- gate: [c4]\n").operands,
-            vec![Operand::Name("c4".to_owned())]
+            vec![Operand::from("c4".to_owned())]
         );
     }
 
@@ -609,15 +656,18 @@ mod tests {
     #[test]
     fn select_patterns_are_parsed() {
         let call = only_call("- gate: {operands: [0], select: [{f: 0, g: 1}]}\n");
-        assert_eq!(call.select.len(), 1);
-        assert_eq!(call.select[0]["f"], 0);
-        assert_eq!(call.select[0]["g"], 1);
+        assert_eq!(call.select, [SelectChoice::Pattern(atoms(&[("f", 0), ("g", 1)]))]);
     }
 
     #[test]
     fn malformed_select_blocks_are_rejected() {
         assert!(error("- gate: {select: 1}\n").contains("must be a YAML sequence"));
         assert!(error("- gate: {select: [1]}\n").contains("must be a `{name: 0|1, ...}` mapping"));
+        assert!(
+            error("- gate: {select: [[{f: 0}, 1]]}\n")
+                .contains("entry 0, stripe 1 must be a `{name: 0|1, ...}` mapping")
+        );
+        assert!(error("- gate: {select: [[{f: 2}]]}\n").contains("entry 0, stripe 0: atom \"f\" bit must be 0 or 1"));
         assert!(error("- gate: {select: [{f: -1}]}\n").contains("must be a non-negative integer"));
         assert!(error("- gate: {select: [{1: 0}]}\n").contains("atom name must be a string"));
         assert!(error("- gate: {select: [], select: [{g: 1}]}\n").contains("duplicate"));
@@ -657,9 +707,9 @@ mod tests {
         let source = "- select: {operands: [3], arguments: {select: 1}, select: [{select: 0}]}";
         let call = only_call(source);
         assert_eq!(call.mnemonic, "select");
-        assert_eq!(call.operands, vec![Operand::Index(3)]);
+        assert_eq!(call.operands, vec![Operand::from(3)]);
         assert_eq!(call.arguments["select"], Argument::Integer(1));
-        assert_eq!(call.select, vec![BTreeMap::from([("select".to_owned(), 0)])]);
+        assert_eq!(call.select, [SelectChoice::Pattern(atoms(&[("select", 0)]))]);
         let emitted = emit_inline_yaml(std::slice::from_ref(&call)).unwrap();
         assert_eq!(only_call(&emitted), call);
         let value: serde_yaml::Value = serde_yaml::from_str(&emitted).unwrap();

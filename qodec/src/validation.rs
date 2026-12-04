@@ -209,6 +209,29 @@ impl InstructionSet {
         )?;
         for instruction in &self.instructions {
             Instruction::validate_parameters(&instruction.parameters)?;
+            if instruction.map {
+                self.validate_map(instruction)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_map(&self, instruction: &Instruction) -> Result<(), String> {
+        let invalid = |reason: &str| format!("mapped instruction '{}': {reason}", instruction.mnemonic);
+        if instruction.inputs.is_empty() && instruction.outputs.is_empty() {
+            return Err(invalid("at least one operand group is required"));
+        }
+        let validate_operand = |operand: &crate::BlockOperand| {
+            if !operand.is_variadic {
+                return Err(invalid("all operands must be variadic groups"));
+            }
+            if !self.blocks.iter().any(|block| block.name == operand.block) {
+                return Err(invalid(&format!("unknown block type '{}'", operand.block)));
+            }
+            Ok(())
+        };
+        for operand in instruction.inputs.iter().chain(&instruction.outputs) {
+            validate_operand(operand)?;
         }
         Ok(())
     }

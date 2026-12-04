@@ -15,7 +15,9 @@ description: |
 
   Each block carries two logical qubits, addressed positionally as index 0 (L)
   and index 1 (S). Operands are positional too: `controlled_x_all` declares
-  `in: [c4c6_block, c4c6_block]`, control first. The instruction set declares
+  `in: [[c4c6_block], [c4c6_block]]`, control group first. It is mapped, so a
+  C6 gadget applies the transversal CNOT across its three C4 sub-blocks in one
+  call, `controlled_x_all: [[0, 1, 2], [3, 4, 5]]`. The instruction set declares
   nine instructions: prepare_z_all, prepare_x_all, controlled_x_all,
   hadamard_all, measure_z_all, measure_x_all, mul_u, mul_u_sq, and idle. Every
   one is realized at both the top and middle layers; the codes and circuits

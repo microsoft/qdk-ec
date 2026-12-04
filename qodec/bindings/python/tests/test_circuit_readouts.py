@@ -9,6 +9,7 @@ pin that, since counting only observations silently shifts every later
 from __future__ import annotations
 
 import pathlib
+from collections.abc import MutableSequence
 
 import pytest
 
@@ -68,3 +69,64 @@ def test_repetition3_has_no_flags() -> None:
     ]
     assert readouts
     assert all(isinstance(readout, Outcome) for readout in readouts)
+
+
+def test_mapped_readouts_use_bound_stripes_not_declaration_count(tmp_path: pathlib.Path) -> None:
+    from qodec.actions import Observe
+    from qodec.gadgets import Circuit, Encoding
+    from qodec.instructions import Block, BlockOperand, InstructionCall
+
+    q = BlockOperand("q", is_variadic=True)
+    measure = qodec.Instruction(
+        "measure", map=True, inputs=[q], outputs=[q],
+        action=[Observe(["Z_0"])], flags=["reject"],
+    )
+    isa = qodec.InstructionSet("example", blocks=[Block("q", 1)], instructions=[measure])
+    path = tmp_path / "isa.yaml"
+    isa.save(path)
+    restored = qodec.InstructionSet.load(path)
+    assert restored.instructions["measure"].map
+    source = Circuit(restored, "- measure: {operands: [[a, 2]]}\n- measure: [[]]")
+    call = source.calls()[0]
+    assert call.operands == [["a", 2]]
+    assert call.stripes(restored) == [["a"], [2]]
+    assert source.calls()[1].stripes(restored) == []
+    assert source.calls(parser=lambda text, target: [InstructionCall("measure", operands=[["a", 2]])]) == [call]
+    assert source.blocks == ["a", "2"]
+    assert measure.observe_count == 1
+    assert [type(r) for r in source.readouts] == [Outcome, Flag, Outcome, Flag]
+
+    encoding = Encoding(qodec.Code("one", [], ["X_0"], ["Z_0"]), support=["a"])
+    gadget = qodec.Gadget(measure, source, inputs=[encoding], outputs=[encoding], readouts=[[], []])
+    assert [r.is_flag for r in gadget.readouts] == [False, True]
+
+
+def test_mapped_select_lists_one_pattern_per_stripe() -> None:
+    from qodec.gadgets import Circuit
+    from qodec.instructions import Block, BlockOperand, InstructionCall
+
+    q = BlockOperand("q", is_variadic=True)
+    measure = qodec.Instruction("measure", map=True, inputs=[q], outputs=[q], flags=["reject"])
+    isa = qodec.InstructionSet("example", blocks=[Block("q", 1)], instructions=[measure])
+    call = Circuit(isa, "- measure: {operands: [[a, b]], select: [[{reject: 0}, {}]]}").calls()[0]
+    assert call.select == [[{"reject": 0}, {}]]
+    patterns = call.select[0]
+    assert isinstance(patterns, MutableSequence)
+    patterns[1]["reject"] = 1
+    assert call.select == [[{"reject": 0}, {"reject": 1}]]
+    assert call.stripes(isa) == [["a"], ["b"]]
+
+    for selection, error in [
+        ([{"reject": 0}], "one pattern per stripe"),
+        ([[{}]], "expected 2 stripe patterns, got 1"),
+    ]:
+        invalid = Circuit(
+            isa,
+            f"- measure: {{operands: [[a, b]], select: {selection!r}}}",
+        )
+        invalid_call = invalid.calls()[0]
+        assert invalid_call.stripes(isa) == [["a"], ["b"]]
+        with pytest.raises(ValueError, match=error):
+            invalid.readouts
+    with pytest.raises(TypeError, match="a mapping or a list of per-stripe mappings"):
+        InstructionCall("measure", select=["reject"])  # type: ignore[list-item]
