@@ -63,6 +63,22 @@ pub struct ExecuteResponse {
     pub id: u64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
+pub struct InstructionBatch {
+    #[prost(message, repeated, tag = "1")]
+    pub instructions: ::prost::alloc::vec::Vec<super::bin::Instruction>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ExecuteBatchResponse {
+    /// the ID of each instruction, in order
+    #[prost(uint64, repeated, tag = "1")]
+    pub ids: ::prost::alloc::vec::Vec<u64>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct OutcomesBatch {
+    #[prost(message, repeated, tag = "1")]
+    pub outcomes: ::prost::alloc::vec::Vec<Outcomes>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Outcomes {
     /// the gid of the gadget
     #[prost(uint64, tag = "1")]
@@ -132,6 +148,11 @@ pub struct Readouts {
     /// uncertainty. Does not add or change logical bits.
     #[prost(double, repeated, tag = "7")]
     pub frame_probabilities: ::prost::alloc::vec::Vec<f64>,
+    /// The gid of the latest gadget whose measurements these readouts depended
+    /// on, when the coordinator tracks it; 0 when unknown. Clients can time
+    /// decoding from that gadget's measurements.
+    #[prost(uint64, tag = "8")]
+    pub latest_input_gid: u64,
 }
 /// Generated client implementations.
 #[cfg(feature = "cli")]
@@ -296,6 +317,32 @@ pub mod coordinator_client {
                 .insert(GrpcMethod::new("deq.coordinator.Coordinator", "Execute"));
             self.inner.unary(req, path, codec).await
         }
+        /// Execute instructions in order and return their IDs in the same order.
+        /// On the first error, stop; earlier accepted instructions remain executed.
+        pub async fn execute_batch(
+            &mut self,
+            request: impl tonic::IntoRequest<super::InstructionBatch>,
+        ) -> std::result::Result<
+            tonic::Response<super::ExecuteBatchResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/deq.coordinator.Coordinator/ExecuteBatch",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("deq.coordinator.Coordinator", "ExecuteBatch"));
+            self.inner.unary(req, path, codec).await
+        }
         /// input the measurement outcomes of a gadget and return the logical readouts.
         /// note that the readouts generally depend on adjacent gadgets' outcomes so
         /// it may not return immediately (unless the number of readouts are zero)
@@ -319,6 +366,32 @@ pub mod coordinator_client {
             req.extensions_mut()
                 .insert(GrpcMethod::new("deq.coordinator.Coordinator", "Decode"));
             self.inner.unary(req, path, codec).await
+        }
+        /// Decode several gadgets, as `Decode` does for each, and stream one
+        /// `Readouts` message per gadget as soon as it is decoded.
+        pub async fn decode_batch(
+            &mut self,
+            request: impl tonic::IntoRequest<super::OutcomesBatch>,
+        ) -> std::result::Result<
+            tonic::Response<tonic::codec::Streaming<super::Readouts>>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/deq.coordinator.Coordinator/DecodeBatch",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("deq.coordinator.Coordinator", "DecodeBatch"));
+            self.inner.server_streaming(req, path, codec).await
         }
         /// Inspect current state counts without changing object lifetimes.
         ///
@@ -402,6 +475,15 @@ pub mod coordinator_server {
             &self,
             request: tonic::Request<super::super::bin::Instruction>,
         ) -> std::result::Result<tonic::Response<super::ExecuteResponse>, tonic::Status>;
+        /// Execute instructions in order and return their IDs in the same order.
+        /// On the first error, stop; earlier accepted instructions remain executed.
+        async fn execute_batch(
+            &self,
+            request: tonic::Request<super::InstructionBatch>,
+        ) -> std::result::Result<
+            tonic::Response<super::ExecuteBatchResponse>,
+            tonic::Status,
+        >;
         /// input the measurement outcomes of a gadget and return the logical readouts.
         /// note that the readouts generally depend on adjacent gadgets' outcomes so
         /// it may not return immediately (unless the number of readouts are zero)
@@ -409,6 +491,21 @@ pub mod coordinator_server {
             &self,
             request: tonic::Request<super::Outcomes>,
         ) -> std::result::Result<tonic::Response<super::Readouts>, tonic::Status>;
+        /// Server streaming response type for the DecodeBatch method.
+        type DecodeBatchStream: tonic::codegen::tokio_stream::Stream<
+                Item = std::result::Result<super::Readouts, tonic::Status>,
+            >
+            + std::marker::Send
+            + 'static;
+        /// Decode several gadgets, as `Decode` does for each, and stream one
+        /// `Readouts` message per gadget as soon as it is decoded.
+        async fn decode_batch(
+            &self,
+            request: tonic::Request<super::OutcomesBatch>,
+        ) -> std::result::Result<
+            tonic::Response<Self::DecodeBatchStream>,
+            tonic::Status,
+        >;
         /// Inspect current state counts without changing object lifetimes.
         ///
         /// # Errors
@@ -635,6 +732,51 @@ pub mod coordinator_server {
                     };
                     Box::pin(fut)
                 }
+                "/deq.coordinator.Coordinator/ExecuteBatch" => {
+                    #[allow(non_camel_case_types)]
+                    struct ExecuteBatchSvc<T: Coordinator>(pub Arc<T>);
+                    impl<
+                        T: Coordinator,
+                    > tonic::server::UnaryService<super::InstructionBatch>
+                    for ExecuteBatchSvc<T> {
+                        type Response = super::ExecuteBatchResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::InstructionBatch>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Coordinator>::execute_batch(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ExecuteBatchSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
                 "/deq.coordinator.Coordinator/Decode" => {
                     #[allow(non_camel_case_types)]
                     struct DecodeSvc<T: Coordinator>(pub Arc<T>);
@@ -674,6 +816,52 @@ pub mod coordinator_server {
                                 max_encoding_message_size,
                             );
                         let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/deq.coordinator.Coordinator/DecodeBatch" => {
+                    #[allow(non_camel_case_types)]
+                    struct DecodeBatchSvc<T: Coordinator>(pub Arc<T>);
+                    impl<
+                        T: Coordinator,
+                    > tonic::server::ServerStreamingService<super::OutcomesBatch>
+                    for DecodeBatchSvc<T> {
+                        type Response = super::Readouts;
+                        type ResponseStream = T::DecodeBatchStream;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::ResponseStream>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::OutcomesBatch>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Coordinator>::decode_batch(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = DecodeBatchSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.server_streaming(method, req).await;
                         Ok(res)
                     };
                     Box::pin(fut)

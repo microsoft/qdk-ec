@@ -216,6 +216,9 @@ pub struct MonolithicCoordinator {
     pub loss_handler: LossHandler,
     /// Whether this decoder accepts shot-scoped loaded reweights.
     pub use_loaded_reweights: bool,
+    /// This coordinator's own `Arc`, set by [`Self::into_shared`], so that
+    /// `DecodeBatch` can stream decodes that outlive the call.
+    this: std::sync::Weak<Self>,
 }
 
 /// Per-coordinator [`FingerprintSource`] adapter for the monolithic
@@ -333,7 +336,17 @@ impl MonolithicCoordinator {
             loss_imputation_seed,
             loss_handler,
             use_loaded_reweights,
+            this: std::sync::Weak::new(),
         }
+    }
+
+    /// Share the coordinator; `DecodeBatch` requires it.
+    #[must_use]
+    pub fn into_shared(self) -> Arc<Self> {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
+            ..self
+        })
     }
 
     fn gap_decoder(&self) -> &DynDecoder {
@@ -655,6 +668,7 @@ impl MonolithicCoordinator {
                 correction_count,
                 correction_weight,
                 frame_probabilities: vec![],
+                latest_input_gid: 0,
             }));
         }
     }
@@ -1458,6 +1472,24 @@ impl MonolithicCoordinator {
 
 #[tonic::async_trait]
 impl coordinator::coordinator_server::Coordinator for MonolithicCoordinator {
+    type DecodeBatchStream = crate::coordinator::ReadoutStream;
+
+    async fn execute_batch(
+        &self,
+        request: Request<crate::coordinator::InstructionBatch>,
+    ) -> Result<Response<crate::coordinator::ExecuteBatchResponse>, Status> {
+        crate::coordinator::execute_each(self, request.into_inner()).await
+    }
+
+    async fn decode_batch(
+        &self,
+        request: Request<crate::coordinator::OutcomesBatch>,
+    ) -> Result<Response<Self::DecodeBatchStream>, Status> {
+        crate::coordinator::decode_each(&self.this, request.into_inner(), |coordinator, outcomes| async move {
+            coordinator::coordinator_server::Coordinator::decode(coordinator.as_ref(), Request::new(outcomes)).await
+        })
+    }
+
     async fn get_memory_stats(&self, _request: Request<()>) -> Result<Response<coordinator::MemoryStats>, Status> {
         let port_types = self.port_types.read().await.len() as u64;
         let gadget_types = self.gadget_types.read().await.len() as u64;
