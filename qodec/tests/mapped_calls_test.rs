@@ -23,7 +23,7 @@ fn map_zips_by_position_and_records_each_stripes_outcomes_and_flags_before_the_n
         .map(|stripe| stripe.iter().map(|label| label.label()).collect())
         .collect();
     assert_eq!(stripes, [["0", "b"], ["b", "c"]]);
-    assert!(calls[1].stripes(&source.instruction_set).unwrap().is_empty());
+    assert_eq!(calls[1].stripes(&source.instruction_set).unwrap().len(), 0);
     assert_eq!(source.blocks().unwrap(), ["0", "b", "c"]);
     let record: Vec<_> = source
         .readouts()
