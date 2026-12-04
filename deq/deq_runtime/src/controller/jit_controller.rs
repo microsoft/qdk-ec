@@ -918,7 +918,7 @@ impl From<BatchExecuteError> for tonic::Status {
 /// Wrapper that holds Arc<JitController> for implementing the gRPC trait.
 /// This allows gRPC methods to call Arc-based methods like `execute`.
 #[cfg(feature = "cli")]
-struct JitControllerService(Arc<JitController>);
+pub(crate) struct JitControllerService(pub(crate) Arc<JitController>);
 
 #[cfg(feature = "cli")]
 #[tonic::async_trait]

@@ -1,6 +1,4 @@
 #[cfg(feature = "cli")]
-use crate::controller::static_controller::static_controller_client::StaticControllerClient;
-#[cfg(feature = "cli")]
 use crate::coordinator;
 #[cfg(feature = "cli")]
 use crate::misc::bit_vector;
@@ -54,7 +52,7 @@ impl StaticSimulator {
     }
 
     #[cfg(feature = "cli")]
-    pub async fn start(mut self, endpoint: tonic::transport::Endpoint, shutdown: Sender<()>) {
+    pub async fn start(mut self, controller: crate::controller::ControllerClient, shutdown: Sender<()>) {
         let rhai_engine = crate::simulator::rhai_assert::RhaiAssertEngine::build(
             &self.config.filepath,
             self.embedded_rhai_script.as_deref(),
@@ -68,7 +66,7 @@ impl StaticSimulator {
         };
         let mut client = StaticDecoderClient {
             client: None,
-            endpoint,
+            controller,
             delay_schedule,
             last_latency_secs: 0.0,
         };
@@ -86,8 +84,8 @@ impl StaticSimulator {
 
 #[cfg(feature = "cli")]
 struct StaticDecoderClient {
-    client: Option<StaticControllerClient<tonic::transport::Channel>>,
-    endpoint: tonic::transport::Endpoint,
+    client: Option<crate::controller::client::StaticClient>,
+    controller: crate::controller::ControllerClient,
     delay_schedule: Vec<DelayBatch>,
     last_latency_secs: f64,
 }
@@ -95,7 +93,7 @@ struct StaticDecoderClient {
 #[cfg(feature = "cli")]
 impl DecoderClient for StaticDecoderClient {
     async fn initialize(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.client = Some(StaticControllerClient::connect(self.endpoint.clone()).await?);
+        self.client = Some(self.controller.static_controller().await?);
         Ok(())
     }
 
@@ -118,7 +116,7 @@ impl DecoderClient for StaticDecoderClient {
                 })
                 .await;
             self.last_latency_secs = t0.elapsed().as_secs_f64();
-            return Ok(response?.into_inner().readouts);
+            return Ok(response?);
         }
 
         let all_bits = bit_vector::unpack_bits(&sample.measurements.data, sample.measurements.size);
@@ -166,7 +164,7 @@ impl DecoderClient for StaticDecoderClient {
             if i == n_batches - 1 {
                 self.last_latency_secs = t0.elapsed().as_secs_f64();
             }
-            gadget_readouts.extend(response.into_inner().readouts);
+            gadget_readouts.extend(response);
         }
 
         Ok(gadget_readouts)
@@ -174,7 +172,7 @@ impl DecoderClient for StaticDecoderClient {
 
     async fn reset(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let client = self.client.as_mut().unwrap();
-        client.reset(()).await?;
+        client.reset().await?;
         Ok(())
     }
 
