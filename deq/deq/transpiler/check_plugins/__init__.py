@@ -22,6 +22,7 @@ from deqagram import (
     CodeDefinition,
     GadgetDefinition,
     ComposeDefinition,
+    DecoratorArgValue,
     KeywordArg,
 )
 
@@ -36,10 +37,15 @@ from deq.transpiler.jit_transpiler import (
 
 logger = logging.getLogger(__name__)
 
-
 @dataclass
 class CheckPluginInput:
     """Data handed to every check plugin.
+
+    Arguments are passed through as parser-native ``DecoratorArgValue`` values:
+    strings, Decimal numbers, booleans, None, and nested lists or string-keyed
+    dictionaries. Each plugin owns conversion and validation of its options;
+    the registry imposes no numeric range or precision limits.
+    Built-in integer options use ``int()`` and its standard conversion errors.
 
     ``auto_checks`` is computed lazily via paulimer on first access.
     Plugins that never read it (e.g. ``manual`` with ``verify=0``)
@@ -51,8 +57,8 @@ class CheckPluginInput:
     manual_checks: list[Check]
     total_measurements: int
     layout: MeasurementLayout
-    plugin_args: tuple[str | int | float, ...] = ()
-    plugin_kwargs: dict[str, str | int | float] = field(default_factory=dict)
+    plugin_args: tuple[DecoratorArgValue, ...] = ()
+    plugin_kwargs: dict[str, DecoratorArgValue] = field(default_factory=dict)
 
     @cached_property
     def auto_checks(self) -> list[Check]:
@@ -148,11 +154,10 @@ def _load_builtin(name: str) -> None:
 # Helpers shared by plugins
 # ---------------------------------------------------------------------------
 
-
 # Known decorator names per definition type.
-_KNOWN_GADGET_DECORATORS = frozenset({"GTYPE", "CHECKS", "PRIVATE"})
-_KNOWN_CODE_DECORATORS = frozenset({"PTYPE"})
-_KNOWN_COMPOSE_DECORATORS = frozenset({"GTYPE", "REPROPAGATE", "PRIVATE"})
+_KNOWN_GADGET_DECORATORS = frozenset({"GTYPE", "CHECKS", "PRIVATE", "METADATA"})
+_KNOWN_CODE_DECORATORS = frozenset({"PTYPE", "METADATA"})
+_KNOWN_COMPOSE_DECORATORS = frozenset({"GTYPE", "REPROPAGATE", "PRIVATE", "METADATA"})
 
 
 def warn_unrecognized_decorators(
@@ -191,12 +196,13 @@ def warn_unrecognized_decorators(
 
 def get_checks_plugin_name(
     gadget: GadgetDefinition,
-) -> tuple[str, tuple[str | int | float, ...], dict[str, str | int | float]]:
+) -> tuple[str, tuple[DecoratorArgValue, ...], dict[str, DecoratorArgValue]]:
     """Extract ``@CHECKS(...)`` plugin name, positional args, and kwargs.
 
     Returns ``(plugin_name, args, kwargs)``.  The first decorator argument
     is the plugin name; subsequent positional arguments go into ``args``;
-    :class:`KeywordArg` entries go into ``kwargs``.
+    :class:`KeywordArg` entries go into ``kwargs``. Values are passed through
+    unchanged, including Decimal numbers and nested containers.
 
     Defaults to ``("auto", (), {})`` when no ``@CHECKS`` decorator is present.
     """
@@ -212,8 +218,8 @@ def get_checks_plugin_name(
             raise ValueError(
                 f"@CHECKS first argument must be a string, got {name_arg!r}"
             )
-        args: list[str | int | float] = []
-        kwargs: dict[str, str | int | float] = {}
+        args: list[DecoratorArgValue] = []
+        kwargs: dict[str, DecoratorArgValue] = {}
         for a in decorator.arguments[1:]:
             if isinstance(a, KeywordArg):
                 kwargs[a.key] = a.value

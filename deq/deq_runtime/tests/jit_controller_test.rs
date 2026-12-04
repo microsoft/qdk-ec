@@ -14,6 +14,46 @@ use deq_runtime::jit::{self, jit_gadget_type};
 use std::sync::Arc;
 use tokio::time::{Duration, timeout};
 
+#[tokio::test]
+async fn compact_static_export_preserves_remote_bindings_across_reused_types() {
+    for count in [4, 70, 600] {
+        let mut library = basic_jit_library();
+        library.program = (1..=count)
+            .map(|gid| jit::JitInstruction {
+                gadget: Some(bin::Gadget {
+                    gid,
+                    gtype: if gid % 2 == 1 { 1 } else { 2 },
+                    connectors: if gid % 2 == 1 {
+                        vec![]
+                    } else {
+                        vec![bin::gadget::Connector { gid: gid - 1, port: 0 }]
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .collect();
+        if count == 600 {
+            library
+                .program
+                .sort_by_key(|instruction| instruction.gadget.as_ref().unwrap().gtype);
+        }
+        let expected = jit::static_jit_compile(library.clone()).await;
+        let compact = timeout(Duration::from_secs(10), jit::static_jit_compile_compact(library))
+            .await
+            .expect("compact export must make progress with unresolved earlier outputs");
+        assert_eq!(compact.check_model_types.len(), 2);
+        assert_eq!(compact.error_model_types.len(), 2);
+        let mock = MockCoordinator::new();
+        let client = CoordinatorClient::Local(deq_runtime::coordinator::DynCoordinator::Mock(Arc::clone(&mock)));
+        client.load_library(compact.clone()).await.unwrap();
+        for instruction in compact.program {
+            client.execute(instruction).await.unwrap();
+        }
+        assert_effective_types_equivalent(&mock, &expected).await;
+    }
+}
+
 /// Create a basic JIT library for testing with prepare_z and measure_z gadgets.
 fn basic_jit_library() -> jit::JitLibrary {
     jit::JitLibrary {
@@ -305,10 +345,11 @@ async fn test_basic_compilation() {
 async fn native_window_decodes_open_jit_frontier_without_future_gadget() {
     use deq_runtime::coordinator::{DynCoordinator, Outcomes, window_coordinator::WindowCoordinator};
     use deq_runtime::decoder::{DynDecoder, MockDecoder};
-    let window = Arc::new(WindowCoordinator::new(
+    let window = WindowCoordinator::new(
         serde_json::json!({"buffer_radius": 0, "lookahead_radius": 0}),
         DynDecoder::Mock(Arc::new(MockDecoder::new())),
-    ));
+    )
+    .into_shared();
     let mut library = basic_jit_library();
     library.gadget_types[0].base.as_mut().unwrap().logical_correction = Some(deq_runtime::util::BitMatrix {
         rows: 2,
@@ -355,10 +396,8 @@ async fn native_window_decodes_open_jit_frontier_without_future_gadget() {
 async fn native_monolithic_decode_wait_is_cancellable() {
     use deq_runtime::coordinator::{DynCoordinator, Outcomes, monolithic_coordinator::MonolithicCoordinator};
     use deq_runtime::decoder::{DynDecoder, MockDecoder};
-    let coordinator = Arc::new(MonolithicCoordinator::new(
-        serde_json::json!({}),
-        DynDecoder::Mock(Arc::new(MockDecoder::new())),
-    ));
+    let coordinator =
+        MonolithicCoordinator::new(serde_json::json!({}), DynDecoder::Mock(Arc::new(MockDecoder::new()))).into_shared();
     let mut library = basic_jit_library();
     library.gadget_types[0].base.as_mut().unwrap().logical_correction = Some(deq_runtime::util::BitMatrix {
         rows: 2,

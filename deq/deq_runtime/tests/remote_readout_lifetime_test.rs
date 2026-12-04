@@ -1,7 +1,6 @@
 use deq_runtime::bin;
 use deq_runtime::coordinator::coordinator_server::Coordinator;
 use deq_runtime::coordinator::{MemoryStats, Outcomes, WindowCoordinator};
-use deq_runtime::decoder::{DynDecoder, NaiveDecoder};
 use deq_runtime::misc::bit_matrix::zeros;
 use deq_runtime::util::BitVector;
 use std::sync::Arc;
@@ -10,7 +9,7 @@ use tonic::Request;
 async fn setup() -> WindowCoordinator {
     let coordinator = WindowCoordinator::new(
         serde_json::json!({"buffer_radius": 0, "persistent_decoder": false}),
-        DynDecoder::BlackBoxNaive(Arc::new(NaiveDecoder::new(serde_json::json!({})))),
+        deq_runtime::decoder::DecoderType::BlackBoxNaive.create(serde_json::json!({})),
     );
     let port = bin::gadget_type::Port {
         ptype: 1,

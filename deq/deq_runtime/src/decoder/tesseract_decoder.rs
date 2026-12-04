@@ -3,12 +3,10 @@
 //! Google's Tesseract beam-search QEC decoder, bridged from C++ via cxx.
 //!
 
+use crate::decoder::backend::{DecodeError, DecodeRequest, DecoderInstance, ExecutorConfig};
 use crate::decoder::blackbox_decoder::{self, ParityFactor};
 use crate::decoder::decoder_features::DecoderFeatures;
 use crate::decoder::tesseract_ffi::{TesseractCxxConfig, TesseractCxxDecoder};
-use crate::decoder::thread_pooling::{
-    DecodeError, DecodeRequest, DecoderInstance, ThreadPoolingConfig, ThreadPoolingDecoder,
-};
 use crate::misc::bit_vector::to_sparse_indices;
 use blackbox_decoder::DecodingHypergraph;
 use serde::{Deserialize, Serialize};
@@ -19,9 +17,9 @@ use structdoc::StructDoc;
 #[cfg_attr(feature = "cli", derive(StructDoc))]
 #[serde(deny_unknown_fields)]
 pub struct TesseractDecoderConfig {
-    /// we want to recognize all the thread pooling config fields
+    /// where its solvers run (`parallel` or `pools`)
     #[serde(flatten)]
-    pub thread_pooling_config: ThreadPoolingConfig,
+    pub executor: ExecutorConfig,
     /// beam cutoff (max number of active detectors in a search state)
     #[serde(default = "default_det_beam")]
     pub det_beam: i32,
@@ -143,8 +141,6 @@ fn flatten_hypergraph(hypergraph: &DecodingHypergraph) -> (Vec<u64>, Vec<u64>, V
 
     (edge_vertices, edge_offsets, edge_probabilities)
 }
-
-pub type TesseractDecoder = ThreadPoolingDecoder<TesseractDecoderInstance>;
 
 #[cfg(test)]
 mod tests {

@@ -1,9 +1,7 @@
 //! Minimum-weight parity factor decoder backed by the public `mwpf` crate.
 
+use crate::decoder::backend::{DecodeError, DecodeRequest, DecoderFactory, DecoderInstance, ExecutorConfig};
 use crate::decoder::blackbox_decoder::{DecodingHypergraph, ParityFactor};
-use crate::decoder::thread_pooling::{
-    DecodeError, DecodeRequest, DecoderFactory, DecoderInstance, ThreadPoolingConfig, ThreadPoolingDecoder,
-};
 use crate::misc::bit_vector::to_sparse_indices;
 use hashbrown::HashMap;
 use mwpf::mwpf_solver::{SolverSerialJointSingleHair, SolverTrait};
@@ -20,7 +18,7 @@ use structdoc::StructDoc;
 #[serde(deny_unknown_fields)]
 pub struct MwpfDecoderConfig {
     #[serde(flatten)]
-    pub thread_pooling_config: ThreadPoolingConfig,
+    pub executor: ExecutorConfig,
     /// timeout in seconds for each decoding problem
     #[serde(default = "default_timeout")]
     pub timeout: f64,
@@ -193,8 +191,6 @@ fn build_initializer(hypergraph: &DecodingHypergraph) -> (SolverInitializer, Vec
         vertex_to_solver,
     )
 }
-
-pub type MwpfDecoder = ThreadPoolingDecoder<MwpfDecoderInstance>;
 
 #[cfg(test)]
 mod tests {

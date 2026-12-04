@@ -1,12 +1,33 @@
 include!("proto/deq.jit.rs");
+include!("proto/deq.jit.fields.rs");
 
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod benchmark;
 pub mod jit_compiler;
 pub mod loss_compiler;
+pub mod sampler;
 
 use crate::bin;
+use crate::controller::jit_controller::TypeCache;
 use tokio_util::sync::CancellationToken;
 
-pub async fn static_jit_compile(mut jit_library: JitLibrary) -> bin::Library {
+/// Compile a static library whose program is in execution order: each gadget
+/// followed by its check model, then that check model's error model.
+pub async fn static_jit_compile(jit_library: JitLibrary) -> bin::Library {
+    static_jit_compile_impl(jit_library, false).await
+}
+
+/// Compile a static library with shared check/error types and per-instance bindings.
+///
+/// Uses the production controller's structural cache keys and avoids materializing
+/// a separate large error-type declaration for every gadget instance. The
+/// program is in execution order, as for [`static_jit_compile`].
+pub async fn static_jit_compile_compact(jit_library: JitLibrary) -> bin::Library {
+    static_jit_compile_impl(jit_library, true).await
+}
+
+async fn static_jit_compile_impl(mut jit_library: JitLibrary, compact: bool) -> bin::Library {
     let compiler = jit_compiler::JitCompiler::new();
     let program = std::mem::take(&mut jit_library.program);
     let token = CancellationToken::new();
@@ -30,10 +51,14 @@ pub async fn static_jit_compile(mut jit_library: JitLibrary) -> bin::Library {
     // Check if all gids are pre-assigned (required for parallel compilation)
     let all_preassigned = program.iter().all(|i| i.gadget.as_ref().is_some_and(|g| g.gid != 0));
 
+    if compact && all_preassigned && program_is_dependency_ordered(&program) {
+        return static_jit_compile_ordered(compiler, program, token, library).await;
+    }
+
     if !all_preassigned || program.len() < 64 {
         // Fall back to sequential compilation when gids are auto-assigned
         // or the program is small enough that spawn overhead dominates.
-        return static_jit_compile_sequential(compiler, program, token, library).await;
+        return static_jit_compile_sequential(compiler, program, token, library, compact).await;
     }
 
     // Parallel compilation: spawn each gadget as a tokio task once its
@@ -92,7 +117,7 @@ pub async fn static_jit_compile(mut jit_library: JitLibrary) -> bin::Library {
             }
 
             // Compile gadget (acquires write lock on gadgets, then releases)
-            let (gadget, cmt, cm, error_future) = comp.compile(info.instruction, tok).await;
+            let (gadget, cmt, cm, error_future) = compile_for_export(&comp, info.instruction, tok, compact).await;
 
             // Signal that this gadget is compiled — dependents can proceed,
             // and input gadgets' error model futures can now resolve
@@ -117,13 +142,18 @@ pub async fn static_jit_compile(mut jit_library: JitLibrary) -> bin::Library {
     results.sort_by_key(|(idx, _, _, _, _)| *idx);
 
     // Build library in program order
+    let mut cache = TypeCache::new();
     let mut error_handles = Vec::with_capacity(n);
     for (_, gadget, cmt, mut cm, error_handle) in results {
         cm.terminal_error_model = None;
         library.program.push(bin::Instruction {
             create: Some(bin::instruction::Create::Gadget(gadget)),
         });
-        library.check_model_types.push(cmt);
+        if compact {
+            cache_check_type(&mut library, &mut cache, cmt, &mut cm);
+        } else {
+            library.check_model_types.push(cmt);
+        }
         library.program.push(bin::Instruction {
             create: Some(bin::instruction::Create::CheckModel(cm)),
         });
@@ -132,14 +162,102 @@ pub async fn static_jit_compile(mut jit_library: JitLibrary) -> bin::Library {
 
     // Wait for all error model resolutions
     let error_results = futures_util::future::join_all(error_handles).await;
+    let mut errors = Vec::with_capacity(error_results.len());
     for result in error_results {
-        let (error_model_type, error_model) = result.unwrap();
-        library.error_model_types.push(error_model_type);
+        let (error_model_type, mut error_model) = result.unwrap();
+        if compact {
+            cache_error_type(&mut library, &mut cache, &error_model_type, &mut error_model);
+        } else {
+            library
+                .error_model_types
+                .push(std::sync::Arc::unwrap_or_clone(error_model_type));
+        }
+        errors.push(error_model);
+    }
+    place_error_models(&mut library, errors);
+    library
+}
+
+/// Put each gadget's error model right after its check model, the order in
+/// which static programs are executed. `library.program` holds each gadget
+/// followed by its check model, and `errors` one error model per gadget, in
+/// the same order.
+fn place_error_models(library: &mut bin::Library, errors: Vec<bin::ErrorModel>) {
+    use bin::instruction::Create;
+    let gadgets_and_checks = std::mem::take(&mut library.program);
+    assert_eq!(gadgets_and_checks.len(), 2 * errors.len(), "one error model per gadget");
+    library.program.reserve(gadgets_and_checks.len() + errors.len());
+    let mut errors = errors.into_iter();
+    let mut instructions = gadgets_and_checks.into_iter();
+    while let (Some(gadget), Some(check)) = (instructions.next(), instructions.next()) {
+        let error = errors.next().unwrap();
+        let Some(Create::CheckModel(model)) = &check.create else {
+            unreachable!("each gadget is followed by its check model")
+        };
+        assert_eq!(model.cid, error.cid, "error models follow their gadgets' order");
+        library.program.push(gadget);
+        library.program.push(check);
         library.program.push(bin::Instruction {
-            create: Some(bin::instruction::Create::ErrorModel(error_model)),
+            create: Some(Create::ErrorModel(error)),
         });
     }
+}
 
+fn program_is_dependency_ordered(program: &[JitInstruction]) -> bool {
+    let mut preceding = std::collections::HashSet::with_capacity(program.len());
+    program.iter().all(|instruction| {
+        let gadget = instruction.gadget.as_ref().unwrap();
+        gadget.connectors.iter().all(|connector| preceding.contains(&connector.gid)) && preceding.insert(gadget.gid)
+    })
+}
+
+async fn static_jit_compile_ordered(
+    compiler: std::sync::Arc<jit_compiler::JitCompiler>,
+    program: Vec<JitInstruction>,
+    token: CancellationToken,
+    mut library: bin::Library,
+) -> bin::Library {
+    use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesOrdered};
+    use tokio_util::task::AbortOnDropHandle;
+
+    let mut cache = TypeCache::new();
+    let mut pending_errors = FuturesOrdered::new();
+    let mut errors = Vec::with_capacity(program.len());
+    for (index, instruction) in program.into_iter().enumerate() {
+        let (gadget, check_type, mut check, error_future) =
+            compile_for_export(&compiler, instruction, token.clone(), true).await;
+        let gid = gadget.gid;
+        check.terminal_error_model = None;
+        cache_check_type(&mut library, &mut cache, check_type, &mut check);
+        library.program.push(bin::Instruction {
+            create: Some(bin::instruction::Create::Gadget(gadget)),
+        });
+        library.program.push(bin::Instruction {
+            create: Some(bin::instruction::Create::CheckModel(check)),
+        });
+        let error_compiler = std::sync::Arc::clone(&compiler);
+        pending_errors.push_back(AbortOnDropHandle::new(tokio::spawn(async move {
+            let result = error_future.await;
+            error_compiler.mark_error_model_ready(gid).await;
+            result
+        })));
+        // Poll unresolved errors without waiting for successors that are still uncompiled.
+        while let Some(Some(result)) = pending_errors.next().now_or_never() {
+            let (definition, mut model) = result.expect("error model export task failed");
+            cache_error_type(&mut library, &mut cache, &definition, &mut model);
+            errors.push(model);
+        }
+        if (index + 1).is_multiple_of(256) {
+            compiler.collect_garbage(compiler.gadgets.write().await).await;
+        }
+    }
+    while let Some(result) = pending_errors.next().await {
+        let (definition, mut model) = result.expect("error model export task failed");
+        cache_error_type(&mut library, &mut cache, &definition, &mut model);
+        errors.push(model);
+    }
+    compiler.collect_garbage(compiler.gadgets.write().await).await;
+    place_error_models(&mut library, errors);
     library
 }
 
@@ -149,32 +267,107 @@ async fn static_jit_compile_sequential(
     program: Vec<JitInstruction>,
     token: CancellationToken,
     mut library: bin::Library,
+    compact: bool,
 ) -> bin::Library {
+    let mut cache = TypeCache::new();
     let mut error_model_futures = vec![];
     for instruction in program {
         let (gadget, check_model_type, mut check_model, error_model_future) =
-            compiler.compile(instruction, token.clone()).await;
+            compile_for_export(&compiler, instruction, token.clone(), compact).await;
         check_model.terminal_error_model = None;
         error_model_futures.push(error_model_future);
         library.program.push(bin::Instruction {
             create: Some(bin::instruction::Create::Gadget(gadget)),
         });
-        library.check_model_types.push(check_model_type);
+        if compact {
+            cache_check_type(&mut library, &mut cache, check_model_type, &mut check_model);
+        } else {
+            library.check_model_types.push(check_model_type);
+        }
         library.program.push(bin::Instruction {
             create: Some(bin::instruction::Create::CheckModel(check_model)),
         });
     }
     let error_models = futures_util::future::join_all(error_model_futures).await;
-    for (error_model_type, error_model) in error_models {
-        library.error_model_types.push(error_model_type);
-        library.program.push(bin::Instruction {
-            create: Some(bin::instruction::Create::ErrorModel(error_model)),
-        });
+    let mut errors = Vec::with_capacity(error_models.len());
+    for (error_model_type, mut error_model) in error_models {
+        if compact {
+            cache_error_type(&mut library, &mut cache, &error_model_type, &mut error_model);
+        } else {
+            library
+                .error_model_types
+                .push(std::sync::Arc::unwrap_or_clone(error_model_type));
+        }
+        errors.push(error_model);
     }
+    place_error_models(&mut library, errors);
     library
 }
 
-/// input the serialized JitLibrary, output the serialized Library
+async fn compile_for_export(
+    compiler: &std::sync::Arc<jit_compiler::JitCompiler>,
+    instruction: JitInstruction,
+    token: CancellationToken,
+    compact: bool,
+) -> (
+    bin::Gadget,
+    bin::CheckModelType,
+    bin::CheckModel,
+    futures_util::future::BoxFuture<'static, (std::sync::Arc<bin::ErrorModelType>, bin::ErrorModel)>,
+) {
+    if compact {
+        let (gadget, check_type, check, errors) = compiler.compile_shared(instruction, token).await;
+        (gadget, check_type, check, Box::pin(errors))
+    } else {
+        let (gadget, check_type, check, errors) = compiler.compile(instruction, token).await;
+        (
+            gadget,
+            check_type,
+            check,
+            Box::pin(async move {
+                let (definition, model) = errors.await;
+                (std::sync::Arc::new(definition), model)
+            }),
+        )
+    }
+}
+
+fn cache_check_type(
+    library: &mut bin::Library,
+    cache: &mut TypeCache,
+    definition: bin::CheckModelType,
+    model: &mut bin::CheckModel,
+) {
+    model.modifier = crate::controller::jit_controller::build_check_model_modifier(&definition);
+    model.ctype = if let Some(existing) = cache.get_check_model_type(&definition) {
+        existing
+    } else {
+        let id = definition.ctype;
+        cache.insert_check_model_type(&definition, id);
+        library.check_model_types.push(definition);
+        id
+    };
+}
+
+fn cache_error_type(
+    library: &mut bin::Library,
+    cache: &mut TypeCache,
+    definition: &bin::ErrorModelType,
+    model: &mut bin::ErrorModel,
+) {
+    model.modifier = crate::controller::jit_controller::build_error_model_modifier(definition, model);
+    model.etype = if let Some(existing) = cache.get_error_model_type(definition) {
+        existing
+    } else {
+        let mut definition = definition.clone();
+        definition.etype = model.etype;
+        cache.insert_error_model_type(&definition, definition.etype);
+        library.error_model_types.push(definition);
+        model.etype
+    };
+}
+
+/// Input the serialized JitLibrary, output independently materialized types.
 ///
 /// Releases the GIL during compilation and periodically polls
 /// ``Python::check_signals`` from the main Python thread so that Ctrl+C
@@ -194,6 +387,21 @@ async fn static_jit_compile_sequential(
 #[pyo3::pyfunction]
 #[pyo3(name="static_jit_compile", signature = (jit_library))]
 pub fn py_static_jit_compile(py: pyo3::Python<'_>, jit_library: Vec<u8>) -> pyo3::PyResult<Vec<u8>> {
+    py_static_jit_compile_impl(py, jit_library, false)
+}
+
+/// Input the serialized JitLibrary, output shared types with per-instance bindings.
+///
+/// Compilation uses the same interruptible worker as [`py_static_jit_compile`].
+#[cfg(feature = "python_binding")]
+#[pyo3::pyfunction]
+#[pyo3(name="static_jit_compile_compact", signature = (jit_library))]
+pub fn py_static_jit_compile_compact(py: pyo3::Python<'_>, jit_library: Vec<u8>) -> pyo3::PyResult<Vec<u8>> {
+    py_static_jit_compile_impl(py, jit_library, true)
+}
+
+#[cfg(feature = "python_binding")]
+fn py_static_jit_compile_impl(py: pyo3::Python<'_>, jit_library: Vec<u8>, compact: bool) -> pyo3::PyResult<Vec<u8>> {
     use prost::Message;
     use std::sync::mpsc::{RecvTimeoutError, sync_channel};
     use std::time::Duration;
@@ -206,7 +414,7 @@ pub fn py_static_jit_compile(py: pyo3::Python<'_>, jit_library: Vec<u8>) -> pyo3
         let rt = tokio::runtime::Runtime::new().unwrap();
         let library = rt.block_on(async move {
             tokio::select! {
-                library = static_jit_compile(jit_library) => Some(library),
+                library = static_jit_compile_impl(jit_library, compact) => Some(library),
                 _ = cancel_for_worker.cancelled() => None,
             }
         });
@@ -261,6 +469,138 @@ pub fn py_static_jit_compile(py: pyo3::Python<'_>, jit_library: Vec<u8>) -> pyo3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn abandoned_ordered_export_aborts_unresolved_error_tasks() {
+        use futures_util::FutureExt as _;
+
+        let compiler = jit_compiler::JitCompiler::new();
+        compiler
+            .load_library(JitLibrary {
+                port_types: vec![JitPortType {
+                    base: Some(bin::PortType {
+                        ptype: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                gadget_types: vec![JitGadgetType {
+                    base: Some(bin::GadgetType {
+                        gtype: 1,
+                        outputs: vec![bin::gadget_type::Port {
+                            ptype: 1,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .await;
+        let weak = std::sync::Arc::downgrade(&compiler);
+        let mut export = Box::pin(static_jit_compile_ordered(
+            std::sync::Arc::clone(&compiler),
+            vec![JitInstruction {
+                gadget: Some(bin::Gadget {
+                    gid: 1,
+                    gtype: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            CancellationToken::new(),
+            bin::Library::default(),
+        ));
+        assert!(export.as_mut().now_or_never().is_none());
+        assert!(compiler.contains_gid(1).await);
+        drop(export);
+        drop(compiler);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("abandoned error tasks retained the compiler");
+    }
+
+    #[tokio::test]
+    async fn ordered_compact_export_retires_state_and_matches_legacy_export() {
+        let source = JitLibrary {
+            gadget_types: vec![JitGadgetType {
+                base: Some(bin::GadgetType {
+                    gtype: 1,
+                    measurements: vec![bin::gadget_type::Measurement::default()],
+                    ..Default::default()
+                }),
+                finished_checks: vec![jit_gadget_type::Check {
+                    base: Some(bin::check_model_type::Check::default()),
+                    measurements: vec![jit_gadget_type::PresentMeasurement::default()],
+                }],
+                errors: vec![jit_gadget_type::Error {
+                    base: Some(bin::error_model_type::Error {
+                        probability: 0.125,
+                        ..Default::default()
+                    }),
+                    finished_checks: vec![0],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let program: Vec<_> = (1..=600)
+            .map(|gid| JitInstruction {
+                gadget: Some(bin::Gadget {
+                    gid,
+                    gtype: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .collect();
+        let compiler = jit_compiler::JitCompiler::new();
+        compiler.load_library(source.clone()).await;
+        let legacy = jit_compiler::JitCompiler::new();
+        legacy.load_library(source.clone()).await;
+        let parallel = static_jit_compile(JitLibrary {
+            program: program.clone(),
+            ..source
+        })
+        .await;
+        let expected = static_jit_compile_sequential(
+            legacy,
+            program.clone(),
+            CancellationToken::new(),
+            bin::Library::default(),
+            true,
+        )
+        .await;
+        let actual = static_jit_compile_ordered(
+            std::sync::Arc::clone(&compiler),
+            program,
+            CancellationToken::new(),
+            bin::Library::default(),
+        )
+        .await;
+        assert_eq!(actual, expected);
+        assert!(compiler.gadgets.read().await.is_empty());
+        for library in [&actual, &parallel] {
+            let mut ids = Vec::new();
+            for instruction in &library.program {
+                ids.push(match instruction.create.as_ref().unwrap() {
+                    bin::instruction::Create::Gadget(gadget) => ("gadget", gadget.gid),
+                    bin::instruction::Create::CheckModel(check) => ("check", check.gid),
+                    bin::instruction::Create::ErrorModel(error) => ("error", error.cid),
+                });
+            }
+            let execution_order: Vec<_> = (1..=600)
+                .flat_map(|gid| [("gadget", gid), ("check", gid), ("error", gid)])
+                .collect();
+            assert_eq!(ids, execution_order);
+        }
+    }
 
     #[tokio::test]
     async fn static_compile_preserves_metadata() {

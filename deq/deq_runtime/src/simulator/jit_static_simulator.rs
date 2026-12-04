@@ -4,7 +4,6 @@
 //! This allows simulating circuits that are compiled at runtime using the JIT compiler.
 
 #[cfg(feature = "cli")]
-use crate::controller::jit_controller::jit_controller_client::JitControllerClient;
 #[cfg(feature = "cli")]
 use crate::coordinator;
 use crate::jit;
@@ -24,6 +23,10 @@ use std::sync::Arc;
 use structdoc::StructDoc;
 #[cfg(feature = "cli")]
 use tokio::sync::oneshot::Sender;
+
+/// Replaying offline samples while streaming a `.deq.jit` program (`samples_filepath`).
+#[cfg(feature = "cli")]
+mod replay;
 #[cfg(feature = "cli")]
 use tokio::sync::watch;
 
@@ -31,8 +34,18 @@ use tokio::sync::watch;
 #[cfg_attr(feature = "cli", derive(StructDoc))]
 #[serde(deny_unknown_fields)]
 pub struct JitStaticSimulatorConfig {
-    /// the filepath to a Stim circuit file for sampling
+    /// the filepath to a Stim circuit file for sampling; unused with `samples_filepath`
+    #[serde(default)]
     pub filepath: String,
+    /// a Stim b8 file written by `deq sample --fast-dem` for this library; when
+    /// set, the program and its samples are streamed from disk instead of
+    /// sampling the Stim circuit, and logical errors are judged by the library's assertions
+    #[serde(default)]
+    pub samples_filepath: Option<String>,
+    /// Python sampling using the JIT library's measurement count and typed schedule.
+    #[cfg(feature = "python")]
+    #[serde(default)]
+    pub python_sampler: Option<super::python_sampler::PythonSamplerConfig>,
     /// the filepath to the JIT library containing gadget types, port types, and program
     pub jit_library_filepath: String,
     /// In strict timing, register gadgets this many seconds before their
@@ -52,6 +65,9 @@ impl JitStaticSimulatorConfig {
             }
             if !lead.is_finite() || lead < 0.0 {
                 return Err("registration_lead_seconds must be finite and nonnegative");
+            }
+            if std::time::Duration::try_from_secs_f64(lead).is_err() {
+                return Err("registration_lead_seconds overflows duration");
             }
         }
         Ok(())
@@ -76,13 +92,55 @@ impl JitStaticSimulator {
             .validate_registration_timing()
             .expect("invalid JIT registration timing");
         let seed: u64 = config.common.seed.unwrap_or_else(|| rand::rng().next_u64());
+        if config.samples_filepath.is_some() {
+            assert!(
+                config.filepath.is_empty(),
+                "set either filepath or samples_filepath, not both"
+            );
+            return Self {
+                config,
+                rng: DeterministicRng::seed_from_u64(seed),
+                sampler: Box::new(crate::simulator::common::StreamedSamples),
+                jit_library: jit::JitLibrary::default(),
+                delay_schedule: vec![],
+                embedded_rhai_script: None,
+            };
+        }
 
         // Load JIT library (always needed for controller setup)
-        let jit_data = std::fs::read(&config.jit_library_filepath).unwrap();
-        let jit_library: jit::JitLibrary = prost::Message::decode(&mut jit_data.as_slice()).unwrap();
+        let jit_library = crate::jit::sampler::read_jit_library(&config.jit_library_filepath)
+            .unwrap_or_else(|error| panic!("failed to load '{}': {error}", config.jit_library_filepath));
 
-        let (sampler, delay_schedule, embedded_rhai_script) =
-            load_stim_circuit(&config.filepath, seed, config.common.skip_shots, config.common.strict_timing);
+        #[cfg(feature = "python")]
+        let python_sampling = config.python_sampler.as_ref().map(|sampler| {
+            assert!(
+                config.filepath.is_empty(),
+                "Python PROGRAM sampling cannot also specify a Stim filepath"
+            );
+            assert!(
+                config.common.logical_assert_filepath.is_some(),
+                "Python PROGRAM sampling requires logical assertions"
+            );
+            let timing = super::program_timing::validate(&jit_library)
+                .expect("invalid sampling program timing")
+                .expect("Python PROGRAM sampling requires typed timing metadata");
+            super::python_sampler::from_timed_program(sampler, seed, config.common.skip_shots, timing)
+        });
+        #[cfg(not(feature = "python"))]
+        let python_sampling = None;
+        #[cfg_attr(
+            not(feature = "python"),
+            allow(
+                clippy::unnecessary_literal_unwrap,
+                reason = "only Python sampling replaces the Stim circuit"
+            )
+        )]
+        let (sampler, delay_schedule, embedded_rhai_script) = python_sampling.unwrap_or_else(|| {
+            load_stim_circuit(&config.filepath, seed, config.common.skip_shots, config.common.strict_timing)
+        });
+        if let Some(timing) = super::program_timing::validate(&jit_library).expect("invalid program timing") {
+            super::program_timing::validate_stim(&timing, &delay_schedule).expect("invalid Stim/program timing");
+        }
         Self {
             config,
             rng: DeterministicRng::seed_from_u64(seed),
@@ -94,7 +152,24 @@ impl JitStaticSimulator {
     }
 
     #[cfg(feature = "cli")]
-    pub async fn start(mut self, endpoint: tonic::transport::Endpoint, shutdown: Sender<()>) {
+    pub async fn start(mut self, controller: crate::controller::ControllerClient, shutdown: Sender<()>) {
+        if let Some(samples_filepath) = self.config.samples_filepath.clone() {
+            let lead = self
+                .config
+                .registration_lead_seconds
+                .map(super::program_timing::duration)
+                .transpose()
+                .expect("invalid registration lead")
+                .unwrap_or_default();
+            let config = replay::StreamConfig {
+                jit_library_filepath: self.config.jit_library_filepath.clone(),
+                samples_filepath,
+                registration_lead: lead,
+                common: self.config.common.clone(),
+            };
+            replay::run(config, controller, shutdown).await;
+            return;
+        }
         let rhai_engine = crate::simulator::rhai_assert::RhaiAssertEngine::build(
             &self.config.filepath,
             self.embedded_rhai_script.as_deref(),
@@ -108,13 +183,15 @@ impl JitStaticSimulator {
         };
         let mut client = JitDecoderClient {
             client: None,
-            endpoint,
+            controller,
             jit_library: self.jit_library.clone(),
             measurement_ranges: Vec::new(),
             expected_gid_to_index: Arc::new(HashMap::new()),
             delay_schedule,
             last_latency_secs: 0.0,
             registration_lead_seconds: self.config.registration_lead_seconds,
+            strict_timing: self.config.common.strict_timing,
+            instruction_completions: vec![],
         };
         run_simulation_loop(
             &self.config.common,
@@ -130,8 +207,8 @@ impl JitStaticSimulator {
 
 #[cfg(feature = "cli")]
 struct JitDecoderClient {
-    client: Option<JitControllerClient<tonic::transport::Channel>>,
-    endpoint: tonic::transport::Endpoint,
+    client: Option<crate::controller::client::JitClient>,
+    controller: crate::controller::ControllerClient,
     jit_library: jit::JitLibrary,
     /// Pre-computed (measurement_start, measurement_count) for each instruction.
     measurement_ranges: Vec<(usize, usize)>,
@@ -143,12 +220,14 @@ struct JitDecoderClient {
     /// Latency of the last decode call (seconds).
     last_latency_secs: f64,
     registration_lead_seconds: Option<f64>,
+    strict_timing: bool,
+    instruction_completions: Vec<std::time::Duration>,
 }
 
 #[cfg(feature = "cli")]
 impl DecoderClient for JitDecoderClient {
     async fn initialize(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.client = Some(JitControllerClient::connect(self.endpoint.clone()).await?);
+        self.client = Some(self.controller.jit_controller().await?);
 
         // Pre-compute measurement ranges for each instruction
         let mut gtype_to_measurement_count: HashMap<u64, usize> = HashMap::new();
@@ -174,6 +253,15 @@ impl DecoderClient for JitDecoderClient {
         self.expected_gid_to_index = Arc::new(expected_gid_to_index);
         validate_submission_dependencies(&self.jit_library, &self.expected_gid_to_index)?;
         annotate_remote_references(&mut self.jit_library);
+        let timing = super::program_timing::validate(&self.jit_library)?;
+        self.instruction_completions = if !self.strict_timing {
+            vec![std::time::Duration::ZERO; self.measurement_ranges.len()]
+        } else if let Some(timing) = timing {
+            super::program_timing::validate_stim(&timing, &self.delay_schedule)?;
+            timing.completions
+        } else {
+            super::program_timing::legacy_completions(&self.measurement_ranges, &self.delay_schedule)?
+        };
 
         Ok(())
     }
@@ -182,31 +270,33 @@ impl DecoderClient for JitDecoderClient {
         &mut self,
         sample: &ErrorSet,
     ) -> Result<Vec<coordinator::Readouts>, Box<dyn std::error::Error + Send + Sync>> {
+        self.decode_at(sample, std::time::Instant::now()).await
+    }
+
+    async fn decode_at(
+        &mut self,
+        sample: &ErrorSet,
+        t0: std::time::Instant,
+    ) -> Result<Vec<coordinator::Readouts>, Box<dyn std::error::Error + Send + Sync>> {
         self.last_latency_secs = 0.0;
-        let t0 = std::time::Instant::now();
+        let total = self.measurement_ranges.last().map_or(0, |&(start, count)| start + count);
+        crate::misc::validation::validate_outcomes(&sample.measurements, sample.loss_mask.as_ref(), u64::try_from(total)?)?;
         // Unresolved readout RPCs must not occupy the connection needed to publish future inputs.
-        let decoding = JitControllerClient::connect(self.endpoint.clone()).await?;
+        let decoding = self.client.as_ref().unwrap().duplicate().await?;
         let measurements = sample.measurements.clone();
         let timer = Arc::new(crate::misc::deadline::DeadlineTimer::new()?);
 
-        let instruction_delays: Vec<f64> = if self.delay_schedule.is_empty() {
-            vec![0.0; self.jit_library.program.len()]
-        } else {
-            self.measurement_ranges
-                .iter()
-                .map(|&(start, count)| {
-                    let meas_end = start + count;
-                    self.delay_schedule
-                        .iter()
-                        .find(|b| b.cumulative_count >= meas_end)
-                        .map_or_else(
-                            || self.delay_schedule.last().map_or(0.0, |b| b.delay_seconds),
-                            |b| b.delay_seconds,
-                        )
-                })
-                .collect()
-        };
-        let max_delay = instruction_delays.iter().copied().fold(0.0_f64, f64::max);
+        let max_delay = self
+            .instruction_completions
+            .iter()
+            .zip(&self.measurement_ranges)
+            .filter_map(|(&completion, &(_, count))| (count != 0).then_some(completion))
+            .max()
+            .unwrap_or_default();
+        let lead = self
+            .registration_lead_seconds
+            .map(super::program_timing::duration)
+            .transpose()?;
 
         let gid_signals: Arc<Vec<watch::Sender<Option<u64>>>> =
             Arc::new((0..self.jit_library.program.len()).map(|_| watch::channel(None).0).collect());
@@ -217,11 +307,10 @@ impl DecoderClient for JitDecoderClient {
             .clone()
             .into_iter()
             .zip(self.measurement_ranges.iter().copied())
-            .zip(instruction_delays)
+            .zip(self.instruction_completions.iter().copied())
             .enumerate()
             .map(
-                |(index, ((instruction, (measurement_start, measurement_count)), delay_secs))| {
-                    let registration_lead_seconds = self.registration_lead_seconds;
+                |(index, ((instruction, (measurement_start, measurement_count)), completion))| {
                     let timer = Arc::clone(&timer);
                     let client = self.client.as_ref().unwrap().clone();
                     let mut decoding = decoding.clone();
@@ -242,8 +331,12 @@ impl DecoderClient for JitDecoderClient {
                         .collect();
 
                     async move {
-                        if let Some(lead) = registration_lead_seconds {
-                            let deadline = t0 + std::time::Duration::from_secs_f64((delay_secs - lead).max(0.0));
+                        if let Some(lead) = lead
+                            && measurement_count != 0
+                        {
+                            let deadline = t0
+                                .checked_add(completion.saturating_sub(lead))
+                                .ok_or("registration deadline overflow")?;
                             timer.wait_until(deadline).await?;
                         }
                         for &dep_index in &dependency_indices {
@@ -253,13 +346,15 @@ impl DecoderClient for JitDecoderClient {
 
                         let mut client = client;
 
-                        let response = client.execute(instruction).await?.into_inner();
+                        let response = client.execute(instruction).await?;
                         let gid = response.id;
 
                         gid_signals[index].send_replace(Some(gid));
 
-                        if delay_secs > 0.0 {
-                            timer.wait_until(t0 + std::time::Duration::from_secs_f64(delay_secs)).await?;
+                        if measurement_count != 0 {
+                            timer
+                                .wait_until(t0.checked_add(completion).ok_or("completion deadline overflow")?)
+                                .await?;
                         }
 
                         let outcomes = coordinator::Outcomes {
@@ -269,7 +364,7 @@ impl DecoderClient for JitDecoderClient {
                             loss_mask,
                             decoder_seed: None,
                         };
-                        let response = decoding.decode(outcomes).await?.into_inner();
+                        let response = decoding.decode(outcomes).await?;
                         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((index, response))
                     }
                 },
@@ -278,7 +373,7 @@ impl DecoderClient for JitDecoderClient {
 
         let results = futures_util::future::try_join_all(decode_futures).await;
         let total_elapsed = t0.elapsed().as_secs_f64();
-        self.last_latency_secs = total_elapsed - max_delay;
+        self.last_latency_secs = (total_elapsed - max_delay.as_secs_f64()).max(0.0);
 
         let mut results = results?;
         results.sort_by_key(|(index, _)| *index);
@@ -377,6 +472,104 @@ fn annotate_remote_references(library: &mut jit::JitLibrary) {
 #[cfg(all(test, feature = "cli"))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn timed_jit_releases_empty_gadgets_on_registration_and_reuses_shared_origin() {
+        use crate::bin;
+        use crate::server::ServerConfigs;
+        use clap::Parser;
+        use std::time::{Duration, Instant};
+        for (measured, terminal_measured) in [(false, false), (true, false), (true, true)] {
+            let library = jit::JitLibrary {
+                gadget_types: [measured, terminal_measured]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, has_measurements)| jit::JitGadgetType {
+                        base: Some(bin::GadgetType {
+                            gtype: u64::try_from(index).unwrap() + 1,
+                            measurements: vec![bin::gadget_type::Measurement::default(); usize::from(has_measurements)],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                    .collect(),
+                program: (1..=2)
+                    .map(|gid| jit::JitInstruction {
+                        gadget: Some(bin::Gadget {
+                            gid,
+                            gtype: gid,
+                            metadata: super::super::program_timing::timing_metadata(
+                                0,
+                                if (gid == 1 && measured) || (gid == 2 && terminal_measured) {
+                                    gid * 10_000_000
+                                } else {
+                                    gid * 3_600_000_000_000
+                                },
+                            ),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let server = ServerConfigs::try_parse_from(["server", "--coordinator", "naive", "--controller", "jit"])
+                .unwrap()
+                .build_local()
+                .await;
+            server.jit_controller().unwrap().load_library(library.clone()).await.unwrap();
+            let endpoint =
+                tonic::transport::Endpoint::from_shared(server.bind_grpc(([127, 0, 0, 1], 0).into()).await.unwrap())
+                    .unwrap();
+            let mut client = JitDecoderClient {
+                client: None,
+                controller: crate::controller::ControllerClient::remote(endpoint),
+                jit_library: library,
+                measurement_ranges: vec![],
+                expected_gid_to_index: Arc::new(HashMap::new()),
+                delay_schedule: vec![],
+                last_latency_secs: 0.0,
+                registration_lead_seconds: Some(0.001),
+                strict_timing: true,
+                instruction_completions: vec![],
+            };
+            client.initialize().await.unwrap();
+            let sample = ErrorSet {
+                measurements: crate::util::BitVector {
+                    size: u64::from(measured) + u64::from(terminal_measured),
+                    data: if measured { vec![0] } else { vec![] },
+                },
+                loss_mask: None,
+                errors: vec![],
+            };
+            for _ in 0..2 {
+                let origin = Instant::now();
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(2), client.decode_at(&sample, origin))
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .len(),
+                    2,
+                );
+                if measured {
+                    assert!(origin.elapsed() >= Duration::from_millis(if terminal_measured { 20 } else { 10 }));
+                }
+                client.reset().await.unwrap();
+            }
+            client.instruction_completions = vec![Duration::from_secs(1), Duration::from_secs(2)];
+            let origin = Instant::now() - Duration::from_secs(3);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_millis(500), client.decode_at(&sample, origin))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .len(),
+                2
+            );
+            server.shutdown().await.unwrap();
+        }
+    }
 
     #[test]
     fn static_programs_hint_future_conditional_readouts() {
@@ -522,6 +715,12 @@ mod tests {
         const GADGETS: u64 = 65;
         let library = future_context_library(GADGETS);
         let decoder_config = serde_json::json!({"parallel": workers}).to_string();
+        let coordinator_config = if coordinator_name == "window" {
+            serde_json::json!({"buffer_radius": 128, "lookahead_radius": 0, "persistent_decoder": false})
+        } else {
+            serde_json::json!({"persistent_decoder": false})
+        };
+        let coordinator_config = coordinator_config.to_string();
         let config = ServerConfigs::try_parse_from([
             "server",
             "--decoder",
@@ -531,11 +730,7 @@ mod tests {
             "--coordinator",
             coordinator_name,
             "--coordinator-config",
-            if coordinator_name == "window" {
-                "{\"buffer_radius\":128,\"lookahead_radius\":0,\"persistent_decoder\":false}"
-            } else {
-                "{\"persistent_decoder\":false}"
-            },
+            &coordinator_config,
             "--controller",
             "jit",
         ])
@@ -557,7 +752,7 @@ mod tests {
             tonic::transport::Endpoint::from_shared(server.bind_grpc(([127, 0, 0, 1], 0).into()).await.unwrap()).unwrap();
         let mut client = JitDecoderClient {
             client: None,
-            endpoint,
+            controller: crate::controller::ControllerClient::remote(endpoint),
             jit_library: library,
             measurement_ranges: vec![],
             expected_gid_to_index: Arc::new(HashMap::new()),
@@ -565,7 +760,7 @@ mod tests {
                 (1..=GADGETS)
                     .map(|gid| DelayBatch {
                         cumulative_count: usize::try_from(gid).unwrap(),
-                        delay_seconds: f64::from(u32::try_from(gid).unwrap()) * 0.001,
+                        delay_ns: gid * 1_000_000,
                     })
                     .collect()
             } else {
@@ -573,6 +768,8 @@ mod tests {
             },
             last_latency_secs: 0.0,
             registration_lead_seconds,
+            strict_timing: true,
+            instruction_completions: vec![],
         };
         client.initialize().await.unwrap();
         let sample = ErrorSet {
@@ -607,11 +804,11 @@ mod tests {
         })
         .await;
         supplied.expect("occupied graph slots must not prevent publishing future inputs");
-        let crate::decoder::DynDecoder::BlackBoxRelayBP(decoder) = decoder else {
-            panic!("expected a pooled decoder");
+        let crate::decoder::DynDecoder::Native(decoder) = decoder else {
+            panic!("expected a native decoder");
         };
         assert_eq!(
-            *decoder.pending_decodes().borrow(),
+            *decoder.in_flight().borrow(),
             0,
             "graph saturation must defer backend construction"
         );

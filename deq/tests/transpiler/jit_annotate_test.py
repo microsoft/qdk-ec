@@ -21,6 +21,23 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 REP_DEQ = REPO_ROOT / "tests" / "circuit" / "repetition_code" / "repetition_code_d3.deq"
 
 
+def test_annotation_preserves_program_correction_decorators():
+    source = parse("""
+PROGRAM Main {
+    REPEAT 2 {
+        @CUSTOM(label="virtual")
+        VIRTUAL X0 0
+        @CUSTOM(label="conditional")
+        CONDITIONAL rec[-1] X0 0
+    }
+}
+""")
+    annotated = parse(annotate(source))
+    original = source.definitions[0].body[0].body
+    repeated = annotated.definitions[0].body[0].body
+    assert repeated == original
+
+
 def test_noisy_measurement_feedback_matches_explicit_pauli_fault() -> None:
     source = parse_file(str(REPO_ROOT / "tests/circuit/fixtures/measurement_feedback.deq"))
     annotated = annotate(source)
@@ -326,6 +343,36 @@ def test_annotate_preserves_explicit_errors_without_loss() -> None:
     assert (
         round_trip_errors[0].SerializeToString() == original_error.SerializeToString()
     )
+
+
+def test_annotate_preserves_exclusive_error_links() -> None:
+    qfile = parse("""
+        CODE RepetitionCode [[3,1,1]] {
+            LOGICAL X0*X1*X2 Z0
+            STABILIZER Z0*Z1 Z1*Z2
+        }
+        GADGET Syndrome {
+            INPUT RepetitionCode 0 2 4
+            PAULI_CHANNEL_1(0.01, 0.02, 0.03) 0 2
+            R 1 3
+            CX 0 1 2 3
+            CX 2 1 4 3
+            E(0.01) X1 X3
+            ELSE_CORRELATED_ERROR(0.02) X3
+            M 1 3
+            OUTPUT RepetitionCode 0 2 4
+        }
+        """)
+    def untagged(errors):
+        for error in errors:
+            error.base.ClearField("tag")
+        return [error.SerializeToString() for error in errors]
+
+    original = build_jit_library(qfile).gadget_types[0].errors
+    linked = [error for error in original if "co" in error.base.metadata]
+    assert len(linked) > 2
+    round_trip = build_jit_library(parse(annotate(qfile))).gadget_types[0].errors
+    assert untagged(round_trip) == untagged(original)
 
 
 # ---------------------------------------------------------------------------

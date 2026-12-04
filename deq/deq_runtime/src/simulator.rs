@@ -8,6 +8,7 @@ use serde::Serialize;
 use tokio::sync::oneshot::Sender;
 
 include!("proto/deq.simulator.rs");
+include!("proto/deq.simulator.fields.rs");
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Debug)]
 #[cfg_attr(feature = "cli", derive(ValueEnum))]
@@ -15,7 +16,9 @@ pub enum SimulatorType {
     /// do not run simulator
     None,
     /// a monolithic simulator that samples from a discrete distribution and run
-    /// the logical error rate and decoding time evaluation
+    /// the logical error rate and decoding time evaluation, or replays offline
+    /// `b8` samples of a static program too large for memory
+    /// (`samples_filepath`)
     Static,
     /// a simulator that uses the JIT controller to execute programs before sampling
     JitStatic,
@@ -35,6 +38,8 @@ pub mod jit_static_simulator;
 pub mod preselect_directives;
 #[cfg(feature = "simulator")]
 pub mod preselect_simulator;
+#[cfg(feature = "simulator")]
+pub(crate) mod program_timing;
 #[cfg(all(feature = "simulator", feature = "python"))]
 pub mod python_sampler;
 #[cfg(all(feature = "simulator", feature = "python"))]
@@ -140,29 +145,22 @@ pub enum DynSimulator {
 }
 
 impl DynSimulator {
+    /// Run the simulation through `controller`, then signal `shutdown_signal`.
     #[cfg(feature = "cli")]
-    pub async fn start(self, endpoint: tonic::transport::Endpoint, shutdown_signal: Sender<()>) {
+    pub async fn start(self, controller: crate::controller::ControllerClient, shutdown_signal: Sender<()>) {
         match self {
             DynSimulator::None => {
                 let _ = std::mem::ManuallyDrop::new(shutdown_signal);
-                let _ = endpoint;
+                let _ = controller;
             }
             #[cfg(feature = "simulator")]
-            DynSimulator::Static(simulator) => {
-                simulator.start(endpoint, shutdown_signal).await;
-            }
+            DynSimulator::Static(simulator) => simulator.start(controller, shutdown_signal).await,
             #[cfg(feature = "simulator")]
-            DynSimulator::JitStatic(simulator) => {
-                simulator.start(endpoint, shutdown_signal).await;
-            }
+            DynSimulator::JitStatic(simulator) => simulator.start(controller, shutdown_signal).await,
             #[cfg(feature = "simulator")]
-            DynSimulator::Preselect(simulator) => {
-                simulator.start(endpoint, shutdown_signal).await;
-            }
+            DynSimulator::Preselect(simulator) => simulator.start(controller, shutdown_signal).await,
             #[cfg(all(feature = "simulator", feature = "python"))]
-            DynSimulator::Python(simulator) => {
-                simulator.start(endpoint, shutdown_signal).await;
-            }
+            DynSimulator::Python(simulator) => simulator.start(controller, shutdown_signal).await,
         }
     }
 }

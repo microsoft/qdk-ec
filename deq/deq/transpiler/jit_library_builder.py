@@ -21,7 +21,7 @@ from typing import Sequence
 import deq.proto.deq_bin_pb2 as pb
 import deq.proto.deq_jit_pb2 as jit_pb
 import deq.proto.util_pb2 as util_pb
-from deq.circuit.body_validation import is_private, validate_preselect
+from deq.circuit.body_validation import is_private, validate_metadata, validate_preselect
 from deqagram import (
     CheckTarget,
     CodeDefinition,
@@ -61,7 +61,11 @@ from deq.transpiler.jit_transpiler import (
     z_column,
     select_stabilizer_generators,
     PortColumnLayout,
+    parse_checks_manual,
 )
+from deq.circuit.metadata import metadata_from
+from decimal import Decimal
+from deqagram import CheckStatement
 from deq.transpiler.check_plugins import (
     compute_layout,
     resolve_gadget_checks,
@@ -74,6 +78,7 @@ from deq.transpiler.jit_noise_builder import (
     compute_implicit_readout_propagation,
     compute_physical_correction,
     iter_noise_errors_with_origin,
+    link_exclusive_errors,
     resolve_propagations,
 )
 from deq.transpiler.loss.transpiler import transpile_inferred_loss_model
@@ -432,8 +437,10 @@ def _build_library_scaffold(qfile: DeqFile) -> _LibraryScaffold:
         warn_unrecognized_decorators(code)
     for gadget in gadgets:
         warn_unrecognized_decorators(gadget)
+        validate_metadata(gadget.body, context="GADGET")
     for compose in composes:
         warn_unrecognized_decorators(compose)
+        validate_metadata(compose.body, context="COMPOSE")
 
     private_gadgets = sorted(
         definition.name for definition in [*gadgets, *composes]
@@ -510,17 +517,6 @@ def _build_jit_program_gadget_type(
     for port in gadget.output_ports:
         _validate_port_qubit_count(port, codes, gadget.name, "OUTPUT")
 
-    measurement_count = sum(
-        instruction_num_measurements(str(statement))
-        for statement in flatten_body(list(gadget.body), for_simulate=True)
-        if isinstance(statement, Instruction)
-    )
-    readout_count = sum(
-        1
-        for statement in flatten_body(list(gadget.body))
-        if isinstance(statement, ReadoutStatement)
-    )
-
     input_observable_count = sum(
         obs_count_of_ptype[ptype_of_code[port.code_name]] for port in gadget.input_ports
     )
@@ -538,18 +534,26 @@ def _build_jit_program_gadget_type(
             gtype=gtype,
             name=gadget.name,
             inputs=[
-                pb.GadgetType.Port(ptype=ptype_of_code[port.code_name])
+                pb.GadgetType.Port(ptype=ptype_of_code[port.code_name], metadata=metadata_from(port.decorators) or None)
                 for port in gadget.input_ports
             ],
             outputs=[
-                pb.GadgetType.Port(ptype=ptype_of_code[port.code_name])
+                pb.GadgetType.Port(ptype=ptype_of_code[port.code_name], metadata=metadata_from(port.decorators) or None)
                 for port in gadget.output_ports
             ],
             measurements=[
-                pb.GadgetType.Measurement() for _ in range(measurement_count)
+                pb.GadgetType.Measurement(metadata=metadata_from(statement.decorators) or None)
+                for statement in flatten_body(list(gadget.body), for_simulate=True)
+                if isinstance(statement, Instruction)
+                for _ in range(instruction_num_measurements(str(statement)))
             ],
-            readouts=[pb.GadgetType.Readout() for _ in range(readout_count)],
+            readouts=[
+                pb.GadgetType.Readout(metadata=metadata_from(statement.decorators) or None)
+                for statement in flatten_body(list(gadget.body))
+                if isinstance(statement, ReadoutStatement)
+            ],
             correction_propagation=correction_propagation_shape,
+            metadata=metadata_from(gadget.decorators) or None,
         ),
     )
 
@@ -620,14 +624,18 @@ def _pinned_id(decorators: Sequence[Decorator], decorator_name: str) -> int | No
                 f"got {deco.arguments!r}"
             )
         arg = deco.arguments[0]
-        if not isinstance(arg, int) or isinstance(arg, bool) or arg <= 0:
+        if (
+            not isinstance(arg, Decimal) or not arg.is_finite()
+            or arg != arg.to_integral_value() or not 0 < arg <= (1 << 64) - 1
+        ):
             raise ValueError(
-                f"@{decorator_name} argument must be a positive integer; "
+                f"@{decorator_name} argument must be a positive integer fitting uint64; "
                 f"got {arg!r}"
             )
-        if pinned is not None and pinned != arg:
+        value = int(arg)
+        if pinned is not None and pinned != value:
             raise ValueError(f"multiple conflicting @{decorator_name}(...) decorators")
-        pinned = arg
+        pinned = value
     return pinned
 
 
@@ -697,22 +705,24 @@ def _build_jit_port_type(code: CodeDefinition, ptype: int) -> jit_pb.JitPortType
     observables: list[pb.PortType.Observable] = []
     # Logical observables: LX_i, LZ_i per logical qubit
     for logical in code.logicals:
-        observables.append(pb.PortType.Observable(tag=str(logical.x_operator)))
-        observables.append(pb.PortType.Observable(tag=str(logical.z_operator)))
+        metadata = metadata_from(logical.decorators) or None
+        observables.append(pb.PortType.Observable(tag=str(logical.x_operator), metadata=metadata))
+        observables.append(pb.PortType.Observable(tag=str(logical.z_operator), metadata=metadata))
     # Stabilizer generator columns (one per selected generator)
     sel = select_stabilizer_generators(code)
     for gen_idx in sel.generator_indices:
         stab = code.stabilizers[gen_idx]
-        observables.append(pb.PortType.Observable(tag=f"S{gen_idx}:{stab}"))
+        observables.append(pb.PortType.Observable(tag=f"S{gen_idx}:{stab}", metadata=metadata_from(stab.decorators) or None))
 
     stabilizers = [
-        jit_pb.JitPortType.Stabilizer(tag=str(stab)) for stab in code.stabilizers
+        jit_pb.JitPortType.Stabilizer(tag=str(stab), metadata=metadata_from(stab.decorators) or None) for stab in code.stabilizers
     ]
     base = pb.PortType(
         ptype=ptype,
         name=code.name,
         observables=observables,
         n=code.n,
+        metadata=metadata_from(code.decorators) or None,
     )
     return jit_pb.JitPortType(base=base, k=code.k, n=code.n, stabilizers=stabilizers)
 
@@ -762,11 +772,14 @@ def _build_jit_gadget_type(
         input_stabilizer_offsets.append(running)
         running += len(codes[port.code_name].stabilizers)
 
-    measurement_tags: list[str] = []
+    base_measurements: list[pb.GadgetType.Measurement] = []
     for stmt in flatten_body(list(gadget.body)):
         if isinstance(stmt, Instruction):
-            measurement_tags.extend(_measurement_tags_of(stmt))
-    internal_count = len(measurement_tags)
+            base_measurements.extend(
+                pb.GadgetType.Measurement(tag=tag, metadata=metadata_from(stmt.decorators) or None)
+                for tag in _measurement_tags_of(stmt)
+            )
+    internal_count = len(base_measurements)
 
     # Validate that decode and simulate views produce the same number of
     # physical measurements.  A mismatch means the user put @SIMULATE_ONLY
@@ -786,13 +799,11 @@ def _build_jit_gadget_type(
             f"produce the same number of measurement records."
         )
 
-    base_measurements = [pb.GadgetType.Measurement(tag=tag) for tag in measurement_tags]
-
     base_inputs = [
-        pb.GadgetType.Port(ptype=ptype_of_code[p.code_name]) for p in input_ports
+        pb.GadgetType.Port(ptype=ptype_of_code[p.code_name], metadata=metadata_from(p.decorators) or None) for p in input_ports
     ]
     base_outputs = [
-        pb.GadgetType.Port(ptype=ptype_of_code[p.code_name]) for p in output_ports
+        pb.GadgetType.Port(ptype=ptype_of_code[p.code_name], metadata=metadata_from(p.decorators) or None) for p in output_ports
     ]
 
     if check_override is not None:
@@ -828,6 +839,13 @@ def _build_jit_gadget_type(
             f"present-measurement list"
         )
 
+    check_metadata = {}
+    check_statements = [item for item in flatten_body(list(gadget.body)) if isinstance(item, CheckStatement)]
+    if any(metadata_from(item.decorators) for item in check_statements):
+        manual_checks, _ = parse_checks_manual(gadget, codes)
+        for check, statement in zip(manual_checks, check_statements, strict=True):
+            check_metadata.setdefault(check, []).append(metadata_from(statement.decorators))
+
     def _build_check(
         members: frozenset[int], parity: bool, drop_ov: int | None
     ) -> jit_pb.JitGadgetType.Check:
@@ -839,6 +857,10 @@ def _build_jit_gadget_type(
         base = pb.CheckModelType.Check(
             tag=_check_tag(members, parity),
             naturally_flipped=parity,
+            metadata=(
+                check_metadata[(members, parity)].pop(0) or None
+                if check_metadata.get((members, parity)) else None
+            ),
         )
         return jit_pb.JitGadgetType.Check(base=base, measurements=present)
 
@@ -855,6 +877,8 @@ def _build_jit_gadget_type(
                 f"its output-virtual measurement {ov_index}"
             )
         unfinished_pb.append(_build_check(members, parity, drop_ov=ov_index))
+    if any(values for rows in check_metadata.values() for values in rows):
+        raise ValueError(f"GADGET {gadget.name!r}: annotated CHECK was transformed or removed; use @CHECKS(\"manual\") to preserve it")
 
     readouts_pb, readout_propagation_pb = build_readouts(
         gadget, codes, input_virtual_count, input_ports, output_ports, internal_count
@@ -935,14 +959,14 @@ def _build_jit_gadget_type(
         if isinstance(statement, ErrorStatement)
     ]
     ordered_errors = [
-        (body_index, False, error_row)
+        (body_index, False, error_row, None)
         for body_index, error_row in zip(
             declared_error_positions, declared_errors, strict=True
         )
     ]
-    ordered_errors.extend(
-        (body_index, True, error_row)
-        for body_index, error_row in iter_noise_errors_with_origin(
+    noise_groups: list[int | None] = []
+    noise_rows = list(
+        iter_noise_errors_with_origin(
             gadget,
             codes,
             output_ports=output_ports,
@@ -952,14 +976,19 @@ def _build_jit_gadget_type(
             ov_start=ov_start,
             readouts=readouts_pb,
             physical_correction=physical_correction_pb,
+            exclusive_groups=noise_groups,
         )
+    )
+    ordered_errors.extend(
+        (body_index, True, error_row, group)
+        for (body_index, error_row), group in zip(noise_rows, noise_groups, strict=True)
     )
     ordered_errors.sort(key=lambda item: item[0])
 
     errors_pb: list[jit_pb.JitGadgetType.Error] = []
     noise_error_origins: list[ErrorOrigin] = []
     declared_error_origins: list[ErrorOrigin] = []
-    for body_index, is_noise_error, error_row in ordered_errors:
+    for body_index, is_noise_error, error_row, _group in ordered_errors:
         if is_noise_error:
             noise_error_origins.append(
                 ErrorOrigin(body_index=body_index, error_index=len(errors_pb))
@@ -969,6 +998,7 @@ def _build_jit_gadget_type(
                 ErrorOrigin(body_index=body_index, error_index=len(errors_pb))
             )
         errors_pb.append(error_row)
+    link_exclusive_errors(errors_pb, [group for *_, group in ordered_errors])
 
     base = pb.GadgetType(
         gtype=gtype,
@@ -981,6 +1011,7 @@ def _build_jit_gadget_type(
         correction_propagation=correction_propagation_pb,
         logical_correction=logical_correction_pb,
         physical_correction=physical_correction_pb,
+        metadata=metadata_from(gadget.decorators) or None,
     )
     loss_model_pb = (
         transpile_declared_loss_model(
@@ -1404,10 +1435,14 @@ def build_readouts(
         return [], propagation
 
     readouts_pb: list[pb.GadgetType.Readout] = []
-    for info in readouts_info:
+    readout_statements = [item for item in flatten_body(list(gadget.body)) if isinstance(item, ReadoutStatement)]
+    for info, statement in zip(readouts_info, readout_statements, strict=True):
         tag = _readout_tag(info.measurement_indices, info.affine_flip)
         readouts_pb.append(
-            pb.GadgetType.Readout(tag=tag, measurement_indices=info.measurement_indices)
+            pb.GadgetType.Readout(
+                tag=tag, measurement_indices=info.measurement_indices,
+                metadata=metadata_from(statement.decorators) or None,
+            )
         )
 
     implicit = compute_implicit_readout_propagation(
@@ -1791,6 +1826,7 @@ def _parse_error(
         residual=sorted(residual_set),
         readout_flips=sorted(readout_set),
         probability=stmt.probability,
+        metadata=metadata_from(stmt.decorators) or None,
     )
     return jit_pb.JitGadgetType.Error(
         base=base,

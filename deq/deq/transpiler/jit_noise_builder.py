@@ -697,6 +697,7 @@ def compute_noise_errors(
     :func:`iter_noise_errors_with_origin` for details).
     """
     errors: list[jit_pb.JitGadgetType.Error] = []
+    groups: list[int | None] = []
     for _body_index, error_row in iter_noise_errors_with_origin(
         gadget,
         codes,
@@ -707,9 +708,36 @@ def compute_noise_errors(
         ov_start=ov_start,
         readouts=readouts,
         physical_correction=physical_correction,
+        exclusive_groups=groups,
     ):
         errors.append(error_row)
+    link_exclusive_errors(errors, groups)
     return errors
+
+
+EXCLUSIVE_LINK_KEY = "co"
+
+
+def link_exclusive_errors(
+    errors: Sequence[jit_pb.JitGadgetType.Error], groups: Sequence[int | None]
+) -> None:
+    """Chain mutually exclusive error rows through ``metadata["co"]``.
+
+    Rows sharing a group are alternatives of one fault: at most one of them
+    happens, each with its own probability. Every member except the last gets
+    ``co`` set to the index of the next member in ``errors``, so following
+    the links from the first member visits the whole group in order. Rows
+    without the key are independent. The links only guide physical sampling
+    (``deq sample --fast-dem``); decoders and tools may drop them, but must not keep
+    them after reordering or merging rows.
+    """
+    members: dict[int, list[int]] = {}
+    for index, group in enumerate(groups):
+        if group is not None:
+            members.setdefault(group, []).append(index)
+    for indices in members.values():
+        for current, following in zip(indices, indices[1:]):
+            errors[current].base.metadata[EXCLUSIVE_LINK_KEY] = following
 
 
 @dataclass(frozen=True)
@@ -719,7 +747,10 @@ class _NoiseMechanism:
     ``walk_start`` is the decomposed-body index just after the originating noise
     instruction (where the mechanism's Pauli is injected); ``body_index`` is the
     instruction's position in the flattened body, used to interleave emitted
-    rows back in body order.
+    rows back in body order. Mechanisms sharing an ``exclusive_group`` are
+    mutually exclusive alternatives of one fault (a ``PAULI_CHANNEL_1/2``
+    target or an ``E``/``ELSE_CORRELATED_ERROR`` chain) whose probabilities
+    are their exclusive marginals; ``None`` marks an independent mechanism.
     """
 
     body_index: int
@@ -727,6 +758,7 @@ class _NoiseMechanism:
     pauli: stim.PauliString
     probability: float
     site_name: str
+    exclusive_group: int | None = None
 
 
 def _collect_noise_mechanisms(
@@ -745,11 +777,19 @@ def _collect_noise_mechanisms(
     """
     mechanisms: list[_NoiseMechanism] = []
     chain = CorrelatedErrorChain()
+    next_group = 0
+    chain_group: int | None = None
     for body_index, stmt in enumerate(body_flat):
         current_else_remaining = chain.advance(stmt)
         if not isinstance(stmt, Instruction):
+            chain_group = None
             continue
         name = stmt.name.upper()
+        if name in {"E", "CORRELATED_ERROR"}:
+            chain_group = next_group
+            next_group += 1
+        elif name != "ELSE_CORRELATED_ERROR":
+            chain_group = None
 
         if name in NOISE_INSTRUCTIONS_ALL:
             walk_start = (
@@ -757,11 +797,20 @@ def _collect_noise_mechanisms(
                 if body_index + 1 < len(orig_to_decomposed)
                 else num_decomposed_instructions
             )
-            for pauli, probability in enumerate_noise_mechanisms(
+            found = enumerate_noise_mechanisms(
                 stmt, num_qubits, else_chain_remaining=current_else_remaining
-            ):
+            )
+            if name in {"PAULI_CHANNEL_1", "PAULI_CHANNEL_2"}:
+                group_size = sum(float(argument) > 0 for argument in stmt.arguments)
+                groups = [next_group + index // group_size for index in range(len(found))]
+                next_group += len(found) // max(group_size, 1)
+            else:
+                groups = [chain_group] * len(found)
+            for (pauli, probability), group in zip(found, groups):
                 mechanisms.append(
-                    _NoiseMechanism(body_index, walk_start, pauli, probability, name)
+                    _NoiseMechanism(
+                        body_index, walk_start, pauli, probability, name, group
+                    )
                 )
     return mechanisms
 
@@ -800,8 +849,13 @@ def iter_noise_errors_with_origin(
     ov_start: int,
     readouts: Sequence[pb.GadgetType.Readout],
     physical_correction: util_pb.BitMatrix,
+    exclusive_groups: list[int | None] | None = None,
 ) -> Iterator[tuple[int, jit_pb.JitGadgetType.Error]]:
     """Yield ``(body_index, error_row)`` for every propagated noise mechanism.
+
+    When ``exclusive_groups`` is given, each yielded row also appends its
+    ``_NoiseMechanism.exclusive_group`` there (``None`` for independent rows
+    and measurement flips), in yield order.
 
     ``body_index`` is the index of the originating noise instruction in
     the *flattened* gadget body (``flatten_body``). Used by the
@@ -874,12 +928,17 @@ def iter_noise_errors_with_origin(
                 and mechanism_rows[mechanism_row_index][0] == body_index
             ):
                 error_row = mechanism_rows[mechanism_row_index][1]
+                group = mechanisms[mechanism_row_index].exclusive_group
                 mechanism_row_index += 1
                 if error_row is not None:
+                    if exclusive_groups is not None:
+                        exclusive_groups.append(group)
                     yield body_index, error_row
             continue
 
         for error_row in measurement_rows.get(body_index, ()):
+            if exclusive_groups is not None:
+                exclusive_groups.append(None)
             yield body_index, error_row
 
 

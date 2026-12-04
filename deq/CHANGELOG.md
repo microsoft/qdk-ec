@@ -5,13 +5,61 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.0] - 2026-12-04
+
+### Added
+- `block` coordinator: decodes programs of blocks with memory bounded by the
+  gadgets live at once (`slots`), not by the program's length.
+- NUMA-local decoder pools (`"pools"`) and an automatic thread plan
+  (`deq-runtime-cli thread-plan`).
+- Coordinator protocol: `ExecuteBatch`, `DecodeBatch`, and `Readouts.latest_input_gid`.
+- Static controller `stream_program`; the static simulator replays `b8` samples
+  (`samples_filepath`).
+- PROGRAM timing (`@START`, `@DELAY`) and `simulate ler --strict-timing`.
+- `@METADATA(key=value, ...)` annotations, preserved in JIT and static artifacts.
+- `deq sample --fast-dem`: parallel sampling from a `.deq.jit` program's error
+  model, with `--fixed-gauge` and `.gz` output.
+- `deq simulate ler --fast-dem` and `deq simulate timing`.
+- `deq sample --b8` output and gzip-compressed `.deq.jit` files.
 
 ### Changed
+- **Breaking (Rust API):** decoders run on a shared `DecoderExecutor`;
+  `decoder::thread_pooling` is now `decoder::backend`.
+- **Breaking:** static libraries put each error model right after its check
+  model; recompile them.
+- **Breaking:** PROGRAM subprogram interfaces require explicit `INPUT` and
+  `OUTPUT` declarations. Omitted declarations mean zero ports; boundary wires
+  are no longer inferred. Port order follows declaration order.
+- **Breaking:** check plugins receive parser-native values, including `Decimal`.
+- The Python parser keeps decorators on corrections and rejects dangling ones.
+- Simulators call the controller in process unless `--simulator-use-remote-client`.
+- PROGRAM compilation expands a REPEAT body once unless it contains `@START` or `@DELAY`.
+- A timed gadget may start before a `CONDITIONAL` correction on its input is
+  decided; it must still finish after it.
 - Monolithic decoding reuses error-model hashes across shots. In a 100-round
   distance-5 surface-code benchmark, MWPM decoded 1,000 shots ~6× faster.
 
+### Fixed
+- Strict-timing deliveries wake on time.
+- PROGRAM Stim exports stream to disk instead of staying in memory.
+- `simulate ler --coordinator block` compiles the compact static library, so
+  gadgets of one type share a prepared decoder.
+- A decoder reset no longer races Rayon-pool solves that returned but had not
+  yet cached their solver.
+
 ## [0.8.0] - 2026-11-18
+
+### Added
+- `GetMemoryStats` RPCs and Python `memory_stats()` methods for coordinators and
+  JIT controllers. These report library/state counts and retained-readout payload
+  bytes, not whole-process memory usage.
+- `Gadget.expected_remote_references` retention hints for delayed conditional
+  readout consumers. JIT linking and JIT-static simulation populate these from
+  known program dependencies.
+- `registration_lead_seconds` for staged gadget registration in strict-timing
+  JIT-static simulations.
+- Opt-in JIT compiler benchmarks, deterministic lattice-surgery fixture
+  generation, and the Python `benchmark` extra.
 
 ### Changed
 - The Rust runtime now has no default features. Enable the CLI and optional
@@ -22,12 +70,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   symplectic system sparsely, the Heisenberg walk applies whole instructions,
   `merge` resolves checks and effects through precomputed tables, and program
   expansion and merging pause cyclic garbage collection while they build.
-- Simulation avoids redundant compilation and process copies.
+- **Breaking:** replaced the JIT controller's `cache_enabled` option with
+  `cache_limit_ratio`. The default is 10 entries per registered JIT gadget type.
+  The old option is rejected.
+- **Breaking:** window coordination now automatically collects completed graph,
+  JIT, and frame state unless `forced_gap` or the window coordinator's
+  `trace_filepath` is set. Retired gadget IDs still cannot be reused before reset.
+- **Breaking:** JIT-controller startup now requires the coordinator's
+  `GetMemoryStats` RPC. Custom coordinator implementations must implement it.
+- **Breaking (Rust):** `BatchExecuteError` has new variants for cycles, retired
+  gadget IDs, and execution failures.
+- Reuse immutable JIT error templates and decoder graph preparation while keeping
+  mutable solver instances independent. The decoder plugin C ABI is unchanged.
+- Bound input-ready window preparation and decoder work separately, with
+  cancellation-safe worker admission and lower-latency task scheduling.
 
 ### Fixed
 - Relay-BP reports nonconvergence as a backend error instead of returning a
   correction. Oversized or malformed decoder graphs are rejected before
   backend construction, including when using thread pooling.
+- Avoid unused static compilation for `simulate ler --simulator jit-static`
+  and avoid copying compiler state into Python batch-worker processes.
+- Reuse reset, retired physical qubits in PROGRAM Stim exports instead of
+  allocating fresh ancillas for every gadget; live output qubits remain reserved.
+- Remap conditional-correction wires in nested programs
+- Infer nested PROGRAM wires correctly when their gadget calls use positional syntax.
+- Preserve the first background JIT failure
+- Preserve active dependencies and retained logical readouts during collection
+- Keep input publication progressing independently of pending readout requests
+- Propagate spawned simulator panics to a nonzero CLI exit after flushing tracing
+- Normalize Zig compiler target-option spellings for Linux native builds.
 
 ## [0.7.0] - 2026-11-09
 

@@ -42,6 +42,34 @@ enum Commands {
         #[clap(subcommand)]
         command: BenchmarkCommands,
     },
+    /// Stream physical measurement samples of a .deq.jit program to a Stim b8 file
+    SampleJit {
+        /// the .deq.jit library with an embedded program
+        input: std::path::PathBuf,
+        /// the output file; each shot is padded to a whole byte; a `.gz` name
+        /// gzip-compresses it
+        output: std::path::PathBuf,
+        /// random seed; drawn from the OS when omitted
+        #[clap(long)]
+        seed: Option<u64>,
+        /// number of shots
+        #[clap(long, default_value_t = 1)]
+        shots: u64,
+        /// set measurements and readouts left free by the checks and assertions
+        /// to 0 instead of random bits, which makes samples efficiently compressible
+        #[clap(long)]
+        fixed_gauge: bool,
+        /// sampling and compression threads; 0 uses every available CPU (the
+        /// samples do not depend on it)
+        #[clap(long, default_value_t = 0)]
+        threads: usize,
+    },
+    /// Print the detected CPU topology and the default thread placement as JSON
+    ///
+    /// The `decoder_config` and `coordinator_config` objects can be edited and
+    /// passed to `server --decoder-config` and `--coordinator-config`; the
+    /// environment variables apply to the server process.
+    ThreadPlan,
     /// Run the standard decoder test suite against a user-provided decoder
     #[cfg(feature = "python")]
     Test {
@@ -73,6 +101,37 @@ impl Cli {
             Commands::Benchmark { command } => {
                 command.run().await;
             }
+            Commands::SampleJit {
+                input,
+                output,
+                seed,
+                shots,
+                fixed_gauge,
+                threads,
+            } => {
+                use rand::Rng;
+                let seed = seed.unwrap_or_else(|| rand::rng().next_u64());
+                let options = crate::jit::sampler::JitSampleOptions {
+                    seed,
+                    shots,
+                    fixed_gauge,
+                    threads,
+                };
+                match crate::jit::sampler::sample_jit_file(&input, &output, &options) {
+                    Ok(summary) => println!("{}", summary.to_json(seed)),
+                    Err(error) => {
+                        eprintln!("sample-jit failed: {error}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Commands::ThreadPlan => match thread_plan_json() {
+                Ok(text) => println!("{text}"),
+                Err(error) => {
+                    eprintln!("cannot detect the CPU topology: {error}");
+                    std::process::exit(1);
+                }
+            },
             #[cfg(feature = "python")]
             Commands::Test { command } => {
                 command.run().await;
@@ -94,15 +153,14 @@ impl TestCommands {
 
 #[cfg(feature = "python")]
 async fn run_python_decoder_test(file: PathBuf, py_config: serde_json::Value) {
+    use crate::decoder::DecoderType;
     use crate::decoder::test_harness::run_standard_suite;
-    use crate::decoder::{DynDecoder, PythonDecoder};
-    use std::sync::Arc;
 
     let config = serde_json::json!({
         "file": file.to_string_lossy(),
         "py_config": py_config,
     });
-    let decoder = DynDecoder::BlackBoxPython(Arc::new(PythonDecoder::new(config)));
+    let decoder = DecoderType::BlackBoxPython.create(config);
     let report = run_standard_suite(&decoder).await;
     for line in report.summary_lines() {
         println!("{line}");
@@ -128,4 +186,29 @@ pub async fn execute_in_cli<'a>(iter: impl Iterator<Item = &'a String> + Clone, 
         println!();
     }
     Cli::parse_from(iter).run().await;
+}
+
+/// The detected topology and its default thread placement.
+///
+/// # Errors
+/// Fails when the topology cannot be detected.
+pub fn thread_plan_json() -> std::io::Result<String> {
+    use crate::coordinator::block_coordinator::BlockCoordinatorConfig;
+    use crate::misc::topology::{Topology, format_cpus};
+    let topology = Topology::detect()?;
+    let plan = topology.plan();
+    let frontend = format_cpus(&plan.frontend_cpus);
+    let coordinator_config = BlockCoordinatorConfig {
+        worker_threads: plan.block_worker_threads,
+        cpus: frontend.clone(),
+        ..BlockCoordinatorConfig::default()
+    };
+    let document = serde_json::json!({
+        "topology": topology,
+        "frontend_cpus": frontend,
+        "environment": {"TOKIO_WORKER_THREADS": plan.tokio_worker_threads.to_string()},
+        "decoder_config": {"pools": plan.decoder_pools},
+        "coordinator_config": coordinator_config,
+    });
+    Ok(serde_json::to_string_pretty(&document).unwrap())
 }

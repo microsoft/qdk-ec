@@ -1,19 +1,16 @@
 //! Builds deqagram's Python dataclasses (`deqagram._nodes`) from its Rust AST.
 //!
 //! Body decorators are folded onto the statement that follows them (see
-//! [`deqagram::decorators`]). Decorators the model has nowhere to store, either
-//! dangling at the end of a block or placed on a `CONDITIONAL`/`VIRTUAL`
-//! correction, raise a `UserWarning` and are ignored.
-
-use std::ffi::CString;
+//! [`deqagram::decorators`]). Names and values remain opaque to this conversion.
+//! Dangling decorators have no target and are rejected uniformly.
 
 use ::deqagram::ast::{self, ComposeStatement, GadgetStatement, Pauli, ProgramStatement};
 use ::deqagram::decorators::{Attached, Decorated, attach_compose_body, attach_gadget_body, attach_program_body};
 use ::deqagram::{Span, Spanned};
 use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::PyUserWarning;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::{PyDict, PyList, PyTuple};
 
 type Model<'py> = Bound<'py, PyModule>;
 type Object<'py> = Bound<'py, PyAny>;
@@ -61,17 +58,15 @@ fn each<'py, T>(items: &[T], convert: impl FnMut(&T) -> PyResult<Object<'py>>) -
     items.iter().map(convert).collect()
 }
 
-fn warn_ignored<'a>(
-    py: Python<'_>,
-    decorators: impl IntoIterator<Item = &'a ast::Decorator>,
-    reason: &str,
-) -> PyResult<()> {
-    let names: Vec<String> = decorators.into_iter().map(|d| format!("@{}", d.name)).collect();
-    if names.is_empty() {
-        return Ok(());
+fn reject_dangling(decorators: &[Spanned<ast::Decorator>], lines: &Lines) -> PyResult<()> {
+    if let Some(decorator) = decorators.first() {
+        return Err(PyValueError::new_err(format!(
+            "Decorator @{} at line {} has no following statement",
+            decorator.node.name,
+            lines.line(decorator.span)
+        )));
     }
-    let message = CString::new(format!("Decorators {} {reason} and will be ignored", names.join(", ")))?;
-    PyErr::warn(py, &py.get_type::<PyUserWarning>(), &message, 1)
+    Ok(())
 }
 
 // ── Definitions ──────────────────────────────────────────────────────
@@ -87,18 +82,22 @@ fn definition<'py>(model: &Model<'py>, lines: &Lines, definition: Spanned<ast::D
             logicals: each(&code.logicals, |logical| new!(model, "LogicalOperator", {
                 x_operator: pauli_product(model, &logical.x_operator)?,
                 z_operator: pauli_product(model, &logical.z_operator)?,
+                decorators: decorators(model, &logical.decorators)?,
             }))?,
-            stabilizers: each(&code.stabilizers, |product| pauli_product(model, product))?,
+            stabilizers: each(&code.stabilizers, |stabilizer| {
+                let product = pauli_product(model, &stabilizer.product)?;
+                // PauliProduct is frozen, so construct its annotated value directly.
+                new!(model, "PauliProduct", {
+                    terms: product.getattr("terms")?,
+                    decorators: PyTuple::new(model.py(), decorators(model, &stabilizer.decorators)?)?,
+                })
+            })?,
             decorators: decorators(model, &code.decorators)?,
             source_line: line,
         }),
         ast::Definition::Gadget(gadget) => {
             let (body, dangling) = attach_gadget_body(gadget.body);
-            warn_ignored(
-                model.py(),
-                dangling.iter().map(|d| &d.node),
-                "at end of block have no target",
-            )?;
+            reject_dangling(&dangling, lines)?;
             new!(model, "GadgetDefinition", {
                 name: gadget.name,
                 body: statements(model, lines, &body, gadget_statement)?,
@@ -108,11 +107,7 @@ fn definition<'py>(model: &Model<'py>, lines: &Lines, definition: Spanned<ast::D
         }
         ast::Definition::Compose(compose) => {
             let (body, dangling) = attach_compose_body(compose.body);
-            warn_ignored(
-                model.py(),
-                dangling.iter().map(|d| &d.node),
-                "at end of block have no target",
-            )?;
+            reject_dangling(&dangling, lines)?;
             new!(model, "ComposeDefinition", {
                 name: compose.name,
                 body: statements(model, lines, &body, compose_statement)?,
@@ -122,11 +117,7 @@ fn definition<'py>(model: &Model<'py>, lines: &Lines, definition: Spanned<ast::D
         }
         ast::Definition::Program(program) => {
             let (body, dangling) = attach_program_body(program.body);
-            warn_ignored(
-                model.py(),
-                dangling.iter().map(|d| &d.node),
-                "at end of block have no target",
-            )?;
+            reject_dangling(&dangling, lines)?;
             new!(model, "ProgramDefinition", {
                 name: program.name,
                 body: statements(model, lines, &body, program_statement)?,
@@ -238,10 +229,7 @@ fn compose_statement<'py>(
         ComposeStatement::InputPort(port) => self::port(model, "InputPort", port, attached, line),
         ComposeStatement::OutputPort(port) => self::port(model, "OutputPort", port, attached, line),
         ComposeStatement::GadgetApplication(application) => gadget_application(model, application, attached, line),
-        ComposeStatement::ConditionalCorrection(correction) => {
-            warn_ignored(model.py(), attached, "on a CONDITIONAL correction are not supported")?;
-            conditional_correction(model, correction)
-        }
+        ComposeStatement::ConditionalCorrection(correction) => conditional_correction(model, correction, attached),
         ComposeStatement::Repeat { .. } | ComposeStatement::Decorator(_) => {
             unreachable!("decorator attachment folds REPEAT blocks and decorators")
         }
@@ -263,17 +251,12 @@ fn program_statement<'py>(
             targets: each(&assertion.targets, |target| self::target(model, target))?,
             decorators: decorators(model, attached)?,
         }),
-        ProgramStatement::VirtualCorrection(correction) => {
-            warn_ignored(model.py(), attached, "on a VIRTUAL correction are not supported")?;
-            new!(model, "VirtualCorrection", {
-                paulis: pauli_pairs(&correction.paulis),
-                wire: correction.wire,
-            })
-        }
-        ProgramStatement::ConditionalCorrection(correction) => {
-            warn_ignored(model.py(), attached, "on a CONDITIONAL correction are not supported")?;
-            conditional_correction(model, correction)
-        }
+        ProgramStatement::VirtualCorrection(correction) => new!(model, "VirtualCorrection", {
+            paulis: pauli_pairs(&correction.paulis),
+            wire: correction.wire,
+            decorators: decorators(model, attached)?,
+        }),
+        ProgramStatement::ConditionalCorrection(correction) => conditional_correction(model, correction, attached),
         ProgramStatement::Repeat { .. } | ProgramStatement::Decorator(_) => {
             unreachable!("decorator attachment folds REPEAT blocks and decorators")
         }
@@ -326,11 +309,16 @@ fn gadget_application<'py>(
     })
 }
 
-fn conditional_correction<'py>(model: &Model<'py>, correction: &ast::ConditionalCorrection) -> PyResult<Object<'py>> {
+fn conditional_correction<'py>(
+    model: &Model<'py>,
+    correction: &ast::ConditionalCorrection,
+    attached: &[ast::Decorator],
+) -> PyResult<Object<'py>> {
     new!(model, "ConditionalCorrection", {
         readout_offset: correction.readout_offset,
         paulis: pauli_pairs(&correction.paulis),
         wire: correction.wire,
+        decorators: decorators(model, attached)?,
     })
 }
 
@@ -355,8 +343,19 @@ fn decorators<'py>(model: &Model<'py>, decorators: &[ast::Decorator]) -> PyResul
 fn decorator_value<'py>(py: Python<'py>, value: &ast::DecoratorValue) -> PyResult<Object<'py>> {
     match value {
         ast::DecoratorValue::String(string) => string.into_bound_py_any(py),
-        ast::DecoratorValue::Int(integer) => integer.into_bound_py_any(py),
-        ast::DecoratorValue::Float(float) => float.into_bound_py_any(py),
+        ast::DecoratorValue::Decimal(text) => py.import("decimal")?.getattr("Decimal")?.call1((text,)),
+        ast::DecoratorValue::Bool(value) => value.into_bound_py_any(py),
+        ast::DecoratorValue::Null => Ok(py.None().into_bound(py)),
+        ast::DecoratorValue::Array(values) => {
+            Ok(PyList::new(py, each(values, |value| decorator_value(py, value))?)?.into_any())
+        }
+        ast::DecoratorValue::Object(entries) => {
+            let object = PyDict::new(py);
+            for (key, value) in entries {
+                object.set_item(key, decorator_value(py, value)?)?;
+            }
+            Ok(object.into_any())
+        }
     }
 }
 
