@@ -607,11 +607,11 @@ mod tests {
         })
         .await;
         supplied.expect("occupied graph slots must not prevent publishing future inputs");
-        let crate::decoder::DynDecoder::BlackBoxRelayBP(decoder) = decoder else {
+        let crate::decoder::DynDecoder::Native(decoder) = decoder else {
             panic!("expected a pooled decoder");
         };
         assert_eq!(
-            *decoder.pending_decodes().borrow(),
+            *decoder.in_flight().borrow(),
             0,
             "graph saturation must defer backend construction"
         );

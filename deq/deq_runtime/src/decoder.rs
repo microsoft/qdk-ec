@@ -4,8 +4,14 @@ use crate::misc::util::help_message;
 use clap::ValueEnum;
 use serde::Serialize;
 use std::sync::Arc;
-pub(crate) use thread_pooling::SharedDecodingHypergraph;
+pub mod backend;
+pub mod executor;
+mod service;
 mod worker_trace;
+pub use backend::{DecodeError, DecodeRequest, DecoderBackend, DecoderInstance, ExecutorConfig, InstanceBackend};
+pub use executor::{DecoderExecutor, RayonExecutor};
+pub use service::Decoder;
+pub(crate) use service::SharedDecodingHypergraph;
 #[cfg(feature = "cli")]
 use tonic::transport::server::Router;
 use tonic::{Request, Status};
@@ -112,104 +118,87 @@ pub use decoder_features::DecoderFeatures;
 pub mod mock_decoder;
 pub mod test_harness;
 pub mod test_problems;
-pub mod thread_pooling;
 
 pub mod naive_decoder;
 pub use mock_decoder::MockDecoder;
-pub use naive_decoder::NaiveDecoder;
-
-#[cfg(feature = "mwpm")]
-pub mod mwpm_decoder;
-#[cfg(feature = "mwpm")]
-pub use mwpm_decoder::MwpmDecoder;
-
-#[cfg(feature = "mwpf")]
-pub mod mwpf_decoder;
-#[cfg(feature = "mwpf")]
-pub use mwpf_decoder::MwpfDecoder;
-
-#[cfg(feature = "mwpm")]
-pub mod uf_decoder;
-#[cfg(feature = "mwpm")]
-pub use uf_decoder::UfDecoder;
-
-#[cfg(feature = "mwpf")]
-pub mod huf_decoder;
-#[cfg(feature = "mwpf")]
-pub use huf_decoder::HufDecoder;
-
-#[cfg(feature = "relay-bp")]
-pub mod relay_bp_decoder;
-#[cfg(feature = "relay-bp")]
-pub use relay_bp_decoder::RelayBPDecoder;
 
 #[cfg(feature = "dylib")]
 pub mod dyn_lib_decoder;
-#[cfg(feature = "dylib")]
-pub use dyn_lib_decoder::DynLibDecoder;
-
+#[cfg(feature = "mwpf")]
+pub mod huf_decoder;
+#[cfg(feature = "mwpf")]
+pub mod mwpf_decoder;
+#[cfg(feature = "mwpm")]
+pub mod mwpm_decoder;
 #[cfg(feature = "python")]
 pub mod python_decoder;
-#[cfg(feature = "python")]
-pub use python_decoder::PythonDecoder;
-
+#[cfg(feature = "relay-bp")]
+pub mod relay_bp_decoder;
 #[cfg(feature = "tesseract")]
 pub mod tesseract_decoder;
 #[cfg(feature = "tesseract")]
 mod tesseract_ffi;
-#[cfg(feature = "tesseract")]
-pub use tesseract_decoder::TesseractDecoder;
+#[cfg(feature = "mwpm")]
+pub mod uf_decoder;
+
+/// The Rayon executor selected by a decoder configuration's `parallel`.
+///
+/// # Errors
+/// Fails for an invalid executor configuration.
+pub fn executor_from(configuration: &serde_json::Value) -> Result<DecoderExecutor, String> {
+    let config: ExecutorConfig = serde_json::from_value(configuration.clone()).map_err(|error| error.to_string())?;
+    DecoderExecutor::from_config(&config)
+}
 
 impl DecoderType {
     pub fn create(&self, config: serde_json::Value) -> DynDecoder {
-        self.create_with_thread_pool(config, None)
+        self.create_with_executor(config, None)
     }
 
-    pub(crate) fn create_with_thread_pool(
-        self,
-        config: serde_json::Value,
-        thread_pool: Option<Arc<rayon::ThreadPool>>,
-    ) -> DynDecoder {
-        #[cfg(not(any(
-            feature = "mwpm",
-            feature = "mwpf",
-            feature = "relay-bp",
-            feature = "python",
-            feature = "tesseract",
-            feature = "dylib"
-        )))]
-        let _ = thread_pool;
+    /// Create a decoder on `executor`, or on the executor its configuration selects.
+    ///
+    /// # Panics
+    /// Panics on an invalid configuration, including executor settings alongside
+    /// a shared executor.
+    pub fn create_with_executor(self, config: serde_json::Value, executor: Option<Arc<DecoderExecutor>>) -> DynDecoder {
+        let executor = if let Some(executor) = executor {
+            assert!(
+                config.get("parallel").is_none(),
+                "a shared decoder executor owns the worker configuration"
+            );
+            executor
+        } else {
+            Arc::new(executor_from(&config).unwrap_or_else(|error| panic!("{error}")))
+        };
+        DynDecoder::Native(Arc::new(Decoder::new(self.backend(config), executor)))
+    }
+
+    /// The decoding algorithm of this type, configured from `config`.
+    #[must_use]
+    pub fn backend(self, config: serde_json::Value) -> Arc<dyn DecoderBackend> {
         match self {
-            Self::BlackBoxNaive => DynDecoder::BlackBoxNaive(Arc::new(NaiveDecoder::new(config))),
+            Self::BlackBoxNaive => Arc::new(InstanceBackend::<naive_decoder::NaiveDecoderInstance>::new(config)),
             #[cfg(feature = "mwpm")]
-            Self::BlackBoxMwpm => DynDecoder::BlackBoxMwpm(Arc::new(MwpmDecoder::with_thread_pool(config, thread_pool))),
+            Self::BlackBoxMwpm => Arc::new(InstanceBackend::<mwpm_decoder::MwpmDecoderInstance>::new(config)),
             #[cfg(feature = "mwpf")]
-            Self::BlackBoxMwpf => DynDecoder::BlackBoxMwpf(Arc::new(MwpfDecoder::with_thread_pool(config, thread_pool))),
+            Self::BlackBoxMwpf => Arc::new(InstanceBackend::<mwpf_decoder::MwpfDecoderInstance>::new(config)),
             #[cfg(feature = "mwpm")]
-            Self::BlackBoxUf => DynDecoder::BlackBoxUf(Arc::new(UfDecoder::with_thread_pool(config, thread_pool))),
+            Self::BlackBoxUf => Arc::new(InstanceBackend::<uf_decoder::UfDecoderInstance>::new(config)),
             #[cfg(feature = "mwpf")]
-            Self::BlackBoxHuf => DynDecoder::BlackBoxHuf(Arc::new(HufDecoder::with_thread_pool(config, thread_pool))),
+            Self::BlackBoxHuf => Arc::new(InstanceBackend::<huf_decoder::HufDecoderInstance>::new(config)),
             #[cfg(feature = "relay-bp")]
-            Self::BlackBoxRelayBP => {
-                DynDecoder::BlackBoxRelayBP(Arc::new(RelayBPDecoder::with_thread_pool(config, thread_pool)))
-            }
+            Self::BlackBoxRelayBP => Arc::new(InstanceBackend::<relay_bp_decoder::RelayBPDecoderInstance<f64>>::new(config)),
             #[cfg(feature = "relay-bp")]
             Self::BlackBoxRelayBpF32 => {
-                DynDecoder::BlackBoxRelayBpF32(Arc::new(RelayBPDecoder::<f32>::with_thread_pool(config, thread_pool)))
+                Arc::new(InstanceBackend::<relay_bp_decoder::RelayBPDecoderInstance<f32>>::new(config))
             }
             #[cfg(feature = "python")]
-            Self::BlackBoxPython => {
-                DynDecoder::BlackBoxPython(Arc::new(PythonDecoder::with_thread_pool(config, thread_pool)))
-            }
+            Self::BlackBoxPython => Arc::new(InstanceBackend::<python_decoder::PythonDecoderInstance>::new(config)),
             #[cfg(feature = "tesseract")]
-            Self::BlackBoxTesseract => {
-                DynDecoder::BlackBoxTesseract(Arc::new(TesseractDecoder::with_thread_pool(config, thread_pool)))
-            }
+            Self::BlackBoxTesseract => Arc::new(InstanceBackend::<tesseract_decoder::TesseractDecoderInstance>::new(config)),
             #[cfg(feature = "dylib")]
-            Self::BlackBoxDynLib => {
-                DynDecoder::BlackBoxDynLib(Arc::new(DynLibDecoder::with_thread_pool(config, thread_pool)))
-            }
-            Self::Mock => DynDecoder::Mock(Arc::new(MockDecoder::from_config(config))),
+            Self::BlackBoxDynLib => Arc::new(InstanceBackend::<dyn_lib_decoder::DynLibInstance>::new(config)),
+            Self::Mock => Arc::new(InstanceBackend::<mock_decoder::MockDecoderInstance>::new(config)),
         }
     }
 
@@ -287,87 +276,64 @@ impl DecoderType {
     }
 }
 
+/// A decoding service as coordinators use it.
 #[derive(Clone)]
 pub enum DynDecoder {
-    BlackBoxNaive(Arc<NaiveDecoder>),
-    #[cfg(feature = "mwpm")]
-    BlackBoxMwpm(Arc<MwpmDecoder>),
-    #[cfg(feature = "mwpf")]
-    BlackBoxMwpf(Arc<MwpfDecoder>),
-    #[cfg(feature = "mwpm")]
-    BlackBoxUf(Arc<UfDecoder>),
-    #[cfg(feature = "mwpf")]
-    BlackBoxHuf(Arc<HufDecoder>),
-    #[cfg(feature = "relay-bp")]
-    BlackBoxRelayBP(Arc<RelayBPDecoder>),
-    #[cfg(feature = "relay-bp")]
-    BlackBoxRelayBpF32(Arc<RelayBPDecoder<f32>>),
-    #[cfg(feature = "python")]
-    BlackBoxPython(Arc<PythonDecoder>),
-    #[cfg(feature = "tesseract")]
-    BlackBoxTesseract(Arc<TesseractDecoder>),
-    #[cfg(feature = "dylib")]
-    BlackBoxDynLib(Arc<DynLibDecoder>),
+    /// A backend whose solvers run on an executor.
+    Native(Arc<Decoder>),
+    /// A test double that records every protocol request instead of decoding.
     Mock(Arc<MockDecoder>),
 }
 
-// Keep the backend list in one place without erasing pooled types or boxing their futures.
-macro_rules! dispatch_decoder {
-    ($value:expr, |$decoder:ident| $body:expr) => {
-        dispatch_decoder!($value, |$decoder| $body, $decoder => $body)
-    };
-    ($value:expr, |$decoder:ident| $pooled:expr, $unpooled:pat => $fallback:expr) => {
-        match $value {
-            DynDecoder::BlackBoxNaive($unpooled) => $fallback,
-            DynDecoder::Mock($unpooled) => $fallback,
-            #[cfg(feature = "mwpm")]
-            DynDecoder::BlackBoxMwpm($decoder) => $pooled,
-            #[cfg(feature = "mwpf")]
-            DynDecoder::BlackBoxMwpf($decoder) => $pooled,
-            #[cfg(feature = "mwpm")]
-            DynDecoder::BlackBoxUf($decoder) => $pooled,
-            #[cfg(feature = "mwpf")]
-            DynDecoder::BlackBoxHuf($decoder) => $pooled,
-            #[cfg(feature = "relay-bp")]
-            DynDecoder::BlackBoxRelayBP($decoder) => $pooled,
-            #[cfg(feature = "relay-bp")]
-            DynDecoder::BlackBoxRelayBpF32($decoder) => $pooled,
-            #[cfg(feature = "python")]
-            DynDecoder::BlackBoxPython($decoder) => $pooled,
-            #[cfg(feature = "tesseract")]
-            DynDecoder::BlackBoxTesseract($decoder) => $pooled,
-            #[cfg(feature = "dylib")]
-            DynDecoder::BlackBoxDynLib($decoder) => $pooled,
-        }
-    };
-}
-
 impl DynDecoder {
-    pub(crate) async fn unload_hypergraphs(&self, hids: &[u64]) {
-        dispatch_decoder!(self, |decoder| decoder.unload_hypergraphs(hids).await, _ => {
-            // The other unpooled backend, NaiveDecoder, retains no graph state.
-            if let Self::Mock(decoder) = self {
+    pub(crate) async fn unload_hypergraphs(&self, hids: &[u64]) -> Result<(), Status> {
+        match self {
+            Self::Native(decoder) => decoder.unload_hypergraphs(hids).await,
+            Self::Mock(decoder) => {
                 decoder.unload_hypergraphs(hids).await;
+                Ok(())
             }
-        });
+        }
+    }
+
+    /// The executor, which another decoder can share.
+    #[must_use]
+    pub fn executor(&self) -> Option<&Arc<DecoderExecutor>> {
+        match self {
+            Self::Native(decoder) => Some(decoder.executor()),
+            Self::Mock(_) => None,
+        }
+    }
+
+    pub(crate) fn execution_capacity(&self) -> Option<usize> {
+        self.executor().map(|executor| executor.capacity())
     }
 
     pub(crate) fn thread_pool(&self) -> Option<&Arc<rayon::ThreadPool>> {
-        dispatch_decoder!(self, |decoder| Some(&decoder.thread_pool), _ => None)
+        self.executor().and_then(|executor| executor.rayon_pool())
     }
 
     #[cfg(feature = "cli")]
     pub fn add_service(&self, router: Router) -> Router {
-        dispatch_decoder!(self, |decoder| decoder.add_service(router))
+        match self {
+            Self::Native(decoder) => decoder.add_service(router),
+            Self::Mock(decoder) => decoder.add_service(router),
+        }
     }
 
     fn inner(&self) -> &dyn blackbox_decoder::black_box_decoder_server::BlackBoxDecoder {
-        dispatch_decoder!(self, |decoder| decoder.as_ref())
+        match self {
+            Self::Native(decoder) => decoder.as_ref(),
+            Self::Mock(decoder) => decoder.as_ref(),
+        }
     }
 
     #[must_use]
     pub fn features(&self) -> DecoderFeatures {
-        dispatch_decoder!(self, |decoder| decoder.features(), decoder => decoder.supported_features())
+        match self {
+            Self::Native(decoder) => decoder.features(),
+            Self::Mock(decoder) => decoder.supported_features(),
+        }
     }
 
     fn require_features(&self, required: DecoderFeatures) -> Result<(), Status> {
@@ -396,14 +362,18 @@ impl DynDecoder {
         decoder_seed: Option<u64>,
     ) -> Result<blackbox_decoder::ParityFactor, Status> {
         self.require_features(DecoderFeatures::required(decoder_seed.is_some(), false, loss.is_some()))?;
-        dispatch_decoder!(self, |decoder| decoder.decode_shared(hypergraph, syndrome, loss, decoder_seed).await,
-            _ => self.decode(blackbox_decoder::DecodingProblem {
-                hypergraph: Some(hypergraph.graph().clone()),
-                syndrome: Some(syndrome),
-                loss,
-                decoder_seed,
-            }).await
-        )
+        match self {
+            Self::Native(decoder) => decoder.decode_shared(hypergraph, syndrome, loss, decoder_seed).await,
+            Self::Mock(_) => {
+                self.decode(blackbox_decoder::DecodingProblem {
+                    hypergraph: Some(hypergraph.graph().clone()),
+                    syndrome: Some(syndrome),
+                    loss,
+                    decoder_seed,
+                })
+                .await
+            }
+        }
     }
 
     pub async fn load_hypergraph(
@@ -443,24 +413,24 @@ mod tests {
     use crate::controller::ParseByName;
 
     #[tokio::test]
-    async fn common_dispatch_preserves_pools_capabilities_and_shared_decoding() {
+    async fn every_backend_shares_capabilities_and_shared_decoding_on_an_executor() {
         let backends = [
-            (DecoderType::BlackBoxNaive, false),
-            (DecoderType::Mock, false),
+            DecoderType::BlackBoxNaive,
+            DecoderType::Mock,
             #[cfg(feature = "relay-bp")]
-            (DecoderType::BlackBoxRelayBP, true),
+            DecoderType::BlackBoxRelayBP,
             #[cfg(feature = "relay-bp")]
-            (DecoderType::BlackBoxRelayBpF32, true),
+            DecoderType::BlackBoxRelayBpF32,
             #[cfg(feature = "mwpm")]
-            (DecoderType::BlackBoxMwpm, true),
+            DecoderType::BlackBoxMwpm,
             #[cfg(feature = "mwpm")]
-            (DecoderType::BlackBoxUf, true),
+            DecoderType::BlackBoxUf,
             #[cfg(feature = "mwpf")]
-            (DecoderType::BlackBoxMwpf, true),
+            DecoderType::BlackBoxMwpf,
             #[cfg(feature = "mwpf")]
-            (DecoderType::BlackBoxHuf, true),
+            DecoderType::BlackBoxHuf,
             #[cfg(feature = "tesseract")]
-            (DecoderType::BlackBoxTesseract, true),
+            DecoderType::BlackBoxTesseract,
         ];
         let graph = blackbox_decoder::DecodingHypergraph {
             vertex_num: 1,
@@ -474,14 +444,10 @@ mod tests {
             size: 1,
             data: vec![0x80],
         };
-        for (kind, pooled) in backends {
+        for kind in backends {
             let graph = Arc::new(SharedDecodingHypergraph::new(graph.clone()));
-            let decoder = kind.create(if pooled {
-                serde_json::json!({"parallel": 1})
-            } else {
-                serde_json::json!({})
-            });
-            assert_eq!(decoder.thread_pool().is_some(), pooled, "{kind:?}");
+            let decoder = kind.create(serde_json::json!({"parallel": 1}));
+            assert_eq!(decoder.execution_capacity(), Some(1), "{kind:?}");
             #[cfg(feature = "cli")]
             assert_eq!(
                 decoder.features().to_proto(),

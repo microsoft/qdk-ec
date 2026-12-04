@@ -903,11 +903,13 @@ impl WindowCoordinator {
         }
     }
 
-    pub(super) async fn unload_retired_prepared_windows(&self, handles: &mut Vec<u64>) {
+    /// Handles stay queued until their unloading succeeds.
+    pub(super) async fn unload_retired_prepared_windows(&self, handles: &mut Vec<u64>) -> Result<(), Status> {
         if !handles.is_empty() {
-            self.decoder.unload_hypergraphs(handles).await;
+            self.decoder.unload_hypergraphs(handles).await?;
             handles.clear();
         }
+        Ok(())
     }
 
     async fn cache_persistent_prepared_window(
@@ -915,7 +917,7 @@ impl WindowCoordinator {
         key: DecoderCacheKey,
         prepared: &Arc<PreparedWindow>,
         retired_handles: &mut Vec<u64>,
-    ) -> bool {
+    ) -> Result<bool, Status> {
         {
             let mut cached = self.persistent_prepared_windows.lock().unwrap();
             if cached.len() == cached.cap().get() {
@@ -924,7 +926,7 @@ impl WindowCoordinator {
                     .rev()
                     .find(|(_, window)| Arc::strong_count(window) == 1)
                     .map(|(key, _)| key.clone());
-                let Some(inactive) = inactive else { return false };
+                let Some(inactive) = inactive else { return Ok(false) };
                 let evicted = cached.pop(&inactive).unwrap();
                 if let Some(&hid) = evicted.loaded_hid.get() {
                     retired_handles.push(hid);
@@ -932,12 +934,12 @@ impl WindowCoordinator {
             }
         }
         // Keep the handle in coordinator-owned state across cancellation, and unload before admitting its replacement.
-        self.unload_retired_prepared_windows(retired_handles).await;
+        self.unload_retired_prepared_windows(retired_handles).await?;
         self.persistent_prepared_windows
             .lock()
             .unwrap()
             .put(key, Arc::clone(prepared));
-        true
+        Ok(true)
     }
 
     async fn decode_temporary(
@@ -1090,7 +1092,7 @@ impl WindowCoordinator {
                 (prepared, true, self.config.persistent_decoder)
             } else {
                 let mut retired_handles = self.prepared_window_preparation.lock().await;
-                self.unload_retired_prepared_windows(&mut retired_handles).await;
+                self.unload_retired_prepared_windows(&mut retired_handles).await?;
                 let cached = self.cached_prepared_window(&key);
                 if let Some(prepared) = cached {
                     (prepared, true, self.config.persistent_decoder)
@@ -1107,7 +1109,7 @@ impl WindowCoordinator {
                         .await;
                     let reuse_loaded_decoder = if self.config.persistent_decoder {
                         self.cache_persistent_prepared_window(key, &prepared, &mut retired_handles)
-                            .await
+                            .await?
                     } else {
                         self.prepared_windows.lock().unwrap().put(key, Arc::clone(&prepared));
                         false
