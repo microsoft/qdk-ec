@@ -20,6 +20,22 @@ from deq.transpiler.jit_library_builder import build_jit_library
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REP_DEQ = REPO_ROOT / "tests" / "circuit" / "repetition_code" / "repetition_code_d3.deq"
 
+def test_annotation_preserves_program_correction_decorators():
+    source = parse("""
+PROGRAM Main {
+    REPEAT 2 {
+        @CUSTOM(label="virtual")
+        VIRTUAL X0 0
+        @CUSTOM(label="conditional")
+        CONDITIONAL rec[-1] X0 0
+    }
+}
+""")
+    annotated = parse(annotate(source))
+    original = source.definitions[0].body[0].body
+    repeated = annotated.definitions[0].body[0].body
+    assert repeated == original
+
 
 def test_noisy_measurement_feedback_matches_explicit_pauli_fault() -> None:
     source = parse_file(str(REPO_ROOT / "tests/circuit/fixtures/measurement_feedback.deq"))

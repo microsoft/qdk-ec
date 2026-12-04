@@ -10,6 +10,7 @@ import deq.proto.deq_jit_pb2 as jit_pb
 import deq.proto.deq_bin_pb2 as pb
 from deq.compiler.jit_compiler import static_jit_compiler
 from deq.spec.common import bitmatrix_from_sparse
+from deq.circuit.metadata import MetadataValue, has_metadata, inherited_decorators, metadata_from
 
 if TYPE_CHECKING:
     from deqagram import CodeDefinition, DeqFile, GadgetApplication, Instruction, ProgramDefinition
@@ -636,12 +637,13 @@ def _remap_stmt(
             decorators=stmt.decorators,
         )
     if isinstance(stmt, VirtualCorrection):
-        return VirtualCorrection(paulis=stmt.paulis, wire=wire_map[stmt.wire])
+        return VirtualCorrection(paulis=stmt.paulis, wire=wire_map[stmt.wire], decorators=stmt.decorators)
     if isinstance(stmt, ConditionalCorrection):
         return ConditionalCorrection(
             readout_offset=stmt.readout_offset,
             paulis=stmt.paulis,
             wire=wire_map[stmt.wire],
+            decorators=stmt.decorators,
         )
     if isinstance(stmt, Instruction):
         new_targets = [
@@ -724,6 +726,7 @@ def _expand_program_calls(
     port_types: dict[str, int],
     private_gadgets: set[str] | None = None,
     call_types: dict[str, pb.GadgetType] | None = None,
+    metadata_defaults: dict[str, MetadataValue] | None = None,
 ) -> list[object]:
     """Expand sub-program references in *body*, returning a flat statement list.
 
@@ -747,9 +750,16 @@ def _expand_program_calls(
 
     if call_types is None:
         call_types = _program_call_types(program_defs, port_types) | gadget_types
+    from deq.circuit.body_validation import validate_metadata
 
     result: list[object] = []
     for stmt in body:
+        inherited = metadata_defaults or {}
+        own_metadata = metadata_from(getattr(stmt, "decorators", ()))
+        if inherited and isinstance(stmt, (Instruction, GadgetApplication, RepeatBlock)):
+            from copy import copy
+            stmt = copy(stmt)
+            stmt.decorators = inherited_decorators(stmt.decorators, inherited)
         called_name = (
             stmt.gadget_name if isinstance(stmt, GadgetApplication)
             else stmt.name if isinstance(stmt, Instruction) else None
@@ -765,6 +775,7 @@ def _expand_program_calls(
                 port_types=port_types,
                 private_gadgets=private_gadgets,
                 call_types=call_types,
+                metadata_defaults=metadata_from(stmt.decorators),
             )
             for _ in range(stmt.count):
                 result.extend(expanded_inner)
@@ -802,11 +813,14 @@ def _expand_program_calls(
 
         sub_prog = program_defs[name]
         assert isinstance(sub_prog, ProgramDefinition)
+        validate_metadata(sub_prog.body, context="PROGRAM")
         sub_inputs, sub_outputs = _program_ports(sub_prog)
-        sub_body = _flatten_repeats([
+        sub_body: list[object] = [
             item for item in sub_prog.body if not isinstance(item, (InputPort, OutputPort))
-        ])
-        declared_body = sub_body
+        ]
+        declared_body = _flatten_repeats(sub_body)
+        if not has_metadata(sub_body):
+            sub_body = declared_body
         sub_body = _expand_program_calls(
             sub_body,
             program_defs,
@@ -817,6 +831,7 @@ def _expand_program_calls(
             port_types=port_types,
             private_gadgets=private_gadgets,
             call_types=call_types,
+            metadata_defaults=inherited | metadata_from(sub_prog.decorators) | own_metadata,
         )
         _validate_program_ports(sub_prog, declared_body, call_types, port_types)
         sub_body = [
@@ -928,6 +943,9 @@ def compile_program_for_jit(
     from deq.transpiler.compose_builder import (
         emit_conditional_correction_instruction,
     )
+    from deq.circuit.body_validation import validate_metadata
+
+    validate_metadata(program_def.body, context="PROGRAM")
     inputs, outputs = _program_ports(program_def)
     if inputs or outputs:
         raise ValueError(
@@ -953,6 +971,7 @@ def compile_program_for_jit(
     ptype_to_k: dict[int, int] = {pt.base.ptype: pt.k for pt in jit_library.port_types}
 
     instructions: list[tuple[jit_pb.JitInstruction, GadgetApplication]] = []
+    jit_library.metadata.update(metadata_from(program_def.decorators))
     assertions: list[tuple[list[int], bool, str]] = []
     # wire_id -> producer (gadget id, output port slot, port type, description)
     wire_producer: dict[int, _WireProducer] = {}
@@ -977,7 +996,8 @@ def compile_program_for_jit(
 
     # Pre-expand sub-program calls and REPEAT blocks.
     body: list[object] = list(program_def.body)
-    if program_defs:
+    if program_defs or has_metadata(body):
+        program_defs = program_defs or {}
         port_types = {pt.base.name: pt.base.ptype for pt in jit_library.port_types}
         gadget_types = {gt.base.name: gt.base for gt in jit_library.gadget_types}
         call_types = _program_call_types(program_defs, port_types) | gadget_types
@@ -1230,7 +1250,10 @@ def compile_program_for_jit(
         instructions.append(
             (
                 jit_pb.JitInstruction(
-                    gadget=pb.Gadget(gtype=gtype, gid=gid, connectors=connectors)
+                    gadget=pb.Gadget(
+                        gtype=gtype, gid=gid, connectors=connectors,
+                        metadata=metadata_from(stmt.decorators) or None,
+                    )
                 ),
                 stmt,
             )
