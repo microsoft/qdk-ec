@@ -4,8 +4,6 @@
 //! This allows simulating circuits that are compiled at runtime using the JIT compiler.
 
 #[cfg(feature = "cli")]
-use crate::controller::jit_controller::jit_controller_client::JitControllerClient;
-#[cfg(feature = "cli")]
 use crate::coordinator;
 use crate::jit;
 #[cfg(feature = "cli")]
@@ -94,7 +92,7 @@ impl JitStaticSimulator {
     }
 
     #[cfg(feature = "cli")]
-    pub async fn start(mut self, endpoint: tonic::transport::Endpoint, shutdown: Sender<()>) {
+    pub async fn start(mut self, controller: crate::controller::ControllerClient, shutdown: Sender<()>) {
         let rhai_engine = crate::simulator::rhai_assert::RhaiAssertEngine::build(
             &self.config.filepath,
             self.embedded_rhai_script.as_deref(),
@@ -108,7 +106,7 @@ impl JitStaticSimulator {
         };
         let mut client = JitDecoderClient {
             client: None,
-            endpoint,
+            controller,
             jit_library: self.jit_library.clone(),
             measurement_ranges: Vec::new(),
             expected_gid_to_index: Arc::new(HashMap::new()),
@@ -130,8 +128,8 @@ impl JitStaticSimulator {
 
 #[cfg(feature = "cli")]
 struct JitDecoderClient {
-    client: Option<JitControllerClient<tonic::transport::Channel>>,
-    endpoint: tonic::transport::Endpoint,
+    client: Option<crate::controller::client::JitClient>,
+    controller: crate::controller::ControllerClient,
     jit_library: jit::JitLibrary,
     /// Pre-computed (measurement_start, measurement_count) for each instruction.
     measurement_ranges: Vec<(usize, usize)>,
@@ -148,7 +146,7 @@ struct JitDecoderClient {
 #[cfg(feature = "cli")]
 impl DecoderClient for JitDecoderClient {
     async fn initialize(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.client = Some(JitControllerClient::connect(self.endpoint.clone()).await?);
+        self.client = Some(self.controller.jit_controller().await?);
 
         // Pre-compute measurement ranges for each instruction
         let mut gtype_to_measurement_count: HashMap<u64, usize> = HashMap::new();
@@ -185,7 +183,7 @@ impl DecoderClient for JitDecoderClient {
         self.last_latency_secs = 0.0;
         let t0 = std::time::Instant::now();
         // Unresolved readout RPCs must not occupy the connection needed to publish future inputs.
-        let decoding = JitControllerClient::connect(self.endpoint.clone()).await?;
+        let decoding = self.client.as_ref().unwrap().duplicate().await?;
         let measurements = sample.measurements.clone();
         let timer = Arc::new(crate::misc::deadline::DeadlineTimer::new()?);
 
@@ -253,7 +251,7 @@ impl DecoderClient for JitDecoderClient {
 
                         let mut client = client;
 
-                        let response = client.execute(instruction).await?.into_inner();
+                        let response = client.execute(instruction).await?;
                         let gid = response.id;
 
                         gid_signals[index].send_replace(Some(gid));
@@ -269,7 +267,7 @@ impl DecoderClient for JitDecoderClient {
                             loss_mask,
                             decoder_seed: None,
                         };
-                        let response = decoding.decode(outcomes).await?.into_inner();
+                        let response = decoding.decode(outcomes).await?;
                         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((index, response))
                     }
                 },
@@ -557,7 +555,7 @@ mod tests {
             tonic::transport::Endpoint::from_shared(server.bind_grpc(([127, 0, 0, 1], 0).into()).await.unwrap()).unwrap();
         let mut client = JitDecoderClient {
             client: None,
-            endpoint,
+            controller: crate::controller::ControllerClient::remote(endpoint),
             jit_library: library,
             measurement_ranges: vec![],
             expected_gid_to_index: Arc::new(HashMap::new()),
