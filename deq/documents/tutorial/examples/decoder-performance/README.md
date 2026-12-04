@@ -38,7 +38,9 @@ on ladders of width 1, 2, 4, ... with distance 7, `p=0.001`, and 50 layers.
 `--fast-dem` draws fresh samples for every run from the program's error model,
 on every CPU before the shot's clock starts, so no Stim circuit is built. Each gadget is announced two blocks before its
 measurements arrive. A readout's latency runs from its last scheduled input to
-the moment its window commits. A configuration stops after its first width with
+the moment its window commits. Each run starts with one extra shot that is not
+measured: a program's final windows occur once per shot, so the first shot
+builds their decoders while its final readouts wait. A configuration stops after its first width with
 a mean latency above one second, or at W=1024. Every task runs in its own process under
 memory and time limits; `--resume` continues an interrupted sweep.
 

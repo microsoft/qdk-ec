@@ -468,6 +468,7 @@ def test_current_configurations_run_from_generated_inputs(tmp_path: Path):
         job["task"] = series.key
         result = runner.perform_task(job)
         assert result["series"] == series.key
+        assert result["shots"] == 1 and result["warmup_shots"] == 1
         assert result["populations"]["final"]["samples"] == 4
         assert result["input_kind"] == "fast_dem_sampling"
         command = json.loads(
@@ -475,9 +476,9 @@ def test_current_configurations_run_from_generated_inputs(tmp_path: Path):
         )
         assert command[1:5] == ["-m", "deq", "simulate", "ler"]
         assert command[command.index("--jobs") + 1] == "1"
-        assert command[command.index("--shots") + 1] == "1"
-        assert command[command.index("--batch-size") + 1] == "1"
-        assert command[command.index("--errors") + 1] == "2"
+        assert command[command.index("--shots") + 1] == "2"
+        assert command[command.index("--batch-size") + 1] == "2"
+        assert command[command.index("--errors") + 1] == "3"
         assert "--strict-timing" in command
         assert "--trace" in command and "--simulator-trace-output" in command
         assert "--stim" not in command and "--jit" not in command

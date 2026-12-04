@@ -53,6 +53,7 @@ def run_case(
     shots: int,
     threads: int,
     noiseless: bool,
+    warmup_shots: int = 0,
     simulator: str = "jit-static",
     decoder: str = "mwpm",
     decoder_config: dict | None = None,
@@ -63,12 +64,15 @@ def run_case(
 ) -> dict:
     """Decode fresh fast-DEM samples with strict PROGRAM timing.
 
+    ``warmup_shots`` extra shots run first and are excluded from the latency
+    samples: they absorb one-time costs such as building each decoder.
     The ``window`` coordinator uses ``threads`` decoder workers. The
     ``block`` coordinator requires the static simulator and takes its workers
     and decoder pools from the runtime's automatic thread plan instead.
     """
-    if shots < 1 or threads < 1:
-        raise ValueError("shots and threads must be positive")
+    if shots < 1 or threads < 1 or warmup_shots < 0:
+        raise ValueError("shots and threads must be positive and warm-up shots nonnegative")
+    total_shots = shots + warmup_shots
     if simulator not in ("static", "jit-static"):
         raise ValueError("latency requires a native static or jit-static simulator")
     if coordinator not in ("window", "block"):
@@ -116,11 +120,11 @@ def run_case(
         "--jobs",
         "1",
         "--shots",
-        str(shots),
+        str(total_shots),
         "--batch-size",
-        str(shots),
+        str(total_shots),
         "--errors",
-        str(shots + 1),
+        str(total_shots + 1),
         "--decoder",
         decoder,
         "--decoder-config",
@@ -177,7 +181,8 @@ def run_case(
         run / "execution.json",
         {
             **resources,
-            "shots": shots,
+            "shots": total_shots,
+            "warmup_shots": warmup_shots,
             "threads": threads,
             "decoder": decoder,
             "decoder_config": parameters,

@@ -38,7 +38,13 @@ class Series:
 
 
 BASIS = "Z"
-INPUT_PROTOCOL = "CNOT ladder; fresh fast-DEM samples at every width; native PROGRAM timing"
+INPUT_PROTOCOL = (
+    "CNOT ladder; fresh fast-DEM samples at every width; native PROGRAM timing; "
+    "one discarded warm-up shot per point"
+)
+# A program's final windows occur once per shot, so its first shot builds their
+# decoders while its final readouts wait; that shot is run but not measured.
+WARMUP_SHOTS = 1
 SERIES = (
     Series("mwpf", "MWPF c=10", "mwpf"),
     Series("mwpm", "MWPM", "mwpm"),
@@ -121,7 +127,8 @@ def prepare_point(result: dict, series: Series, expected: dict) -> dict:
     return {
         "series": series.key,
         "width": result["width"],
-        "shots": result["shots"],
+        "shots": result["shots"] - result["warmup_shots"],
+        "warmup_shots": result["warmup_shots"],
         "populations": groups,
         "logical_error_shots": result["logical_errors"],
         "peak_rss_gib": result["peak_rss_gib"],
@@ -141,7 +148,7 @@ def task_timeout(job: dict) -> float:
     scheduled = (2 * settings.layers + 2) * settings.interval_ms / 1000
     return max(
         settings.task_timeout_seconds,
-        4 * plan["shots"] * (scheduled + settings.stop_mean_ms / 1000),
+        4 * (plan["shots"] + WARMUP_SHOTS) * (scheduled + settings.stop_mean_ms / 1000),
     )
 
 
@@ -171,6 +178,7 @@ def perform_task(job: dict) -> dict:
         shots=shots,
         threads=settings.threads,
         noiseless=False,
+        warmup_shots=WARMUP_SHOTS,
         simulator="static" if series.static else "jit-static",
         decoder=series.decoder,
         decoder_config={"cluster_node_limit": 10} if series.decoder == "mwpf" else {},
