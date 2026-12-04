@@ -8,6 +8,8 @@ pub mod index;
 pub mod parser;
 pub mod pauli_frame_symbolic_propagator;
 pub mod pauli_frame_tracker;
+#[cfg(feature = "cli")]
+pub(crate) mod poll_trace;
 pub mod pool_executor;
 #[cfg(feature = "python")]
 pub mod python;

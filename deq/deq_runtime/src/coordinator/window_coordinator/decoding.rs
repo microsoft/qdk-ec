@@ -32,6 +32,9 @@ use tonic::{Response, Status};
 
 struct WindowSpan {
     span: Span,
+    /// Lossless latency record, used instead of `span` when latency tracing is active.
+    #[cfg(feature = "cli")]
+    direct: Option<crate::misc::fastrace::LatencySpan>,
     #[cfg(feature = "cli")]
     started: std::time::Instant,
     #[cfg(feature = "cli")]
@@ -40,9 +43,26 @@ struct WindowSpan {
 
 impl WindowSpan {
     fn new(center_gid: u64, commit_region: &HashSet<u64>, window: &HashSet<u64>) -> Self {
+        #[cfg(feature = "cli")]
+        let mut direct = crate::misc::fastrace::LatencySpan::new("decode_window");
+        #[cfg(feature = "cli")]
+        let span = if direct.is_some() {
+            Span::noop()
+        } else {
+            Span::root("decode_window", SpanContext::random())
+        };
+        #[cfg(not(feature = "cli"))]
         let span = Span::root("decode_window", SpanContext::random());
         #[cfg(feature = "cli")]
-        let started = std::time::Instant::now();
+        let started = direct
+            .as_ref()
+            .map_or_else(std::time::Instant::now, crate::misc::fastrace::LatencySpan::started);
+        #[cfg(feature = "cli")]
+        if let Some(record) = direct.as_mut() {
+            record.property("center_gid", center_gid.to_string());
+            record.property("commit_region", format!("{commit_region:?}"));
+            record.property("window", format!("{window:?}"));
+        }
         #[cfg(feature = "cli")]
         let span = span.with_properties(|| {
             [
@@ -55,6 +75,8 @@ impl WindowSpan {
         let _ = (center_gid, commit_region, window);
         Self {
             span,
+            #[cfg(feature = "cli")]
+            direct,
             #[cfg(feature = "cli")]
             started,
             #[cfg(feature = "cli")]
@@ -82,6 +104,12 @@ impl WindowSpan {
 impl Drop for WindowSpan {
     fn drop(&mut self) {
         let timings = std::mem::take(self.timings.get_mut().unwrap());
+        if let Some(mut direct) = self.direct.take() {
+            for (name, offset) in timings {
+                direct.property(format!("{name}_offset_ns"), offset.to_string());
+            }
+            return;
+        }
         let span = std::mem::replace(&mut self.span, Span::noop());
         // Submit boundaries in the root record, not separate cross-thread messages.
         drop(span.with_properties(|| {

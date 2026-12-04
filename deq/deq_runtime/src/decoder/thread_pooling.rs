@@ -398,11 +398,13 @@ impl<T: DecoderInstance + Send + 'static> ThreadPoolingDecoder<T> {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut instance = prepared.new_instance(&hypergraph.hypergraph, &original_config)?;
                 trace.event("initialized");
-                let decoded = instance.decode(DecodeRequest {
-                    syndrome: &syndrome,
-                    decoder_seed,
-                    reweights: &[],
-                    loss: loss.as_ref(),
+                let decoded = trace.measure_solver(|| {
+                    instance.decode(DecodeRequest {
+                        syndrome: &syndrome,
+                        decoder_seed,
+                        reweights: &[],
+                        loss: loss.as_ref(),
+                    })
                 });
                 trace.solved(decoded.is_ok());
                 decoded.and_then(|parity_factor| {
@@ -571,12 +573,14 @@ impl<T: DecoderInstance + Send + 'static> black_box_decoder_server::BlackBoxDeco
                         .new_instance(&hypergraph.as_ref().unwrap().hypergraph, original_config.as_ref().unwrap())?
                 };
                 trace.event("initialized");
-                let decode_result = instance
-                    .decode(DecodeRequest {
-                        syndrome: problem.syndrome.as_ref().unwrap(),
-                        decoder_seed: problem.decoder_seed,
-                        reweights: &reweights,
-                        loss: problem.loss.as_ref(),
+                let decode_result = trace
+                    .measure_solver(|| {
+                        instance.decode(DecodeRequest {
+                            syndrome: problem.syndrome.as_ref().unwrap(),
+                            decoder_seed: problem.decoder_seed,
+                            reweights: &reweights,
+                            loss: problem.loss.as_ref(),
+                        })
                     })
                     .and_then(|parity_factor| {
                         validation::validate_parity_factor(parity_factor, edge_count).map_err(DecodeError::Backend)
