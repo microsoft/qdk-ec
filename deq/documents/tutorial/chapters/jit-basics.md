@@ -1,5 +1,10 @@
 # deq-JIT Basics
 
+PROGRAM Stim exports from the CLI are written incrementally, one gadget body
+at a time, rather than retaining the complete output text. Python callers that
+need the complete string can continue to use `export_program_stim`; callers
+writing large exports can consume `iter_program_stim` with `writelines`.
+
 ## Why a JIT Compiler?
 
 The decoding hypergraph depends on circuit context: the same gadget type needs different

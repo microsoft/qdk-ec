@@ -2,7 +2,7 @@
 #   no-member: protobuf generated classes do not have members detected by pylint
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import arguably
@@ -216,7 +216,7 @@ def jit_compile_program_to_file(
                 body=list(in_ports) + list(circuit_stmts) + list(out_ports),  # type: ignore[arg-type]
             )
         gtype_to_name = {gt.base.gtype: gt.base.name for gt in jit_library.gadget_types}
-        stim_text = export_program_stim(
+        stim_chunks = iter_program_stim(
             jit_library,
             gadgets_by_name,
             gtype_to_name,
@@ -228,7 +228,7 @@ def jit_compile_program_to_file(
         )
         stim_out = _stim_path_for(out)
         with open(stim_out, "w", encoding="utf8") as f:
-            f.write(stim_text)
+            f.writelines(stim_chunks)
         print(f"Generated stim circuit: {stim_out}")
 
     return assertions
@@ -1318,7 +1318,33 @@ def export_program_stim(
     *,
     include_passthrough_noise: bool = True,
 ) -> str:
-    """Concatenate gadget bodies (in program invocation order) into stim text.
+    """Return program Stim text; use :func:`iter_program_stim` to stream it."""
+    return "".join(
+        iter_program_stim(
+            jit_library,
+            gadgets_by_name,
+            gtype_to_name,
+            flatten_body,
+            program_def,
+            program_applications,
+            assertions,
+            include_passthrough_noise=include_passthrough_noise,
+        )
+    )
+
+
+def iter_program_stim(
+    jit_library: jit_pb.JitLibrary,
+    gadgets_by_name: dict[str, "GadgetDefinition"],  # noqa: F821
+    gtype_to_name: dict[int, str],
+    flatten_body: object,
+    program_def: "ProgramDefinition",  # noqa: F821
+    program_applications: list["GadgetApplication"],  # noqa: F821
+    assertions: list[tuple[list[int], bool, str]] | None = None,
+    *,
+    include_passthrough_noise: bool = True,
+) -> Iterator[str]:
+    """Yield gadget bodies (in program invocation order) as Stim text chunks.
 
     Each gadget body lives in its own local qubit namespace anchored on
     its ``INPUT`` / ``OUTPUT`` port ``qubit_indices``. To produce a
@@ -1358,7 +1384,9 @@ def export_program_stim(
         instruction_num_measurements,
     )
 
-    chunks: list[str] = []
+    if assertions:
+        yield _render_rhai_assertion_block(assertions, program_def) + "\n"
+    separator = ""
     next_physical = 0
     free_physicals: list[int] = []
 
@@ -1417,11 +1445,12 @@ def export_program_stim(
                 )
             producer_phys = list(output_physicals[key])
             output_physicals[(gid, 0)] = producer_phys
-            chunks.append(
-                f"# G{gid}: {name} "
+            yield (
+                separator + f"# G{gid}: {name} "
                 f"(synthesised identity — CONDITIONAL passthrough)"
                 f"{_format_source_line(source_line, program_def)}"
             )
+            separator = "\n\n"
             continue
 
         if name not in gadgets_by_name:
@@ -1582,12 +1611,11 @@ def export_program_stim(
             body_lines.append("R " + " ".join(str(p) for p in dying))
             free_physicals.extend(dying)
 
-        chunks.append("\n".join(header_lines + body_lines))
+        yield separator + "\n".join(header_lines + body_lines)
+        separator = "\n\n"
 
-    body = "\n\n".join(chunks) + ("\n" if chunks else "")
-    if assertions:
-        return _render_rhai_assertion_block(assertions, program_def) + "\n" + body
-    return body
+    if separator:
+        yield "\n"
 
 
 def _program_assert_source_lines(
