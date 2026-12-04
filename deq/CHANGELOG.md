@@ -44,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PROGRAM Stim exports stream to disk instead of staying in memory.
 - `simulate ler --coordinator block` compiles the compact static library, so
   gadgets of one type share a prepared decoder.
+- A decoder reset no longer races Rayon-pool solves that returned but had not
+  yet cached their solver.
 
 ## [0.8.0] - 2026-11-18
 

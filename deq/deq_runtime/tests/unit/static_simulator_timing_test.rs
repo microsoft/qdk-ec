@@ -350,13 +350,25 @@ async fn native_static_simulator_derives_timing_from_the_binary_program() {
 #[tokio::test]
 async fn a_registration_lead_executes_each_gadget_before_its_delivery() {
     let block = Duration::from_millis(200);
-    for (lead, executed_between_deliveries) in [(Duration::ZERO, 1), (block, 2)] {
+    for lead in [Duration::ZERO, block] {
         let (mut client, mock) = local_client(true, block).await;
         client.lead = lead;
-        let decoding = tokio::spawn(async move { client.decode_at(&sample(true), Instant::now()).await });
-        // Between the first delivery (one block) and the second (two blocks).
-        tokio::time::sleep(block * 3 / 2).await;
-        assert_eq!(mock.state.read().await.gadgets.len(), executed_between_deliveries);
+        let start = Instant::now();
+        let decoding = tokio::spawn(async move { client.decode_at(&sample(true), start).await });
+        // Without a lead, the second gadget cannot execute before its delivery
+        // at two blocks; with one, it executes a block earlier.
+        let second_delivery = start + block * 2;
+        let executed_before_delivery = loop {
+            let executed = mock.state.read().await.gadgets.len();
+            if Instant::now() >= second_delivery {
+                break false;
+            }
+            if executed == 2 {
+                break true;
+            }
+            tokio::time::sleep(block / 20).await;
+        };
+        assert_eq!(executed_before_delivery, lead > Duration::ZERO);
         decoding.await.unwrap().unwrap();
     }
 }
