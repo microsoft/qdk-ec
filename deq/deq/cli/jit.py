@@ -1372,6 +1372,7 @@ def iter_program_stim(
     """
     from deqagram import (
         Instruction,
+        LossTarget,
         PauliTarget,
         PhysicalMeasurementTarget,
         PreselectStatement,
@@ -1505,7 +1506,7 @@ def iter_program_stim(
         for stmt in flattened:
             if isinstance(stmt, Instruction):
                 for t in stmt.targets:
-                    if isinstance(t, (QubitTarget, PauliTarget)):
+                    if isinstance(t, (QubitTarget, PauliTarget, LossTarget)):
                         body_qubits.add(t.index)
         for local_q in sorted(body_qubits):
             if local_q not in local_to_physical:
@@ -1596,6 +1597,13 @@ def iter_program_stim(
                             inverted=t.inverted,
                         )
                     )
+                elif isinstance(t, LossTarget):
+                    # Drop only the loss target, so Pauli targets and the
+                    # correlated-error chain's probabilities are preserved.
+                    if library_models_loss and include_passthrough_noise:
+                        new_targets.append(
+                            LossTarget(index=local_to_physical[t.index])
+                        )
                 else:
                     new_targets.append(t)
             remapped = Instruction(
