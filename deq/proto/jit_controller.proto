@@ -54,7 +54,20 @@ message BatchExecuteResponse {
 
 message BatchOutcomes { repeated deq.coordinator.Outcomes outcomes = 1; }
 
+message BatchDecodeError {
+  // 0-based index into BatchOutcomes.outcomes
+  uint32 index = 1;
+  // gid from the corresponding Outcomes request
+  uint64 gid = 2;
+  // gRPC status code (tonic::Code as i32)
+  int32 code = 3;
+  // error message from the failed decode
+  string message = 4;
+}
+
 message BatchReadouts {
-  // readouts in the same order as the input outcomes
+  // readouts in the same order as the input outcomes (default Readouts on failure)
   repeated deq.coordinator.Readouts readouts = 1;
+  // per-item decode failures indexed into the input outcomes
+  repeated BatchDecodeError errors = 2;
 }

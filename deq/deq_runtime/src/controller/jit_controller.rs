@@ -755,6 +755,64 @@ impl JitController {
             .collect()
     }
 
+    /// Decode multiple gadgets concurrently, preserving partial results if any
+    /// individual decode fails.
+    ///
+    /// Returns [`BatchReadouts`] with `readouts` in input order (default
+    /// `Readouts` for failed entries) and `errors` recording each failed
+    /// entry's index, `gid`, gRPC status code, and message.
+    ///
+    /// # Errors
+    ///
+    /// Returns `tonic::Status` if the controller is inactive or cancelled
+    /// before or during execution.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any spawned task panics during decoding.
+    pub async fn batch_decode_partial(
+        self: &Arc<Self>,
+        outcomes: Vec<crate::coordinator::Outcomes>,
+    ) -> Result<BatchReadouts, tonic::Status> {
+        let this = Arc::clone(self);
+        let token = self.cancellation.read().await;
+        self.check_active(&token)?;
+        let gids: Vec<u64> = outcomes.iter().map(|o| o.gid).collect();
+        let handles: Vec<_> = outcomes
+            .into_iter()
+            .map(|outcome| {
+                let this = Arc::clone(&this);
+                let token = token.clone();
+                let task_guard = self.task_counter.guard();
+                tokio::spawn(async move {
+                    let _task_guard = task_guard;
+                    this.decode_single_with_token(outcome, token).await
+                })
+            })
+            .collect();
+
+        let completed = futures_util::future::join_all(handles).await;
+        self.check_active(&token)?;
+
+        let mut readouts = Vec::with_capacity(completed.len());
+        let mut errors = Vec::new();
+        for (idx, (gid, result)) in gids.into_iter().zip(completed).enumerate() {
+            match result.expect("batch decode task panicked") {
+                Ok(readout) => readouts.push(readout),
+                Err(status) => {
+                    readouts.push(crate::coordinator::Readouts::default());
+                    errors.push(BatchDecodeError {
+                        index: u32::try_from(idx).expect("batch index exceeds u32::MAX"),
+                        gid,
+                        code: status.code() as i32,
+                        message: status.message().to_string(),
+                    });
+                }
+            }
+        }
+        Ok(BatchReadouts { readouts, errors })
+    }
+
     pub async fn decode_single(
         self: &Arc<Self>,
         outcomes: crate::coordinator::Outcomes,
@@ -971,8 +1029,8 @@ impl jit_controller_server::JitController for JitControllerService {
         request: tonic::Request<BatchOutcomes>,
     ) -> Result<tonic::Response<BatchReadouts>, tonic::Status> {
         let batch_outcomes = request.into_inner();
-        let readouts = self.0.batch_decode(batch_outcomes.outcomes).await?;
-        Ok(tonic::Response::new(BatchReadouts { readouts }))
+        let response = self.0.batch_decode_partial(batch_outcomes.outcomes).await?;
+        Ok(tonic::Response::new(response))
     }
 
     async fn reset(

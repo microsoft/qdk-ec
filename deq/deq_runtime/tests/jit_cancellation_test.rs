@@ -223,3 +223,28 @@ async fn reset_drains_single_execute_before_admitting_a_new_batch() {
     assert_eq!(controller.compiler.gadgets.read().await.len(), 2);
     assert_eq!(mock.state.read().await.gadgets.len(), 2);
 }
+
+#[tokio::test]
+async fn batch_decode_partial_preserves_valid_readouts_on_single_failure() {
+    let (controller, _mock) = setup_jit(test_jit_library()).await;
+    assert_eq!(controller.batch_execute(chain_instructions()).await.unwrap(), vec![1, 2]);
+
+    let mut mixed_outcomes = chain_outcomes();
+    let second = mixed_outcomes.pop().unwrap();
+    let invalid = Outcomes {
+        gid: 999,
+        ..Default::default()
+    };
+    mixed_outcomes.push(invalid);
+    mixed_outcomes.push(second);
+
+    let resp = controller.batch_decode_partial(mixed_outcomes).await.unwrap();
+    assert_eq!(resp.readouts.len(), 3);
+    assert_eq!(resp.readouts[0].gid, 1);
+    assert_eq!(resp.readouts[1].gid, 0);
+    assert_eq!(resp.readouts[2].gid, 2);
+    assert_eq!(resp.errors.len(), 1);
+    assert_eq!(resp.errors[0].index, 1);
+    assert_eq!(resp.errors[0].gid, 999);
+    assert_eq!(resp.errors[0].code, tonic::Code::InvalidArgument as i32);
+}
