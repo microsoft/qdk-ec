@@ -217,6 +217,58 @@ The compiler checks both wiring and code types, including pass-through calls.
 Missing declarations mean **zero ports**, never inferred ports: using an
 undeclared input or leaving an undeclared live output raises `ValueError`.
 
+### Custom metadata
+
+Metadata is an extension point for tools and custom coordinators. It carries
+tool- and user-defined information from DEQ source into `.deq.jit` and
+`.deq.bin`, so a new coordinator can use that information without modifying
+the DEQ transpiler frontend. The frontend preserves the data; its consumer
+defines its meaning.
+
+`@METADATA(key=value, ...)` attaches information for your own tools to the
+following definition or statement. Values are JSON-like: strings, numbers,
+`true`, `false`, `null`, arrays, and objects with quoted keys:
+
+```deq
+@METADATA(mytool_code={"family": "repetition", "tags": ["demo", null]})
+CODE Bit [[1,1]] {
+    @METADATA(mytool_logical={"label": "data"})
+    LOGICAL X0 Z0
+}
+
+@METADATA(mytool_type={"calibration": {"revision": 3}}, label="readout")
+# @METADATA(notes="temporarily disabled")
+@METADATA(enabled=true)
+GADGET Read {
+    INPUT Bit 0
+    @METADATA(mytool_measurement={"basis": "Z"})
+    M 0
+    @METADATA(mytool_readout={"label": "result"})
+    READOUT M0
+}
+```
+
+Several decorators can annotate one target, which makes it easy to comment one
+out. The annotations survive into `.deq.jit` and `.deq.bin` files:
+
+| Source target | Metadata destination |
+| --- | --- |
+| CODE | Port type |
+| LOGICAL | Both logical observables of that declaration |
+| STABILIZER | Each declared JIT stabilizer and its selected observable |
+| GADGET / COMPOSE | Gadget type |
+| INPUT / OUTPUT inside GADGET or COMPOSE | Gadget-type port |
+| Measurement instruction | Each measurement it produces |
+| CHECK / READOUT / ERROR / LOSS | Corresponding check, readout, error, or loss record |
+| Selected PROGRAM definition | Output library |
+| GADGET / COMPOSE call inside PROGRAM | Gadget instance |
+
+Metadata on a PROGRAM call or REPEAT block is inherited by the gadget calls
+inside it, and an inner annotation overrides an outer one with the same key.
+Statements without a record to carry metadata, such as corrections and
+assertions, reject it. Keys must be identifiers; prefix yours with your tool's
+name to avoid collisions with other tools.
+
 ### What the Transpiler Produces
 
 Run the JIT transpiler:
