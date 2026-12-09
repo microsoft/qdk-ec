@@ -11,6 +11,7 @@ members = [
     "deq/deq_decoder_abi/reference_plugin",
     "deq/deqagram",
     "deq/deqagram/bindings/python",
+    "deq/documents/tutorial/examples/custom-coordinator",
 ]
 default-members = [
     "binar",
