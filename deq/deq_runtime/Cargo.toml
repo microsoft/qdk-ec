@@ -45,10 +45,7 @@ cli = [
     "tonic/router",
 ] # CLI binary, server, benchmark (not needed by library consumers)
 python = ["dep:pyo3", "dep:pyo3-async-runtimes"] # enable Python decoder (requires Python)
-python_binding = [
-    "python",
-    "pyo3/extension-module",
-] # bind to Python as extension module
+python_binding = ["python"] # bind to Python as extension module
 tesseract = ["dep:cxx"] # enable Google's Tesseract beam-search decoder
 mwpm = ["dep:fusion-blossom"] # enable Fusion Blossom MWPM and union-find decoders
 mwpf = ["dep:mwpf"] # enable MWPF and hypergraph union-find decoders
