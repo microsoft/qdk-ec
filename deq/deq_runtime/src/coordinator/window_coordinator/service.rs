@@ -1038,6 +1038,11 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
         }
         Ok(().into())
     }
+
+    async fn cancel_pending(&self, _request: Request<()>) -> Result<Response<()>, Status> {
+        self.cancel_pending().await;
+        Ok(Response::new(()))
+    }
 }
 
 impl WindowCoordinator {

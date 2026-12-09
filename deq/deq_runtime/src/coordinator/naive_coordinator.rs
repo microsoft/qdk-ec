@@ -216,4 +216,9 @@ impl coordinator::coordinator_server::Coordinator for NaiveCoordinator {
         self.next_eid.store(self.config.id_bias, Ordering::Relaxed);
         Ok(().into())
     }
+
+    /// The naive coordinator never blocks `decode()`, so there is nothing to unblock.
+    async fn cancel_pending(&self, _request: Request<()>) -> Result<Response<()>, Status> {
+        Ok(Response::new(()))
+    }
 }

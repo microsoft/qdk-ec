@@ -71,6 +71,9 @@ pub use loss_handler::{EnvelopeReweightPolicy, LossHandler, LossStrategy, Reweig
 
 mod forced_gap_handler;
 
+mod custom_coordinator;
+use custom_coordinator::CustomCoordinatorHandle;
+
 /// The readouts of a `DecodeBatch` call, one message per gadget.
 pub type ReadoutStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Readouts, Status>> + Send + 'static>>;
 
@@ -239,6 +242,10 @@ pub enum DynCoordinator {
     Monolithic(Arc<MonolithicCoordinator>),
     Window(Arc<WindowCoordinator>),
     Mock(Arc<MockCoordinator>),
+    /// A third-party coordinator implementing [`coordinator_server::Coordinator`]
+    /// directly, wired in by a library consumer at build time rather than
+    /// selected by name.
+    Custom(Arc<dyn coordinator_server::Coordinator>),
 }
 
 impl DynCoordinator {
@@ -249,6 +256,7 @@ impl DynCoordinator {
             DynCoordinator::Monolithic(v) => v.clone(),
             DynCoordinator::Window(v) => v.clone(),
             DynCoordinator::Mock(v) => v.clone(),
+            DynCoordinator::Custom(v) => v.clone(),
         }
     }
 
@@ -266,6 +274,7 @@ impl DynCoordinator {
             DynCoordinator::Monolithic(c) => Self::add_service_by(router, c),
             DynCoordinator::Window(c) => Self::add_service_by(router, c),
             DynCoordinator::Mock(c) => Self::add_service_by(router, c),
+            DynCoordinator::Custom(c) => Self::add_service_by(router, &Arc::new(CustomCoordinatorHandle(c.clone()))),
         }
     }
 
@@ -281,6 +290,11 @@ impl DynCoordinator {
             DynCoordinator::Monolithic(c) => c.cancel_pending().await,
             DynCoordinator::Window(c) => c.cancel_pending().await,
             DynCoordinator::Mock(_) => {}
+            DynCoordinator::Custom(c) => {
+                if let Err(error) = c.cancel_pending(Request::new(())).await {
+                    eprintln!("custom coordinator cancel_pending failed: {error}");
+                }
+            }
         }
     }
 }

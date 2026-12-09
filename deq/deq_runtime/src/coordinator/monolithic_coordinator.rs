@@ -1931,6 +1931,11 @@ impl coordinator::coordinator_server::Coordinator for MonolithicCoordinator {
         }
         Ok(().into())
     }
+
+    async fn cancel_pending(&self, _request: Request<()>) -> Result<Response<()>, Status> {
+        self.cancel_pending().await;
+        Ok(Response::new(()))
+    }
 }
 
 /// define your own union-find node data structure like this
