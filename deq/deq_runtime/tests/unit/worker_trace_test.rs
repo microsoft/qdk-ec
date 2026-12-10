@@ -6,7 +6,10 @@ fn lossless_worker_sampling_is_explicit_and_deterministic() {
     const CHILD: &str = "DEQ_TEST_WORKER_SAMPLING";
     if std::env::var_os(CHILD).is_some() {
         let output = tempfile::NamedTempFile::new().unwrap();
-        let _reporter = crate::misc::fastrace::FileReporter::new(output.path().to_str().unwrap());
+        crate::misc::fastrace::set_reporter(
+            crate::misc::fastrace::FileReporter::new(output.path().to_str().unwrap()),
+            fastrace::collector::Config::default(),
+        );
         let selected: Vec<_> = (0..12).filter(|_| WorkerTrace::new("sampled_worker").is_active()).collect();
         assert_eq!(selected, vec![0, 4, 8]);
         let mut root = WorkerTrace::root("unsampled_system_root", true);

@@ -173,9 +173,16 @@ mod inner {
                 worker: Some(worker),
                 failed,
             });
-            *FILE_WRITER.lock().unwrap() = Arc::downgrade(&writer);
             Self { writer, latency_only }
         }
+    }
+
+    pub(super) fn set_reporter(reporter: impl Reporter, config: fastrace::collector::Config) {
+        let writer = (&reporter as &dyn std::any::Any)
+            .downcast_ref::<FileReporter>()
+            .map_or_else(Weak::new, |reporter| Arc::downgrade(&reporter.writer));
+        fastrace::set_reporter(reporter, config);
+        *FILE_WRITER.lock().unwrap() = writer;
     }
 
     impl Reporter for FileReporter {
@@ -297,6 +304,114 @@ mod inner {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn run_installation_test(name: &str, check: impl FnOnce()) {
+            const CHILD: &str = "DEQ_TEST_REPORTER_INSTALLATION";
+            if std::env::var_os(CHILD).is_some() {
+                check();
+                return;
+            }
+            for mode in ["full", "latency"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &format!("misc::fastrace::inner::tests::{name}")])
+                    .env(CHILD, "1")
+                    .env("DEQ_TRACE_MODE", mode)
+                    .env("DEQ_TRACE_DIAGNOSTICS", "0")
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{mode} child exited with {}:\nstdout:\n{}\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+        }
+
+        fn install(reporter: impl Reporter) {
+            crate::misc::fastrace::set_reporter(
+                reporter,
+                fastrace::collector::Config::default().report_interval(std::time::Duration::from_hours(1)),
+            );
+        }
+
+        fn emit_shot() {
+            if super::super::latency_only() {
+                drop(LatencySpan::new("static_simulator").expect("installed file writer"));
+            } else {
+                drop(fastrace::Span::root(
+                    "static_simulator",
+                    fastrace::prelude::SpanContext::random(),
+                ));
+            }
+        }
+
+        fn read_trace(file: &tempfile::NamedTempFile) -> TraceFile {
+            TraceFile::decode(std::fs::read(file.path()).unwrap().as_slice()).unwrap()
+        }
+
+        #[test]
+        fn reporter_installation_ignores_uninstalled_files() {
+            run_installation_test("reporter_installation_ignores_uninstalled_files", || {
+                let first = tempfile::NamedTempFile::new().unwrap();
+                let second = tempfile::NamedTempFile::new().unwrap();
+                install(FileReporter::new(first.path().to_str().unwrap()));
+                let unused = FileReporter::new(second.path().to_str().unwrap());
+                emit_shot();
+                crate::misc::fastrace::flush();
+                assert_eq!(read_trace(&first).spans.len(), 1);
+                assert!(read_trace(&second).spans.is_empty());
+                drop(unused);
+                emit_shot();
+                crate::misc::fastrace::flush();
+                assert_eq!(read_trace(&first).spans.len(), 2);
+            });
+        }
+
+        #[test]
+        fn reporter_installation_is_required_for_direct_traces() {
+            run_installation_test("reporter_installation_is_required_for_direct_traces", || {
+                let output = tempfile::NamedTempFile::new().unwrap();
+                let reporter = FileReporter::new(output.path().to_str().unwrap());
+                assert!(LatencySpan::new("static_simulator").is_none());
+                crate::misc::fastrace::flush();
+                assert!(read_trace(&output).spans.is_empty());
+                drop(reporter);
+            });
+        }
+
+        #[test]
+        fn reporter_installation_replaces_and_clears_file_binding() {
+            run_installation_test("reporter_installation_replaces_and_clears_file_binding", || {
+                let first = tempfile::NamedTempFile::new().unwrap();
+                let second = tempfile::NamedTempFile::new().unwrap();
+                install(FileReporter::new(first.path().to_str().unwrap()));
+                let outstanding = LatencySpan::new("old_shot");
+                emit_shot();
+                crate::misc::fastrace::flush();
+                install(FileReporter::new(second.path().to_str().unwrap()));
+                let second_outstanding = LatencySpan::new("second_old_shot");
+                emit_shot();
+                crate::misc::fastrace::flush();
+                assert_eq!(read_trace(&first).spans.len(), 1);
+                assert_eq!(read_trace(&second).spans.len(), 1);
+                let (reporter, records) = fastrace::collector::TestReporter::new();
+                install(reporter);
+                assert!(LatencySpan::new("not_a_file_trace").is_none());
+                drop(outstanding);
+                drop(second_outstanding);
+                drop(fastrace::Span::root(
+                    "custom_reporter",
+                    fastrace::prelude::SpanContext::random(),
+                ));
+                crate::misc::fastrace::flush();
+                let expected = if super::super::latency_only() { 2 } else { 1 };
+                assert_eq!(read_trace(&first).spans.len(), expected);
+                assert_eq!(read_trace(&second).spans.len(), expected);
+                assert!(records.lock().iter().any(|span| span.name == "custom_reporter"));
+            });
+        }
 
         #[test]
         fn system_diagnostic_roots_use_lossless_transport_without_a_parent() {
@@ -634,9 +749,11 @@ pub(crate) fn system_diagnostics_enabled() -> bool {
 static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Install the reporter and enable optional worker timing. Use this instead of fastrace's setter.
+/// Installing a `FileReporter` also binds direct latency records and file flushing to that writer;
+/// installing any other reporter clears that binding. Outstanding records retain their original writer.
 #[cfg(feature = "cli")]
 pub fn set_reporter(reporter: impl fastrace::collector::Reporter, config: fastrace::collector::Config) {
-    fastrace::set_reporter(reporter, config);
+    inner::set_reporter(reporter, config);
     RECORDING.store(true, std::sync::atomic::Ordering::Release);
 }
 
