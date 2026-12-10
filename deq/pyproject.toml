@@ -82,3 +82,9 @@ exclude = ["deq_runtime*"]
 [tool.setuptools.package-data]
 deq = ["py.typed"]
 "deq.proto" = ["*.pyi", "proto_src/*.proto"]
+
+[tool.pytestmut]
+paths = ["deq"]
+
+[tool.pytestmut.pytest]
+args = ["tests"]

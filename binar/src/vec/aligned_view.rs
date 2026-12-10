@@ -127,7 +127,6 @@ impl<'ref_life> IntoIterator for &'ref_life AlignedBitView<'_> {
 }
 
 impl AlignedBitView<'_> {
-    #[must_use]
     pub fn iter(&self) -> <&Self as IntoBitIterator>::BitIterator {
         <&Self as IntoIterator>::into_iter(self)
     }
@@ -138,7 +137,6 @@ impl<'ref_life> IntoIterator for &'ref_life AlignedBitViewMut<'_> {
 }
 
 impl AlignedBitViewMut<'_> {
-    #[must_use]
     pub fn iter(&self) -> <&Self as IntoBitIterator>::BitIterator {
         <&Self as IntoIterator>::into_iter(self)
     }

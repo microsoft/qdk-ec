@@ -172,7 +172,6 @@ impl BitView<'_> {
         self.bits.top()
     }
 
-    #[must_use]
     pub fn iter(&self) -> <&Self as IntoBitIterator>::BitIterator {
         <&Self as IntoBitIterator>::iter_bits(self)
     }
@@ -272,7 +271,6 @@ impl BitViewMut<'_> {
         self.bits.top_mut()
     }
 
-    #[must_use]
     pub fn iter(&self) -> <&Self as IntoBitIterator>::BitIterator {
         <&Self as IntoBitIterator>::iter_bits(self)
     }

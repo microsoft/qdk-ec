@@ -13,6 +13,8 @@ Cargo.lock
 *.asm
 
 **/.hypothesis/*
+**/.pytestmut/
+mutants.out*/
 *.pyc
 *.pyd
 *.bin

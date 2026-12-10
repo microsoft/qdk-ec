@@ -65,6 +65,20 @@ command chains in agents or chat. Neither requires checked-in interpreter settin
 The gate descriptions below explain what runs; individual commands remain available
 for focused work.
 
+Changed qodec Python source is also checked with pytestmut in pull requests. After
+building the extension and installing the normal qodec test dependencies, run:
+
+```bash
+python -m pip install pytestmut==0.1.0
+python tools/mutants.py qodec-python --base origin/main
+```
+
+The check runs the full package test suite for each mutant it checks and
+requires a 100% score on the scored mutants. pytestmut's diff mode caps the run
+at 40 mutants and stops starting new mutants after three minutes. pytestmut is
+pinned because it is alpha software; its report is saved under
+`target/mutation-reports/`.
+
 ## Environment
 
 - Check the selected Python interpreter and available compiler/linker before

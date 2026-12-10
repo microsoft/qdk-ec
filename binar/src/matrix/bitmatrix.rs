@@ -535,7 +535,6 @@ impl BitMatrix {
     /// let weights: Vec<_> = m.rows().map(|row| row.weight()).collect();
     /// assert_eq!(weights, vec![1, 1, 1]);
     /// ```
-    #[must_use]
     pub fn rows(&self) -> impl ExactSizeIterator<Item = Row<'_>> {
         self.aligned
             .rows()
@@ -587,7 +586,6 @@ impl BitMatrix {
     /// let weights: Vec<_> = m.columns().map(|col| col.weight()).collect();
     /// assert_eq!(weights, vec![1, 1, 1]);
     /// ```
-    #[must_use]
     pub fn columns(&self) -> impl ExactSizeIterator<Item = Column<'_>> {
         self.aligned.columns()
     }
