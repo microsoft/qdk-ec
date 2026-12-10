@@ -33,6 +33,7 @@ Transformations applied
 - ``PROGRAM`` definitions are emitted verbatim.
 """
 
+from copy import copy
 from typing import Iterable, Sequence
 
 from deq.circuit.metadata import METADATA_DECORATORS, decorators_from_metadata
@@ -1115,9 +1116,10 @@ def _render_composed_gadget(
             source_loss_lines,
         )
 
-    # INPUT lines from sub-gadgets' port declarations.
-    for port in input_ports:
-        lines.append(_render_input_or_output(port, "INPUT"))
+    for input_port, compiled_port in zip(input_ports, base.inputs, strict=True):
+        rendered_input = copy(input_port)
+        rendered_input.decorators = decorators_from_metadata(compiled_port.metadata)
+        lines.append(_render_input_or_output(rendered_input, "INPUT"))
 
     # Circuit body: inline sub-gadget instructions, noise commented out.
     # Track the running physical-measurement count so that any
@@ -1159,9 +1161,10 @@ def _render_composed_gadget(
     for error_index in boundary_errors_by_position.get(decode_position, ()):
         emit_error(error_index)
 
-    # OUTPUT lines from sub-gadgets' port declarations.
-    for port in output_ports:
-        lines.append(_render_input_or_output(port, "OUTPUT"))
+    for output_port, compiled_port in zip(output_ports, base.outputs, strict=True):
+        rendered_output = copy(output_port)
+        rendered_output.decorators = decorators_from_metadata(compiled_port.metadata)
+        lines.append(_render_input_or_output(rendered_output, "OUTPUT"))
 
     # CHECK statements.
     for check in gadget.finished_checks:

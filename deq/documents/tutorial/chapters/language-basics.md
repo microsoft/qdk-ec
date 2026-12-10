@@ -265,6 +265,9 @@ out. The annotations survive into `.deq.jit` and `.deq.bin` files:
 
 Metadata on a PROGRAM call or REPEAT block is inherited by the gadget calls
 inside it, and an inner annotation overrides an outer one with the same key.
+COMPOSE boundary ports inherit metadata from their constituent ports; explicit
+annotations on the COMPOSE's INPUT/OUTPUT override matching keys. Annotation
+output preserves these effective port values, including through nested COMPOSEs.
 Statements without a record to carry metadata, such as corrections and
 assertions, reject it. Keys must be identifiers; prefix yours with your tool's
 name to avoid collisions with other tools.

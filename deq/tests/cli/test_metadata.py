@@ -185,6 +185,44 @@ COMPOSE Wrapped {
     assert annotations(wrapped.loss_model.input_losses[0]) == {"tools_loss": {"site": "input"}}
 
 
+@pytest.mark.parametrize("outer_annotations", [False, True])
+def test_annotated_compose_ports_keep_effective_inner_and_outer_metadata(outer_annotations):
+    from deq.transpiler.jit_annotate import annotate
+
+    input_metadata = '@METADATA(tool="outer-in", outer=true)' if outer_annotations else ""
+    output_metadata = '@METADATA(tool="outer-out", outer=true)' if outer_annotations else ""
+    source = parse('''
+CODE C [[1,1]] { LOGICAL X0 Z0 }
+GADGET Pass {
+    @METADATA(tool="inner-in", inner=true)
+    @METADATA_OVERRIDE(loss_strategy="custom-input")
+    INPUT C 0
+    @METADATA(tool="inner-out", inner=true)
+    @METADATA_OVERRIDE(loss_strategy="custom-output")
+    OUTPUT C 0
+}
+COMPOSE Wrapped {
+    ''' + input_metadata + '''
+    INPUT C 0
+    Pass 0
+    ''' + output_metadata + '''
+    OUTPUT C 0
+}
+COMPOSE Nested { INPUT C 0 Wrapped 0 OUTPUT C 0 }
+''')
+    expected_input = {"tool": "inner-in", "inner": True, "loss_strategy": "custom-input"}
+    expected_output = {"tool": "inner-out", "inner": True, "loss_strategy": "custom-output"}
+    if outer_annotations:
+        expected_input.update(tool="outer-in", outer=True)
+        expected_output.update(tool="outer-out", outer=True)
+    for parsed in (source, parse(annotate(source, loss_model=NoLossModel()))):
+        library = build_jit_library(parsed, jobs=1, loss_model=NoLossModel())
+        for gadget in library.gadget_types:
+            if gadget.base.name in ("Wrapped", "Nested"):
+                assert annotations(gadget.base.inputs[0]) == expected_input
+                assert annotations(gadget.base.outputs[0]) == expected_output
+
+
 def test_inner_program_defaults_override_outer_loop_metadata():
     source = SOURCE.replace('@METADATA(tools_scope="call")', "")
     artifacts = transpile_program(parse(source), "Main")
