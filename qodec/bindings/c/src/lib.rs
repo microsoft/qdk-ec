@@ -58,13 +58,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use qodec::{Action, ActionStep, BlockOperand, Instruction, Parameter, ParameterKind, Scalar};
-use qodec::{Argument, InstructionCall, Operand, SelectPattern};
+use qodec::{Argument, BlockLabel, InstructionCall, Operand, SelectChoice, SelectPattern};
 use qodec::{Circuit, Encoding, Gadget};
 use qodec::{ParityTerm, ReferenceSegment};
 
 /// ABI revision. Bump for any breaking change to a signature, symbol, struct
 /// layout or calling convention below.
-pub const QODEC_ABI_VERSION: u32 = 1;
+pub const QODEC_ABI_VERSION: u32 = 2;
 
 /// The call succeeded.
 pub const QODEC_STATUS_OK: i32 = 0;
@@ -334,6 +334,9 @@ pub struct QodecInstruction {
     pub action: QodecActionSteps,
     /// Free-form annotations as JSON object text, including `{}` when empty.
     pub metadata_json: *const c_char,
+    /// Apply the action once per stripe, in order. A stripe contains the block
+    /// at the same position in each operand group.
+    pub map: bool,
 }
 
 /// A borrowed run of instructions, in declaration order.
@@ -394,6 +397,26 @@ pub struct QodecEncodings {
     pub items: *const QodecEncoding,
 }
 
+/// One label in a mapped operand group. A null name selects the numeric index.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QodecBlockLabel {
+    /// The text label, or null for a numeric label.
+    pub name: *const c_char,
+    /// The numeric label when name is null.
+    pub index: u64,
+}
+
+/// One mapped operand group of labels, in stripe order.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QodecBlockLabels {
+    /// Number of labels.
+    pub count: usize,
+    /// The labels; null for an empty group.
+    pub items: *const QodecBlockLabel,
+}
+
 /// A block label or an argument value supplied at a call site.
 ///
 /// Used by both `QodecInstructionCall.operands` and
@@ -422,6 +445,8 @@ pub enum QodecArgumentValue {
     Readout { index: u64 },
     /// A Boolean literal, distinct from integer literals 0 and 1.
     Boolean { value: bool },
+    /// A mapped operand group, one label per stripe.
+    Group { labels: QodecBlockLabels },
 }
 
 /// One block operand or parameter argument at a call site.
@@ -454,16 +479,20 @@ pub struct QodecSelectConstraint {
     pub bit: u8,
 }
 
-/// Selection patterns over a call's own flags, in compressed-sparse-row form.
+/// One choice in a call's `select`, in compressed-sparse-row form.
 ///
 /// Pattern `pattern_index` uses the borrowed range
 /// `constraints[offsets[pattern_index] .. offsets[pattern_index + 1]]`.
-/// A pattern matches when every constraint matches; selection matches when any
-/// pattern matches. `count == 0` imposes no constraint.
+/// A pattern matches when every constraint matches. An unmapped call's choice
+/// holds one pattern over its flags. A mapped call's choice holds one pattern
+/// per stripe, in stripe order, and matches when every stripe's flags match
+/// its pattern.
 /// Do not read offsets when `count == 0` or constraints when `total == 0`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct QodecSelect {
+pub struct QodecSelectChoice {
+    /// Whether this choice lists one pattern per stripe, the form a mapped call uses.
+    pub per_stripe: bool,
     /// How many patterns there are.
     pub count: usize,
     /// `count + 1` offsets delimiting `constraints`; null when `count` is zero.
@@ -474,6 +503,17 @@ pub struct QodecSelect {
     pub total: usize,
 }
 
+/// Selection choices over a call's own flags. Selection matches when any
+/// choice matches; `count == 0` imposes no constraint.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QodecSelect {
+    /// How many choices there are.
+    pub count: usize,
+    /// The choices; null when `count` is zero.
+    pub items: *const QodecSelectChoice,
+}
+
 /// One invocation of a `QodecInstruction` in a circuit.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -481,12 +521,12 @@ pub struct QodecInstructionCall {
     /// The mnemonic invoked, naming an instruction in the circuit's instruction set.
     pub mnemonic: *const c_char,
     /// Blocks in the instruction's declared operand order. Each `name` is null;
-    /// its value is a numeric label (`Qubit`) or a named label (`Text`).
+    /// its value is a label (`Qubit` or `Text`) or a mapped operand column (`Group`).
     pub operands: QodecArguments,
     /// Arguments supplied to the instruction's declared parameters, each carrying
     /// the parameter name in `name`.
     pub arguments: QodecArguments,
-    /// Selection patterns over this call's flags; empty when no selection is specified.
+    /// Selection choices over this call's flags; empty when no selection is specified.
     pub select: QodecSelect,
 }
 
@@ -540,9 +580,11 @@ pub struct QodecGadget {
     /// anonymous readout. Names are labels, not reference indices.
     pub readout_names: QodecStrings,
     /// Number of `observe` outcomes declared by the implemented instruction.
-    /// For `readout_index < readouts.count`, `readout_index >= observe_count`
-    /// identifies a flag. An incomplete draft may declare fewer readouts than
-    /// outcomes, so this can exceed `readouts.count`.
+    /// For a mapped instruction, the gadget implements one application of the
+    /// action, so this counts one stripe's outcomes. A readout at an index
+    /// greater than or equal to `observe_count` is a flag. An incomplete draft
+    /// may declare fewer readouts than outcomes, so this can exceed
+    /// `readouts.count`.
     pub observe_count: usize,
     /// Instruction parameter names forwarded into the circuit source, parallel
     /// to `parameter_targets`.
@@ -906,7 +948,7 @@ impl Strings {
     }
 }
 
-/// One `select` expectation, flattened to CSR.
+/// One `select` choice, flattened to CSR.
 struct Select {
     offsets: Vec<usize>,
     constraints: Vec<QodecSelectConstraint>,
@@ -925,6 +967,7 @@ struct Arena {
     strings: Vec<Strings>,
     parities: Vec<Parity>,
     selects: Vec<Select>,
+    select_choices: Vec<Vec<QodecSelectChoice>>,
     indices: Vec<Vec<u64>>,
     blocks: Vec<Vec<QodecBlock>>,
     operands: Vec<Vec<QodecBlockOperand>>,
@@ -932,6 +975,7 @@ struct Arena {
     steps: Vec<Vec<QodecActionStep>>,
     instructions: Vec<Vec<QodecInstruction>>,
     arguments: Vec<Vec<QodecArgument>>,
+    labels: Vec<Vec<QodecBlockLabel>>,
     calls: Vec<Vec<QodecInstructionCall>>,
     encodings: Vec<Vec<QodecEncoding>>,
     gadgets: Vec<Vec<QodecGadget>>,
@@ -1030,10 +1074,23 @@ fn empty_strings() -> QodecStrings {
 
 fn build_operand(arena: &mut Arena, operand: &Operand) -> Result<QodecArgument, NulError> {
     let value = match operand {
-        Operand::Index(index) => QodecArgumentValue::Qubit { index: *index as u64 },
-        Operand::Name(name) => QodecArgumentValue::Text {
+        Operand::Block(BlockLabel::Index(index)) => QodecArgumentValue::Qubit { index: *index as u64 },
+        Operand::Block(BlockLabel::Name(name)) => QodecArgumentValue::Text {
             value: arena.text(name)?,
         },
+        Operand::Group(group) => {
+            let mut labels = Vec::with_capacity(group.len());
+            for label in group {
+                let (name, index) = match label {
+                    BlockLabel::Index(index) => (std::ptr::null(), *index as u64),
+                    BlockLabel::Name(name) => (arena.text(name)?, 0),
+                };
+                labels.push(QodecBlockLabel { name, index });
+            }
+            QodecArgumentValue::Group {
+                labels: run!(arena, labels, labels, QodecBlockLabels),
+            }
+        }
     };
     Ok(QodecArgument {
         name: std::ptr::null(),
@@ -1041,7 +1098,7 @@ fn build_operand(arena: &mut Arena, operand: &Operand) -> Result<QodecArgument, 
     })
 }
 
-fn build_argument(arena: &mut Arena, name: Option<&str>, argument: &Argument) -> Result<QodecArgument, NulError> {
+fn build_argument(arena: &mut Arena, name: &str, argument: &Argument) -> Result<QodecArgument, NulError> {
     let value = match argument {
         Argument::Qubit(qubit) => QodecArgumentValue::Qubit { index: *qubit as u64 },
         Argument::QubitList(qubits) => QodecArgumentValue::QubitList {
@@ -1059,17 +1116,30 @@ fn build_argument(arena: &mut Arena, name: Option<&str>, argument: &Argument) ->
         Argument::Readout(index) => QodecArgumentValue::Readout { index: *index as u64 },
     };
     Ok(QodecArgument {
-        name: match name {
-            Some(name) => arena.text(name)?,
-            None => std::ptr::null(),
-        },
+        name: arena.text(name)?,
         value,
     })
 }
 
-fn build_select(arena: &mut Arena, patterns: &[SelectPattern]) -> Result<QodecSelect, NulError> {
+fn build_select(arena: &mut Arena, choices: &[SelectChoice]) -> Result<QodecSelect, NulError> {
+    let built = choices
+        .iter()
+        .map(|choice| match choice {
+            SelectChoice::Pattern(pattern) => build_select_choice(arena, false, std::slice::from_ref(pattern)),
+            SelectChoice::PerStripe(patterns) => build_select_choice(arena, true, patterns),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(run!(arena, select_choices, built, QodecSelect))
+}
+
+fn build_select_choice(
+    arena: &mut Arena,
+    per_stripe: bool,
+    patterns: &[SelectPattern],
+) -> Result<QodecSelectChoice, NulError> {
     if patterns.is_empty() {
-        return Ok(QodecSelect {
+        return Ok(QodecSelectChoice {
+            per_stripe,
             count: 0,
             offsets: std::ptr::null(),
             constraints: std::ptr::null(),
@@ -1090,7 +1160,8 @@ fn build_select(arena: &mut Arena, patterns: &[SelectPattern]) -> Result<QodecSe
     offsets.push(constraints.len());
 
     let owned = Select { offsets, constraints };
-    let view = QodecSelect {
+    let view = QodecSelectChoice {
+        per_stripe,
         count: owned.offsets.len() - 1,
         offsets: owned.offsets.as_ptr(),
         constraints: owned.constraints.as_ptr(),
@@ -1111,7 +1182,7 @@ fn build_call(arena: &mut Arena, call: &InstructionCall) -> Result<QodecInstruct
     let arguments_built: Vec<QodecArgument> = call
         .arguments
         .iter()
-        .map(|(name, argument)| build_argument(arena, Some(name), argument))
+        .map(|(name, argument)| build_argument(arena, name, argument))
         .collect::<Result<_, _>>()?;
     let arguments = run!(arena, arguments, arguments_built, QodecArguments);
 
@@ -1245,6 +1316,7 @@ fn build_instruction(arena: &mut Arena, instruction: &Instruction) -> Result<Qod
 
     Ok(QodecInstruction {
         mnemonic,
+        map: instruction.map,
         description,
         inputs,
         outputs,

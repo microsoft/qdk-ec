@@ -33,6 +33,7 @@ Within each instruction:
 | `mnemonic`     | Name used by circuit calls |
 | `description`  | Required prose description; may be empty |
 | `in` / `out`   | Positional operand lists: `in` declares inputs, `out` declares outputs. Each entry's position fixes its place in a flat index space. |
+| `map`          | Apply the whole action to each stripe of equal-length operand groups; defaults to `false`. See [mapped instructions](#map-the-whole-action-over-groups). |
 | `parameters`   | Classical parameter declarations: a name-to-type map. Calls supply arguments of these types. |
 | `action`       | What the instruction does: a sequence of steps (`clifford`, `pauli`, `observe`, `rotate`, `stabilize`) |
 | `flags`        | Names of additional reported bits, expected to be zero without faults |
@@ -294,6 +295,80 @@ Example call sites (illustrative pseudocode):
 ```
 
 For variadic instructions with caller-supplied Paulis, the boundary range depends on the number of blocks actually passed. If the caller passes 2 carbon blocks (4 qubits, indices 0–3), index 4 is outside that range and may be used only after an unconditional `stabilize` introduces it. The `mpp` action above has no such preparation, so its supplied Pauli cannot reference index 4. The schema cannot check the actual call statically; consumers must validate its indices and temporary-qubit preparation order.
+
+### Map the whole action over groups
+
+Use `map: true` when an instruction supports applying its action to
+corresponding blocks in operand groups. Here `q` encodes one qubit:
+
+```yaml
+mnemonic: transversal_cx
+description: Apply CX between corresponding blocks in two groups.
+in:  [[q], [q]]
+out: [[q], [q]]
+map: true
+action:
+  - clifford:
+      X_0: X_0 X_1
+      Z_1: Z_0 Z_1
+```
+
+Pass one list per operand position:
+
+```yaml
+- transversal_cx: [[a, b, c], [u, v, w]]
+```
+
+This call has three **stripes**: `(a, u)`, `(b, v)`, and `(c, w)`. A stripe
+contains the blocks at the same index in each group. Here index 0 is the
+control and index 1 is the target.
+
+Only the action semantics match three ordinary `cx` calls:
+
+```yaml
+- cx: [a, u]
+- cx: [b, v]
+- cx: [c, w]
+```
+
+`map` also signals support for coalescing simultaneous applications. A
+bottom-layer call may be one hardware or intrinsic operation, with noise
+(including cross-stripe correlations) and scheduling that differ from separate
+calls. Stripe order defines semantics; independent stripes may run in parallel,
+but `map` gives no timing guarantee.
+
+Declare every input and output operand as variadic. Each call must supply
+equal-length groups; fixed operands do not broadcast. Omitting `map` keeps the
+ordinary flat-call meaning. At a position declared on both sides, the same
+block passes through, but its type and width may change:
+
+```yaml
+mnemonic: grow
+map: true
+in: [[foo]]
+out: [[bar]]
+action:
+  - stabilize: Z_1
+```
+
+Here, `grow: [[a, b]]` applies the action once to each block. Input and output
+indices use their respective block widths, so a width change can shift later
+indices. Extra output positions are fresh; extra inputs are consumed. A mapped
+instruction needs at least one operand position.
+
+The action runs in order within each stripe, using indices local to that
+application. Guards see its earlier outcomes; parameters are shared, and
+temporary qubits do not survive it. A block cannot fill two positions in one
+stripe. A label can recur in later stripes only at a position whose input and
+output block types match.
+
+A gadget defines one stripe's outcomes and flags. `observe_count` counts
+outcomes per stripe; `Circuit.readouts` lists outcomes then flags per stripe.
+Empty groups produce no stripes or readouts. Each mapped `select` choice gives
+one pattern per stripe; see
+[per-call `select`](../representations/yaml.md#per-call-select).
+The [c4c6](../../examples/c4c6/) example uses one mapped call for the C6
+transversal CNOT across its three C4 sub-blocks.
 
 ## A Complete Example: the Carbon Code
 

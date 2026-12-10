@@ -620,6 +620,7 @@ class Instruction:
         description: str = ...,
         inputs: Sequence["BlockOperand"] = ...,
         outputs: Sequence["BlockOperand"] = ...,
+        map: bool = False,
         flags: Sequence[str] = ...,
         parameters: Sequence["Parameter"] = ...,
         action: Sequence["Action"] = ...,
@@ -668,6 +669,16 @@ class Instruction:
     def outputs(self, value: Sequence["BlockOperand"]) -> None: ...
 
     @property
+    def map(self) -> bool:
+        """Apply the whole action once per stripe of variadic operand groups.
+
+        A stripe has the blocks at the same position in each group.
+        """
+        ...
+    @map.setter
+    def map(self, value: bool) -> None: ...
+
+    @property
     def flags(self) -> MutableSequence[str]:
         """Named classical bits the instruction reports alongside its outcomes.
 
@@ -681,7 +692,7 @@ class Instruction:
 
     @property
     def observe_count(self) -> int:
-        """Number of outcome bits declared by Observe steps, excluding named flags."""
+        """Number of outcomes in one application of the action."""
         ...
 
     @property

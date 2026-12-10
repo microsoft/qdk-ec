@@ -44,7 +44,7 @@
  * ABI revision. Bump for any breaking change to a signature, symbol, struct
  * layout or calling convention below.
  */
-#define QODEC_ABI_VERSION 1
+#define QODEC_ABI_VERSION 2
 
 /**
  * The call succeeded.
@@ -425,6 +425,11 @@ typedef struct {
    * Free-form annotations as JSON object text, including `{}` when empty.
    */
   const char *metadata_json;
+  /**
+   * Apply the action once per stripe, in order. A stripe contains the block
+   * at the same position in each operand group.
+   */
+  bool map;
 } QodecInstruction;
 
 /**
@@ -457,6 +462,34 @@ typedef struct {
    */
   const uint64_t *items;
 } QodecIndices;
+
+/**
+ * One label in a mapped operand group. A null name selects the numeric index.
+ */
+typedef struct {
+  /**
+   * The text label, or null for a numeric label.
+   */
+  const char *name;
+  /**
+   * The numeric label when name is null.
+   */
+  uint64_t index;
+} QodecBlockLabel;
+
+/**
+ * One mapped operand group of labels, in stripe order.
+ */
+typedef struct {
+  /**
+   * Number of labels.
+   */
+  size_t count;
+  /**
+   * The labels; null for an empty group.
+   */
+  const QodecBlockLabel *items;
+} QodecBlockLabels;
 
 /**
  * A block label or an argument value supplied at a call site.
@@ -506,6 +539,10 @@ enum QodecArgumentValue_Tag
    * A Boolean literal, distinct from integer literals 0 and 1.
    */
   QodecArgumentValue_Boolean,
+  /**
+   * A mapped operand group, one label per stripe.
+   */
+  QodecArgumentValue_Group,
 };
 #ifndef __cplusplus
 #if __STDC_VERSION__ >= 202311L
@@ -548,6 +585,10 @@ typedef struct {
 } QodecArgumentValue_Boolean_Body;
 
 typedef struct {
+  QodecBlockLabels labels;
+} QodecArgumentValue_Group_Body;
+
+typedef struct {
   QodecArgumentValue_Tag tag;
   union {
     QodecArgumentValue_Qubit_Body qubit;
@@ -558,6 +599,7 @@ typedef struct {
     QodecArgumentValue_StringList_Body string_list;
     QodecArgumentValue_Readout_Body readout;
     QodecArgumentValue_Boolean_Body boolean;
+    QodecArgumentValue_Group_Body group;
   };
 } QodecArgumentValue;
 
@@ -604,15 +646,21 @@ typedef struct {
 } QodecSelectConstraint;
 
 /**
- * Selection patterns over a call's own flags, in compressed-sparse-row form.
+ * One choice in a call's `select`, in compressed-sparse-row form.
  *
  * Pattern `pattern_index` uses the borrowed range
  * `constraints[offsets[pattern_index] .. offsets[pattern_index + 1]]`.
- * A pattern matches when every constraint matches; selection matches when any
- * pattern matches. `count == 0` imposes no constraint.
+ * A pattern matches when every constraint matches. An unmapped call's choice
+ * holds one pattern over its flags. A mapped call's choice holds one pattern
+ * per stripe, in stripe order, and matches when every stripe's flags match
+ * its pattern.
  * Do not read offsets when `count == 0` or constraints when `total == 0`.
  */
 typedef struct {
+  /**
+   * Whether this choice lists one pattern per stripe, the form a mapped call uses.
+   */
+  bool per_stripe;
   /**
    * How many patterns there are.
    */
@@ -629,6 +677,21 @@ typedef struct {
    * Total number of constraints. Zero when `count == 0`; otherwise `offsets[count]`.
    */
   size_t total;
+} QodecSelectChoice;
+
+/**
+ * Selection choices over a call's own flags. Selection matches when any
+ * choice matches; `count == 0` imposes no constraint.
+ */
+typedef struct {
+  /**
+   * How many choices there are.
+   */
+  size_t count;
+  /**
+   * The choices; null when `count` is zero.
+   */
+  const QodecSelectChoice *items;
 } QodecSelect;
 
 /**
@@ -641,7 +704,7 @@ typedef struct {
   const char *mnemonic;
   /**
    * Blocks in the instruction's declared operand order. Each `name` is null;
-   * its value is a numeric label (`Qubit`) or a named label (`Text`).
+   * its value is a label (`Qubit` or `Text`) or a mapped operand column (`Group`).
    */
   QodecArguments operands;
   /**
@@ -650,7 +713,7 @@ typedef struct {
    */
   QodecArguments arguments;
   /**
-   * Selection patterns over this call's flags; empty when no selection is specified.
+   * Selection choices over this call's flags; empty when no selection is specified.
    */
   QodecSelect select;
 } QodecInstructionCall;
@@ -869,9 +932,11 @@ typedef struct {
   QodecStrings readout_names;
   /**
    * Number of `observe` outcomes declared by the implemented instruction.
-   * For `readout_index < readouts.count`, `readout_index >= observe_count`
-   * identifies a flag. An incomplete draft may declare fewer readouts than
-   * outcomes, so this can exceed `readouts.count`.
+   * For a mapped instruction, the gadget implements one application of the
+   * action, so this counts one stripe's outcomes. A readout at an index
+   * greater than or equal to `observe_count` is a flag. An incomplete draft
+   * may declare fewer readouts than outcomes, so this can exceed
+   * `readouts.count`.
    */
   size_t observe_count;
   /**

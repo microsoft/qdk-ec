@@ -310,6 +310,7 @@ mod tests {
             blocks: Vec::new(),
             instructions: vec![Instruction {
                 mnemonic: "idle".to_owned(),
+                map: false,
                 description: String::new(),
                 inputs: Vec::new(),
                 outputs: Vec::new(),
