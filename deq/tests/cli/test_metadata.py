@@ -98,6 +98,15 @@ def test_metadata_survives_nested_calls_repeats_and_composition():
     check_outputs(artifacts.library, static_jit_compiler(artifacts.library))
 
 
+def test_override_decorator_is_supported_on_all_metadata_targets():
+    from deq.transpiler.jit_annotate import annotate
+
+    source = parse(SOURCE.replace("@METADATA(", "@METADATA_OVERRIDE("))
+    for parsed in (source, parse(annotate(source, loss_model=NoLossModel()))):
+        artifacts = transpile_program(parsed, "Main")
+        check_outputs(artifacts.library, static_jit_compiler(artifacts.library))
+
+
 def test_annotation_roundtrip_retains_custom_metadata():
     from deq.transpiler.jit_annotate import annotate
 
@@ -228,13 +237,109 @@ def test_invalid_metadata_is_not_silently_discarded(annotation):
         parse(f"{annotation} GADGET G {{ R 0 M 0 }}")
 
 
-def test_tool_metadata_keys_are_not_reserved():
+@pytest.mark.parametrize("key", ["loss_strategy", "private_gadgets"])
+@pytest.mark.parametrize("target", [
+    "PROGRAM Main {}",
+    "GADGET G { R 0 M 0 }",
+    "CODE C [[1,1]] { LOGICAL X0 Z0 }",
+])
+def test_compiler_metadata_requires_explicit_override(key, target):
+    with pytest.raises((ValueError, SyntaxError), match=f"{key}.*METADATA_OVERRIDE"):
+        parse(f'@METADATA({key}="custom") {target}')
+
+
+def test_constructed_ast_cannot_bypass_compiler_metadata_protection():
+    import deqagram
+
+    source = deqagram.parse('''
+GADGET G { R 0 M 0 }
+@METADATA(loss_strategy="custom")
+PROGRAM Main { G() }
+''')
+    with pytest.raises(ValueError, match="loss_strategy.*METADATA_OVERRIDE"):
+        transpile_program(source, "Main")
+
+
+def test_explicit_metadata_override_reaches_native_formats_without_runtime_opt_in():
+    from deq.cli.simulate import _resolve_jit_loss_config
+    from deq.transpiler.jit_annotate import annotate
+
+    source = parse('''
+@METADATA(timing={})
+@METADATA_OVERRIDE(loss_strategy="custom", private_gadgets=[])
+GADGET G { R 0 M 0 }
+@METADATA_OVERRIDE(loss_strategy="custom")
+PROGRAM Main { G() }
+''')
+    for parsed in (source, parse(annotate(source, loss_model=NoLossModel()))):
+        artifacts = transpile_program(parsed, "Main")
+        compiled = static_jit_compiler(artifacts.library)
+        expected = {"timing": {}, "loss_strategy": "custom", "private_gadgets": []}
+        assert annotations(artifacts.library.gadget_types[0].base) == expected
+        assert annotations(compiled.gadget_types[0]) == expected
+        assert annotations(artifacts.library)["loss_strategy"] == "custom"
+        assert annotations(compiled)["loss_strategy"] == "custom"
+        with pytest.raises(ValueError, match="loss-strategy metadata must be an object"):
+            _resolve_jit_loss_config(artifacts.library, None)
+
+
+def test_metadata_override_survives_repeat_and_subprogram_inheritance():
+    from deq.transpiler.jit_annotate import annotate
+
+    source = parse('''
+GADGET G { R 0 M 0 }
+@METADATA_OVERRIDE(loss_strategy="definition")
+PROGRAM Sub { G() }
+PROGRAM Main {
+    @METADATA_OVERRIDE(loss_strategy="loop", private_gadgets=["custom"])
+    REPEAT 2 {
+        @METADATA_OVERRIDE(loss_strategy="call")
+        Sub()
+        G()
+    }
+}
+''')
+    for parsed in (source, parse(annotate(source, loss_model=NoLossModel()))):
+        library = transpile_program(parsed, "Main").library
+        expected = [
+            {"loss_strategy": value, "private_gadgets": ["custom"]}
+            for value in ("call", "loop", "call", "loop")
+        ]
+        assert [annotations(item.gadget) for item in library.program] == expected
+        assert [annotations(item.gadget) for item in static_jit_compiler(library).program
+                if item.WhichOneof("create") == "gadget"] == expected
+
+
+@pytest.mark.parametrize("annotation", [
+    '@METADATA_OVERRIDE',
+    '@METADATA_OVERRIDE(key=1) @METADATA(key=2)',
+    '@METADATA_OVERRIDE(loss_strategy="a", loss_strategy="b")',
+    '@METADATA_OVERRIDE(key=1e999)',
+])
+def test_invalid_metadata_override_is_not_ignored(annotation):
+    with pytest.raises((ValueError, SyntaxError), match="METADATA"):
+        parse(f"{annotation} GADGET G {{ R 0 M 0 }}")
+
+
+def test_override_on_logical_observables_roundtrips():
+    from deq.transpiler.jit_annotate import annotate
+
+    source = parse('''
+CODE C [[1,1]] { @METADATA_OVERRIDE(loss_strategy="custom") LOGICAL X0 Z0 }
+''')
+    for parsed in (source, parse(annotate(source, loss_model=NoLossModel()))):
+        library = build_jit_library(parsed, jobs=1, loss_model=NoLossModel())
+        assert all(annotations(item) == {"loss_strategy": "custom"}
+                   for item in library.port_types[0].base.observables)
+
+
+def test_unrelated_tool_metadata_remains_flat():
     artifacts = transpile_program(parse('''
-@METADATA(timing={}, loss_strategy="custom", private_gadgets=[])
+@METADATA(timing={}, custom="value")
 GADGET G { R 0 M 0 }
 PROGRAM Main { G() }
 '''), "Main")
-    expected = {"timing": {}, "loss_strategy": "custom", "private_gadgets": []}
+    expected = {"timing": {}, "custom": "value"}
     compiled = static_jit_compiler(artifacts.library)
     assert annotations(artifacts.library.gadget_types[0].base) == expected
     assert annotations(compiled.gadget_types[0]) == expected

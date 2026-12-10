@@ -10,6 +10,8 @@ from google.protobuf.json_format import MessageToDict
 from google.protobuf.struct_pb2 import Struct
 
 MetadataValue = Union[None, bool, str, int, float, list["MetadataValue"], dict[str, "MetadataValue"]]
+METADATA_DECORATORS = frozenset({"METADATA", "METADATA_OVERRIDE"})
+COMPILER_METADATA_KEYS = frozenset({"loss_strategy", "private_gadgets"})
 
 
 def _value(value: object) -> MetadataValue:
@@ -52,20 +54,35 @@ def _literal(value: MetadataValue) -> DecoratorArgValue:
 def metadata_from(decorators: Sequence[Decorator]) -> dict[str, MetadataValue]:
     result: dict[str, MetadataValue] = {}
     for decorator in decorators:
-        if decorator.name != "METADATA":
+        if decorator.name not in METADATA_DECORATORS:
             continue
         if not decorator.arguments:
-            raise ValueError("@METADATA requires at least one keyword argument: key=value")
+            raise ValueError(f"@{decorator.name} requires at least one keyword argument: key=value")
         for argument in decorator.arguments:
             if not isinstance(argument, KeywordArg):
                 raise ValueError("@METADATA accepts only keyword arguments: key=value")
             key = argument.key
             if not isinstance(key, str) or not key:
                 raise ValueError("@METADATA requires a nonempty string key")
+            if decorator.name == "METADATA" and key in COMPILER_METADATA_KEYS:
+                raise ValueError(
+                    f"@METADATA key {key!r} is compiler-owned; use @METADATA_OVERRIDE "
+                    "only to intentionally replace compiler configuration"
+                )
             if key in result:
                 raise ValueError(f"duplicate @METADATA key {key!r} on the same target")
             result[key] = _value(argument.value)
     return result
+
+
+def _decorators(values: dict[str, MetadataValue]) -> list[Decorator]:
+    return [
+        Decorator(
+            "METADATA_OVERRIDE" if key in COMPILER_METADATA_KEYS else "METADATA",
+            (KeywordArg(key, _literal(value)),),
+        )
+        for key, value in values.items()
+    ]
 
 
 def inherited_decorators(
@@ -73,18 +90,18 @@ def inherited_decorators(
 ) -> list[Decorator]:
     values = defaults | metadata_from(decorators)
     return [
-        *(decorator for decorator in decorators if decorator.name != "METADATA"),
-        *(Decorator("METADATA", (KeywordArg(key, _literal(value)),)) for key, value in values.items()),
+        *(decorator for decorator in decorators if decorator.name not in METADATA_DECORATORS),
+        *_decorators(values),
     ]
 
 
 def has_metadata(body: Sequence[object]) -> bool:
     return any(
-        any(decorator.name == "METADATA" for decorator in getattr(item, "decorators", ()))
+        any(decorator.name in METADATA_DECORATORS for decorator in getattr(item, "decorators", ()))
         or isinstance(item, RepeatBlock) and has_metadata(item.body)
         for item in body
     )
 
 
 def decorators_from_metadata(metadata: Struct) -> list[Decorator]:
-    return [Decorator("METADATA", (KeywordArg(key, _literal(value)),)) for key, value in MessageToDict(metadata).items()]
+    return _decorators(MessageToDict(metadata))

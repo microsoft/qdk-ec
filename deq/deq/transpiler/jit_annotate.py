@@ -35,7 +35,7 @@ Transformations applied
 
 from typing import Iterable, Sequence
 
-from deq.circuit.metadata import decorators_from_metadata
+from deq.circuit.metadata import METADATA_DECORATORS, decorators_from_metadata
 from decimal import Decimal
 from deqagram import (
     CheckStatement,
@@ -450,7 +450,7 @@ def _annotate_gadget(
         for simulation_instruction in simulation_only_by_boundary.get(body_index, ()):
             lines.extend(_render_decorated_instruction(simulation_instruction))
         if isinstance(stmt, ReadoutStatement):
-            lines.extend(f"    {decorator}" for decorator in stmt.decorators if decorator.name == "METADATA")
+            lines.extend(f"    {decorator}" for decorator in stmt.decorators if decorator.name in METADATA_DECORATORS)
             comment = _format_propagation_comment(
                 propagation,
                 readout_counter,
@@ -459,7 +459,7 @@ def _annotate_gadget(
             lines.append(f"    {_render_readout_statement(stmt, comment)}")
             readout_counter += 1
         elif isinstance(stmt, ErrorStatement):
-            lines.extend(f"    {decorator}" for decorator in stmt.decorators if decorator.name == "METADATA")
+            lines.extend(f"    {decorator}" for decorator in stmt.decorators if decorator.name in METADATA_DECORATORS)
             error_index = declared_error_index_by_body[body_index]
             lines.append(f"    {_render_error_statement(stmt)}  # E{error_index}")
         else:
@@ -691,7 +691,7 @@ def _render_instruction(
     decode_visible = not simulate_only
     lines: list[str] = []
     if simulation_visible:
-        lines.extend(f"    {decorator}" for decorator in stmt.decorators if decorator.name == "METADATA")
+        lines.extend(f"    {decorator}" for decorator in stmt.decorators if decorator.name in METADATA_DECORATORS)
         lines.extend(("    @SIMULATE_ONLY", f"    {stmt}"))
     if decode_visible and is_noisy_measurement:
         clean = Instruction(
@@ -700,7 +700,7 @@ def _render_instruction(
             arguments=[],
             targets=list(stmt.targets),
         )
-        lines.extend(f"    {decorator}" for decorator in stmt.decorators if decorator.name == "METADATA")
+        lines.extend(f"    {decorator}" for decorator in stmt.decorators if decorator.name in METADATA_DECORATORS)
         lines.extend(("    @DECODE_ONLY", f"    {clean}"))
     elif decode_only and is_noise_channel:
         lines.extend(
@@ -879,7 +879,7 @@ def _format_propagate_statements(
 
 
 def _render_input_or_output(port: InputPort | OutputPort, keyword: str) -> str:
-    prefix = "".join(f"    {decorator}\n" for decorator in port.decorators if decorator.name == "METADATA")
+    prefix = "".join(f"    {decorator}\n" for decorator in port.decorators if decorator.name in METADATA_DECORATORS)
     indices = " ".join(str(i) for i in port.qubit_indices)
     if indices:
         return prefix + f"    {keyword} {port.code_name} {indices}"

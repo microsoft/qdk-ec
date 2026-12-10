@@ -269,6 +269,28 @@ Statements without a record to carry metadata, such as corrections and
 assertions, reject it. Keys must be identifiers; prefix yours with your tool's
 name to avoid collisions with other tools.
 
+The compiler-owned keys `loss_strategy` and `private_gadgets` are protected:
+regular `@METADATA` rejects them on every target, including programmatically
+constructed definitions. Other keys stay flat in the destination metadata;
+they are not moved into a namespace.
+
+Use `@METADATA_OVERRIDE(key=value, ...)` only when intentionally replacing
+compiler-owned data, for example for a custom consumer with configuration the
+current compiler does not support:
+
+```deq
+@METADATA_OVERRIDE(loss_strategy={"custom_consumer": "future_strategy"})
+PROGRAM CustomRun {}
+```
+
+This opt-in writes the supplied value unchanged (replacing the entire value at
+that key), including unsupported configuration. It does **not** make the current
+runtime support that configuration: built-in consumers may reject it. Both
+decorators use the same value validation and inheritance rules; duplicate keys
+on one target are rejected even across the two forms. Explicit overrides survive
+inheritance and annotation/reparse, with compiler-owned keys rendered using
+`@METADATA_OVERRIDE`.
+
 ### What the Transpiler Produces
 
 Run the JIT transpiler:
