@@ -188,7 +188,14 @@ impl WorkerTrace {
         result
     }
 
+    /// Collect thread resources only for explicitly enabled system diagnostics.
     pub(crate) fn resources(&mut self, stage: &'static str) {
+        #[cfg(feature = "cli")]
+        if !crate::misc::fastrace::system_diagnostics_enabled() {
+            return;
+        }
+        #[cfg(all(test, feature = "cli"))]
+        tests::RESOURCE_SAMPLES.with(|samples| samples.set(samples.get() + 1));
         #[cfg(all(feature = "cli", target_os = "linux"))]
         if let Some(active) = &mut self.active {
             // getrusage writes a plain C record and samples only this worker thread.

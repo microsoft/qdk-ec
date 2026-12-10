@@ -1,6 +1,78 @@
 use super::*;
 
 #[cfg(feature = "cli")]
+thread_local! {
+    pub(super) static RESOURCE_SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn solver_resource_sampling_requires_diagnostics() {
+    const CHILD: &str = "DEQ_TEST_SOLVER_RESOURCES";
+    if std::env::var_os(CHILD).is_some() {
+        let output = tempfile::NamedTempFile::new().unwrap();
+        crate::misc::fastrace::set_reporter(
+            crate::misc::fastrace::FileReporter::new(output.path().to_str().unwrap()),
+            fastrace::collector::Config::default(),
+        );
+        let diagnostics = crate::misc::fastrace::system_diagnostics_enabled();
+        let mut trace = WorkerTrace::root("solver_resources", true);
+        assert_eq!(trace.measure_solver(|| 42), 42);
+        assert_eq!(RESOURCE_SAMPLES.get(), if diagnostics { 2 } else { 0 });
+        if let Some(active) = &trace.active {
+            let offset = |name| {
+                active
+                    .properties
+                    .iter()
+                    .find(|(key, _)| key == name)
+                    .unwrap()
+                    .1
+                    .parse::<u128>()
+                    .unwrap()
+            };
+            assert!(offset("solver_started_offset_ns") <= offset("solver_returned_offset_ns"));
+            let resource_properties: Vec<_> = active
+                .properties
+                .iter()
+                .filter(|(key, _)| key.starts_with("solver_start_") || key.starts_with("solver_end_"))
+                .collect();
+            #[cfg(target_os = "linux")]
+            if diagnostics {
+                assert_eq!(resource_properties.len(), 14);
+                assert!(resource_properties.iter().any(|(key, _)| key == "solver_start_user_us"));
+                assert!(resource_properties.iter().any(|(key, _)| key == "solver_end_system_us"));
+            } else {
+                assert!(resource_properties.is_empty());
+            }
+            #[cfg(not(target_os = "linux"))]
+            assert!(resource_properties.is_empty());
+        } else {
+            assert!(crate::misc::fastrace::latency_only() && !diagnostics);
+        }
+        return;
+    }
+    for (mode, diagnostics) in [("full", "0"), ("full", "1"), ("latency", "0"), ("latency", "1")] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "decoder::worker_trace::tests::solver_resource_sampling_requires_diagnostics",
+            ])
+            .env(CHILD, "1")
+            .env("DEQ_TRACE_MODE", mode)
+            .env("DEQ_TRACE_DIAGNOSTICS", diagnostics)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{mode}, diagnostics={diagnostics}: child exited with {}:\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
+#[cfg(feature = "cli")]
 #[test]
 fn lossless_worker_sampling_is_explicit_and_deterministic() {
     const CHILD: &str = "DEQ_TEST_WORKER_SAMPLING";
