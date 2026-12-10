@@ -98,6 +98,16 @@ impl WindowSpan {
         self.record_timing(name);
         self.span.add_event(Event::new(name));
     }
+
+    /// Classify only successfully committed windows; missing counts preserve failure diagnostics.
+    fn committed_readouts(&mut self, count: usize) {
+        #[cfg(feature = "cli")]
+        if let Some(record) = self.direct.as_mut() {
+            record.property("readout_count", count.to_string());
+            return;
+        }
+        self.span.add_property(|| ("readout_count", count.to_string()));
+    }
 }
 
 #[cfg(feature = "cli")]
@@ -239,7 +249,7 @@ impl WindowCoordinator {
         let missing = |entity: &'static str, id: u64| {
             move || Status::internal(format!("window centered at gid={center_gid}: missing {entity} for id={id}"))
         };
-        let span = WindowSpan::new(center_gid, commit_region, window);
+        let mut span = WindowSpan::new(center_gid, commit_region, window);
 
         // first wait for all the outcomes to be loaded to make sure that their check
         // models and error models are completely loaded
@@ -299,8 +309,10 @@ impl WindowCoordinator {
         if committing_cids.is_empty() {
             let gadgets = self.gadgets.write().await;
             let mut tracker = self.pauli_frame_tracker.lock().await;
+            let mut readout_count = 0;
             for &cgid in commit_region {
                 let pauli_frame_gadget = tracker.gadgets.get(&cgid).ok_or_else(missing("pauli-frame gadget", cgid))?;
+                readout_count += pauli_frame_gadget.num_readouts();
                 let residual = BitVec::zeros(pauli_frame_gadget.num_output_observables());
                 let readout_flips = BitVec::zeros(pauli_frame_gadget.num_readouts());
                 for (update_gid, pauli_frame) in tracker.load_correction(cgid, residual, readout_flips) {
@@ -328,6 +340,7 @@ impl WindowCoordinator {
             span.add_property(|| ("cid", "None"));
             drop(tracker);
             drop(gadgets);
+            span.committed_readouts(readout_count);
             return Ok(());
         }
 
@@ -587,19 +600,20 @@ impl WindowCoordinator {
         span.add_property(|| ("parity_factor", format!("{selected_errors:?}")));
 
         // update the outcomes of the check models, mark Committed, and release buffer
-        self.update_pauli_frame(
-            center_gid,
-            commit_region,
-            committing_cids,
-            window,
-            &parity_factor,
-            &errors,
-            &correction_weights,
-            &relative_program,
-            &mapping,
-            &selected_error_models,
-        )
-        .await;
+        let readout_count = self
+            .update_pauli_frame(
+                center_gid,
+                commit_region,
+                committing_cids,
+                window,
+                &parity_factor,
+                &errors,
+                &correction_weights,
+                &relative_program,
+                &mapping,
+                &selected_error_models,
+            )
+            .await;
         span.timed_event("pauli_frame_updated");
 
         if self.config.forced_gap_strategy == ForcedGapStrategy::Eager
@@ -607,6 +621,7 @@ impl WindowCoordinator {
         {
             self.complete_eager_scores(&logical_targets, &problem).await;
         }
+        span.committed_readouts(readout_count);
         Ok(())
     }
 
@@ -623,7 +638,7 @@ impl WindowCoordinator {
         relative_program: &RelativeProgram,
         mapping: &RelativeMapping,
         error_models: &HashMap<u64, ErrorModel>,
-    ) {
+    ) -> usize {
         let error_model_types = self.error_model_types.read().await;
         let mut gadgets = self.gadgets.write().await;
         let mut check_models = self.check_models.write().await;
@@ -632,8 +647,10 @@ impl WindowCoordinator {
         // initialize per-gadget residual and readout_flips accumulators
         let mut gadget_residuals: HashMap<u64, BitVec> = HashMap::new();
         let mut gadget_readout_flips: HashMap<u64, BitVec> = HashMap::new();
+        let mut readout_count = 0;
         for &commit_gid in commit_region {
             let pauli_frame_gadget = tracker.gadgets.get(&commit_gid).unwrap();
+            readout_count += pauli_frame_gadget.num_readouts();
             gadget_residuals.insert(commit_gid, BitVec::zeros(pauli_frame_gadget.num_output_observables()));
             gadget_readout_flips.insert(commit_gid, BitVec::zeros(pauli_frame_gadget.num_readouts()));
         }
@@ -737,6 +754,7 @@ impl WindowCoordinator {
                 g.state.send_replace(state);
             }
         }
+        readout_count
     }
 
     fn global_subgraph_of(mapping: &RelativeMapping, errors: &ProjectedErrors, subgraph: &[u64]) -> Vec<(u64, u64)> {

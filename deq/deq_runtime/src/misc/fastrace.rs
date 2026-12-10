@@ -2,6 +2,8 @@
 //!
 //! The `cli` feature enables fastrace spans and events; `FileReporter` exports them.
 //! Register reporters through `set_reporter` to enable optional decoder worker timing.
+//! Latency mode omits successful windows with no committed logical readouts, but retains
+//! unknown or failed windows and sampled diagnostics.
 //! Without `cli`, span and event shims discard tracing calls.
 
 #[cfg(feature = "cli")]
@@ -141,7 +143,6 @@ mod inner {
 
     pub struct FileReporter {
         writer: Arc<FileWriter>,
-        latency_only: bool,
     }
 
     impl FileReporter {
@@ -173,7 +174,7 @@ mod inner {
                 worker: Some(worker),
                 failed,
             });
-            Self { writer, latency_only }
+            Self { writer }
         }
     }
 
@@ -186,17 +187,7 @@ mod inner {
     }
 
     impl Reporter for FileReporter {
-        fn report(&mut self, mut spans: Vec<fastrace::prelude::SpanRecord>) {
-            if self.latency_only {
-                spans.retain(|span| match span.name.as_ref() {
-                    "static_simulator" | "jit_static_simulator" => true,
-                    "decode_window" => !span
-                        .properties
-                        .iter()
-                        .any(|(key, value)| key == "readout_count" && value == "0"),
-                    _ => false,
-                });
-            }
+        fn report(&mut self, spans: Vec<fastrace::prelude::SpanRecord>) {
             self.writer
                 .send(WriteCommand::Spans(spans))
                 .expect("timing trace writer stopped");
@@ -216,7 +207,12 @@ mod inner {
                 WriteCommand::Spans(spans) => {
                     for span in spans {
                         let mut record = convert(span);
-                        if latency_only {
+                        if latency_only
+                            && matches!(
+                                record.name.as_str(),
+                                "static_simulator" | "jit_static_simulator" | "decode_window"
+                            )
+                        {
                             record.properties.retain(|property| {
                                 matches!(
                                     property.key.as_str(),
@@ -227,16 +223,11 @@ mod inner {
                                 .events
                                 .retain(|event| matches!(event.name.as_str(), "start_decoding" | "process_result"));
                         }
-                        let content = TraceFile { spans: vec![record] };
-                        buffer.clear();
-                        content.encode(&mut buffer).unwrap();
-                        writer.write_all(&buffer)?;
+                        write_record(&mut writer, &mut buffer, record, latency_only)?;
                     }
                 }
                 WriteCommand::Record(record) => {
-                    buffer.clear();
-                    TraceFile { spans: vec![record] }.encode(&mut buffer).unwrap();
-                    writer.write_all(&buffer)?;
+                    write_record(&mut writer, &mut buffer, record, latency_only)?;
                 }
                 WriteCommand::Flush(completed) => {
                     writer.flush()?;
@@ -245,6 +236,28 @@ mod inner {
             }
         }
         writer.flush()
+    }
+
+    fn write_record(
+        writer: &mut impl Write,
+        buffer: &mut Vec<u8>,
+        record: SpanRecord,
+        latency_only: bool,
+    ) -> io::Result<()> {
+        // Unknown and failed windows remain diagnostic records, not proven zero-readout observations.
+        if latency_only
+            && record.name == "decode_window"
+            && record
+                .properties
+                .iter()
+                .any(|property| property.key == "readout_count" && property.value == "0")
+            && !record.properties.iter().any(|property| property.key == "error")
+        {
+            return Ok(());
+        }
+        buffer.clear();
+        TraceFile { spans: vec![record] }.encode(&mut *buffer).unwrap();
+        writer.write_all(buffer)
     }
 
     pub(super) fn flush_file_writer() {
@@ -592,11 +605,18 @@ mod inner {
                 ],
                 ..Default::default()
             };
+            let mut failed_window = window("0");
+            failed_window.properties.push(("error".into(), "cancelled".into()));
             reporter.report(vec![
                 window("0"),
                 window("2"),
                 fastrace::collector::SpanRecord {
                     name: "decoder_job".into(),
+                    properties: vec![("worker_sample_rate".into(), "4".into())],
+                    events: vec![fastrace::collector::EventRecord {
+                        name: "solver_started".into(),
+                        ..Default::default()
+                    }],
                     ..Default::default()
                 },
                 fastrace::collector::SpanRecord {
@@ -609,13 +629,21 @@ mod inner {
                     }],
                     ..Default::default()
                 },
+                failed_window,
+                fastrace::collector::SpanRecord {
+                    name: "decode_window".into(),
+                    ..Default::default()
+                },
             ]);
             flush_sender(&reporter.writer);
             let trace = TraceFile::decode(std::fs::read(output.path()).unwrap().as_slice()).unwrap();
-            assert_eq!(trace.spans.len(), 2);
+            assert_eq!(trace.spans.len(), 5);
             assert_eq!(trace.spans[0].properties.len(), 4);
-            assert_eq!(trace.spans[1].properties.len(), 1);
-            assert_eq!(trace.spans[1].events[0].timestamp_unix_ns, 100);
+            assert_eq!(trace.spans[1].properties[1].key, "worker_sample_rate");
+            assert_eq!(trace.spans[1].events[0].name, "solver_started");
+            assert_eq!(trace.spans[2].properties.len(), 1);
+            assert_eq!(trace.spans[2].events[0].timestamp_unix_ns, 100);
+            assert!(trace.spans[3].properties.iter().any(|property| property.key == "error"));
         }
 
         #[test]
