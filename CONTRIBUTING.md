@@ -100,31 +100,112 @@ WASM builds and deq-runtime's Windows ARM64 exclusion are unchanged.
 
 ## Pull Request Process
 
-1. Fork the repository and create your branch from `main`
+1. Fork the repository and create your branch from `development`
 2. Make your changes and ensure tests pass
 3. Update documentation as needed
 4. Run `cargo fmt` and `cargo clippy-all` to ensure code quality
-5. Submit a pull request with a clear description of your changes
+5. Submit a pull request targeting `development` with a clear description of your changes
+
+`main` remains the default branch, so check the base branch when opening a PR.
+Use the [development compare page](https://github.com/microsoft/qdk-ec/compare/development?expand=1)
+and select your branch or fork as the head.
 
 ### Merging
 
-- The author merges their own pull request once it is approved and the
-  required checks pass. An approval means the change may be merged. It does
-  not mean the reviewer will merge it.
-- The latest push must be approved by someone other than the person who
-  pushed it. Approvals are not dismissed by a new push, but pushing after
-  approval requires another approval before merging.
+- The author merges their own pull request once the required checks pass and
+  any required review is complete. An approval means the change may be merged.
+  It does not mean the reviewer will merge it.
+- PRs into `development` require CI and one maintainer approval. If your policy
+  setup permits maintainer self-review, use that configuration for this branch.
+- PRs into `main` require a code-owner review and approval of the latest push
+  by someone other than the person who pushed it. Approvals are not dismissed
+  by a new push, but pushing after approval requires another approval before
+  merging.
 - If the author lacks write access, a maintainer merges after the author
   confirms the pull request is ready.
 - A reviewer who wants to merge someone else's pull request should ask the
   author first.
 - For stacked pull requests, the author merges them in order, from the bottom
   of the stack up, and updates the remaining ones after each merge.
-- Pull requests are squash-merged, and the pull request title becomes the
-  commit title.
+- Squash-merge feature PRs into `development`; the PR title becomes the commit
+  title. Use a merge commit, not squash or rebase, for `development` into `main`.
 - Workflows on pull requests from forks may need approval before they run,
   and again after each push. Anyone with write access can approve them.
   Review the changes first, because approved runs execute the fork's code.
+
+### Promoting Development to Main
+
+Open a [PR from development into main](https://github.com/microsoft/qdk-ec/compare/main...development?expand=1)
+when a batch of changes is ready for review. This promotion PR must pass CI and
+the required main-branch review. Its description should summarize the changes
+and link the included PRs. Merging it does not publish packages or create a release.
+
+Use **Create a merge commit** and keep `development`. The merge records which
+development commits main contains, so the next promotion shows only new changes.
+Squashing or rebasing this long-lived branch into main loses that shared history
+and can make later PRs show already-merged commits or repeat conflicts. Do not
+reset, force-push, or delete development to synchronize the branches.
+
+The `Main PR source` check permits only this repository's `development` branch
+as the source of a PR into main. A fork's branch with the same name is not
+accepted. Emergency fixes take the same path: merge the fix into development,
+then promptly open or update a promotion PR for the required review.
+
+Dependabot version updates target development. Dependabot security updates
+still target the default branch, main, and have no source-gate exception.
+Retarget a security PR to development when its change applies there, or carry
+the fix into a new development-targeted PR. Verify the resulting diff and tests,
+then promote the fix promptly. Close a superseded PR with a link to its
+replacement and confirm the security alert is resolved after the fix reaches main.
+
+Publishing remains manual through the existing
+[Azure pipeline](.ado/publish.yaml). Select a reviewed main commit or release
+tag when publishing; a successful development build is not release approval.
+
+### Administrator Setup
+
+These settings are not applied by the workflow files. Confirm with the policy
+owner that development PRs must have one maintainer approval and may permit
+maintainer self-review.
+
+1. Keep `main` as the default branch. Enable both squash merging and merge
+   commits in repository settings.
+2. Create a ruleset targeting `refs/heads/development`. Require a PR with one
+   approving review and no required code-owner or latest-push approval.
+   Scope required reviewers to maintainers. If your policy setup permits
+   maintainer self-review, configure that allowance for this branch.
+   Block branch deletion and force pushes, and require these existing GitHub
+   Actions checks:
+   - `Test - macos-latest - stable`
+   - `Test - ubuntu-latest - stable`
+   - `Test - windows-latest - stable`
+3. Keep the existing organization review rules and repository CI requirements
+   for main. Add `Main PR source` as a required check from GitHub Actions only
+   after the workflow has run and the check is available. The action does not
+   prevent merging unless this check is required.
+4. Configure allowed merge methods in branch-specific PR rulesets: squash only
+   for development, merge commits only for main. Main's additional ruleset must
+   retain the inherited review requirements. Do not require linear history on
+   main, because that would prohibit merge commits.
+5. Do not add routine bypasses for authors, bots, labels, or emergency fixes.
+   Verify that development cannot be deleted automatically after a promotion;
+   disable automatic head-branch deletion if its protection does not prevent it.
+
+Roll out in this order:
+
+1. Create development at the current main commit. Before the first promotion,
+   protect it from deletion or disable automatic head-branch deletion.
+2. Land these workflow, Dependabot, and documentation changes through a reviewed
+   development-to-main PR, using a merge commit. Do not require `Main PR source`
+   before the workflow is installed and its check is available.
+3. Merge main back into development through a PR so development also contains
+   the reviewed setup. Verify CI runs on a PR targeting development.
+4. Run the source check on main-targeted PRs, then make it required: this
+   repository's development branch must pass; another branch or a fork's
+   development branch must fail. Retargeting a PR must trigger the check again.
+5. Verify the final rulesets, required checks, permitted merge methods, and
+   deletion protection. Retarget existing ordinary main-targeted PRs with their
+   authors; do not assume changing this documentation updates open PRs.
 
 ## Contributor License Agreement (CLA)
 
