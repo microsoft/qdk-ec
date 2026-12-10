@@ -4,6 +4,44 @@ use super::*;
 use futures_util::StreamExt as _;
 
 #[tokio::test]
+async fn batch_error_releases_pending_decodes_and_terminates_the_stream() {
+    let coordinator = Arc::new(());
+    let owner = Arc::downgrade(&coordinator);
+    let mut replies = decode_each(
+        &owner,
+        OutcomesBatch {
+            outcomes: (1..=3)
+                .map(|gid| Outcomes {
+                    gid,
+                    ..Default::default()
+                })
+                .collect(),
+        },
+        |held, outcomes| async move {
+            let _held = held;
+            match outcomes.gid {
+                1 => Ok(tonic::Response::new(Readouts {
+                    gid: 1,
+                    ..Default::default()
+                })),
+                2 => Err(Status::invalid_argument("bad gadget")),
+                _ => std::future::pending().await,
+            }
+        },
+    )
+    .unwrap()
+    .into_inner();
+    drop(coordinator);
+    assert_eq!(replies.next().await.unwrap().unwrap().gid, 1);
+    assert_eq!(
+        replies.next().await.unwrap().unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+    assert!(owner.upgrade().is_none(), "error retained pending decodes");
+    assert!(replies.next().await.is_none());
+}
+
+#[tokio::test]
 async fn decode_batch_streams_each_gadget_as_it_finishes() {
     let coordinator = Arc::new(());
     let batch = OutcomesBatch {
@@ -186,5 +224,56 @@ async fn batch_protocol_round_trips_over_grpc() {
     }
     received.sort_unstable();
     assert_eq!(received, ids);
+    server.shutdown().await.unwrap();
+}
+
+#[cfg(feature = "cli")]
+#[tokio::test]
+async fn local_and_grpc_batch_errors_are_terminal() {
+    use clap::Parser;
+    let server = crate::server::ServerConfigs::try_parse_from(["server", "--coordinator", "naive"])
+        .unwrap()
+        .build_local()
+        .await;
+    let url = server.bind_grpc("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let local = server.coordinator_client();
+    local
+        .load_library(bin::Library {
+            gadget_types: vec![bin::GadgetType {
+                gtype: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let remote = CoordinatorClient::from_endpoint(Endpoint::from_shared(url).unwrap()).await;
+    for client in [local, remote] {
+        client.reset(ResetRequest::default()).await.unwrap();
+        client
+            .execute_batch(vec![bin::Instruction {
+                create: Some(bin::instruction::Create::Gadget(bin::Gadget {
+                    gid: 1,
+                    gtype: 1,
+                    ..Default::default()
+                })),
+            }])
+            .await
+            .unwrap();
+        let mut replies = client
+            .decode_batch(
+                [999, 1]
+                    .into_iter()
+                    .map(|gid| Outcomes {
+                        gid,
+                        outcomes: Some(crate::util::BitVector::default()),
+                        ..Default::default()
+                    })
+                    .collect(),
+            )
+            .await;
+        assert_eq!(replies.next().await.unwrap().unwrap_err().code(), tonic::Code::NotFound);
+        assert!(replies.next().await.is_none());
+    }
     server.shutdown().await.unwrap();
 }

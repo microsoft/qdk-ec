@@ -369,6 +369,8 @@ pub mod coordinator_client {
         }
         /// Decode several gadgets, as `Decode` does for each, and stream one
         /// `Readouts` message per gadget as soon as it is decoded.
+        /// The first decoding error terminates the stream and cancels pending calls.
+        /// Previously delivered results remain valid; other results are not guaranteed.
         pub async fn decode_batch(
             &mut self,
             request: impl tonic::IntoRequest<super::OutcomesBatch>,
@@ -499,6 +501,8 @@ pub mod coordinator_server {
             + 'static;
         /// Decode several gadgets, as `Decode` does for each, and stream one
         /// `Readouts` message per gadget as soon as it is decoded.
+        /// The first decoding error terminates the stream and cancels pending calls.
+        /// Previously delivered results remain valid; other results are not guaranteed.
         async fn decode_batch(
             &self,
             request: tonic::Request<super::OutcomesBatch>,

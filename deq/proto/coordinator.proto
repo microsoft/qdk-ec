@@ -27,6 +27,8 @@ service Coordinator {
   rpc Decode(Outcomes) returns (Readouts);
   // Decode several gadgets, as `Decode` does for each, and stream one
   // `Readouts` message per gadget as soon as it is decoded.
+  // The first decoding error terminates the stream and cancels pending calls.
+  // Previously delivered results remain valid; other results are not guaranteed.
   rpc DecodeBatch(OutcomesBatch) returns (stream Readouts);
   // Inspect current state counts without changing object lifetimes.
   //

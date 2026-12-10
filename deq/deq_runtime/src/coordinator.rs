@@ -86,7 +86,7 @@ pub(crate) async fn execute_each<C: coordinator_server::Coordinator>(
     Ok(tonic::Response::new(ExecuteBatchResponse { ids }))
 }
 
-/// Decode gadgets concurrently as the response stream is polled.
+/// Decode gadgets concurrently, terminating and releasing pending calls on the first error.
 pub(crate) fn decode_each<C, F>(
     this: &std::sync::Weak<C>,
     batch: OutcomesBatch,
@@ -95,6 +95,7 @@ pub(crate) fn decode_each<C, F>(
 where
     F: std::future::Future<Output = Result<tonic::Response<Readouts>, Status>> + Send + 'static,
 {
+    use futures_util::StreamExt as _;
     let coordinator = this
         .upgrade()
         .ok_or_else(|| Status::failed_precondition("DecodeBatch needs a coordinator created through into_shared"))?;
@@ -106,7 +107,11 @@ where
             async move { decoding.await.map(tonic::Response::into_inner) }
         })
         .collect::<futures_util::stream::FuturesUnordered<_>>();
-    Ok(tonic::Response::new(Box::pin(readouts)))
+    let responses = futures_util::stream::try_unfold(readouts, |mut pending| async move {
+        let next = pending.next().await.transpose()?;
+        Ok(next.map(|readouts| (readouts, pending)))
+    });
+    Ok(tonic::Response::new(Box::pin(responses)))
 }
 
 /// One solving problem and one ready preparation per worker; input waits do not consume this budget.
@@ -391,7 +396,8 @@ impl CoordinatorClient {
     /// Decode gadgets and stream each response as it finishes.
     ///
     /// The local call is polled immediately; pending network calls proceed as
-    /// the returned stream is polled. Errors arrive in the stream.
+    /// the returned stream is polled. The first error terminates the stream;
+    /// results not yet delivered are not guaranteed.
     pub async fn decode_batch(&self, outcomes: Vec<Outcomes>) -> ReadoutStream {
         use futures_util::TryStreamExt as _;
         let client = self.clone();
