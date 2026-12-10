@@ -1,0 +1,26 @@
+name: main-pr-source
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
+
+permissions: {}
+
+jobs:
+  source:
+    name: Main PR source
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require this repository's development branch
+        env:
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          if [[ "$HEAD_BRANCH" != development || -z "$HEAD_REPOSITORY" || "$HEAD_REPOSITORY" != "$BASE_REPOSITORY" ]]; then
+            echo "::error::PRs into main must come from this repository's development branch. Target development for feature, dependency, and emergency-fix PRs."
+            exit 1
+          fi

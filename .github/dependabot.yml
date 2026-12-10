@@ -2,6 +2,7 @@ version: 2
 updates:
   # Rust dependencies for the Cargo workspace
   - package-ecosystem: "cargo"
+    target-branch: development
     directory: "/"
     schedule:
       interval: "weekly"
@@ -13,6 +14,7 @@ updates:
 
   # GitHub Actions used in workflows
   - package-ecosystem: "github-actions"
+    target-branch: development
     directory: "/"
     schedule:
       interval: "weekly"
@@ -26,6 +28,7 @@ updates:
 
   # Python packages
   - package-ecosystem: "pip"
+    target-branch: development
     directories:
       - "/binar/bindings/python"
       - "/paulimer/bindings/python"
@@ -42,6 +45,7 @@ updates:
 
   # JavaScript/TypeScript packages
   - package-ecosystem: "npm"
+    target-branch: development
     directories:
       - "/deq/deq/circuit/vscode-deq"
       - "/deq/documents/tutorial/scripts"
