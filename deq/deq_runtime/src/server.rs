@@ -111,7 +111,10 @@ impl ServerConfigs {
 
         if let Some(trace_file) = self.trace.as_ref() {
             #[cfg(feature = "cli")]
-            crate::misc::fastrace::set_reporter(FileReporter::new(trace_file), Config::default());
+            crate::misc::fastrace::set_reporter(
+                FileReporter::new(trace_file),
+                Config::default().report_interval(std::time::Duration::from_millis(10)),
+            );
             #[cfg(not(feature = "cli"))]
             eprintln!("warning: --trace requires the 'fastrace' feature; ignoring trace_file={trace_file}");
         }
@@ -149,7 +152,7 @@ impl ServerConfigs {
 
         let simulator_result = simulator_task.await;
         #[cfg(feature = "cli")]
-        fastrace::flush();
+        crate::misc::fastrace::flush();
         simulator_result.expect("simulator task failed");
     }
 

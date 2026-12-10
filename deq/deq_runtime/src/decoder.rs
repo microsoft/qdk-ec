@@ -5,7 +5,7 @@ use clap::ValueEnum;
 use serde::Serialize;
 use std::sync::Arc;
 pub(crate) use thread_pooling::SharedDecodingHypergraph;
-mod worker_trace;
+pub(crate) mod worker_trace;
 #[cfg(feature = "cli")]
 use tonic::transport::server::Router;
 use tonic::{Request, Status};

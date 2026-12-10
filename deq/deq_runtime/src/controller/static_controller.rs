@@ -321,7 +321,9 @@ impl static_controller_server::StaticController for StaticController {
                     state.pending_readouts[index] = Some(readouts);
                 } else {
                     eager = false;
-                    state.pending_decodes.spawn(decoding);
+                    state
+                        .pending_decodes
+                        .spawn(crate::misc::poll_trace::TracedPolls::new(decoding, gid));
                 }
             }
 
