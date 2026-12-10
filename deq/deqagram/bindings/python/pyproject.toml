@@ -26,5 +26,4 @@ manifest-path = "Cargo.toml"
 # The extension is a submodule of the `deqagram` package; the hand-written
 # package (`deqagram/__init__.py`) re-exports it.
 module-name = "deqagram.deqagram"
-features = ["pyo3/extension-module"]
 python-source = "."

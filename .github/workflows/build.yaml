@@ -12,9 +12,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Test runtime features without enabling Python extension-module linking.
-  DEQ_RUNTIME_TEST_FEATURES: >-
-    cli simulator mwpm mwpf tesseract python dylib relay-bp
 
 jobs:
   test:
@@ -129,10 +126,10 @@ jobs:
         run: |
           cargo test --package deq-runtime --no-default-features --features cli --lib --no-run --profile ci-test
 
-      - name: Test deq-runtime with all runtime features
+      - name: Test deq-runtime with all features
         shell: bash
         run: |
-          cargo test --package deq-runtime --features "$DEQ_RUNTIME_TEST_FEATURES" --profile ci-test
+          cargo test --package deq-runtime --all-features --profile ci-test
 
   # Remove once the main ruleset requires the Rust, Python, and lint checks.
   legacy-test-checks:
@@ -355,7 +352,7 @@ jobs:
       - name: Check clippy
         run: |
           cargo clippy --profile ci-test --workspace --exclude deq-runtime --all-targets --all-features -- -D clippy::pedantic
-          cargo clippy --profile ci-test --package deq-runtime --all-targets --features "$DEQ_RUNTIME_TEST_FEATURES" -- -D warnings
+          cargo clippy --profile ci-test --package deq-runtime --all-targets --all-features -- -D warnings
           cargo clippy --locked --manifest-path qodec/Cargo.toml --profile ci-test --workspace --all-targets --all-features -- -D clippy::pedantic
 
       - name: Build benchmarks

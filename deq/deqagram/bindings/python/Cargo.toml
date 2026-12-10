@@ -15,4 +15,4 @@ test = false
 # links no pyo3.
 deqagram = { path = "../.." }
 # The stable-ABI floor matches deq's minimum Python.
-pyo3 = { version = "0.29", features = ["abi3-py310", "abi3t-py315", "extension-module"] }
+pyo3 = { version = "0.29", features = ["abi3-py310", "abi3t-py315"] }
