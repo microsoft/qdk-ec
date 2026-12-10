@@ -1,0 +1,9 @@
+# Settings for `cargo mutants` in this workspace; see CONTRIBUTING.md.
+profile = "ci-test"
+all_features = true
+# Python bindings are tested through pytest, not `cargo test`.
+exclude_globs = [
+    "binar/bindings/python/**",
+    "paulimer/bindings/python/**",
+    "deq/deqagram/bindings/python/**",
+]

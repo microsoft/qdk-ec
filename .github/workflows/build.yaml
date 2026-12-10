@@ -31,6 +31,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ runner.os == 'Linux' && github.event_name == 'pull_request' && '2' || '1' }}
       
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
@@ -131,10 +132,38 @@ jobs:
         run: |
           cargo test --package deq-runtime --all-features --profile ci-test
 
+      # Mutation checks reuse this job's ci-test build, so they run in place.
+      # HEAD^1 is the base branch commit this PR merge commit was built from.
+      - name: Install cargo-mutants
+        id: cargo-mutants
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-mutants@27.1.0
+
+      - name: Mutate changed Rust code
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        run: git diff HEAD^1 HEAD | cargo mutants --workspace --in-place --in-diff /dev/stdin
+
+      - name: Mutate changed qodec Rust code
+        if: ${{ !cancelled() && steps.cargo-mutants.outcome == 'success' }}
+        working-directory: qodec
+        run: git diff --relative HEAD^1 HEAD | cargo mutants --workspace --in-place --in-diff /dev/stdin
+
+      - name: Upload Rust mutation reports
+        if: ${{ !cancelled() && steps.cargo-mutants.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-mutation-reports
+          path: |
+            mutants.out/
+            qodec/mutants.out/
+          if-no-files-found: ignore
+
   # Remove once the main ruleset requires the Rust, Python, and lint checks.
   legacy-test-checks:
     name: Test - ${{ matrix.os }} - stable
-    needs: [test, python, lint]
+    needs: [test, python, lint, qodec]
     if: always()
     runs-on: ubuntu-latest
     strategy:
@@ -148,6 +177,10 @@ jobs:
           test "${{ needs.python.result }}" = success
           test "${{ needs.lint.result }}" = success
 
+      - name: Require qodec checks to pass on pull requests
+        if: github.event_name == 'pull_request'
+        run: test "${{ needs.qodec.result }}" = success
+
   python:
     name: Python - ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -160,6 +193,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Fetch PR base for mutation checks
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        run: git fetch --no-tags --depth=1 origin "$GITHUB_BASE_REF:refs/remotes/origin/$GITHUB_BASE_REF"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
@@ -284,6 +321,25 @@ jobs:
           (cd paulimer/bindings/python && pytest tests)
           (cd deq/deqagram/bindings/python && pytest tests)
 
+      - name: Test mutation runner
+        run: python -m unittest discover -s tools -p 'test_mutants.py'
+
+      - name: Install pytestmut
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        run: python -m pip install pytestmut==0.1.0
+
+      - name: Mutate changed Python code
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        run: python tools/mutants.py python --base "origin/$GITHUB_BASE_REF"
+
+      - name: Upload Python mutation reports
+        if: always() && runner.os == 'Linux' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-mutation-reports
+          path: target/mutation-reports/*.log
+          if-no-files-found: ignore
+
       - name: Check DEQ wheel dependency upgrade and minimums
         if: runner.os == 'Linux'
         shell: bash
@@ -379,6 +435,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Fetch PR base for mutation checks
+        if: matrix.full && github.event_name == 'pull_request'
+        run: git fetch --no-tags --depth=1 origin "$GITHUB_BASE_REF:refs/remotes/origin/$GITHUB_BASE_REF"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
         with:
@@ -415,11 +475,19 @@ jobs:
           python -m pip install -r requirements-build.txt mypy pytest packaging PyYAML types-PyYAML ipython "stim>=1.16,<2"
           python -m pip install -r qodec/bindings/python/docs/requirements.txt
 
+      - name: Install pytestmut
+        if: matrix.full && github.event_name == 'pull_request'
+        run: python -m pip install pytestmut==0.1.0
+
       - name: qodec Rust gates
         run: python qodec/tools/check.py rust
 
       - name: qodec Python binding gates
         run: python qodec/tools/check.py python
+
+      - name: Mutate changed qodec Python code
+        if: matrix.full && github.event_name == 'pull_request'
+        run: python tools/mutants.py qodec-python --base "origin/$GITHUB_BASE_REF"
 
       - name: qodec documentation gates
         if: matrix.full
@@ -432,6 +500,14 @@ jobs:
       - name: qodec packaging gates
         if: matrix.full
         run: python qodec/tools/check.py packaging
+
+      - name: Upload qodec mutation reports
+        if: always() && matrix.full && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qodec-python-mutation-reports
+          path: target/mutation-reports/*.log
+          if-no-files-found: ignore
 
   qodec-vcpkg:
     name: qodec vcpkg - ${{ matrix.triplet }}

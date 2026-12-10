@@ -27,3 +27,6 @@ manifest-path = "Cargo.toml"
 # package (`deqagram/__init__.py`) re-exports it.
 module-name = "deqagram.deqagram"
 python-source = "."
+
+[tool.pytestmut]
+paths = ["deqagram"]

@@ -55,6 +55,43 @@ cargo test --profile ci-test --workspace --exclude deq-runtime --all-features
 
 Published wheels use `--release`.
 
+## Mutation Testing
+
+Pull requests run mutation tests on changed Rust and Python source. A surviving
+mutant fails the check, and the [build workflow](.github/workflows/build.yaml)
+uploads the reports. Run the same Rust check locally with one command per Cargo
+workspace:
+
+```bash
+cargo install cargo-mutants --version 27.1.0 --locked
+git fetch origin main
+# Some tests load these libraries from target/.
+cargo build --profile ci-test -p deq-decoder-reference-plugin
+cargo build --locked --manifest-path qodec/Cargo.toml --profile ci-test -p qodec-c
+
+git diff origin/main | cargo mutants --workspace --in-place --in-diff /dev/stdin
+(cd qodec && git diff --relative origin/main | cargo mutants --workspace --in-place --in-diff /dev/stdin)
+```
+
+Each workspace's `.cargo/mutants.toml` sets the `ci-test` profile, all
+features, and the Python bindings to skip. Results are written to
+`mutants.out/`. `--in-place` reuses your `target/` build, and edits your
+checkout while it runs, then restores it; do not edit files during the run.
+
+Python runs the full package test suite for each mutant it checks and requires
+a 100% score on the scored mutants. pytestmut's diff mode caps each package at
+40 mutants and stops starting new mutants after three minutes. Build the native
+extensions and install the package test dependencies as in CI, then run:
+
+```bash
+python -m pip install pytestmut==0.1.0
+python tools/mutants.py python --base origin/main
+python tools/mutants.py qodec-python --base origin/main
+```
+
+Python reports are written to `target/mutation-reports/`. pytestmut is an alpha
+tool, so the CI version is pinned.
+
 ## Native Wheel Build Tools
 
 Native CI and release jobs use the versions in

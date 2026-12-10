@@ -44,4 +44,8 @@ module-name = "qodec._native"
 exclude = ["**/__pycache__/**", "**/*.pyc", "**/*.pyo"]
 
 [tool.pytest.ini_options]
+pythonpath = ["python"]
 testpaths = ["tests"]
+
+[tool.pytestmut]
+paths = ["python/qodec"]
