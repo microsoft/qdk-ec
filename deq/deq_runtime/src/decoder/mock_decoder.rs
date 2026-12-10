@@ -315,6 +315,10 @@ impl DecoderInstance for MockDecoderInstance {
         MOCK_FEATURES
     }
 
+    fn can_skip_zero_syndrome(_config: &serde_json::Value) -> bool {
+        false
+    }
+
     fn validate_hypergraph(
         _hypergraph: &blackbox_decoder::DecodingHypergraph,
         config: &serde_json::Value,

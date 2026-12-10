@@ -207,7 +207,8 @@ impl Decoder {
         // Observable metadata and optional request fields can affect a zero-syndrome correction.
         Ok(bit_vector::is_zero(request.syndrome)
             && request.required_features().is_empty()
-            && !self.features.contains(DecoderFeatures::OBSERVABLES))
+            && !self.features.contains(DecoderFeatures::OBSERVABLES)
+            && self.backend.can_skip_zero_syndrome())
     }
 
     async fn solve(

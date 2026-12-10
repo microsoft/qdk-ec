@@ -87,6 +87,12 @@ pub trait DecoderInstance {
         DecoderFeatures::empty()
     }
 
+    /// Whether a plain zero syndrome can return without calling the solver.
+    /// Backends with per-request behavior, such as a mock latency, may opt out.
+    fn can_skip_zero_syndrome(_config: &serde_json::Value) -> bool {
+        true
+    }
+
     /// Validates constraints imposed by a specific decoder backend.
     /// Runs before common validation and must handle structurally invalid input.
     ///
@@ -152,6 +158,11 @@ pub trait DecoderBackend: Send + Sync {
 
     fn features(&self) -> DecoderFeatures;
 
+    /// Whether the service may bypass the solver for a plain zero syndrome.
+    fn can_skip_zero_syndrome(&self) -> bool {
+        true
+    }
+
     /// Check that the backend can represent the graph.
     /// Runs before common validation and must handle structurally invalid input.
     ///
@@ -208,6 +219,10 @@ impl<T: DecoderInstance + Send + 'static> DecoderBackend for InstanceBackend<T> 
 
     fn features(&self) -> DecoderFeatures {
         self.features
+    }
+
+    fn can_skip_zero_syndrome(&self) -> bool {
+        T::can_skip_zero_syndrome(&self.configuration)
     }
 
     fn validate(&self, graph: &DecodingHypergraph) -> Result<(), String> {
