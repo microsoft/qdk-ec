@@ -109,7 +109,7 @@ structdoc = { version = "0.1.4", optional = true }
 indicatif = { version = "0.18.2", optional = true }
 log = { version = "0.4.28", optional = true }
 rand_distr = "0.6.0"
-binar = "0.1.1"
+binar = { version = "0.1.1", path = "../../binar" }
 ctrlc = { version = "3.4.0", optional = true }
 relay-bp = { version = "0.2.2", optional = true }
 crc32fast = "=1.5.0"
