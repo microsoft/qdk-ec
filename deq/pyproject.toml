@@ -85,3 +85,6 @@ deq = ["py.typed"]
 
 [tool.pytestmut]
 paths = ["deq"]
+
+[tool.pytestmut.pytest]
+args = ["tests"]

@@ -2,5 +2,6 @@
 profile = "ci-test"
 all_features = true
 additional_cargo_args = ["--locked"]
-# The Python binding is tested through pytest, not `cargo test`.
+# cargo-mutants tests only mutated packages by default; keep the Python binding
+# out of its baseline because it is tested through pytest.
 exclude_globs = ["bindings/python/**"]
