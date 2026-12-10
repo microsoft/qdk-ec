@@ -425,8 +425,6 @@ impl CoordinatorClient {
 #[cfg(any(feature = "cli", feature = "simulator"))]
 impl Readouts {
     /// Concatenate per-gadget readouts and accumulate their decoding statistics.
-    /// Keep input provenance only when every reply names the same gadget;
-    /// distinct IDs do not imply an ordering of measurement arrival.
     ///
     /// # Errors
     /// Returns an internal status if a gadget response contains no readout vector.
@@ -436,7 +434,6 @@ impl Readouts {
     pub fn gather(gadget_readouts: &[Self]) -> Result<Self, Status> {
         let mut result = Self {
             readouts: Some(crate::util::BitVector::default()),
-            latest_input_gid: gadget_readouts.first().map_or(0, |reply| reply.latest_input_gid),
             ..Default::default()
         };
         for gadget in gadget_readouts {
@@ -449,9 +446,7 @@ impl Readouts {
             result.syndrome_count += gadget.syndrome_count;
             result.correction_count += gadget.correction_count;
             result.correction_weight += gadget.correction_weight;
-            if result.latest_input_gid != gadget.latest_input_gid {
-                result.latest_input_gid = 0;
-            }
+            result.latest_input_gid = result.latest_input_gid.max(gadget.latest_input_gid);
         }
 
         Ok(result)
