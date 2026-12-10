@@ -10,14 +10,7 @@ import deq.proto.deq_jit_pb2 as jit_pb
 import deq.proto.deq_bin_pb2 as pb
 from deq.compiler.jit_compiler import static_jit_compiler
 from deq.spec.common import bitmatrix_from_sparse
-from deq.circuit.metadata import (
-    MetadataValue,
-    has_metadata,
-    inherited_decorators,
-    metadata_from,
-    metadata_without_program,
-    replace_program_metadata,
-)
+from deq.circuit.metadata import MetadataValue, has_metadata, inherited_decorators, metadata_from
 
 if TYPE_CHECKING:
     from deqagram import CodeDefinition, DeqFile, GadgetApplication, Instruction, ProgramDefinition
@@ -169,6 +162,7 @@ def jit_compile_program_to_file(
     program_def: ProgramDefinition | None = None
     assertions: list[tuple[list[int], bool, str]] = []
     if program is not None:
+        del jit_library.program[:]
         for d in merged.definitions:
             if isinstance(d, ProgramDefinition) and d.name == program:
                 program_def = d
@@ -188,7 +182,6 @@ def jit_compile_program_to_file(
                 d.name: d for d in merged.definitions if isinstance(d, CodeDefinition)
             },
         )
-        del jit_library.program[:]
         for instr, _src in compiled:
             jit_library.program.append(instr)
 
@@ -952,7 +945,6 @@ def compile_program_for_jit(
     )
     from deq.circuit.body_validation import validate_metadata
 
-    program_metadata = metadata_from(program_def.decorators)
     validate_metadata(program_def.body, context="PROGRAM")
     inputs, outputs = _program_ports(program_def)
     if inputs or outputs:
@@ -964,10 +956,9 @@ def compile_program_for_jit(
     gtype_of_name: dict[str, int] = {
         gt.base.name: gt.base.gtype for gt in jit_library.gadget_types
     }
-    library_metadata = metadata_without_program(jit_library)
     private_gadgets = (
-        set(library_metadata["private_gadgets"])
-        if "private_gadgets" in library_metadata else set()
+        set(jit_library.metadata["private_gadgets"])
+        if "private_gadgets" in jit_library.metadata else set()
     )
     gadget_types_by_gtype: dict[int, jit_pb.JitGadgetType] = {
         gt.base.gtype: gt for gt in jit_library.gadget_types
@@ -980,6 +971,7 @@ def compile_program_for_jit(
     ptype_to_k: dict[int, int] = {pt.base.ptype: pt.k for pt in jit_library.port_types}
 
     instructions: list[tuple[jit_pb.JitInstruction, GadgetApplication]] = []
+    jit_library.metadata.update(metadata_from(program_def.decorators))
     assertions: list[tuple[list[int], bool, str]] = []
     # wire_id -> producer (gadget id, output port slot, port type, description)
     wire_producer: dict[int, _WireProducer] = {}
@@ -1335,7 +1327,6 @@ def compile_program_for_jit(
             consumers[source_gid] = consumers.get(source_gid, 0) + 1
     for instruction, _ in instructions:
         instruction.gadget.expected_remote_references = consumers.get(instruction.gadget.gid, 0)
-    replace_program_metadata(jit_library, library_metadata, program_metadata)
     return instructions, assertions
 
 

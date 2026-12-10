@@ -294,15 +294,6 @@ on one target are rejected even across the two forms. Explicit overrides survive
 inheritance and annotation/reparse, with compiler-owned keys rendered using
 `@METADATA_OVERRIDE`.
 
-Selecting another PROGRAM when reusing a `.deq.jit` library replaces the previous
-program's instructions and metadata. The JIT artifact separately tracks the
-values written by that PROGRAM and any values they shadowed, so switching programs
-restores library configuration (including `loss_strategy`) and caller metadata.
-Unrelated keys and subsequent caller edits or deletions are preserved. Ownership
-is checked by value: writing the identical value again is indistinguishable from
-leaving the program's value unchanged. Older JIT files without this tracking keep
-their unowned metadata; rebuild them to remove ambiguous legacy program annotations.
-
 ### What the Transpiler Produces
 
 Run the JIT transpiler:

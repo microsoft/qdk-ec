@@ -16,16 +16,6 @@ message JitLibrary {
   repeated JitInstruction program = 5;
   // Reference metadata copied unchanged to the compiled deq.bin.Library.
   google.protobuf.Struct metadata = 6;
-  // Frontend bookkeeping for replacing the selected PROGRAM's flat metadata.
-  // Not forwarded to deq.bin; absent in legacy libraries.
-  ProgramMetadata selected_program_metadata = 7;
-
-  message ProgramMetadata {
-    // Values written by the selected PROGRAM.
-    google.protobuf.Struct values = 1;
-    // Values shadowed by that PROGRAM; absent keys were previously unset.
-    google.protobuf.Struct previous = 2;
-  }
 }
 
 message UnloadJitLibrary {

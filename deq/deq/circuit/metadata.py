@@ -3,14 +3,11 @@
 from collections.abc import Sequence
 from decimal import Decimal
 import math
-from typing import TYPE_CHECKING, Union
+from typing import Union
 from deqagram import Decorator, KeywordArg, RepeatBlock
 from deqagram import DecoratorArgValue
 from google.protobuf.json_format import MessageToDict
 from google.protobuf.struct_pb2 import Struct
-
-if TYPE_CHECKING:
-    from deq.proto.deq_jit_pb2 import JitLibrary
 
 MetadataValue = Union[None, bool, str, int, float, list["MetadataValue"], dict[str, "MetadataValue"]]
 METADATA_DECORATORS = frozenset({"METADATA", "METADATA_OVERRIDE"})
@@ -108,32 +105,3 @@ def has_metadata(body: Sequence[object]) -> bool:
 
 def decorators_from_metadata(metadata: Struct) -> list[Decorator]:
     return _decorators(MessageToDict(metadata))
-
-
-def metadata_without_program(library: "JitLibrary") -> Struct:
-    """Restore shadowed values only where the previous PROGRAM still owns them."""
-    metadata = Struct()
-    metadata.CopyFrom(library.metadata)
-    owned = library.selected_program_metadata
-    for key, value in owned.values.fields.items():
-        if key in metadata.fields and metadata.fields[key] == value:
-            if key in owned.previous.fields:
-                metadata.fields[key].CopyFrom(owned.previous.fields[key])
-            else:
-                del metadata.fields[key]
-    return metadata
-
-
-def replace_program_metadata(
-    library: "JitLibrary", baseline: Struct, values: dict[str, MetadataValue]
-) -> None:
-    """Persist ownership separately from the flat metadata consumed at runtime."""
-    library.ClearField("selected_program_metadata")
-    if values:
-        owned = library.selected_program_metadata
-        owned.values.update(values)
-        for key in values:
-            if key in baseline.fields:
-                owned.previous.fields[key].CopyFrom(baseline.fields[key])
-    library.metadata.CopyFrom(baseline)
-    library.metadata.update(values)

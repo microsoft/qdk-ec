@@ -280,6 +280,9 @@ def simulate__ler(
     selected_loss_model = (
         create_loss_model(loss_model or "neutral-atom") if jit is None else None
     )
+    selected_loss_config = (
+        selected_loss_model.config if selected_loss_model is not None else None
+    )
 
     # Use a temp dir unless --save is given.
     tmpdir_ctx = tempfile.TemporaryDirectory() if save is None else None
@@ -315,6 +318,7 @@ def simulate__ler(
             print(f"Loading pre-compiled JIT library from {jit}...")
             with open(jit, "rb") as f:
                 jit_library = jit_pb.JitLibrary.FromString(f.read())
+            selected_loss_config = _resolve_jit_loss_config(jit_library, loss_model)
 
             # Private helpers are intentionally absent from the runtime library.
             jit_names = {gt.base.name for gt in jit_library.gadget_types}
@@ -339,6 +343,10 @@ def simulate__ler(
                 loss_model=selected_loss_model,
             )
 
+        assert selected_loss_config is not None
+        if simulation_loss_config is None:
+            simulation_loss_config = selected_loss_config
+
         # Compile program into JIT instructions
         print("Compiling program...")
         compiled, assertions = compile_program_for_jit(
@@ -349,13 +357,8 @@ def simulate__ler(
                 d.name: d for d in merged.definitions if isinstance(d, CodeDefinition)
             },
         )
-        del jit_library.program[:]
         for instr, _src in compiled:
             jit_library.program.append(instr)
-
-        selected_loss_config = _resolve_jit_loss_config(jit_library, loss_model)
-        if simulation_loss_config is None:
-            simulation_loss_config = selected_loss_config
 
         jit_path = os.path.join(out, f"{program}.deq.jit")
         with open(jit_path, "wb") as f:
