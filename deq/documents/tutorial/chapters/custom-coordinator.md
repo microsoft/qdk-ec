@@ -44,15 +44,22 @@ impl coordinator_server::Coordinator for DummyCoordinator {
         Ok(Response::new(()))
     }
 
-    async fn execute(&self, _req: Request<bin::Instruction>) -> Result<Response<ExecuteResponse>, Status> {
-        Ok(Response::new(ExecuteResponse::default()))
+    async fn execute(&self, req: Request<bin::Instruction>) -> Result<Response<ExecuteResponse>, Status> {
+        let id = match req.into_inner().create {
+            Some(bin::instruction::Create::Gadget(g)) => g.gid,
+            Some(bin::instruction::Create::CheckModel(c)) => c.cid,
+            Some(bin::instruction::Create::ErrorModel(e)) => e.eid,
+            None => return Err(Status::invalid_argument("missing instruction payload")),
+        };
+        Ok(Response::new(ExecuteResponse { id }))
     }
 
-    async fn decode(&self, _req: Request<Outcomes>) -> Result<Response<Readouts>, Status> {
+    async fn decode(&self, req: Request<Outcomes>) -> Result<Response<Readouts>, Status> {
+        let gid = req.into_inner().gid;
         tokio::select! {
             () = self.cancellation.cancelled() => Err(Status::cancelled("shutting down")),
             // Replace with your real decoding logic:
-            res = async { Ok(Readouts::default()) } => res.map(Response::new),
+            res = async { Ok(Readouts { gid, ..Default::default() }) } => res.map(Response::new),
         }
     }
 

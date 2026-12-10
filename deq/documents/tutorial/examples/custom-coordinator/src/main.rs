@@ -5,8 +5,8 @@
 use deq_runtime::bin;
 use deq_runtime::controller::JitController;
 use deq_runtime::coordinator::{
-    CoordinatorClient, CustomCoordinator, DynCoordinator, ExecuteResponse, MemoryStats, Outcomes,
-    Readouts, ResetRequest, UnloadLibrary, coordinator_server,
+    CoordinatorClient, CustomCoordinator, DynCoordinator, ExecuteResponse, MemoryStats, Outcomes, Readouts,
+    ResetRequest, UnloadLibrary, coordinator_server,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -35,10 +35,7 @@ impl coordinator_server::Coordinator for DummyCoordinator {
         Ok(Response::new(()))
     }
 
-    async fn execute(
-        &self,
-        req: Request<bin::Instruction>,
-    ) -> Result<Response<ExecuteResponse>, Status> {
+    async fn execute(&self, req: Request<bin::Instruction>) -> Result<Response<ExecuteResponse>, Status> {
         let id = match req.into_inner().create {
             Some(bin::instruction::Create::Gadget(g)) => g.gid,
             Some(bin::instruction::Create::CheckModel(c)) => c.cid,
@@ -81,10 +78,7 @@ async fn main() {
     let controller = JitController::new(json!({}));
     controller.start(client).await;
 
-    let stats = controller
-        .memory_stats()
-        .await
-        .expect("memory_stats should succeed");
+    let stats = controller.memory_stats().await.expect("memory_stats should succeed");
     println!("Started JitController with custom coordinator: {stats:?}");
 
     // Drive the controller normally (load_library, execute / batch_execute, decode_single / batch_decode)...
