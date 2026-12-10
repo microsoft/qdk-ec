@@ -148,9 +148,12 @@ pub struct Readouts {
     /// uncertainty. Does not add or change logical bits.
     #[prost(double, repeated, tag = "7")]
     pub frame_probabilities: ::prost::alloc::vec::Vec<f64>,
-    /// The gid of the latest gadget whose measurements these readouts depended
-    /// on, when the coordinator tracks it; 0 when unknown. Clients can time
-    /// decoding from that gadget's measurements.
+    /// The maximum gid in the decoding window, when tracked; 0 when unknown.
+    /// Decoding can depend on future gadgets. Tools can use this gadget's
+    /// measurement time as the reference for an operation's decoding latency.
+    /// This is meaningful only when gids increase in chronological gadget order.
+    /// Otherwise the numeric maximum does not identify the latest input and
+    /// must not be used to infer latency. Aggregated readouts also take the maximum.
     #[prost(uint64, tag = "8")]
     pub latest_input_gid: u64,
 }

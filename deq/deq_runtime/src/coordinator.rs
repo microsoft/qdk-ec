@@ -425,6 +425,8 @@ impl CoordinatorClient {
 #[cfg(any(feature = "cli", feature = "simulator"))]
 impl Readouts {
     /// Concatenate per-gadget readouts and accumulate their decoding statistics.
+    /// The aggregated `latest_input_gid` is the maximum reported ID; it has
+    /// temporal meaning only when gadget IDs increase chronologically.
     ///
     /// # Errors
     /// Returns an internal status if a gadget response contains no readout vector.
