@@ -678,6 +678,7 @@ fn basic_jit_library() -> jit::JitLibrary {
         ],
         program: vec![],
         metadata: None,
+        selected_program_metadata: None,
     }
 }
 
@@ -1099,6 +1100,7 @@ fn check_propagation_jit_library() -> jit::JitLibrary {
         ],
         program: vec![],
         metadata: None,
+        selected_program_metadata: None,
     }
 }
 

@@ -12,6 +12,22 @@ pub struct JitLibrary {
     /// Reference metadata copied unchanged to the compiled deq.bin.Library.
     #[prost(message, optional, tag = "6")]
     pub metadata: ::core::option::Option<::prost_types::Struct>,
+    /// Frontend bookkeeping for replacing the selected PROGRAM's flat metadata.
+    /// Not forwarded to deq.bin; absent in legacy libraries.
+    #[prost(message, optional, tag = "7")]
+    pub selected_program_metadata: ::core::option::Option<jit_library::ProgramMetadata>,
+}
+/// Nested message and enum types in `JitLibrary`.
+pub mod jit_library {
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct ProgramMetadata {
+        /// Values written by the selected PROGRAM.
+        #[prost(message, optional, tag = "1")]
+        pub values: ::core::option::Option<::prost_types::Struct>,
+        /// Values shadowed by that PROGRAM; absent keys were previously unset.
+        #[prost(message, optional, tag = "2")]
+        pub previous: ::core::option::Option<::prost_types::Struct>,
+    }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct UnloadJitLibrary {

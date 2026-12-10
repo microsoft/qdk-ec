@@ -494,3 +494,104 @@ PROGRAM Main {}
         assert {key: annotations(compiled)[key] for key in expected} == expected
         assert "disabled" not in annotations(compiled)
         assert annotations(compiled) == annotations(artifacts.library)
+
+
+@pytest.mark.parametrize("body, decorator", [
+    ("", ""),
+    ("G()", '@METADATA(tool_owner="B", shared="program-B")'),
+])
+def test_recompile_replaces_only_owned_program_metadata(tmp_path: Path, body, decorator):
+    from deq.cli.jit import jit_compile_program_to_file
+
+    source = parse('''
+@PRIVATE
+GADGET Helper { R 0 M 0 }
+GADGET G { R 0 M 0 }
+@METADATA(tool_owner="A", shared="program-A", nullable=null, prior_null={"A": true}, edited="A", deleted="A")
+@METADATA_OVERRIDE(loss_strategy="future", private_gadgets=["custom"])
+PROGRAM A { G() G() }
+''' + decorator + " PROGRAM B { " + body + " }")
+    library = build_jit_library(source, jobs=1, loss_model=NoLossModel())
+    library.metadata.update({
+        "caller": {"keep": [1, None]}, "shared": "caller",
+        "nullable": {"before": True}, "prior_null": None, "edited": "before", "deleted": "before",
+    })
+    fresh = jit_pb.JitLibrary.FromString(library.SerializeToString())
+    jit_compile_program_to_file(library, source, str(tmp_path / "A.deq.jit"), program="A")
+    assert annotations(library)["loss_strategy"] == "future"
+    assert annotations(library)["tool_owner"] == "A"
+    library = jit_pb.JitLibrary.FromString(library.SerializeToString())
+    for candidate in (fresh, library):
+        candidate.metadata.update({"edited": "caller-edit", "caller_added": False})
+        del candidate.metadata["deleted"]
+    jit_compile_program_to_file(library, source, str(tmp_path / "B.deq.jit"), program="B")
+    jit_compile_program_to_file(fresh, source, str(tmp_path / "fresh.deq.jit"), program="B")
+    assert annotations(library) == annotations(fresh)
+    assert list(library.program) == list(fresh.program)
+    assert annotations(library)["loss_strategy"] == {}
+    assert annotations(library)["private_gadgets"] == ["Helper"]
+    assert static_jit_compiler(library) == static_jit_compiler(fresh)
+    jit_compile_program_to_file(library, source, str(tmp_path / "again.deq.jit"), program="B")
+    assert library == fresh
+
+
+def test_recompile_keeps_untracked_library_metadata():
+    from deq.cli.jit import compile_program_for_jit
+
+    library = jit_pb.JitLibrary(metadata={"tool_owner": "caller", "nullable": None})
+    compile_program_for_jit(library, parse("PROGRAM B {}").definitions[0])
+    assert annotations(library) == {"tool_owner": "caller", "nullable": None}
+
+
+@pytest.mark.parametrize("body", ["", "G()"])
+@pytest.mark.parametrize("override", [False, True])
+def test_simulate_jit_reuse_matches_fresh_program(tmp_path: Path, monkeypatch, body, override):
+    from deq.cli.jit import jit_compile_program_to_file
+
+    text = '''
+GADGET G { R 0 M 0 }
+@METADATA(tool_owner="A")
+''' + ('@METADATA_OVERRIDE(loss_strategy="future")' if override else "") + '''
+PROGRAM A { G() G() }
+PROGRAM B { ''' + body + ''' }
+'''
+    source = tmp_path / "source.deq"
+    source.write_text(text)
+    parsed = parse(text)
+    library = build_jit_library(parsed, jobs=1, loss_model=NoLossModel())
+    precompiled = tmp_path / "A.deq.jit"
+    jit_compile_program_to_file(library, parsed, str(precompiled), program="A")
+    loss_configs = []
+
+    def run_batch(*args, **kwargs):
+        loss_configs.append(kwargs["loss_config"])
+        return {"shots": 1, "logical_errors": 0}
+
+    monkeypatch.setattr("deq.cli.simulate._run_batch", run_batch)
+    for name, jit in (("fresh", None), ("reused", str(precompiled))):
+        simulate__ler(
+            str(source), program="B", jit=jit, save=str(tmp_path / name),
+            shots=1, errors=1, jobs=1, batch_size=1, simulator="static", loss_model="none",
+        )
+    fresh = jit_pb.JitLibrary.FromString((tmp_path / "fresh/B.deq.jit").read_bytes())
+    reused = jit_pb.JitLibrary.FromString((tmp_path / "reused/B.deq.jit").read_bytes())
+    assert (annotations(reused), list(reused.program)) == (annotations(fresh), list(fresh.program))
+    assert pb.Library.FromString((tmp_path / "fresh/B.deq.bin").read_bytes()) == pb.Library.FromString(
+        (tmp_path / "reused/B.deq.bin").read_bytes()
+    )
+    assert loss_configs == [{}, {}]
+
+
+def test_simulate_rejects_active_unsupported_program_override(tmp_path: Path, monkeypatch):
+    source = tmp_path / "source.deq"
+    source.write_text('''
+GADGET G { R 0 M 0 }
+@METADATA_OVERRIDE(loss_strategy="future")
+PROGRAM Main { G() }
+''')
+    monkeypatch.setattr("deq.cli.simulate._run_batch", lambda *args, **kwargs: {"shots": 1, "logical_errors": 0})
+    with pytest.raises(ValueError, match="loss-strategy metadata must be an object"):
+        simulate__ler(
+            str(source), program="Main", save=str(tmp_path / "output"),
+            shots=1, errors=1, jobs=1, batch_size=1, loss_model="none",
+        )
