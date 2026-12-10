@@ -3,6 +3,36 @@
 use super::*;
 use futures_util::StreamExt as _;
 
+#[cfg(any(feature = "cli", feature = "simulator"))]
+#[test]
+fn gathered_input_provenance_requires_a_common_known_gadget() {
+    for (inputs, expected) in [
+        (vec![], 0),
+        (vec![90], 90),
+        (vec![90, 90], 90),
+        (vec![90, 10], 0),
+        (vec![10, 90], 0),
+        (vec![90, 10, 90], 0),
+        (vec![0, 90], 0),
+        (vec![90, 0], 0),
+    ] {
+        let responses: Vec<_> = inputs
+            .iter()
+            .map(|&latest_input_gid| Readouts {
+                readouts: Some(crate::util::BitVector {
+                    size: 1,
+                    data: vec![0x80],
+                }),
+                latest_input_gid,
+                ..Default::default()
+            })
+            .collect();
+        let gathered = Readouts::gather(&responses).unwrap();
+        assert_eq!(gathered.latest_input_gid, expected, "inputs: {inputs:?}");
+        assert_eq!(gathered.readouts.unwrap().size, u64::try_from(inputs.len()).unwrap());
+    }
+}
+
 #[tokio::test]
 async fn batch_error_releases_pending_decodes_and_terminates_the_stream() {
     let coordinator = Arc::new(());

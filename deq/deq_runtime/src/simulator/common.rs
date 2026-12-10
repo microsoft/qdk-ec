@@ -939,7 +939,7 @@ mod tests {
         let aggregate = crate::coordinator::Readouts::gather(&gadget_readouts).unwrap();
         assert_eq!((aggregate.syndrome_count, aggregate.correction_count), (3, 5));
         assert_eq!(aggregate.correction_weight, 11.0);
-        assert_eq!(aggregate.latest_input_gid, 23);
+        assert_eq!(aggregate.latest_input_gid, 0);
         let shot = SimulatorShot {
             shot: 0,
             decode_result: Some(aggregate),

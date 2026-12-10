@@ -151,6 +151,8 @@ pub struct Readouts {
     /// The gid of the latest gadget whose measurements these readouts depended
     /// on, when the coordinator tracks it; 0 when unknown. Clients can time
     /// decoding from that gadget's measurements.
+    /// IDs carry no temporal ordering. An aggregate with differing or unknown
+    /// latest inputs reports 0 rather than selecting the numerically largest ID.
     #[prost(uint64, tag = "8")]
     pub latest_input_gid: u64,
 }
