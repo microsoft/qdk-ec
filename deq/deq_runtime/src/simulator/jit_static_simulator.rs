@@ -92,7 +92,11 @@ impl JitStaticSimulator {
     }
 
     #[cfg(feature = "cli")]
-    pub async fn start(mut self, controller: crate::controller::ControllerClient, shutdown: Sender<()>) {
+    pub async fn start(
+        mut self,
+        controller: crate::controller::ControllerClient,
+        shutdown: Sender<()>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let rhai_engine = crate::simulator::rhai_assert::RhaiAssertEngine::build(
             &self.config.filepath,
             self.embedded_rhai_script.as_deref(),
@@ -122,7 +126,7 @@ impl JitStaticSimulator {
             shutdown,
             &rhai_engine,
         )
-        .await;
+        .await
     }
 }
 

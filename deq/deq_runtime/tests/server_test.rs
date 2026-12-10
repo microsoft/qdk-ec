@@ -11,6 +11,10 @@ fn simulate(script: &str) -> (Output, Vec<u8>) {
 }
 
 fn simulate_with_transport(script: &str, remote: bool) -> (Output, Vec<u8>) {
+    simulate_with_controller(script, remote, "jit")
+}
+
+fn simulate_with_controller(script: &str, remote: bool, controller: &str) -> (Output, Vec<u8>) {
     let directory = tempfile::tempdir().unwrap();
     let circuit = directory.path().join("circuit.stim");
     let library = directory.path().join("library.deq.jit");
@@ -33,7 +37,7 @@ fn simulate_with_transport(script: &str, remote: bool) -> (Output, Vec<u8>) {
         "--addr",
         "127.0.0.1:0",
         "--controller",
-        "jit",
+        controller,
         "--coordinator",
         "window",
         "--simulator",
@@ -75,6 +79,24 @@ fn simulate_with_transport(script: &str, remote: bool) -> (Output, Vec<u8>) {
         },
         fs::read(trace).unwrap(),
     )
+}
+
+#[test]
+fn missing_controller_fails_the_process_for_both_transports() {
+    for remote in [false, true] {
+        let (output, trace) =
+            simulate_with_controller("fn is_logical_error(shot, readouts, measurements) { false }", remote, "none");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "remote={remote}: {stdout}\n{stderr}");
+        assert!(!stdout.contains("=== Simulation Complete ==="), "{stdout}");
+        if remote {
+            assert!(stderr.contains("Failed to reset client"), "{stderr}");
+            assert!(!trace.is_empty(), "reset failure must flush the completed shot's trace");
+        } else {
+            assert!(stderr.contains("Failed to initialize client"), "{stderr}");
+        }
+    }
 }
 
 #[test]
