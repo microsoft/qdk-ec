@@ -129,6 +129,132 @@ def test_metadata_reaches_cli_output_files(tmp_path: Path):
     check_outputs(library, compiled)
 
 
+@pytest.mark.parametrize("program", ["B", "Empty"])
+@pytest.mark.parametrize("entry_point", ["compile", "simulate"])
+def test_program_reuse_replaces_custom_root_metadata_and_instructions(
+    tmp_path: Path, program: str, entry_point: str
+):
+    from deq.cli.jit import jit_compile_program_to_file
+
+    text = '''
+@METADATA(tool_code="reusable")
+CODE C [[1,1]] { LOGICAL X0 Z0 }
+@METADATA(tool_type="reusable")
+GADGET Prepare {
+    R 0
+    @METADATA(tool_port="reusable")
+    OUTPUT C 0
+}
+GADGET Read { INPUT C 0 M 0 }
+@METADATA(tool_owner="A")
+PROGRAM A { Prepare 0 Read 0 Prepare 1 Read 1 }
+@METADATA(tool_owner="B", tool_null=null)
+PROGRAM B { Prepare 0 Read 0 }
+PROGRAM Empty {}
+'''
+    source = parse(text)
+    template = build_jit_library(source, jobs=1, loss_model=NoLossModel())
+    template.metadata["private_gadgets"] = ["Hidden"]
+    library = jit_pb.JitLibrary.FromString(template.SerializeToString())
+    cached = tmp_path / "A.deq.jit"
+    jit_compile_program_to_file(library, source, str(cached), program="A")
+    library.metadata["caller_tag"] = "not inherited"
+    cached.write_bytes(library.SerializeToString())
+
+    if entry_point == "compile":
+        library = jit_pb.JitLibrary.FromString(cached.read_bytes())
+        output = tmp_path / "reused.deq.jit"
+        jit_compile_program_to_file(library, source, str(output), program=program)
+    else:
+        source_path = tmp_path / "source.deq"
+        source_path.write_text(text)
+        directory = tmp_path / "reused"
+        simulate__ler(
+            str(source_path), program=program, jit=str(cached), save=str(directory),
+            shots=0, jobs=1, simulator="jit-static",
+        )
+        output = directory / f"{program}.deq.jit"
+
+    actual = jit_pb.JitLibrary.FromString(output.read_bytes())
+    fresh_path = tmp_path / "fresh.deq.jit"
+    jit_compile_program_to_file(template, source, str(fresh_path), program=program)
+    assert actual.metadata == template.metadata
+    assert actual.program == template.program
+    assert actual.gadget_types == template.gadget_types
+    assert actual.port_types == template.port_types
+    assert annotations(actual.gadget_types[0].base) == {"tool_type": "reusable"}
+    assert annotations(actual.gadget_types[0].base.outputs[0]) == {"tool_port": "reusable"}
+    assert annotations(actual.port_types[0].base) == {"tool_code": "reusable"}
+    assert annotations(actual)["private_gadgets"] == ["Hidden"]
+    assert annotations(actual)["loss_strategy"] == {}
+    if program == "B":
+        assert annotations(actual)["tool_owner"] == "B"
+        assert annotations(actual)["tool_null"] is None
+    else:
+        assert "tool_owner" not in actual.metadata
+
+
+def test_program_replacement_keeps_explicit_compiler_overrides_without_restoring_history():
+    from deq.cli.jit import compile_program_for_jit
+    from deqagram import ProgramDefinition
+
+    source = parse('''
+@METADATA(tool_owner="A")
+@METADATA_OVERRIDE(loss_strategy="custom", private_gadgets=[])
+PROGRAM A {}
+PROGRAM B {}
+@METADATA_OVERRIDE(loss_strategy={"replacement": true})
+PROGRAM C {}
+''')
+    programs = {item.name: item for item in source.definitions if isinstance(item, ProgramDefinition)}
+    library = build_jit_library(source, jobs=1, loss_model=NoLossModel())
+    for name in ("A", "B", "C"):
+        compile_program_for_jit(library, programs[name], programs)
+        expected = "custom" if name != "C" else {"replacement": True}
+        assert annotations(library)["loss_strategy"] == expected
+        assert annotations(library)["private_gadgets"] == []
+        assert ("tool_owner" in library.metadata) == (name == "A")
+
+
+def test_failed_program_compilation_preserves_existing_metadata_and_instructions(tmp_path: Path):
+    from deq.cli.jit import jit_compile_program_to_file
+
+    source = parse('''
+GADGET G { R 0 M 0 }
+@METADATA(tool_owner="A")
+PROGRAM A { G() }
+@METADATA(tool_owner="invalid")
+PROGRAM Invalid { Unknown() }
+''')
+    library = build_jit_library(source, jobs=1, loss_model=NoLossModel())
+    output = tmp_path / "library.deq.jit"
+    jit_compile_program_to_file(library, source, str(output), program="A")
+    original = jit_pb.JitLibrary.FromString(library.SerializeToString())
+    with pytest.raises(ValueError, match="Unknown"):
+        jit_compile_program_to_file(library, source, str(output), program="Invalid")
+    assert library == original
+    assert jit_pb.JitLibrary.FromString(output.read_bytes()) == original
+
+
+@pytest.mark.parametrize("precompiled", [False, True])
+def test_simulation_validates_loss_configuration_after_the_selected_program_override(tmp_path: Path, precompiled: bool):
+    text = '''
+GADGET G { R 0 M 0 }
+@METADATA_OVERRIDE(loss_strategy="custom")
+PROGRAM Main { G() }
+'''
+    source = tmp_path / "source.deq"
+    source.write_text(text)
+    cached = tmp_path / "library.deq.jit"
+    if precompiled:
+        cached.write_bytes(build_jit_library(parse(text), jobs=1, loss_model=NoLossModel()).SerializeToString())
+    with pytest.raises(ValueError, match="loss-strategy metadata must be an object"):
+        simulate__ler(
+            str(source), program="Main", jit=str(cached) if precompiled else None,
+            shots=0, jobs=1, simulator="jit-static",
+        )
+
+
 def test_stabilizer_annotations_survive_in_jit_and_static_observables():
     source = parse('''
 CODE C [[3,1]] {

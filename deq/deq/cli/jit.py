@@ -10,7 +10,7 @@ import deq.proto.deq_jit_pb2 as jit_pb
 import deq.proto.deq_bin_pb2 as pb
 from deq.compiler.jit_compiler import static_jit_compiler
 from deq.spec.common import bitmatrix_from_sparse
-from deq.circuit.metadata import MetadataValue, has_metadata, inherited_decorators, metadata_from
+from deq.circuit.metadata import COMPILER_METADATA_KEYS, MetadataValue, has_metadata, inherited_decorators, metadata_from
 
 if TYPE_CHECKING:
     from deqagram import CodeDefinition, DeqFile, GadgetApplication, Instruction, ProgramDefinition
@@ -136,6 +136,9 @@ def jit_compile_program_to_file(
     *jit_library.program*, and writes the ``.deq.jit``,
     ``.deq.jit.txt``, and companion ``.stim`` files.
 
+    Only compiler-owned root metadata survives program selection; other root
+    annotations are replaced by the selected PROGRAM's annotations.
+
     When *program* is ``None`` the library is written as-is (no program
     compilation, no ``.stim`` output).
 
@@ -162,7 +165,6 @@ def jit_compile_program_to_file(
     program_def: ProgramDefinition | None = None
     assertions: list[tuple[list[int], bool, str]] = []
     if program is not None:
-        del jit_library.program[:]
         for d in merged.definitions:
             if isinstance(d, ProgramDefinition) and d.name == program:
                 program_def = d
@@ -182,6 +184,7 @@ def jit_compile_program_to_file(
                 d.name: d for d in merged.definitions if isinstance(d, CodeDefinition)
             },
         )
+        del jit_library.program[:]
         for instr, _src in compiled:
             jit_library.program.append(instr)
 
@@ -910,6 +913,10 @@ def compile_program_for_jit(
     so callers can render a faithful header (gadget name + IN/OUT
     indices) when emitting derived artifacts.
 
+    On success, replaces noncompiler root metadata with this PROGRAM's
+    annotations, then applies explicit compiler-key overrides. The caller
+    installs the returned instructions into the library.
+
     This entry program must be closed. Callable PROGRAMs declare their typed
     INPUT/OUTPUT interfaces explicitly; omission means zero ports.
     Wires (the
@@ -971,7 +978,7 @@ def compile_program_for_jit(
     ptype_to_k: dict[int, int] = {pt.base.ptype: pt.k for pt in jit_library.port_types}
 
     instructions: list[tuple[jit_pb.JitInstruction, GadgetApplication]] = []
-    jit_library.metadata.update(metadata_from(program_def.decorators))
+    program_metadata = metadata_from(program_def.decorators)
     assertions: list[tuple[list[int], bool, str]] = []
     # wire_id -> producer (gadget id, output port slot, port type, description)
     wire_producer: dict[int, _WireProducer] = {}
@@ -1327,6 +1334,10 @@ def compile_program_for_jit(
             consumers[source_gid] = consumers.get(source_gid, 0) + 1
     for instruction, _ in instructions:
         instruction.gadget.expected_remote_references = consumers.get(instruction.gadget.gid, 0)
+    for key in list(jit_library.metadata):
+        if key not in COMPILER_METADATA_KEYS:
+            del jit_library.metadata[key]
+    jit_library.metadata.update(program_metadata)
     return instructions, assertions
 
 

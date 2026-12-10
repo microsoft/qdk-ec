@@ -294,6 +294,21 @@ on one target are rejected even across the two forms. Explicit overrides survive
 inheritance and annotation/reparse, with compiler-owned keys rendered using
 `@METADATA_OVERRIDE`.
 
+Selecting a PROGRAM against an existing JIT library replaces its instructions
+and root metadata rather than appending to the previous program. Only the
+compiler-owned root keys `loss_strategy` and `private_gadgets` are retained;
+the selected PROGRAM's annotations are then applied, including explicit
+overrides. Gadget, type, and port metadata is unaffected. Other root metadata,
+including data added by external tools, must be supplied again for the selected
+program or added after compilation.
+
+Overrides are destructive: the library does not retain previous values. A
+compiler-owned value explicitly overwritten by an earlier PROGRAM remains the
+baseline for subsequent compilation unless overridden again. To recover the
+original compiler configuration, use the original library or rebuild it from
+source. Built-in simulation validates the effective loss configuration after
+PROGRAM selection and rejects unsupported values.
+
 ### What the Transpiler Produces
 
 Run the JIT transpiler:
