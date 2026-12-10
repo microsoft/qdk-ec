@@ -162,51 +162,6 @@ Publishing remains manual through the existing
 [Azure pipeline](.ado/publish.yaml). Select a reviewed main commit or release
 tag when publishing; a successful development build is not release approval.
 
-### Administrator Setup
-
-These settings are not applied by the workflow files. Confirm with the policy
-owner that development PRs must have one maintainer approval and may permit
-maintainer self-review.
-
-1. Keep `main` as the default branch. Enable both squash merging and merge
-   commits in repository settings.
-2. Create a ruleset targeting `refs/heads/development`. Require a PR with one
-   approving review and no required code-owner or latest-push approval.
-   Scope required reviewers to maintainers. If your policy setup permits
-   maintainer self-review, configure that allowance for this branch.
-   Block branch deletion and force pushes, and require these existing GitHub
-   Actions checks:
-   - `Test - macos-latest - stable`
-   - `Test - ubuntu-latest - stable`
-   - `Test - windows-latest - stable`
-3. Keep the existing organization review rules and repository CI requirements
-   for main. Add `Main PR source` as a required check from GitHub Actions only
-   after the workflow has run and the check is available. The action does not
-   prevent merging unless this check is required.
-4. Configure allowed merge methods in branch-specific PR rulesets: squash only
-   for development, merge commits only for main. Main's additional ruleset must
-   retain the inherited review requirements. Do not require linear history on
-   main, because that would prohibit merge commits.
-5. Do not add routine bypasses for authors, bots, labels, or emergency fixes.
-   Verify that development cannot be deleted automatically after a promotion;
-   disable automatic head-branch deletion if its protection does not prevent it.
-
-Roll out in this order:
-
-1. Create development at the current main commit. Before the first promotion,
-   protect it from deletion or disable automatic head-branch deletion.
-2. Land these workflow, Dependabot, and documentation changes through a reviewed
-   development-to-main PR, using a merge commit. Do not require `Main PR source`
-   before the workflow is installed and its check is available.
-3. Merge main back into development through a PR so development also contains
-   the reviewed setup. Verify CI runs on a PR targeting development.
-4. Run the source check on main-targeted PRs, then make it required: this
-   repository's development branch must pass; another branch or a fork's
-   development branch must fail. Retargeting a PR must trigger the check again.
-5. Verify the final rulesets, required checks, permitted merge methods, and
-   deletion protection. Retarget existing ordinary main-targeted PRs with their
-   authors; do not assume changing this documentation updates open PRs.
-
 ## Contributor License Agreement (CLA)
 
 Most contributions require you to agree to a Contributor License Agreement (CLA) declaring that you have the right to, and actually do, grant us the rights to use your contribution. For details, visit <https://cla.opensource.microsoft.com/>.
