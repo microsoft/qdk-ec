@@ -222,8 +222,8 @@ impl AlignedBitVec {
             .chunks_exact(block_size)
             .map(|chunk| {
                 let mut block = BitBlock::default();
-                for (i, word_bytes) in chunk.chunks_exact(8).enumerate() {
-                    block.blocks[i] = u64::from_ne_bytes(word_bytes.try_into().unwrap());
+                for (i, word_bytes) in chunk.as_chunks::<8>().0.iter().enumerate() {
+                    block.blocks[i] = u64::from_ne_bytes(*word_bytes);
                 }
                 block
             })
@@ -324,7 +324,6 @@ impl<'life> IntoIterator for &'life AlignedBitVec {
 }
 
 impl AlignedBitVec {
-    #[must_use]
     pub fn iter(&self) -> <&Self as IntoBitIterator>::BitIterator {
         <&Self as IntoIterator>::into_iter(self)
     }

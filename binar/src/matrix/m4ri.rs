@@ -89,12 +89,11 @@ impl RowStripeTable {
     fn populate(&mut self, matrix: &AlignedBitMatrix, bit_start: usize, stripe_bits: usize) {
         let num_inner_stripes = stripe_bits.div_ceil(INNER_STRIPE_BITS);
 
-        for inner_idx in 0..num_inner_stripes {
+        for (inner_idx, table) in self.sub_tables[..num_inner_stripes].iter_mut().enumerate() {
             let inner_bit_start = bit_start + inner_idx * INNER_STRIPE_BITS;
             let inner_bits = INNER_STRIPE_BITS.min(stripe_bits - inner_idx * INNER_STRIPE_BITS);
 
             let num_patterns = 1usize << inner_bits;
-            let table = &mut self.sub_tables[inner_idx];
 
             table.row_mut(0).blocks.fill(BitBlock::default());
 
