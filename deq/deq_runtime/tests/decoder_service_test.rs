@@ -3,7 +3,7 @@
 use deq_runtime::decoder::DecoderFeatures;
 use deq_runtime::decoder::blackbox_decoder::black_box_decoder_server::BlackBoxDecoder;
 use deq_runtime::decoder::blackbox_decoder::{self, DecodingHypergraph, ParityFactor};
-use deq_runtime::decoder::thread_pooling::{DecodeError, DecodeRequest, DecoderInstance, ThreadPoolingDecoder};
+use deq_runtime::decoder::{DecodeError, DecodeRequest, Decoder, DecoderInstance};
 use deq_runtime::util::BitVector;
 use std::sync::Arc;
 use tonic::Request;
@@ -21,7 +21,7 @@ fn single_edge_hypergraph() -> DecodingHypergraph {
 
 #[tokio::test]
 async fn observable_metadata_is_optional_but_validated_at_the_service_boundary() {
-    let decoder = ThreadPoolingDecoder::<CombinedDecoderInstance>::new(serde_json::json!({"parallel": 1}));
+    let decoder = Decoder::with_instance::<CombinedDecoderInstance>(serde_json::json!({"parallel": 1}));
     let mut graph = single_edge_hypergraph();
     graph.hyperedges[0].observable_flips = Some(blackbox_decoder::ObservableFlips { indices: vec![7, 7] });
     let error = decoder.load_hypergraph(Request::new(graph.clone())).await.unwrap_err();
@@ -51,7 +51,7 @@ async fn observable_metadata_is_optional_but_validated_at_the_service_boundary()
     assert!(result.subgraph.is_empty());
 }
 
-async fn assert_hid_not_found<T: DecoderInstance + Send + 'static>(decoder: &ThreadPoolingDecoder<T>, hid: u64) {
+async fn assert_hid_not_found(decoder: &Decoder, hid: u64) {
     let error = BlackBoxDecoder::decode_loaded(
         decoder,
         Request::new(blackbox_decoder::LoadedDecodingProblem {
@@ -81,7 +81,7 @@ async fn failed_load_does_not_publish_a_hypergraph() {
         fn reset(&mut self) {}
     }
 
-    let decoder = ThreadPoolingDecoder::<PanickingDecoderInstance>::new(serde_json::json!({}));
+    let decoder = Decoder::with_instance::<PanickingDecoderInstance>(serde_json::json!({}));
 
     let error = BlackBoxDecoder::load_hypergraph(&decoder, Request::new(single_edge_hypergraph()))
         .await
@@ -118,9 +118,7 @@ async fn cancelled_load_does_not_publish_a_hypergraph() {
     let released = Arc::new(Barrier::new(2));
     STARTED.set(started.clone()).unwrap();
     RELEASED.set(released.clone()).unwrap();
-    let decoder = Arc::new(ThreadPoolingDecoder::<CancelledLoadDecoderInstance>::new(serde_json::json!(
-        {}
-    )));
+    let decoder = Arc::new(Decoder::with_instance::<CancelledLoadDecoderInstance>(serde_json::json!({})));
     let loading = tokio::spawn({
         let decoder = decoder.clone();
         async move { BlackBoxDecoder::load_hypergraph(decoder.as_ref(), Request::new(single_edge_hypergraph())).await }
@@ -163,7 +161,7 @@ async fn reset_waits_for_an_in_flight_load_before_clearing() {
     let released = Arc::new(Barrier::new(2));
     STARTED.set(started.clone()).unwrap();
     RELEASED.set(released.clone()).unwrap();
-    let decoder = Arc::new(ThreadPoolingDecoder::<BlockingDecoderInstance>::new(serde_json::json!({})));
+    let decoder = Arc::new(Decoder::with_instance::<BlockingDecoderInstance>(serde_json::json!({})));
 
     let loading = tokio::spawn({
         let decoder = decoder.clone();
@@ -215,7 +213,7 @@ async fn reset_panic_discards_the_instance_and_releases_the_counter() {
         }
     }
 
-    let decoder = ThreadPoolingDecoder::<ResetPanickingDecoderInstance>::new(serde_json::json!({}));
+    let decoder = Decoder::with_instance::<ResetPanickingDecoderInstance>(serde_json::json!({}));
     let hid = BlackBoxDecoder::load_hypergraph(&decoder, Request::new(single_edge_hypergraph()))
         .await
         .unwrap()
@@ -263,7 +261,7 @@ impl DecoderInstance for InvalidSubgraphDecoderInstance {
 
 #[tokio::test]
 async fn invalid_backend_edge_is_reported_without_panicking() {
-    let decoder = ThreadPoolingDecoder::<InvalidSubgraphDecoderInstance>::new(serde_json::json!({}));
+    let decoder = Decoder::with_instance::<InvalidSubgraphDecoderInstance>(serde_json::json!({}));
     let hid = BlackBoxDecoder::load_hypergraph(&decoder, Request::new(single_edge_hypergraph()))
         .await
         .unwrap()
@@ -315,13 +313,51 @@ impl DecoderInstance for CombinedDecoderInstance {
 
 #[tokio::test]
 async fn zero_syndrome_still_requires_a_loaded_hypergraph() {
-    let decoder = ThreadPoolingDecoder::<CombinedDecoderInstance>::new(serde_json::json!({}));
+    let decoder = Decoder::with_instance::<CombinedDecoderInstance>(serde_json::json!({}));
     assert_hid_not_found(&decoder, 99).await;
 }
 
 #[tokio::test]
+async fn configured_mock_delay_applies_to_zero_syndromes() {
+    use deq_runtime::decoder::mock_decoder::MockDecoderInstance;
+    use std::time::{Duration, Instant};
+
+    let decoder = Decoder::with_instance::<MockDecoderInstance>(serde_json::json!({"parallel": 1, "decode_delay_ms": 100}));
+    let graph = single_edge_hypergraph();
+    let hid = decoder
+        .load_hypergraph(Request::new(graph.clone()))
+        .await
+        .unwrap()
+        .into_inner()
+        .hid;
+    for loaded in [false, true] {
+        let syndrome = Some(BitVector { size: 1, data: vec![0] });
+        let started = Instant::now();
+        let result = if loaded {
+            decoder
+                .decode_loaded(Request::new(blackbox_decoder::LoadedDecodingProblem {
+                    hid,
+                    syndrome,
+                    ..Default::default()
+                }))
+                .await
+        } else {
+            decoder
+                .decode(Request::new(blackbox_decoder::DecodingProblem {
+                    hypergraph: Some(graph.clone()),
+                    syndrome,
+                    ..Default::default()
+                }))
+                .await
+        };
+        assert!(result.unwrap().into_inner().subgraph.is_empty());
+        assert!(started.elapsed() >= Duration::from_millis(100), "mock delay was bypassed");
+    }
+}
+
+#[tokio::test]
 async fn padding_bits_do_not_make_a_syndrome_nonzero() {
-    let decoder = ThreadPoolingDecoder::<CombinedDecoderInstance>::new(serde_json::json!({}));
+    let decoder = Decoder::with_instance::<CombinedDecoderInstance>(serde_json::json!({}));
     let hid = BlackBoxDecoder::load_hypergraph(&decoder, Request::new(single_edge_hypergraph()))
         .await
         .unwrap()
@@ -344,7 +380,7 @@ async fn padding_bits_do_not_make_a_syndrome_nonzero() {
 
 #[tokio::test]
 async fn malformed_syndrome_and_reweights_are_rejected() {
-    let decoder = ThreadPoolingDecoder::<CombinedDecoderInstance>::new(serde_json::json!({}));
+    let decoder = Decoder::with_instance::<CombinedDecoderInstance>(serde_json::json!({}));
     let hid = BlackBoxDecoder::load_hypergraph(&decoder, Request::new(single_edge_hypergraph()))
         .await
         .unwrap()
@@ -451,7 +487,7 @@ async fn malformed_syndrome_and_reweights_are_rejected() {
 
 #[tokio::test]
 async fn nan_reweight_is_rejected() {
-    let decoder = ThreadPoolingDecoder::<CombinedDecoderInstance>::new(serde_json::json!({}));
+    let decoder = Decoder::with_instance::<CombinedDecoderInstance>(serde_json::json!({}));
     let hid = BlackBoxDecoder::load_hypergraph(&decoder, Request::new(single_edge_hypergraph()))
         .await
         .unwrap()
@@ -481,7 +517,7 @@ async fn nan_reweight_is_rejected() {
 
 #[tokio::test]
 async fn invalid_hypergraph_is_rejected_before_construction() {
-    let decoder = ThreadPoolingDecoder::<CombinedDecoderInstance>::new(serde_json::json!({}));
+    let decoder = Decoder::with_instance::<CombinedDecoderInstance>(serde_json::json!({}));
     for vertices in [vec![1], vec![0, 0]] {
         let error = BlackBoxDecoder::load_hypergraph(
             &decoder,
@@ -503,9 +539,9 @@ async fn invalid_hypergraph_is_rejected_before_construction() {
 #[cfg(feature = "relay-bp")]
 #[tokio::test]
 async fn relay_bp_rejects_oversized_graphs_before_common_validation() {
-    use deq_runtime::decoder::relay_bp_decoder::RelayBPDecoder;
+    use deq_runtime::decoder::relay_bp_decoder::RelayBPDecoderInstance;
 
-    let decoder = RelayBPDecoder::<f64>::new(serde_json::json!({"parallel": 1}));
+    let decoder = Decoder::with_instance::<RelayBPDecoderInstance<f64>>(serde_json::json!({"parallel": 1}));
     for vertex_num in [10_000_001, 1 << 45, u64::MAX] {
         let mut graph = DecodingHypergraph {
             vertex_num,
@@ -564,7 +600,7 @@ async fn overflow_construction_panic_is_contained_and_releases_the_counter() {
     let released = Arc::new(Barrier::new(2));
     DECODE_STARTED.set(started.clone()).unwrap();
     DECODE_RELEASED.set(released.clone()).unwrap();
-    let decoder = Arc::new(ThreadPoolingDecoder::<OverflowPanickingDecoderInstance>::new(
+    let decoder = Arc::new(Decoder::with_instance::<OverflowPanickingDecoderInstance>(
         serde_json::json!({ "parallel": 2 }),
     ));
     let hid = BlackBoxDecoder::load_hypergraph(decoder.as_ref(), Request::new(single_edge_hypergraph()))
@@ -627,7 +663,7 @@ async fn reset_waits_for_cancelled_one_shot_backend_work() {
     let released = Arc::new(Barrier::new(2));
     DECODE_STARTED.set(started.clone()).unwrap();
     DECODE_RELEASED.set(released.clone()).unwrap();
-    let decoder = Arc::new(ThreadPoolingDecoder::<BlockingOneShotDecoderInstance>::new(
+    let decoder = Arc::new(Decoder::with_instance::<BlockingOneShotDecoderInstance>(
         serde_json::json!({}),
     ));
     let decoding = tokio::spawn({
@@ -665,7 +701,7 @@ async fn reset_waits_for_cancelled_one_shot_backend_work() {
 
 #[tokio::test]
 async fn loaded_decode_passes_reweights_and_loss_together() {
-    let decoder = ThreadPoolingDecoder::<CombinedDecoderInstance>::new(serde_json::json!({}));
+    let decoder = Decoder::with_instance::<CombinedDecoderInstance>(serde_json::json!({}));
     let hid = BlackBoxDecoder::load_hypergraph(&decoder, Request::new(single_edge_hypergraph()))
         .await
         .unwrap()
@@ -702,7 +738,7 @@ async fn loaded_decode_passes_reweights_and_loss_together() {
 
 #[tokio::test]
 async fn unsupported_features_are_rejected_before_backend_dispatch() {
-    let decoder = ThreadPoolingDecoder::<InvalidSubgraphDecoderInstance>::new(serde_json::json!({}));
+    let decoder = Decoder::with_instance::<InvalidSubgraphDecoderInstance>(serde_json::json!({}));
     let hypergraph = single_edge_hypergraph();
     let syndrome = BitVector {
         size: 1,
@@ -747,7 +783,7 @@ async fn unsupported_features_are_rejected_before_backend_dispatch() {
 
 #[tokio::test]
 async fn zero_syndrome_with_side_information_reaches_decoder() {
-    let decoder = ThreadPoolingDecoder::<CombinedDecoderInstance>::new(serde_json::json!({}));
+    let decoder = Decoder::with_instance::<CombinedDecoderInstance>(serde_json::json!({}));
     let hid = BlackBoxDecoder::load_hypergraph(&decoder, Request::new(single_edge_hypergraph()))
         .await
         .unwrap()
@@ -805,7 +841,7 @@ async fn a_zero_syndrome_still_delivers_optional_request_fields() {
         fn reset(&mut self) {}
     }
 
-    let decoder = ThreadPoolingDecoder::<RecordingDecoderInstance>::new(serde_json::json!({ "parallel": 1 }));
+    let decoder = Decoder::with_instance::<RecordingDecoderInstance>(serde_json::json!({ "parallel": 1 }));
     let zero_syndrome = BitVector { size: 1, data: vec![0] };
 
     let decode = async |decoder_seed| {
