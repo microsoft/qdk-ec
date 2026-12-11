@@ -76,10 +76,10 @@ const READY_PROBLEMS_PER_WORKER: usize = 2;
 
 pub(crate) fn ready_decoding_capacity(decoder: &DynDecoder, gap_decoder: Option<&DynDecoder>) -> usize {
     decoder
-        .thread_pool()
-        .or_else(|| gap_decoder.and_then(DynDecoder::thread_pool))
-        .map_or(tokio::sync::Semaphore::MAX_PERMITS, |pool| {
-            pool.current_num_threads()
+        .execution_capacity()
+        .or_else(|| gap_decoder.and_then(DynDecoder::execution_capacity))
+        .map_or(tokio::sync::Semaphore::MAX_PERMITS, |workers| {
+            workers
                 .saturating_mul(READY_PROBLEMS_PER_WORKER)
                 .min(tokio::sync::Semaphore::MAX_PERMITS)
         })

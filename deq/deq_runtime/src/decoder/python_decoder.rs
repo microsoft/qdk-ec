@@ -20,11 +20,9 @@
 //! when available, not an extra per-shot argument.
 //!
 
+use crate::decoder::backend::{DecodeError, DecodeRequest, DecoderInstance, ExecutorConfig};
 use crate::decoder::blackbox_decoder::{DecodingHypergraph, ParityFactor};
 use crate::decoder::decoder_features::DecoderFeatures;
-use crate::decoder::thread_pooling::{
-    DecodeError, DecodeRequest, DecoderInstance, ThreadPoolingConfig, ThreadPoolingDecoder,
-};
 use crate::misc::bit_vector::to_sparse_indices;
 use crate::misc::python::{get_or_load_module, get_or_load_module_from_source, json_value_to_py};
 use pyo3::exceptions::PyValueError;
@@ -66,9 +64,9 @@ mod builtin_decoders {
 #[cfg_attr(feature = "cli", derive(StructDoc))]
 #[serde(deny_unknown_fields)]
 pub struct PythonDecoderConfig {
-    /// we want to recognize all the thread pooling config fields
+    /// Rayon worker count (`parallel`).
     #[serde(flatten)]
-    pub thread_pooling_config: ThreadPoolingConfig,
+    pub executor: ExecutorConfig,
     /// Where to find the Python decoder.
     ///
     /// * A filesystem path to a ``*.py`` file, or
@@ -311,5 +309,3 @@ impl DecoderInstance for PythonDecoderInstance {
         .unwrap();
     }
 }
-
-pub type PythonDecoder = ThreadPoolingDecoder<PythonDecoderInstance>;
