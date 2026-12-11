@@ -30,6 +30,7 @@ from deqagram import (
     VirtualLogicalStatement,
 )
 from deq.defaults import DEFAULT_U3_AXIS_TOLERANCE
+from deq.circuit.metadata import METADATA_DECORATORS
 from deq.transpiler.stim_constants import (
     ANNOTATION_INSTRUCTIONS,
     NON_CLIFFORD_AXES,
@@ -41,7 +42,7 @@ from deq.transpiler.stim_constants import (
     validate_non_clifford_instruction,
 )
 
-_KNOWN_INSTRUCTION_DECORATORS = frozenset({"SIMULATE_ONLY", "DECODE_ONLY"})
+_KNOWN_INSTRUCTION_DECORATORS = frozenset({"SIMULATE_ONLY", "DECODE_ONLY"}) | METADATA_DECORATORS
 
 _FLAT_METADATA_TYPES = (
     InputPort,

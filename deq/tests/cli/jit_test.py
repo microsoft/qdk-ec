@@ -57,6 +57,16 @@ COMPOSE Factory { Prepare 0 FilterWrapper 0 OUTPUT C 0 }
 """
 
 
+@pytest.mark.parametrize("statement", ["VIRTUAL X0 0", "CONDITIONAL rec[-1] X0 0"])
+def test_wire_remapping_preserves_correction_decorators(statement):
+    from deq.cli.jit import _remap_stmt
+
+    original = parse(f"PROGRAM P {{ @CUSTOM(label=\"data\") {statement} }}").definitions[0].body[0]
+    remapped = _remap_stmt(original, {0: 7})
+    assert remapped.wire == 7
+    assert remapped.decorators == original.decorators
+
+
 class TestAssertEqParity:
     @staticmethod
     def compile(terms: str):

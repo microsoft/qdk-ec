@@ -102,6 +102,8 @@ pub struct GadgetType {
     pub is_free_hop: ::core::option::Option<bool>,
     #[prost(message, optional, tag = "16")]
     pub loss_model: ::core::option::Option<gadget_type::LossModel>,
+    #[prost(message, optional, tag = "17")]
+    pub metadata: ::core::option::Option<::prost_types::Struct>,
 }
 /// Nested message and enum types in `GadgetType`.
 pub mod gadget_type {
@@ -115,6 +117,8 @@ pub mod gadget_type {
         pub tag: ::prost::alloc::string::String,
         #[prost(message, optional, tag = "2")]
         pub relative: ::core::option::Option<super::super::visualizer::Position>,
+        #[prost(message, optional, tag = "3")]
+        pub metadata: ::core::option::Option<::prost_types::Struct>,
     }
     /// input ports and output ports
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -129,6 +133,8 @@ pub mod gadget_type {
         /// for visualization: map from port support to the gadget support
         #[prost(uint64, repeated, tag = "4")]
         pub support_mapping: ::prost::alloc::vec::Vec<u64>,
+        #[prost(message, optional, tag = "5")]
+        pub metadata: ::core::option::Option<::prost_types::Struct>,
     }
     /// logical readouts
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -141,6 +147,8 @@ pub mod gadget_type {
         /// where to display the readout bit
         #[prost(message, optional, tag = "3")]
         pub relative: ::core::option::Option<super::super::visualizer::Position>,
+        #[prost(message, optional, tag = "4")]
+        pub metadata: ::core::option::Option<::prost_types::Struct>,
     }
     /// Static atom-loss template for this gadget type: the declared loss sites in
     /// its body, their local heralds and Pauli-envelope generators, within-gadget
@@ -169,6 +177,8 @@ pub mod gadget_type {
         /// with no continuation keep a default, empty slot.
         #[prost(message, repeated, tag = "2")]
         pub input_losses: ::prost::alloc::vec::Vec<loss_model::InputLoss>,
+        #[prost(message, optional, tag = "3")]
+        pub metadata: ::core::option::Option<::prost_types::Struct>,
     }
     /// Nested message and enum types in `LossModel`.
     pub mod loss_model {
@@ -203,11 +213,13 @@ pub mod gadget_type {
             /// none fired as a non-loss.
             #[prost(uint64, repeated, tag = "6")]
             pub loss_measurements: ::prost::alloc::vec::Vec<u64>,
+            #[prost(message, optional, tag = "7")]
+            pub metadata: ::core::option::Option<::prost_types::Struct>,
         }
         /// Continuation template for a loss that ENTERS this gadget on an input
         /// physical qubit. It carries no probability (fixed by the parent loss that
         /// exits into it) and may fan out to within-gadget nodes and output qubits.
-        #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+        #[derive(Clone, PartialEq, ::prost::Message)]
         pub struct InputLoss {
             /// Generators activated at the entry, before any within-gadget fan-out, as
             /// error indices.
@@ -224,6 +236,8 @@ pub mod gadget_type {
             /// Local physical measurements that directly herald the entering loss.
             #[prost(uint64, repeated, tag = "4")]
             pub loss_measurements: ::prost::alloc::vec::Vec<u64>,
+            #[prost(message, optional, tag = "5")]
+            pub metadata: ::core::option::Option<::prost_types::Struct>,
         }
     }
 }
@@ -245,6 +259,8 @@ pub struct PortType {
     /// number of physical qubits carried by a port of this type (the code's `n`).
     #[prost(uint64, tag = "7")]
     pub n: u64,
+    #[prost(message, optional, tag = "8")]
+    pub metadata: ::core::option::Option<::prost_types::Struct>,
 }
 /// Nested message and enum types in `PortType`.
 pub mod port_type {
@@ -255,6 +271,8 @@ pub mod port_type {
         pub tag: ::prost::alloc::string::String,
         #[prost(message, optional, tag = "2")]
         pub relative: ::core::option::Option<super::super::visualizer::Position>,
+        #[prost(message, optional, tag = "3")]
+        pub metadata: ::core::option::Option<::prost_types::Struct>,
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -273,6 +291,8 @@ pub struct CheckModelType {
     pub remote_gadgets: ::prost::alloc::vec::Vec<check_model_type::RemoteGadget>,
     #[prost(message, repeated, tag = "7")]
     pub checks: ::prost::alloc::vec::Vec<check_model_type::Check>,
+    #[prost(message, optional, tag = "8")]
+    pub metadata: ::core::option::Option<::prost_types::Struct>,
 }
 /// Nested message and enum types in `CheckModelType`.
 pub mod check_model_type {
@@ -344,6 +364,8 @@ pub mod check_model_type {
         pub relative: ::core::option::Option<super::super::visualizer::Position>,
         #[prost(string, tag = "5")]
         pub color: ::prost::alloc::string::String,
+        #[prost(message, optional, tag = "6")]
+        pub metadata: ::core::option::Option<::prost_types::Struct>,
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -364,6 +386,8 @@ pub struct ErrorModelType {
     >,
     #[prost(message, repeated, tag = "6")]
     pub errors: ::prost::alloc::vec::Vec<error_model_type::Error>,
+    #[prost(message, optional, tag = "7")]
+    pub metadata: ::core::option::Option<::prost_types::Struct>,
 }
 /// Nested message and enum types in `ErrorModelType`.
 pub mod error_model_type {
@@ -444,6 +468,8 @@ pub mod error_model_type {
         pub relative: ::core::option::Option<super::super::visualizer::Position>,
         #[prost(string, tag = "7")]
         pub color: ::prost::alloc::string::String,
+        #[prost(message, optional, tag = "8")]
+        pub metadata: ::core::option::Option<::prost_types::Struct>,
     }
 }
 /// modifier for bit matrices: supports toggle (XOR) and overwrite semantics
@@ -538,6 +564,8 @@ pub struct Gadget {
     /// or decoder state. This is not a limit on the number of consumers.
     #[prost(uint64, tag = "7")]
     pub expected_remote_references: u64,
+    #[prost(message, optional, tag = "8")]
+    pub metadata: ::core::option::Option<::prost_types::Struct>,
 }
 /// Nested message and enum types in `Gadget`.
 pub mod gadget {
@@ -590,6 +618,8 @@ pub struct CheckModel {
     /// count when attaching multiple models. Terminal fallback requires count one.
     #[prost(uint64, optional, tag = "7")]
     pub error_model_count: ::core::option::Option<u64>,
+    #[prost(message, optional, tag = "8")]
+    pub metadata: ::core::option::Option<::prost_types::Struct>,
 }
 /// Nested message and enum types in `CheckModel`.
 pub mod check_model {
@@ -635,6 +665,8 @@ pub struct ErrorModel {
     /// leave this field zero to auto assign eid from 1
     #[prost(uint64, tag = "5")]
     pub eid: u64,
+    #[prost(message, optional, tag = "6")]
+    pub metadata: ::core::option::Option<::prost_types::Struct>,
 }
 /// Nested message and enum types in `ErrorModel`.
 pub mod error_model {
