@@ -270,10 +270,13 @@ impl<T: DecoderInstance + Send + 'static> ThreadPoolingDecoder<T> {
         feature = "dylib"
     ))]
     pub(crate) async fn unload_hypergraphs(&self, hids: &[u64]) {
-        let mut loaded = self.loaded.lock().await;
-        for hid in hids {
-            loaded.remove(hid);
-        }
+        let removed: Vec<_> = {
+            let mut loaded = self.loaded.lock().await;
+            hids.iter()
+                .filter_map(|hid| loaded.remove(hid))
+                .collect()
+        };
+        drop(removed);
     }
 
     fn schedule_work(&self, work: impl FnOnce() + Send + 'static) {
@@ -628,14 +631,20 @@ impl<T: DecoderInstance + Send + 'static> black_box_decoder_server::BlackBoxDeco
             // this lock, seeing counter==0 while holding the lock guarantees
             // no decode_loaded is active or about to start.
             loop {
-                let mut loaded = self.loaded.lock().await;
-                if *self.decoding.borrow() == 0 {
-                    loaded.clear();
+                let removed: Option<HashMap<u64, Loaded<T>>> = {
+                    let mut loaded = self.loaded.lock().await;
+                    if *self.decoding.borrow() == 0 {
+                        Some(std::mem::take(&mut *loaded))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(removed) = removed {
+                    drop(removed);
                     break;
                 }
-                // In-flight decodes need the lock to return instances,
-                // so drop it and wait for them to finish.
-                drop(loaded);
+                // In-flight decodes need the lock to return instances, so wait
+                // for them to finish before retrying.
                 let mut rx = self.decoding.subscribe();
                 rx.wait_for(|v| *v == 0).await.unwrap();
             }
