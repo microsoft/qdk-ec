@@ -70,6 +70,9 @@ pub struct ServerConfigs {
         help = simulator::SimulatorType::config_help()
     )]
     pub simulator_config: serde_json::Value,
+    /// Reach the controller through gRPC rather than using in-process calls.
+    #[clap(long, default_value_t = false)]
+    pub simulator_use_remote_client: bool,
     #[clap(long)]
     pub trace: Option<String>,
 }
@@ -142,7 +145,12 @@ impl ServerConfigs {
         let (tx, rx) = oneshot::channel::<()>();
         // lastly, create the simulator and start it. the simulator acts as a client to the services
         let simulator = self.simulator.create(self.simulator_config);
-        let simulator_task = tokio::spawn(async move { simulator.start(endpoint, tx).await });
+        let controller_client = if self.simulator_use_remote_client {
+            controller::ControllerClient::remote(endpoint)
+        } else {
+            controller::ControllerClient::Local(controller)
+        };
+        let simulator_task = tokio::spawn(simulator.start(controller_client, tx));
 
         // serve the gRPC requests
         router.serve_with_incoming_shutdown(incoming, rx.map(drop)).await.unwrap();

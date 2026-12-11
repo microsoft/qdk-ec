@@ -7,6 +7,10 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 fn simulate(script: &str) -> (Output, Vec<u8>) {
+    simulate_with_transport(script, false)
+}
+
+fn simulate_with_transport(script: &str, remote: bool) -> (Output, Vec<u8>) {
     let directory = tempfile::tempdir().unwrap();
     let circuit = directory.path().join("circuit.stim");
     let library = directory.path().join("library.deq.jit");
@@ -23,21 +27,25 @@ fn simulate(script: &str) -> (Output, Vec<u8>) {
         "seed": 1,
         "strict_timing": true
     });
-    let mut child = Command::new(env!("CARGO_BIN_EXE_deq-runtime-cli"))
-        .args([
-            "server",
-            "--addr",
-            "127.0.0.1:0",
-            "--controller",
-            "jit",
-            "--coordinator",
-            "window",
-            "--simulator",
-            "jit-static",
-            "--simulator-config",
-            &config.to_string(),
-            "--trace",
-        ])
+    let mut command = Command::new(env!("CARGO_BIN_EXE_deq-runtime-cli"));
+    command.args([
+        "server",
+        "--addr",
+        "127.0.0.1:0",
+        "--controller",
+        "jit",
+        "--coordinator",
+        "window",
+        "--simulator",
+        "jit-static",
+        "--simulator-config",
+        &config.to_string(),
+    ]);
+    if remote {
+        command.arg("--simulator-use-remote-client");
+    }
+    let mut child = command
+        .arg("--trace")
         .arg(&trace)
         .stdout(Stdio::from(fs::File::create(&stdout).unwrap()))
         .stderr(Stdio::from(fs::File::create(&stderr).unwrap()))
@@ -95,13 +103,15 @@ fn spawned_simulator_runtime_panic_flushes_trace_before_failing() {
 
 #[test]
 fn successful_simulation_exits_successfully() {
-    let (output, _) = simulate("fn is_logical_error(shot, readouts, measurements) { false }");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert!(stdout.contains("=== Simulation Complete ==="), "{stdout}");
-    assert!(stdout.contains("Shots: 1/1"), "{stdout}");
-    assert!(stdout.contains("Logical errors: 0"), "{stdout}");
-    assert!(stdout.contains("Failed shots: 0"), "{stdout}");
+    for remote in [false, true] {
+        let (output, _) = simulate_with_transport("fn is_logical_error(shot, readouts, measurements) { false }", remote);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(stdout.contains("=== Simulation Complete ==="), "{stdout}");
+        assert!(stdout.contains("Shots: 1/1"), "{stdout}");
+        assert!(stdout.contains("Logical errors: 0"), "{stdout}");
+        assert!(stdout.contains("Failed shots: 0"), "{stdout}");
+    }
 }
 
 #[test]
