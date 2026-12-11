@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tonic::transport::Endpoint;
 #[cfg(feature = "cli")]
 use tonic::transport::server::Router;
-use tonic::{Request, Status};
+use tonic::{Request, Response, Status};
 
 // Re-export so that generated proto code in window_coordinator::trace can
 // reference `super::super::bin::*` (i.e. coordinator::bin).
@@ -70,6 +70,65 @@ pub mod loss_handler;
 pub use loss_handler::{EnvelopeReweightPolicy, LossHandler, LossStrategy, ReweightScale};
 
 mod forced_gap_handler;
+
+/// Extension point for third-party coordinators built as ordinary Rust crates
+/// that depend on `deq_runtime` as a library, without touching `deq_runtime`'s
+/// own source.
+///
+/// Every custom coordinator implements the tonic-generated
+/// [`coordinator_server::Coordinator`] trait (the same RPC surface the
+/// built-in coordinators implement) plus `cancel_pending`, used for clean
+/// shutdown: when a `deq` runtime shuts down, any `decode()` call still
+/// pending (waiting for context that will now never arrive) must resolve
+/// immediately instead of hanging forever. There is no default
+/// implementation — a coordinator that doesn't wire this up correctly will
+/// hang on shutdown.
+///
+/// Wrap the implementation in [`DynCoordinator::Custom`] and hand it (via
+/// [`CoordinatorClient::Local`]) to any controller, exactly as with a
+/// built-in coordinator.
+#[tonic::async_trait]
+pub trait CustomCoordinator: coordinator_server::Coordinator {
+    /// Unblock every `decode()` call that is pending right now, not just
+    /// future ones. Implementations typically race an internal
+    /// `tokio_util::sync::CancellationToken` inside `decode()` and `cancel()`
+    /// it here.
+    async fn cancel_pending(&self);
+}
+
+/// Adapts an `Arc<dyn CustomCoordinator>` to the plain
+/// [`coordinator_server::Coordinator`] trait object expected by
+/// [`DynCoordinator::inner`] and gRPC service registration, without relying
+/// on trait object upcasting.
+#[derive(Clone)]
+struct CustomCoordinatorHandle(Arc<dyn CustomCoordinator>);
+
+#[tonic::async_trait]
+impl coordinator_server::Coordinator for CustomCoordinatorHandle {
+    async fn load_library(&self, request: Request<bin::Library>) -> Result<Response<()>, Status> {
+        self.0.load_library(request).await
+    }
+
+    async fn unload(&self, request: Request<UnloadLibrary>) -> Result<Response<()>, Status> {
+        self.0.unload(request).await
+    }
+
+    async fn execute(&self, request: Request<bin::Instruction>) -> Result<Response<ExecuteResponse>, Status> {
+        self.0.execute(request).await
+    }
+
+    async fn decode(&self, request: Request<Outcomes>) -> Result<Response<Readouts>, Status> {
+        self.0.decode(request).await
+    }
+
+    async fn get_memory_stats(&self, request: Request<()>) -> Result<Response<MemoryStats>, Status> {
+        self.0.get_memory_stats(request).await
+    }
+
+    async fn reset(&self, request: Request<ResetRequest>) -> Result<Response<()>, Status> {
+        self.0.reset(request).await
+    }
+}
 
 /// One solving problem and one ready preparation per worker; input waits do not consume this budget.
 const READY_PROBLEMS_PER_WORKER: usize = 2;
@@ -198,6 +257,9 @@ pub enum DynCoordinator {
     Monolithic(Arc<MonolithicCoordinator>),
     Window(Arc<WindowCoordinator>),
     Mock(Arc<MockCoordinator>),
+    /// A third-party coordinator implementing [`CustomCoordinator`], wired in
+    /// by a library consumer at build time rather than selected by name.
+    Custom(Arc<dyn CustomCoordinator>),
 }
 
 impl DynCoordinator {
@@ -208,6 +270,7 @@ impl DynCoordinator {
             DynCoordinator::Monolithic(v) => v.clone(),
             DynCoordinator::Window(v) => v.clone(),
             DynCoordinator::Mock(v) => v.clone(),
+            DynCoordinator::Custom(v) => Arc::new(CustomCoordinatorHandle(v.clone())),
         }
     }
 
@@ -225,6 +288,7 @@ impl DynCoordinator {
             DynCoordinator::Monolithic(c) => Self::add_service_by(router, c),
             DynCoordinator::Window(c) => Self::add_service_by(router, c),
             DynCoordinator::Mock(c) => Self::add_service_by(router, c),
+            DynCoordinator::Custom(c) => Self::add_service_by(router, &Arc::new(CustomCoordinatorHandle(c.clone()))),
         }
     }
 
@@ -240,6 +304,7 @@ impl DynCoordinator {
             DynCoordinator::Monolithic(c) => c.cancel_pending().await,
             DynCoordinator::Window(c) => c.cancel_pending().await,
             DynCoordinator::Mock(_) => {}
+            DynCoordinator::Custom(c) => c.cancel_pending().await,
         }
     }
 }
@@ -365,5 +430,93 @@ impl Readouts {
             result.correction_weight += gadget.correction_weight;
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod custom_coordinator_tests {
+    use super::*;
+    use tokio_util::sync::CancellationToken;
+
+    /// Minimal third-party-style coordinator: decodes immediately with empty
+    /// readouts, but blocks forever until `cancel_pending` fires, exercising
+    /// the same shutdown contract documented for `CustomCoordinator`.
+    struct BlockingCustomCoordinator {
+        cancellation: CancellationToken,
+    }
+
+    impl BlockingCustomCoordinator {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                cancellation: CancellationToken::new(),
+            })
+        }
+    }
+
+    #[tonic::async_trait]
+    impl coordinator_server::Coordinator for BlockingCustomCoordinator {
+        async fn load_library(&self, _request: Request<bin::Library>) -> Result<Response<()>, Status> {
+            Ok(Response::new(()))
+        }
+
+        async fn unload(&self, _request: Request<UnloadLibrary>) -> Result<Response<()>, Status> {
+            Ok(Response::new(()))
+        }
+
+        async fn execute(&self, _request: Request<bin::Instruction>) -> Result<Response<ExecuteResponse>, Status> {
+            Ok(Response::new(ExecuteResponse { id: 1 }))
+        }
+
+        async fn decode(&self, _request: Request<Outcomes>) -> Result<Response<Readouts>, Status> {
+            tokio::select! {
+                () = self.cancellation.cancelled() => Err(Status::cancelled("coordinator is shutting down")),
+                () = std::future::pending::<()>() => unreachable!(),
+            }
+        }
+
+        async fn get_memory_stats(&self, _request: Request<()>) -> Result<Response<MemoryStats>, Status> {
+            Ok(Response::new(MemoryStats::default()))
+        }
+
+        async fn reset(&self, _request: Request<ResetRequest>) -> Result<Response<()>, Status> {
+            Ok(Response::new(()))
+        }
+    }
+
+    #[tonic::async_trait]
+    impl CustomCoordinator for BlockingCustomCoordinator {
+        async fn cancel_pending(&self) {
+            self.cancellation.cancel();
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_coordinator_decode_unblocks_on_cancel_pending() {
+        let custom = BlockingCustomCoordinator::new();
+        let dyn_coordinator = DynCoordinator::Custom(custom);
+        let client = CoordinatorClient::Local(dyn_coordinator.clone());
+
+        let pending_decode = tokio::spawn(async move { client.decode(Outcomes::default()).await });
+        // Give the spawned task a chance to actually reach the pending decode.
+        tokio::task::yield_now().await;
+
+        dyn_coordinator.cancel_pending().await;
+
+        let result = pending_decode.await.unwrap();
+        let error = result.expect_err("decode must resolve, not hang, once cancelled");
+        assert_eq!(error.code(), tonic::Code::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn custom_coordinator_dispatches_other_rpcs_through_inner() {
+        let custom = BlockingCustomCoordinator::new();
+        let dyn_coordinator = DynCoordinator::Custom(custom);
+        let client = CoordinatorClient::Local(dyn_coordinator.clone());
+
+        let response = client.execute(bin::Instruction::default()).await.unwrap();
+        assert_eq!(response.id, 1);
+
+        client.reset(ResetRequest::default()).await.unwrap();
+        dyn_coordinator.cancel_pending().await;
     }
 }
