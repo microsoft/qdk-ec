@@ -18,6 +18,9 @@ pub struct MockCoordinator {
     pub state: RwLock<MockCoordinatorState>,
     state_changed: Notify,
     execute_blocker: std::sync::Mutex<Option<Arc<MockCoordinatorExecuteBlocker>>>,
+    /// This coordinator's own `Arc`, so that `DecodeBatch` can stream decodes
+    /// that outlive the call.
+    this: std::sync::Weak<Self>,
 }
 
 pub struct MockCoordinatorExecuteBlocker {
@@ -231,7 +234,7 @@ pub struct EffectiveTypes {
 
 impl MockCoordinator {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|this| Self {
             state: RwLock::new(MockCoordinatorState {
                 next_gid: 1,
                 next_cid: 1,
@@ -240,6 +243,7 @@ impl MockCoordinator {
             }),
             state_changed: Notify::new(),
             execute_blocker: std::sync::Mutex::new(None),
+            this: this.clone(),
         })
     }
 
@@ -417,23 +421,26 @@ impl MockCoordinator {
     }
 }
 
-impl Default for MockCoordinator {
-    fn default() -> Self {
-        Self {
-            state: RwLock::new(MockCoordinatorState {
-                next_gid: 1,
-                next_cid: 1,
-                next_eid: 1,
-                ..Default::default()
-            }),
-            state_changed: Notify::new(),
-            execute_blocker: std::sync::Mutex::new(None),
-        }
-    }
-}
-
 #[tonic::async_trait]
 impl coordinator_server::Coordinator for MockCoordinator {
+    type DecodeBatchStream = crate::coordinator::ReadoutStream;
+
+    async fn execute_batch(
+        &self,
+        request: Request<crate::coordinator::InstructionBatch>,
+    ) -> Result<Response<crate::coordinator::ExecuteBatchResponse>, Status> {
+        crate::coordinator::execute_each(self, request.into_inner()).await
+    }
+
+    async fn decode_batch(
+        &self,
+        request: Request<crate::coordinator::OutcomesBatch>,
+    ) -> Result<Response<Self::DecodeBatchStream>, Status> {
+        crate::coordinator::decode_each(&self.this, request.into_inner(), |coordinator, outcomes| async move {
+            coordinator_server::Coordinator::decode(coordinator.as_ref(), Request::new(outcomes)).await
+        })
+    }
+
     async fn get_memory_stats(&self, _request: Request<()>) -> Result<Response<coordinator::MemoryStats>, Status> {
         let state = self.state.read().await;
         Ok(Response::new(coordinator::MemoryStats {

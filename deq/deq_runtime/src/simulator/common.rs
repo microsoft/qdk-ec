@@ -916,6 +916,7 @@ mod tests {
                 gid: 17,
                 readouts: Some(BitVector::default()),
                 frame_probabilities: vec![0.2, 0.05],
+                latest_input_gid: 23,
                 syndrome_count: 2,
                 correction_count: 3,
                 correction_weight: 7.0,
@@ -932,11 +933,13 @@ mod tests {
                 correction_count: 2,
                 correction_weight: 4.0,
                 frame_probabilities: vec![],
+                latest_input_gid: 0,
             },
         ];
         let aggregate = crate::coordinator::Readouts::gather(&gadget_readouts).unwrap();
         assert_eq!((aggregate.syndrome_count, aggregate.correction_count), (3, 5));
         assert_eq!(aggregate.correction_weight, 11.0);
+        assert_eq!(aggregate.latest_input_gid, 23);
         let shot = SimulatorShot {
             shot: 0,
             decode_result: Some(aggregate),

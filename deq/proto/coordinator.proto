@@ -18,10 +18,18 @@ service Coordinator {
   // return the id of the new instruction (which creates an instance of a
   // gadget, a check model or an error model)
   rpc Execute(deq.bin.Instruction) returns (ExecuteResponse);
+  // Execute instructions in order and return their IDs in the same order.
+  // On the first error, stop; earlier accepted instructions remain executed.
+  rpc ExecuteBatch(InstructionBatch) returns (ExecuteBatchResponse);
   // input the measurement outcomes of a gadget and return the logical readouts.
   // note that the readouts generally depend on adjacent gadgets' outcomes so
   // it may not return immediately (unless the number of readouts are zero)
   rpc Decode(Outcomes) returns (Readouts);
+  // Decode several gadgets, as `Decode` does for each, and stream one
+  // `Readouts` message per gadget as soon as it is decoded.
+  // The first decoding error terminates the stream and cancels pending calls.
+  // Previously delivered results remain valid; other results are not guaranteed.
+  rpc DecodeBatch(OutcomesBatch) returns (stream Readouts);
   // Inspect current state counts without changing object lifetimes.
   //
   // # Errors
@@ -75,6 +83,19 @@ message ExecuteResponse {
   // the id is either gid (gadget), cid (check model) or eid (error model)
   // depending on the instruction
   uint64 id = 1;
+}
+
+message InstructionBatch {
+  repeated deq.bin.Instruction instructions = 1;
+}
+
+message ExecuteBatchResponse {
+  // the ID of each instruction, in order
+  repeated uint64 ids = 1;
+}
+
+message OutcomesBatch {
+  repeated Outcomes outcomes = 1;
 }
 
 message Outcomes {
@@ -134,4 +155,11 @@ message Readouts {
   // multi-gadget commit region. An empty vector means unavailable, not zero
   // uncertainty. Does not add or change logical bits.
   repeated double frame_probabilities = 7;
+  // The maximum gid in the decoding window, when tracked; 0 when unknown.
+  // Decoding can depend on future gadgets. Tools can use this gadget's
+  // measurement time as the reference for an operation's decoding latency.
+  // This is meaningful only when gids increase in chronological gadget order.
+  // Otherwise the numeric maximum does not identify the latest input and
+  // must not be used to infer latency. Aggregated readouts also take the maximum.
+  uint64 latest_input_gid = 8;
 }
