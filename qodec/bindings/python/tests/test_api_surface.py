@@ -48,6 +48,10 @@ SURFACE: dict[str, set[str]] = {
         "Outcome",
         "Readout",
         "ReadoutLike",
+        "circuit",
+        "inputs",
+        "outputs",
+        "readouts",
     },
     "qodec.actions": {
         "Clifford",
