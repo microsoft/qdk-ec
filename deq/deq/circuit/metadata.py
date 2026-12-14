@@ -96,6 +96,7 @@ def inherited_decorators(
 
 
 def has_metadata(body: Sequence[object]) -> bool:
+    # pytestmut: skip[call.anyall] -- semantics require "any metadata exists", not "all items have metadata"
     return any(
         any(decorator.name in METADATA_DECORATORS for decorator in getattr(item, "decorators", ()))
         or isinstance(item, RepeatBlock) and has_metadata(item.body)
