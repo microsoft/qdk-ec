@@ -125,3 +125,58 @@ async fn shots_are_timed_on_arrival_and_judged_by_their_assertions() {
     let summary = simulate(&wrong, &samples, &directory.path().join("wrong.json"), 0.0).await;
     assert_eq!(summary["logical_error_shots"], 2);
 }
+
+#[test]
+fn decoded_readouts_are_stored_once_complete_and_read_back() {
+    // Chunks of 128 readouts; readouts arrive in gadgets of 3, the second
+    // chunk's last gadget late, as when a window waits for later inputs.
+    let mut decoded = DecodedReadouts::with_chunk_words(2, None).unwrap();
+    let total = 128 * 10 + 7;
+    let value = |index: usize| index.is_multiple_of(7) || index % 11 == 3;
+    let gadgets: Vec<(usize, usize)> = (0..total).step_by(3).map(|start| (start, 3.min(total - start))).collect();
+    let late = gadgets.iter().position(|&(start, count)| start + count > 255).unwrap();
+    let mut order: Vec<usize> = (0..gadgets.len()).filter(|&gadget| gadget != late).collect();
+    order.insert(order.len() / 2, late);
+    let mut most_resident = 0;
+    for gadget in order {
+        let (start, count) = gadgets[gadget];
+        let indices: Vec<u64> = (0..count).filter(|&bit| value(start + bit)).map(|bit| bit as u64).collect();
+        decoded
+            .record(
+                start,
+                count,
+                &crate::misc::bit_vector::from_sparse_indices(count as u64, &indices),
+            )
+            .unwrap();
+        most_resident = most_resident.max(decoded.resident.len());
+    }
+    assert!(most_resident <= 6, "{most_resident} chunks held in memory");
+    let finished = decoded.finish().unwrap();
+    assert!(finished.first_chunk >= 9);
+    for index in 0..total + 70 {
+        assert_eq!(finished.get(index).unwrap(), index < total && value(index), "readout {index}");
+    }
+}
+
+#[test]
+fn decoded_readouts_arriving_after_their_chunk_was_stored_are_rejected() {
+    let mut decoded = DecodedReadouts::with_chunk_words(1, None).unwrap();
+    let bits = crate::misc::bit_vector::from_sparse_indices(64, &[]);
+    decoded.record(0, 64, &bits).unwrap();
+    decoded.record(64, 64, &bits).unwrap();
+    assert!(
+        decoded
+            .record(10, 1, &bits)
+            .unwrap_err()
+            .contains("after its chunk was stored")
+    );
+}
+
+#[test]
+fn the_readout_store_writer_binds_to_the_given_cpus() {
+    let decoded = DecodedReadouts::with_chunk_words(1, Some(vec![usize::MAX])).unwrap();
+    let Err(error) = decoded.finish() else {
+        panic!("a writer that cannot bind must fail the store");
+    };
+    assert!(error.contains("cannot store readouts"), "{error}");
+}

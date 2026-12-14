@@ -449,6 +449,80 @@ def test_evaluation_errors_are_persisted_and_raised(
     assert document["points"] == []
 
 
+def test_host_tuning_reaches_jobs_and_guards_resume(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "provenance", lambda: {"test": True})
+    jobs = []
+
+    def worker(job, directory, *, retry_failed=False):
+        jobs.append(job)
+        if job["task"] == "prepare":
+            return {}
+        return {
+            "series": job["task"],
+            "width": job["width"],
+            "shots": job["plan"]["shots"],
+            "populations": {
+                region: population([1.0] * job["plan"][region])
+                for region in ("intermediate", "final")
+            },
+        }
+
+    monkeypatch.setattr(runner, "run_worker", worker)
+    tuning = {"coordinator_config": {"worker_threads": 2}, "environment": {"A": "1"}}
+    settings = runner.Settings(max_width=2, series=["block"])
+    output = tmp_path / "results.json"
+    document = runner.evaluate(settings, output, tuning=tuning)
+    assert document["tuning"] == tuning
+    assert json.loads(summarizer.summary_path(output).read_text())["tuning"] == tuning
+    assert [job.get("tuning") for job in jobs] == [None, tuning, None, tuning]
+    with pytest.raises(ValueError, match="same host tuning"):
+        runner.evaluate(settings, output, resume=True)
+    with pytest.raises(ValueError, match="only to block"):
+        runner.evaluate(
+            runner.Settings(series=["mwpm"]), tmp_path / "window.json", tuning=tuning
+        )
+    with pytest.raises(ValueError, match="unknown host tuning"):
+        runner.evaluate(settings, tmp_path / "unknown.json", tuning={"threads": 2})
+    assert runner.parse_cpus("0-2,5") == {0, 1, 2, 5}
+
+
+def test_tuned_block_run_uses_given_placement(tmp_path: Path):
+    settings = runner.Settings(threads=2, distance=3, layers=2, interval_ms=2)
+    job = {
+        "settings": asdict(settings),
+        "task": "prepare",
+        "width": 2,
+        "case": str(tmp_path / "circuit"),
+    }
+    configuration = runner.perform_task(job)
+    tuning = {
+        "coordinator_config": {"worker_threads": 1, "cpus": "inherit", "idle_spin_us": 0},
+        "decoder_config": {"pools": [{"name": "tuned", "cpus": "0"}]},
+        "environment": {"DEQ_TUNING_MARKER": "1"},
+    }
+    job |= {
+        "task": "block",
+        "tuning": tuning,
+        "plan": {
+            "width": 2,
+            "shots": 1,
+            "final": 2,
+            "intermediate": 3 * configuration["cnot_count"],
+        },
+    }
+    result = runner.perform_task(job)
+    run = Path(result["run_directory"])
+    command = json.loads((run / "command.json").read_text())
+    assert json.loads(command[command.index("--coordinator-config") + 1]) == (
+        tuning["coordinator_config"]
+    )
+    assert json.loads(command[command.index("--decoder-config") + 1]) == (
+        tuning["decoder_config"]
+    )
+    execution = json.loads((run / "execution.json").read_text())
+    assert execution["environment"] == tuning["environment"]
+
+
 def test_current_configurations_run_from_generated_inputs(tmp_path: Path):
     settings = runner.Settings(threads=2, distance=3, layers=2, interval_ms=2)
     job = {

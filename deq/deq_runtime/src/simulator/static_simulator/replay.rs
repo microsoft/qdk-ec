@@ -42,9 +42,184 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot::Sender;
 
-/// Recent gadgets whose completion times are kept, to time readouts from the
-/// latest input they depended on, which was just delivered.
-const SCHEDULE_SLOTS: usize = 1 << 20;
+/// Words of a [`DecodedReadouts`] chunk: 2^22 readouts in 512 KiB.
+const DECODED_CHUNK_WORDS: usize = 1 << 16;
+
+/// A chunk of decoded readout bits and how many of its readouts arrived.
+struct DecodedChunk {
+    words: Box<[u64]>,
+    received: usize,
+}
+
+/// A shot's decoded readout bits, which its assertions read once it ends.
+///
+/// Memory stays bounded however long the shot: once every readout of a chunk
+/// has arrived, a writer thread stores it in an unlinked temporary file, which
+/// the page cache holds rather than this process, and returns the buffer for
+/// reuse. Only chunks still receiving readouts stay in memory. The readout
+/// thread, which times every readout, never waits for the disk.
+pub(super) struct DecodedReadouts {
+    chunk_words: usize,
+    /// Chunks from `first_chunk` on; `None` once stored.
+    resident: VecDeque<Option<DecodedChunk>>,
+    first_chunk: usize,
+    stored: Option<mpsc::Sender<(usize, Box<[u64]>)>>,
+    recycled: mpsc::Receiver<Box<[u64]>>,
+    writer: Option<std::thread::JoinHandle<std::io::Result<std::fs::File>>>,
+}
+
+impl DecodedReadouts {
+    /// A store whose writer thread runs on `cpus` (the creating thread's when `None`).
+    pub(super) fn new(cpus: Option<Vec<usize>>) -> std::io::Result<Self> {
+        Self::with_chunk_words(DECODED_CHUNK_WORDS, cpus)
+    }
+
+    fn with_chunk_words(chunk_words: usize, cpus: Option<Vec<usize>>) -> std::io::Result<Self> {
+        use std::os::unix::fs::FileExt as _;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "deq-readouts-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        std::fs::remove_file(&path)?;
+        let (stored, chunks) = mpsc::channel::<(usize, Box<[u64]>)>();
+        let (recycle, recycled) = mpsc::channel();
+        let writer = std::thread::Builder::new().name("deq-readout-store".into()).spawn(move || {
+            if let Some(cpus) = cpus {
+                crate::misc::topology::bind_current_thread(&cpus)?;
+            }
+            let mut bytes = Vec::new();
+            for (chunk, mut words) in chunks {
+                bytes.clear();
+                bytes.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+                file.write_all_at(&bytes, u64::try_from(chunk * bytes.len()).unwrap())?;
+                words.fill(0);
+                let _ = recycle.send(words);
+            }
+            Ok(file)
+        })?;
+        Ok(Self {
+            chunk_words,
+            resident: VecDeque::new(),
+            first_chunk: 0,
+            stored: Some(stored),
+            recycled,
+            writer: Some(writer),
+        })
+    }
+
+    fn chunk_bits(&self) -> usize {
+        64 * self.chunk_words
+    }
+
+    /// Record the `count` readouts from `start` on, whose values are `bits`.
+    pub(super) fn record(&mut self, start: usize, count: usize, bits: &BitVector) -> Result<(), String> {
+        let chunk_bits = self.chunk_bits();
+        let mut index = start;
+        while index < start + count {
+            let chunk = index / chunk_bits;
+            let end = (start + count).min((chunk + 1) * chunk_bits);
+            let position = chunk
+                .checked_sub(self.first_chunk)
+                .ok_or_else(|| format!("readout {index} arrived after its chunk was stored"))?;
+            while self.resident.len() <= position {
+                let words = self
+                    .recycled
+                    .try_recv()
+                    .unwrap_or_else(|_| vec![0; self.chunk_words].into_boxed_slice());
+                self.resident.push_back(Some(DecodedChunk { words, received: 0 }));
+            }
+            let resident = self.resident[position]
+                .as_mut()
+                .ok_or_else(|| format!("readout {index} arrived after its chunk was stored"))?;
+            for readout in index..end {
+                if bit_vector::get_bit(bits, u64::try_from(readout - start).unwrap()) {
+                    let local = readout - chunk * chunk_bits;
+                    resident.words[local / 64] ^= 1 << (local % 64);
+                }
+            }
+            resident.received += end - index;
+            if resident.received == chunk_bits {
+                let words = self.resident[position].take().unwrap().words;
+                self.stored
+                    .as_ref()
+                    .unwrap()
+                    .send((chunk, words))
+                    .map_err(|_| "the readout store stopped".to_string())?;
+                while matches!(self.resident.front(), Some(None)) {
+                    self.resident.pop_front();
+                    self.first_chunk += 1;
+                }
+            }
+            index = end;
+        }
+        Ok(())
+    }
+
+    /// Wait for the stored chunks, for reading the shot's readouts.
+    pub(super) fn finish(mut self) -> Result<FinishedReadouts, String> {
+        drop(self.stored.take());
+        let file = self
+            .writer
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| "the readout store panicked".to_string())?
+            .map_err(|error| format!("cannot store readouts: {error}"))?;
+        Ok(FinishedReadouts {
+            chunk_bits: self.chunk_bits(),
+            resident: std::mem::take(&mut self.resident),
+            first_chunk: self.first_chunk,
+            file,
+        })
+    }
+}
+
+impl Drop for DecodedReadouts {
+    fn drop(&mut self) {
+        drop(self.stored.take());
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+}
+
+/// A finished shot's decoded readouts, partly in memory and partly stored.
+pub(super) struct FinishedReadouts {
+    chunk_bits: usize,
+    resident: VecDeque<Option<DecodedChunk>>,
+    first_chunk: usize,
+    file: std::fs::File,
+}
+
+impl FinishedReadouts {
+    pub(super) fn get(&self, index: usize) -> Result<bool, String> {
+        use std::os::unix::fs::FileExt as _;
+        let chunk = index / self.chunk_bits;
+        let local = index % self.chunk_bits;
+        let resident = chunk
+            .checked_sub(self.first_chunk)
+            .and_then(|position| self.resident.get(position));
+        match resident {
+            Some(Some(resident)) => Ok(resident.words[local / 64] >> (local % 64) & 1 != 0),
+            Some(None) | None if chunk < self.first_chunk + self.resident.len() => {
+                let mut word = [0; 8];
+                let offset = u64::try_from(chunk * self.chunk_bits / 8 + local / 64 * 8).unwrap();
+                self.file
+                    .read_exact_at(&mut word, offset)
+                    .map_err(|error| format!("cannot read stored readout {index}: {error}"))?;
+                Ok(u64::from_le_bytes(word) >> (local % 64) & 1 != 0)
+            }
+            _ => Ok(false),
+        }
+    }
+}
 
 /// A replay, resolved from the static simulator's configuration.
 pub struct ReplayConfig {
@@ -63,6 +238,9 @@ pub struct ReplayConfig {
     pub output: Option<PathBuf>,
     /// Where to write the latency of every so many readouts, and how many.
     pub latency_series: Option<(PathBuf, u64)>,
+    /// Recent gadgets whose completion times are kept (a power of two), to time
+    /// readouts from the latest input they depended on.
+    pub schedule_window: usize,
 }
 
 /// The outcome of one shot, as measured by the simulator.
@@ -419,10 +597,12 @@ fn consume_shot(
     origin: Instant,
     spin: bool,
     mut series: Option<(&mut LatencySeries, usize)>,
+    store_cpus: Option<&[usize]>,
 ) -> Result<ShotSummary, String> {
     use futures_util::Stream as _;
     let mut summary = ShotSummary::default();
-    let mut decoded: Vec<u64> = Vec::new();
+    let mut decoded = DecodedReadouts::new(store_cpus.map(<[usize]>::to_vec))
+        .map_err(|error| format!("cannot store readouts: {error}"))?;
     let mut streams = futures_util::stream::SelectAll::new();
     let mut subscribed = true;
     let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
@@ -474,15 +654,11 @@ fn consume_shot(
         if count == 0 {
             continue;
         }
-        for bit in 0..u64::from(count) {
-            if bit_vector::get_bit(&bits, bit) {
-                let index = usize::try_from(start + bit).map_err(|error| error.to_string())?;
-                if decoded.len() <= index / 64 {
-                    decoded.resize(index / 64 + 1, 0);
-                }
-                decoded[index / 64] ^= 1 << (index % 64);
-            }
-        }
+        decoded.record(
+            usize::try_from(start).map_err(|error| error.to_string())?,
+            count as usize,
+            &bits,
+        )?;
         summary.readouts += u64::from(count);
         let scheduled = origin + Duration::from_nanos(completion_ns);
         let latency = u64::try_from(arrived.saturating_duration_since(scheduled).as_nanos()).unwrap_or(u64::MAX);
@@ -519,17 +695,16 @@ fn consume_shot(
             format!("the coordinator stopped after {} of {expected} readouts", summary.readouts)
         });
     }
-    let bit = |index: u64| {
-        decoded
-            .get(usize::try_from(index / 64).unwrap())
-            .is_some_and(|word| word >> (index % 64) & 1 != 0)
-    };
+    let decoded = decoded.finish()?;
     let assertions = schedule.assertions.lock().unwrap();
     summary.assertions = assertions.len();
-    summary.failed_assertions = assertions
-        .iter()
-        .filter(|(readouts, value)| readouts.iter().fold(false, |parity, &index| parity ^ bit(index)) != *value)
-        .count();
+    for (readouts, value) in assertions.iter() {
+        let mut parity = false;
+        for &index in readouts {
+            parity ^= decoded.get(usize::try_from(index).map_err(|error| error.to_string())?)?;
+        }
+        summary.failed_assertions += usize::from(parity != *value);
+    }
     Ok(summary)
 }
 
@@ -598,7 +773,7 @@ fn replay(
         let readouts = runtime
             .block_on(controller.subscribe_readouts())
             .map_err(|status| status.message().to_string())?;
-        let schedule = Schedule::new(SCHEDULE_SLOTS);
+        let schedule = Schedule::new(config.schedule_window);
         let (delivery_sender, deliveries) = mpsc::sync_channel(1 << 16);
         let origin = Instant::now() + Duration::from_millis(20);
         let (summary, delivered) = std::thread::scope(|scope| {
@@ -627,8 +802,17 @@ fn replay(
             });
             let consumer = scope.spawn(move || {
                 let readout = placement.readout.as_deref();
-                let result =
-                    bind(readout).and_then(|()| consume_shot(&readouts, schedule, origin, readout.is_some(), series));
+                let result = bind(readout).and_then(|()| {
+                    // The readout store's writer shares the readers' CPUs, not the readout thread's.
+                    consume_shot(
+                        &readouts,
+                        schedule,
+                        origin,
+                        readout.is_some(),
+                        series,
+                        placement.readers.as_deref(),
+                    )
+                });
                 if let Err(error) = &result {
                     schedule.fail(error.clone());
                 }

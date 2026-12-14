@@ -372,3 +372,23 @@ async fn a_registration_lead_executes_each_gadget_before_its_delivery() {
         decoding.await.unwrap().unwrap();
     }
 }
+
+#[test]
+fn replay_schedule_windows_must_be_powers_of_two() {
+    let config = |window: usize| -> StaticSimulatorConfig {
+        serde_json::from_value(serde_json::json!({
+            "samples_filepath": "samples.b8",
+            "strict_timing": true,
+            "schedule_window": window,
+        }))
+        .unwrap()
+    };
+    assert!(config(1 << 28).validate_replay().is_ok());
+    assert_eq!(
+        config(3 << 20).validate_replay(),
+        Err("schedule_window must be a power of two")
+    );
+    let default: StaticSimulatorConfig =
+        serde_json::from_value(serde_json::json!({"samples_filepath": "samples.b8", "strict_timing": true})).unwrap();
+    assert_eq!(default.schedule_window, 1 << 20);
+}

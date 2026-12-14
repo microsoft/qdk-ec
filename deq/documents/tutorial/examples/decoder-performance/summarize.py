@@ -192,6 +192,7 @@ def summarize(
         "quantile_count": quantile_count,
         "settings": document["settings"],
         "provenance": document["provenance"],
+        **({"tuning": document["tuning"]} if "tuning" in document else {}),
         "latency_definition": document["latency_definition"],
         "series": document["series"],
         "stopped": document["stopped"],

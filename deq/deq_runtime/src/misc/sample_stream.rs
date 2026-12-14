@@ -17,6 +17,10 @@ pub const DEFAULT_READ_AHEAD_MIB: usize = 64;
 
 pub struct SampleStream {
     chunks: mpsc::Receiver<Result<Vec<u8>, String>>,
+    /// Consumed chunks, returned for the reader to fill again: freeing a
+    /// chunk of this size returns its pages to the system at once, and the
+    /// TLB flush that follows stalled the client for milliseconds.
+    spare: mpsc::Sender<Vec<u8>>,
     buffer: Vec<u8>,
     bit: usize,
     ended: bool,
@@ -38,6 +42,7 @@ impl SampleStream {
         let mut file =
             crate::jit::sampler::open_sample_file(path).map_err(|error| format!("{}: {error}", path.display()))?;
         let (sender, chunks) = mpsc::sync_channel((buffer_bytes / Self::CHUNK).max(2));
+        let (spare, spares) = mpsc::channel::<Vec<u8>>();
         std::thread::Builder::new()
             .name("deq-samples".into())
             .spawn(move || {
@@ -48,7 +53,8 @@ impl SampleStream {
                     return;
                 }
                 loop {
-                    let mut chunk = vec![0; Self::CHUNK];
+                    let mut chunk = spares.try_recv().unwrap_or_default();
+                    chunk.resize(Self::CHUNK, 0);
                     let mut filled = 0;
                     while filled < chunk.len() {
                         match file.read(&mut chunk[filled..]) {
@@ -75,6 +81,7 @@ impl SampleStream {
             .map_err(|error| error.to_string())?;
         Ok(Self {
             chunks,
+            spare,
             buffer: Vec::new(),
             bit: 0,
             ended: false,
@@ -91,7 +98,10 @@ impl SampleStream {
         let chunk = self.chunks.recv().map_err(|_| "the sample reader stopped".to_string())??;
         self.ended = chunk.is_empty();
         self.bit = self.bit.saturating_sub(self.buffer.len() * 8);
-        self.buffer = chunk;
+        let consumed = std::mem::replace(&mut self.buffer, chunk);
+        if consumed.capacity() > 0 {
+            let _ = self.spare.send(consumed);
+        }
         Ok(!self.ended)
     }
 

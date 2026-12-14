@@ -61,6 +61,8 @@ def run_case(
     timeout_seconds: float = 3600,
     registration_lead_seconds: float | None = None,
     coordinator: str = "window",
+    coordinator_config: dict | None = None,
+    environment: dict[str, str] | None = None,
 ) -> dict:
     """Decode fresh fast-DEM samples with strict PROGRAM timing.
 
@@ -68,7 +70,10 @@ def run_case(
     samples: they absorb one-time costs such as building each decoder.
     The ``window`` coordinator uses ``threads`` decoder workers. The
     ``block`` coordinator requires the static simulator and takes its workers
-    and decoder pools from the runtime's automatic thread plan instead.
+    and decoder pools from the runtime's automatic thread plan unless
+    ``coordinator_config`` and a ``pools`` decoder setting place them.
+    ``environment`` adds variables to the CLI process, such as an allocator
+    preload.
     """
     if shots < 1 or threads < 1 or warmup_shots < 0:
         raise ValueError("shots and threads must be positive and warm-up shots nonnegative")
@@ -80,6 +85,8 @@ def run_case(
     block = coordinator == "block"
     if block and simulator != "static":
         raise ValueError("the block coordinator requires the static simulator")
+    if coordinator_config is not None and not block:
+        raise ValueError("only the block coordinator accepts a coordinator configuration")
     parameters = dict(decoder_config or {})
     if block:
         if "parallel" in parameters:
@@ -90,7 +97,16 @@ def run_case(
         parameters["parallel"] = threads
     configuration = json.loads((directory / "configuration.json").read_text())
     program = PROGRAM_NAMES[configuration.get("circuit", "brickwall")]
-    coordinator_config = {}
+    coordinator_config = (
+        dict(coordinator_config or {})
+        if block
+        else {
+            "buffer_radius": 1,
+            "lookahead_radius": 0,
+            "persistent_decoder": simulator == "static",
+            "assert_parity_factor": True,
+        }
+    )
     run = run_directory(directory, simulator, decoder, coordinator)
     run.mkdir()
     source_path = directory / "circuit.deq"
@@ -132,16 +148,7 @@ def run_case(
         "--coordinator",
         coordinator,
         "--coordinator-config",
-        json.dumps(
-            coordinator_config
-            if block
-            else {
-                "buffer_radius": 1,
-                "lookahead_radius": 0,
-                "persistent_decoder": simulator == "static",
-                "assert_parity_factor": True,
-            }
-        ),
+        json.dumps(coordinator_config),
         "--simulator",
         simulator,
         "--strict-timing",
@@ -171,8 +178,12 @@ def run_case(
         memory_gib=memory_gib,
         timeout_seconds=timeout_seconds,
         cwd=Path(__file__).resolve().parents[4],
-        # The block coordinator records readouts only on the lossless latency transport.
-        env={**os.environ, "DEQ_TRACE_MODE": "latency"} if block else None,
+        env={
+            **os.environ,
+            **(environment or {}),
+            # The block coordinator records readouts only on the lossless latency transport.
+            **({"DEQ_TRACE_MODE": "latency"} if block else {}),
+        },
     )
     native = importlib.import_module("deq_runtime.deq_runtime").__file__
     if native is None:
@@ -186,6 +197,8 @@ def run_case(
             "threads": threads,
             "decoder": decoder,
             "decoder_config": parameters,
+            "coordinator_config": coordinator_config,
+            "environment": environment or {},
             "interval_ms": configuration["block_ns"] / 1_000_000,
             "noiseless": noiseless,
             "registration_lead_seconds": registration_lead_seconds,

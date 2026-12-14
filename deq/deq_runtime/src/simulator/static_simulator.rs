@@ -75,6 +75,12 @@ pub struct StaticSimulatorConfig {
     /// Readouts summarized by each `latency_series` line.
     #[serde(default = "default_latency_series_readouts")]
     pub latency_series_readouts: u64,
+    /// With `samples_filepath`, recent gadgets whose completion times are kept
+    /// (a power of two), to time each readout from the latest input it depended
+    /// on: a shot fails once the coordinator falls this many gadgets behind.
+    /// Each costs 8 bytes, allocated up front.
+    #[serde(default = "default_schedule_window")]
+    pub schedule_window: usize,
     /// common simulation configuration
     #[serde(flatten)]
     pub common: CommonSimulatorConfig,
@@ -86,6 +92,10 @@ fn default_cpus() -> String {
 
 fn default_latency_series_readouts() -> u64 {
     1_000_000
+}
+
+fn default_schedule_window() -> usize {
+    1 << 20
 }
 
 impl StaticSimulatorConfig {
@@ -102,6 +112,9 @@ impl StaticSimulatorConfig {
         }
         if self.latency_series_readouts == 0 {
             return Err("latency_series_readouts must be positive");
+        }
+        if !self.schedule_window.is_power_of_two() {
+            return Err("schedule_window must be a power of two");
         }
         if self.samples_filepath.is_none() {
             if self.output.is_some() || self.warmup_shots != 0 || self.latency_series.is_some() {
@@ -230,6 +243,7 @@ impl StaticSimulator {
                     .latency_series
                     .as_ref()
                     .map(|path| (std::path::PathBuf::from(path), config.latency_series_readouts)),
+                schedule_window: config.schedule_window,
             };
             replay::run(replay, controller, shutdown).await;
             return;

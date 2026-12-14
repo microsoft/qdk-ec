@@ -173,6 +173,10 @@ def perform_task(job: dict) -> dict:
     series = next(item for item in SERIES if item.key == job["task"])
     shots = job["plan"]["shots"]
     timeout = task_timeout(job)
+    tuning = job.get("tuning") or {}
+    if "cpus" in tuning:
+        # Unpinned runtime threads and the CLI inherit this mask; pinned workers do not.
+        os.sched_setaffinity(0, parse_cpus(tuning["cpus"]))
     result = run_case(
         case,
         shots=shots,
@@ -181,13 +185,38 @@ def perform_task(job: dict) -> dict:
         warmup_shots=WARMUP_SHOTS,
         simulator="static" if series.static else "jit-static",
         decoder=series.decoder,
-        decoder_config={"cluster_node_limit": 10} if series.decoder == "mwpf" else {},
+        decoder_config={
+            **({"cluster_node_limit": 10} if series.decoder == "mwpf" else {}),
+            **tuning.get("decoder_config", {}),
+        },
         memory_gib=settings.memory_gib,
         timeout_seconds=timeout,
         registration_lead_seconds=2 * settings.interval_ms / 1000,
         coordinator=series.coordinator,
+        coordinator_config=tuning.get("coordinator_config"),
+        environment=tuning.get("environment"),
     )
     return prepare_point(result, series, job["plan"])
+
+
+def parse_cpus(text: str) -> set[int]:
+    """Parse a CPU list such as ``"0-7,12"``."""
+    cpus = set()
+    for part in text.split(","):
+        first, _, last = part.partition("-")
+        cpus.update(range(int(first), int(last or first) + 1))
+    return cpus
+
+
+def validate_tuning(tuning: dict | None, series: list[Series]) -> None:
+    if tuning is None:
+        return
+    if not set(tuning) <= {"cpus", "decoder_config", "coordinator_config", "environment"}:
+        raise ValueError(f"unknown host tuning keys: {sorted(tuning)}")
+    if any(item.coordinator != "block" for item in series):
+        raise ValueError("host tuning applies only to block-coordinator series")
+    if "cpus" in tuning and not parse_cpus(tuning["cpus"]):
+        raise ValueError("host tuning needs at least one CPU")
 
 
 def archive_failed_task(job: dict, request: Path) -> None:
@@ -289,7 +318,9 @@ def provenance() -> dict:
     }
 
 
-def validate_resume(document: dict, settings: Settings, identity: dict) -> None:
+def validate_resume(
+    document: dict, settings: Settings, identity: dict, tuning: dict | None = None
+) -> None:
     if (
         document.get("schema_version") != 3
         or document.get("input_protocol") != INPUT_PROTOCOL
@@ -301,6 +332,8 @@ def validate_resume(document: dict, settings: Settings, identity: dict) -> None:
         )
     if document["settings"] != asdict(settings):
         raise ValueError("resume requires the same evaluation settings")
+    if document.get("tuning") != tuning:
+        raise ValueError("resume requires the same host tuning")
     if document["provenance"] != identity:
         raise ValueError(
             "resume requires unchanged environment, native builds, and evaluation sources"
@@ -313,8 +346,16 @@ def evaluate(
     *,
     resume: bool = False,
     retry_failed: bool = False,
+    tuning: dict | None = None,
 ) -> dict:
+    """Run the sweep; ``tuning`` places block-coordinator runs on the host.
+
+    ``tuning`` may set ``cpus`` (the affinity of each run's CLI and unpinned
+    runtime threads), ``decoder_config`` and ``coordinator_config`` (merged
+    into each run's configurations), and ``environment`` (added variables).
+    """
     settings.validate()
+    validate_tuning(tuning, settings.chosen_series())
     identity = provenance()
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
@@ -323,7 +364,7 @@ def evaluate(
                 f"refusing to overwrite {output}; use --resume or a fresh results directory"
             )
         document = json.loads(output.read_text())
-        validate_resume(document, settings, identity)
+        validate_resume(document, settings, identity, tuning)
         if "failure" in document:
             document.setdefault("failure_history", []).append(document.pop("failure"))
         if document["status"] != "complete":
@@ -339,6 +380,7 @@ def evaluate(
             "input_protocol": INPUT_PROTOCOL,
             "settings": asdict(settings),
             "provenance": identity,
+            **({"tuning": tuning} if tuning is not None else {}),
             "series": [asdict(series) for series in settings.chosen_series()],
             "points": [],
             "stopped": {},
@@ -397,6 +439,7 @@ def evaluate(
                         "width": width,
                         "case": str(case.resolve()),
                         "plan": plan,
+                        **({"tuning": tuning} if tuning is not None and task != "prepare" else {}),
                     }
                     result = run_worker(
                         job,
