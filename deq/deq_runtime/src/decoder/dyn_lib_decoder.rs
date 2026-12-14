@@ -8,9 +8,9 @@
 //! through this one type.
 //!
 //! deq gives each worker its own decoder instance (the ABI grants exclusive,
-//! non-reentrant access to a handle), so the plugin is hosted by
-//! [`ThreadPoolingDecoder`]: one [`LoadedDecoder`] per pooled instance, built via
-//! the plugin's `create`. The shared library itself is `dlopen`ed once and cached.
+//! non-reentrant access to a handle), so the plugin is hosted as a
+//! [`DecoderInstance`]: one [`LoadedDecoder`] per solver an executor owns, built
+//! via the plugin's `create`. The shared library itself is `dlopen`ed once and cached.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,10 +26,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "cli")]
 use structdoc::StructDoc;
 
+use crate::decoder::backend::{DecodeError, DecodeRequest, DecoderInstance, ExecutorConfig};
 use crate::decoder::blackbox_decoder::{DecodingHypergraph, ParityFactor};
-use crate::decoder::thread_pooling::{
-    DecodeError, DecodeRequest, DecoderInstance, ThreadPoolingConfig, ThreadPoolingDecoder,
-};
 use crate::decoder::{DecoderFeatures, blackbox_util};
 
 /// ABI capability bits must match the corresponding internal feature bits.
@@ -46,7 +44,7 @@ const _: () = {
 pub struct DynLibDecoderConfig {
     /// thread-pool config (parallel = rayon worker count; 0 = `num_cpus`)
     #[serde(flatten)]
-    pub thread_pooling_config: ThreadPoolingConfig,
+    pub executor: ExecutorConfig,
 
     /// filesystem path to the decoder plugin shared library (.so/.dylib/.dll)
     pub library: PathBuf,
@@ -223,5 +221,3 @@ impl DecoderInstance for DynLibInstance {
 
     fn reset(&mut self) {}
 }
-
-pub type DynLibDecoder = ThreadPoolingDecoder<DynLibInstance>;

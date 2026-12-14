@@ -10,8 +10,8 @@
 //! feasible solution, while using MWPF matrices during growth would make
 //! frequent cluster merges more expensive and complicated.
 
+use super::backend::{DecodeError, DecodeRequest, DecoderInstance, ExecutorConfig};
 use super::blackbox_decoder::{DecodingHypergraph, ParityFactor};
-use super::thread_pooling::{DecodeError, DecodeRequest, DecoderInstance, ThreadPoolingConfig, ThreadPoolingDecoder};
 use crate::misc::bit_vector::to_sparse_indices;
 use binar::{BitMatrix, BitVec, Bitwise, BitwiseMut, BitwisePairMut, EchelonForm};
 use hashbrown::{HashMap, HashSet};
@@ -365,7 +365,7 @@ impl CompactHuf {
 #[serde(deny_unknown_fields)]
 pub struct HufDecoderConfig {
     #[serde(flatten)]
-    pub thread_pooling_config: ThreadPoolingConfig,
+    pub executor: ExecutorConfig,
     /// timeout in seconds for each decoding problem
     #[serde(default = "default_timeout")]
     pub timeout: f64,
@@ -415,8 +415,6 @@ impl DecoderInstance for HufDecoderInstance {
 
     fn reset(&mut self) {}
 }
-
-pub type HufDecoder = ThreadPoolingDecoder<HufDecoderInstance>;
 
 #[cfg(test)]
 mod tests {

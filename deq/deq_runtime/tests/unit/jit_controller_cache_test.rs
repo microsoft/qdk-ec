@@ -35,14 +35,14 @@ fn structural_error_hash_ignores_type_and_row_annotations() {
 #[tokio::test]
 async fn completed_readouts_can_precede_background_error_model_collection() {
     use crate::coordinator::{Outcomes, WindowCoordinator};
-    use crate::decoder::{DynDecoder, RelayBPDecoder};
+    use crate::decoder::DecoderType;
     use crate::test_library::test_jit_library;
     use crate::util;
 
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let coordinator = Arc::new(WindowCoordinator::new(
             serde_json::json!({"buffer_radius": 0, "persistent_decoder": false}),
-            DynDecoder::BlackBoxRelayBP(Arc::new(RelayBPDecoder::new(serde_json::json!({"parallel": 1})))),
+            DecoderType::BlackBoxRelayBP.create(serde_json::json!({"parallel": 1})),
         ));
         let controller = JitController::new_from_library(test_jit_library());
         controller

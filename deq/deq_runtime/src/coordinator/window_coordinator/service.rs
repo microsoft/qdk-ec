@@ -955,14 +955,14 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
             token.cancel();
         }
         self.task_counter.wait_for_zero().await;
-        {
-            let mut retired_handles = self.prepared_window_preparation.lock().await;
-            self.unload_retired_prepared_windows(&mut retired_handles).await;
-        }
         self.prepared_windows.lock().unwrap().clear();
         {
             let mut token = self.cancellation.write().await;
             *token = CancellationToken::new();
+        }
+        {
+            let mut retired_handles = self.prepared_window_preparation.lock().await;
+            self.unload_retired_prepared_windows(&mut retired_handles).await?;
         }
         if flags.reset_library {
             self.port_types.write().await.clear();
@@ -978,7 +978,7 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
         self.collected_gids.lock().await.clear();
         self.collected_cids.lock().await.clear();
         self.collected_eids.lock().await.clear();
-        self.collect_unused_types().await;
+        self.collect_unused_types().await?;
         self.pending_referring_by_gid.lock().await.clear();
         self.pending_referring_by_cid.lock().await.clear();
         self.pending_referring_by_port.lock().await.clear();

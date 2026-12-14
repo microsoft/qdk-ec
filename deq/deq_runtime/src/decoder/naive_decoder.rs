@@ -3,76 +3,43 @@
 //! A decoder that does nothing but returning zero error;
 //!
 
-use crate::decoder::blackbox_decoder::{self, black_box_decoder_server};
+use crate::decoder::backend::{DecodeError, DecodeRequest, DecoderInstance, ExecutorConfig};
+use crate::decoder::blackbox_decoder::{DecodingHypergraph, ParityFactor};
 use crate::decoder::decoder_features::DecoderFeatures;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "cli")]
-use std::sync::Arc;
-#[cfg(feature = "cli")]
 use structdoc::StructDoc;
-#[cfg(feature = "cli")]
-use tonic::transport::server::Router;
-use tonic::{Request, Response, Status};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "cli", derive(StructDoc))]
 #[serde(deny_unknown_fields)]
-pub struct NaiveDecoderConfig {}
-
-pub struct NaiveDecoder {
-    pub config: NaiveDecoderConfig,
+pub struct NaiveDecoderConfig {
+    /// Where its solvers run; they do no work.
+    #[serde(flatten)]
+    pub executor: ExecutorConfig,
 }
 
-impl NaiveDecoder {
-    pub fn new(config: serde_json::Value) -> Self {
-        let config: NaiveDecoderConfig = serde_json::from_value(config).unwrap();
-        Self { config }
-    }
+/// The naive decoder's solver: every correction is empty.
+pub struct NaiveDecoderInstance;
 
-    #[must_use]
-    pub fn supported_features(&self) -> DecoderFeatures {
+impl DecoderInstance for NaiveDecoderInstance {
+    fn supported_features(_config: &serde_json::Value) -> DecoderFeatures {
         DecoderFeatures::REWEIGHTS | DecoderFeatures::LOSS
     }
 
-    #[cfg(feature = "cli")]
-    pub fn add_service(self: &Arc<Self>, router: Router) -> Router {
-        let service =
-            black_box_decoder_server::BlackBoxDecoderServer::from_arc(self.clone()).max_decoding_message_size(usize::MAX);
-        router.add_service(service)
-    }
-}
-
-#[tonic::async_trait]
-impl black_box_decoder_server::BlackBoxDecoder for NaiveDecoder {
-    async fn get_capabilities(
-        &self,
-        _request: Request<()>,
-    ) -> Result<Response<blackbox_decoder::DecoderCapabilities>, Status> {
-        Ok(Response::new(self.supported_features().to_proto()))
+    fn validate_hypergraph(_hypergraph: &DecodingHypergraph, config: &serde_json::Value) -> Result<(), String> {
+        serde_json::from_value::<NaiveDecoderConfig>(config.clone())
+            .map(drop)
+            .map_err(|error| error.to_string())
     }
 
-    async fn decode(
-        &self,
-        _request: Request<blackbox_decoder::DecodingProblem>,
-    ) -> Result<Response<blackbox_decoder::ParityFactor>, Status> {
-        Ok(Response::new(blackbox_decoder::ParityFactor { subgraph: vec![] }))
+    fn new(_hypergraph: &DecodingHypergraph, _config: &serde_json::Value) -> Self {
+        Self
     }
 
-    async fn load_hypergraph(
-        &self,
-        _request: Request<blackbox_decoder::DecodingHypergraph>,
-    ) -> Result<Response<blackbox_decoder::LoadHypergraphResponse>, Status> {
-        Ok(Response::new(blackbox_decoder::LoadHypergraphResponse { hid: 1 }))
+    fn decode(&mut self, _request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
+        Ok(ParityFactor { subgraph: vec![] })
     }
 
-    async fn decode_loaded(
-        &self,
-        _request: Request<blackbox_decoder::LoadedDecodingProblem>,
-    ) -> Result<Response<blackbox_decoder::ParityFactor>, Status> {
-        Ok(Response::new(blackbox_decoder::ParityFactor { subgraph: vec![] }))
-    }
-
-    async fn reset(&self, _request: Request<blackbox_decoder::ResetRequest>) -> Result<Response<()>, Status> {
-        Ok(().into())
-    }
+    fn reset(&mut self) {}
 }

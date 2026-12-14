@@ -57,7 +57,8 @@ def test_integer_selection_bits_agree_across_parsers(boolean_isa: qodec.Instruct
     source = json.dumps([{"select": {"select": expected}}])
     circuit = Circuit(boolean_isa, source, format="yaml")
     assert call.select == circuit.calls()[0].select == circuit.calls(parser=lambda source, target: [call])[0].select
-    assert type(call.select[0]["select"]) is int
+    pattern = call.select[0]
+    assert isinstance(pattern, MutableMapping) and type(pattern["select"]) is int
 
 
 @pytest.mark.parametrize(("value", "error"), [(2, ValueError), (-1, OverflowError), (256, OverflowError)])

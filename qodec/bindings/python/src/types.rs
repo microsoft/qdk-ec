@@ -328,6 +328,7 @@ impl PyInstruction {
         description = String::new(),
         inputs = Vec::new(),
         outputs = Vec::new(),
+        map = false,
         flags = Vec::new(),
         parameters = Vec::new(),
         action = Vec::new(),
@@ -339,6 +340,7 @@ impl PyInstruction {
         description: String,
         inputs: Vec<PyRef<'_, PyBlockOperand>>,
         outputs: Vec<PyRef<'_, PyBlockOperand>>,
+        map: bool,
         flags: Vec<String>,
         parameters: Vec<PyRef<'_, PyParameter>>,
         action: Vec<Bound<'_, PyAny>>,
@@ -357,6 +359,7 @@ impl PyInstruction {
                 description,
                 inputs: inputs.iter().map(|operand| operand.inner.clone()).collect(),
                 outputs: outputs.iter().map(|operand| operand.inner.clone()).collect(),
+                map,
                 flags,
                 parameters,
                 action: action_steps,
@@ -378,6 +381,16 @@ impl PyInstruction {
     #[setter]
     fn set_description(&mut self, value: String) {
         self.inner.description = value;
+    }
+
+    #[getter]
+    fn map(&self) -> bool {
+        self.inner.map
+    }
+
+    #[setter]
+    fn set_map(&mut self, value: bool) {
+        self.inner.map = value;
     }
 
     #[getter]
@@ -435,7 +448,7 @@ impl PyInstruction {
         Ok(())
     }
 
-    /// How many outcome bits this instruction's ``observe:`` actions produce.
+    /// How many outcome bits one application of the action produces.
     #[getter]
     fn observe_count(&self) -> usize {
         self.inner.observe_count()
@@ -1240,7 +1253,7 @@ pub struct PyInstructionCall {
     mnemonic: String,
     operands: Vec<Py<PyAny>>,
     arguments: BTreeMap<String, Py<PyAny>>,
-    select: Vec<qodec::SelectPattern>,
+    select: Vec<qodec::SelectChoice>,
 }
 
 impl PyInstructionCall {
@@ -1257,15 +1270,14 @@ impl PyInstructionCall {
             .operands
             .iter()
             .map(|value| {
-                if value.bind(py).is_instance_of::<pyo3::types::PyBool>() {
-                    return Err(PyValueError::new_err(
-                        "operands must be non-negative integers or strings",
-                    ));
-                }
-                if let Ok(index) = value.extract::<usize>(py) {
-                    Ok(qodec::Operand::Index(index))
+                if let Ok(group) = value.bind(py).cast::<pyo3::types::PyList>() {
+                    group
+                        .iter()
+                        .map(|item| block_label_from_py(&item))
+                        .collect::<PyResult<_>>()
+                        .map(qodec::Operand::Group)
                 } else {
-                    value.extract::<String>(py).map(qodec::Operand::Name)
+                    block_label_from_py(value.bind(py)).map(qodec::Operand::Block)
                 }
             })
             .collect::<PyResult<_>>()?;
@@ -1276,6 +1288,20 @@ impl PyInstructionCall {
             select: self.select.clone(),
         })
     }
+}
+
+fn block_label_from_py(value: &Bound<'_, PyAny>) -> PyResult<qodec::BlockLabel> {
+    if !value.is_instance_of::<pyo3::types::PyBool>() {
+        if let Ok(index) = value.extract::<usize>() {
+            return Ok(qodec::BlockLabel::Index(index));
+        }
+        if let Ok(name) = value.extract::<String>() {
+            return Ok(qodec::BlockLabel::Name(name));
+        }
+    }
+    Err(PyValueError::new_err(
+        "operands must be non-negative integers or strings (or groups of these labels)",
+    ))
 }
 
 fn argument_from_py(value: &Bound<'_, PyAny>) -> PyResult<qodec::Argument> {
@@ -1332,8 +1358,20 @@ pub(crate) fn instruction_call_to_py(call: &qodec::InstructionCall) -> PyInstruc
 /// an `int`, a block name stays a `str`.
 fn operand_to_py(py: Python<'_>, operand: &qodec::Operand) -> Py<PyAny> {
     match operand {
-        qodec::Operand::Index(index) => (*index).into_py_any(py).expect("usize into Python should not fail"),
-        qodec::Operand::Name(name) => name
+        qodec::Operand::Block(label) => block_label_to_py(py, label),
+        qodec::Operand::Group(group) => group
+            .iter()
+            .map(|label| block_label_to_py(py, label))
+            .collect::<Vec<_>>()
+            .into_py_any(py)
+            .expect("Python labels into list"),
+    }
+}
+
+fn block_label_to_py(py: Python<'_>, label: &qodec::BlockLabel) -> Py<PyAny> {
+    match label {
+        qodec::BlockLabel::Index(index) => (*index).into_py_any(py).expect("usize into Python should not fail"),
+        qodec::BlockLabel::Name(name) => name
             .clone()
             .into_py_any(py)
             .expect("String into Python should not fail"),
@@ -1347,7 +1385,7 @@ fn operand_to_py(py: Python<'_>, operand: &qodec::Operand) -> Py<PyAny> {
 /// becomes `bool`; `Text(String)`
 /// becomes `str`; `StringList(Vec<String>)` becomes `list[str]`.
 /// Callback scalar integers become `Integer`; numeric block operands become
-/// `Operand::Index` independently of arguments.
+/// `BlockLabel::Index` independently of arguments.
 fn argument_to_py(py: Python<'_>, argument: &qodec::Argument) -> Py<PyAny> {
     match argument {
         qodec::Argument::Qubit(q) => (*q).into_py_any(py).expect("usize into Python should not fail"),
@@ -1369,30 +1407,54 @@ fn argument_to_py(py: Python<'_>, argument: &qodec::Argument) -> Py<PyAny> {
     }
 }
 
-fn select_from_py(patterns: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<qodec::SelectPattern>> {
-    patterns
+fn select_from_py(choices: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<qodec::SelectChoice>> {
+    choices
         .into_iter()
-        .map(|pattern| {
-            crate::collections::mapping(&pattern)?
-                .extract::<BTreeMap<String, Bound<'_, PyAny>>>()?
-                .into_iter()
-                .map(|(flag, value)| {
-                    if value.is_instance_of::<pyo3::types::PyBool>() {
-                        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
-                            "select: atom {flag:?} bit must be an integer 0 or 1, not bool"
-                        )));
-                    }
-                    let bit = value.extract::<u8>()?;
-                    if bit > 1 {
-                        return Err(PyValueError::new_err(format!(
-                            "select: atom {flag:?} bit must be 0 or 1, got {bit}"
-                        )));
-                    }
-                    Ok((flag, bit))
-                })
-                .collect()
+        .map(|choice| {
+            if choice.cast::<pyo3::types::PyMapping>().is_ok() {
+                return select_pattern_from_py(&choice).map(qodec::SelectChoice::Pattern);
+            }
+            if choice.cast::<pyo3::types::PySequence>().is_err() || choice.is_instance_of::<pyo3::types::PyString>() {
+                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    "select: an entry must be a mapping or a list of per-stripe mappings, not {}",
+                    choice.get_type().name()?
+                )));
+            }
+            choice
+                .try_iter()?
+                .map(|pattern| select_pattern_from_py(&pattern?))
+                .collect::<PyResult<_>>()
+                .map(qodec::SelectChoice::PerStripe)
         })
         .collect()
+}
+
+fn select_pattern_from_py(pattern: &Bound<'_, PyAny>) -> PyResult<qodec::SelectPattern> {
+    crate::collections::mapping(pattern)?
+        .extract::<BTreeMap<String, Bound<'_, PyAny>>>()?
+        .into_iter()
+        .map(|(flag, value)| {
+            if value.is_instance_of::<pyo3::types::PyBool>() {
+                return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                    "select: atom {flag:?} bit must be an integer 0 or 1, not bool"
+                )));
+            }
+            let bit = value.extract::<u8>()?;
+            if bit > 1 {
+                return Err(PyValueError::new_err(format!(
+                    "select: atom {flag:?} bit must be 0 or 1, got {bit}"
+                )));
+            }
+            Ok((flag, bit))
+        })
+        .collect()
+}
+
+fn select_choice_to_py(py: Python<'_>, choice: &qodec::SelectChoice) -> PyResult<Py<PyAny>> {
+    match choice {
+        qodec::SelectChoice::Pattern(pattern) => pattern.clone().into_py_any(py),
+        qodec::SelectChoice::PerStripe(patterns) => patterns.clone().into_py_any(py),
+    }
 }
 
 #[pymethods]
@@ -1458,13 +1520,27 @@ impl PyInstructionCall {
     }
 
     #[pyo3(name = "_get_select")]
-    fn get_select(&self) -> Vec<BTreeMap<String, u8>> {
-        self.select.clone()
+    fn get_select(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        self.select
+            .iter()
+            .map(|choice| select_choice_to_py(py, choice))
+            .collect()
     }
 
     #[setter]
     fn set_operands(&mut self, values: Vec<Py<PyAny>>) {
         self.operands = values;
+    }
+
+    fn stripes(&self, py: Python<'_>, instruction_set: &PyInstructionSet) -> PyResult<Vec<Vec<Py<PyAny>>>> {
+        let call = self.record_call(py)?;
+        let stripes = call
+            .stripes(&instruction_set.to_arc(py))
+            .map_err(PyValueError::new_err)?;
+        Ok(stripes
+            .into_iter()
+            .map(|stripe| stripe.into_iter().map(|label| block_label_to_py(py, label)).collect())
+            .collect())
     }
 
     #[setter]
