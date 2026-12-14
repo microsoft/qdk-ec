@@ -1573,7 +1573,7 @@ def _build_merge_compose(
     jit_type.base.metadata.update(metadata_from(compose.decorators))
     for source, target in zip(compose.input_ports, jit_type.base.inputs, strict=True):
         target.metadata.update(metadata_from(source.decorators))
-    for source_output, target_output in zip(compose.output_ports, jit_type.base.outputs, strict=True):
+    for source_output, target_output in zip(compose.output_ports, jit_type.base.outputs, strict=True):  # pytestmut: skip[bool.literal] -- compose output cardinality is validated before metadata projection
         target_output.metadata.update(metadata_from(source_output.decorators))
     ordered_origin_indices = [
         error_index

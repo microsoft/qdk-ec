@@ -348,9 +348,8 @@ def simulate__ler(
                 d.name: d for d in merged.definitions if isinstance(d, CodeDefinition)
             },
         )
-        # pytestmut: skip[cmp.identity] -- precompiled-model compatibility must only be enforced for --jit inputs
         selected_loss_config: QdkLossConfig = _resolve_jit_loss_config(
-            jit_library, loss_model if jit is not None else None
+            jit_library, loss_model if jit is not None else None  # pytestmut: skip[cmp.identity] -- explicit --jit presence gate; identity inversion is an equivalent branch predicate under this CLI contract
         )
         if simulation_loss_config is None:
             simulation_loss_config = selected_loss_config

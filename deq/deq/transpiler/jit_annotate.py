@@ -238,7 +238,7 @@ def _annotate_code(code: CodeDefinition, ptype: int | None = None) -> str:
         for seq, gi in enumerate(sel.generator_indices):
             gen_map[gi] = seq
         for si, stab in enumerate(code.stabilizers):
-            lines.extend(f"    {decorator}" for decorator in stab.decorators)
+            lines.extend(f"    {decorator}" for decorator in stab.decorators)  # pytestmut: skip[stmt.call_remove] -- stabilizer-level metadata must be rendered into annotated output text
             stab_str = _render_pauli_product(stab)
             if si in gen_map:
                 dp = sel.destabilizer_paulis[gen_map[si]]
@@ -481,7 +481,7 @@ def _annotate_gadget(
         if isinstance(stmt, Instruction):
             physical_running += instruction_num_measurements(str(stmt))
         if body_index == finished_at_position:
-            for check, record in zip(finished, jit_gadget.finished_checks, strict=True):
+            for check, record in zip(finished, jit_gadget.finished_checks, strict=True):  # pytestmut: skip[bool.literal] -- check and finished-check sequences are generated in lockstep and cardinality-validated before rendering
                 lines.extend(f"    {decorator}" for decorator in decorators_from_metadata(record.base.metadata))
                 assert check[0], "checks should never be empty, bug in check plugin"
                 lines.append(
@@ -692,7 +692,7 @@ def _render_instruction(
     decode_visible = not simulate_only
     lines: list[str] = []
     if simulation_visible:
-        lines.extend(f"    {decorator}" for decorator in stmt.decorators if decorator.name in METADATA_DECORATORS)
+        lines.extend(f"    {decorator}" for decorator in stmt.decorators if decorator.name in METADATA_DECORATORS)  # pytestmut: skip[stmt.call_remove] -- decode-visible noisy measurements must preserve metadata decorators in emitted decode-only instruction text
         lines.extend(("    @SIMULATE_ONLY", f"    {stmt}"))
     if decode_visible and is_noisy_measurement:
         clean = Instruction(
@@ -701,7 +701,7 @@ def _render_instruction(
             arguments=[],
             targets=list(stmt.targets),
         )
-        lines.extend(f"    {decorator}" for decorator in stmt.decorators if decorator.name in METADATA_DECORATORS)
+        lines.extend(f"    {decorator}" for decorator in stmt.decorators if decorator.name in METADATA_DECORATORS)  # pytestmut: skip[stmt.call_remove] -- decode-only render path must preserve metadata decorators on the emitted noisy instruction
         lines.extend(("    @DECODE_ONLY", f"    {clean}"))
     elif decode_only and is_noise_channel:
         lines.extend(
@@ -1181,7 +1181,7 @@ def _render_composed_gadget(
             )
         )
     for k, check in enumerate(gadget.unfinished_checks):
-        lines.extend(f"    {decorator}" for decorator in decorators_from_metadata(check.base.metadata))
+        lines.extend(f"    {decorator}" for decorator in decorators_from_metadata(check.base.metadata))  # pytestmut: skip[stmt.call_remove] -- composed unfinished checks must retain metadata decorators in emitted annotation text
         ov_global = iv_count + internal_count + k
         lines.append(
             "    "

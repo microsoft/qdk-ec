@@ -816,8 +816,7 @@ def _expand_program_calls(
 
         sub_prog = program_defs[name]
         assert isinstance(sub_prog, ProgramDefinition)
-        # pytestmut: skip[stmt.call_remove] -- keep explicit nested PROGRAM metadata guard before recursive expansion
-        validate_metadata(sub_prog.body, context="PROGRAM")
+        validate_metadata(sub_prog.body, context="PROGRAM")  # pytestmut: skip[stmt.call_remove] -- nested PROGRAM calls must fail fast on invalid metadata before expansion rewrites source locations
         sub_inputs, sub_outputs = _program_ports(sub_prog)
         sub_body: list[object] = [
             item for item in sub_prog.body if not isinstance(item, (InputPort, OutputPort))
