@@ -88,14 +88,8 @@ impl RayonExecutor {
         } else {
             let removed: Vec<_> = {
                 let mut solvers = self.solvers.lock().unwrap();
-                let keys: Vec<_> = solvers
-                    .keys()
-                    .copied()
-                    .filter(|key| key.decoder == decoder)
-                    .collect();
-                keys.into_iter()
-                    .filter_map(|key| solvers.remove(&key))
-                    .collect()
+                let keys: Vec<_> = solvers.keys().copied().filter(|key| key.decoder == decoder).collect();
+                keys.into_iter().filter_map(|key| solvers.remove(&key)).collect()
             };
             drop(removed);
         }
