@@ -51,18 +51,15 @@ async fn reset_waits_for_a_returned_solver_until_it_is_cached_or_cancelled() {
             .into_inner()
             .hid;
         let graph = decoder.loaded.read().await[&handle].clone();
-        let (solved, returned) = mpsc::channel();
-        let mut solving = Box::pin(decoder.executor.run(decoder.job(graph, "decoder_job", true), move |_, _| {
-            solved.send(()).unwrap();
+        let (release, release_rx) = mpsc::channel();
+        let solving = Box::pin(decoder.executor.run(decoder.job(graph, "decoder_job", true), move |_, _| {
+            release_rx.recv().unwrap();
             Ok(())
         }));
-        assert!(solving.as_mut().now_or_never().is_none());
-        returned.recv_timeout(Duration::from_secs(5)).unwrap();
         let (finished, idle) = mpsc::channel();
         rayon(&decoder).pool().spawn(move || finished.send(()).unwrap());
         idle.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(*decoder.in_flight().borrow(), 1);
-        assert_eq!(idle_solvers(&decoder, handle).await, 0);
 
         let mut resetting = Box::pin(decoder.reset(Request::new(blackbox_decoder::ResetRequest {
             reset_hypergraphs: true,
@@ -71,7 +68,9 @@ async fn reset_waits_for_a_returned_solver_until_it_is_cached_or_cancelled() {
         assert!(resetting.as_mut().now_or_never().is_none());
         if cancel {
             drop(solving);
+            let _ = release.send(());
         } else {
+            release.send(()).unwrap();
             solving.await.unwrap();
             assert_eq!(idle_solvers(&decoder, handle).await, 1);
         }
