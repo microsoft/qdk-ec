@@ -134,6 +134,8 @@ jobs:
 
       # Mutation checks reuse this job's ci-test build, so they run in place.
       # HEAD^1 is the base branch commit this PR merge commit was built from.
+      # The runner samples at most 40 mutants per workspace and starts no new
+      # mutant after 20 minutes; see CONTRIBUTING.md.
       - name: Install cargo-mutants
         id: cargo-mutants
         if: runner.os == 'Linux' && github.event_name == 'pull_request'
@@ -143,12 +145,11 @@ jobs:
 
       - name: Mutate changed Rust code
         if: runner.os == 'Linux' && github.event_name == 'pull_request'
-        run: git diff HEAD^1 HEAD | cargo mutants --workspace --in-place --in-diff /dev/stdin
+        run: python tools/mutants.py rust --base HEAD^1
 
       - name: Mutate changed qodec Rust code
         if: ${{ !cancelled() && steps.cargo-mutants.outcome == 'success' }}
-        working-directory: qodec
-        run: git diff --relative HEAD^1 HEAD | cargo mutants --workspace --in-place --in-diff /dev/stdin
+        run: python tools/mutants.py qodec-rust --base HEAD^1
 
       - name: Upload Rust mutation reports
         if: ${{ !cancelled() && steps.cargo-mutants.outcome == 'success' }}
@@ -156,8 +157,8 @@ jobs:
         with:
           name: rust-mutation-reports
           path: |
-            mutants.out/
-            qodec/mutants.out/
+            target/mutation-reports/rust/
+            target/mutation-reports/qodec-rust/
           if-no-files-found: ignore
 
   # Remove once the main ruleset requires the Rust, Python, and lint checks.

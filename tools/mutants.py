@@ -1,14 +1,27 @@
-"""Run Python mutation checks for source files changed from a Git ref."""
+"""Run mutation checks for source files changed from a Git ref."""
 
 import argparse
+from collections.abc import Callable
+import json
 import os
 from pathlib import Path
+import random
 import re
 import subprocess
 import sys
+import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
+RUST_WORKSPACES = {
+    "rust": (ROOT, False),
+    "qodec-rust": (ROOT / "qodec", True),
+}
+RUST_MAX_MUTANTS = 40
+RUST_TIME_BUDGET_MINUTES = 20
+RUST_TEST_TIMEOUT_SECONDS = 300
+RUST_BUILD_TIMEOUT_SECONDS = 1800
+RUST_EXIT_OUTCOMES = {0: "caught", 2: "missed", 3: "timeout"}
 PYTHON_PROJECTS = {
     "python": (
         ("deq", "deq", "deq/deq/"),
@@ -81,11 +94,131 @@ def run_check(name: str, cwd: Path, command: list[str], report_dir: Path) -> int
     return process.wait()
 
 
+def rust_diff(base: str, workspace: Path, relative: bool) -> str:
+    command = ["git", "diff", *(["--relative"] if relative else []), base, "HEAD"]
+    result = subprocess.run(command, cwd=workspace, text=True, capture_output=True, check=False)
+    if result.returncode:
+        raise RuntimeError(f"Could not compare changes with {base}: {result.stderr.strip()}")
+    return result.stdout
+
+
+def list_rust_mutants(workspace: Path, diff_path: Path) -> list[str]:
+    result = subprocess.run(
+        ["cargo", "mutants", "--workspace", "--in-diff", str(diff_path), "--list", "--json"],
+        cwd=workspace,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode:
+        raise RuntimeError(f"Could not list mutants: {result.stderr.strip()}")
+    if not result.stdout.strip():
+        return []
+    return [mutant["name"] for mutant in json.loads(result.stdout)]
+
+
+def select_mutants(count: int, max_mutants: int) -> list[int]:
+    """Return a fixed, spread-out sample, ordered so a truncated run still spans the diff."""
+    return random.Random(0).sample(range(count), min(count, max_mutants))
+
+
+def rust_command(index: int, count: int, diff_path: Path, output: Path) -> list[str]:
+    # The job has already tested the unmutated tree, and a baseline per
+    # mutant would rerun the whole suite each time.
+    return [
+        "cargo", "mutants", "--workspace", "--in-place", "--in-diff", str(diff_path),
+        "--shard", f"{index}/{count}", "--sharding", "round-robin",
+        "--baseline", "skip",
+        "--timeout", str(RUST_TEST_TIMEOUT_SECONDS),
+        "--build-timeout", str(RUST_BUILD_TIMEOUT_SECONDS),
+        "--output", str(output),
+    ]
+
+
+def run_within_budget(
+    selected: list[int],
+    run_one: Callable[[int], int],
+    budget_seconds: float,
+    clock: Callable[[], float] = time.monotonic,
+) -> list[tuple[int, int]]:
+    """Run mutants in order, starting none after the budget; return (index, exit code) pairs."""
+    deadline = clock() + budget_seconds
+    results = []
+    for index in selected:
+        if clock() >= deadline:
+            break
+        results.append((index, run_one(index)))
+    return results
+
+
+def run_rust(scope: str, base: str, max_mutants: int, budget_minutes: float) -> int:
+    workspace, relative = RUST_WORKSPACES[scope]
+    report_dir = ROOT / "target/mutation-reports" / scope
+    report_dir.mkdir(parents=True, exist_ok=True)
+    diff_path = report_dir / "changes.diff"
+    diff_path.write_text(rust_diff(base, workspace, relative))
+    names = list_rust_mutants(workspace, diff_path)
+    if not names:
+        print(f"No changed source files for mutation scope {scope}.")
+        return 0
+
+    selected = select_mutants(len(names), max_mutants)
+    print(
+        f"Testing up to {len(selected)} of {len(names)} mutants; "
+        f"no new mutant starts after {budget_minutes:g} minutes.",
+        flush=True,
+    )
+
+    def run_one(index: int) -> int:
+        name = f"mutant-{index:04d}"
+        command = rust_command(index, len(names), diff_path, report_dir / name)
+        return run_check(name, workspace, command, report_dir)
+
+    results = run_within_budget(selected, run_one, budget_minutes * 60)
+    outcomes = [(names[index], RUST_EXIT_OUTCOMES.get(code, f"failed (exit {code})")) for index, code in results]
+    not_run = len(selected) - len(results)
+    for name, outcome in outcomes:
+        print(f"{outcome}: {name}")
+    print(f"Tested {len(results)} of {len(names)} mutants; {not_run} selected mutants were not started.")
+
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with Path(summary_path).open("a") as summary:
+            summary.write(f"\n## Mutation checks: {scope}\n\n")
+            summary.write(
+                f"Tested {len(results)} of {len(names)} mutants "
+                f"({not_run} selected mutants not started within the time budget).\n\n"
+            )
+            summary.write("| Mutant | Result |\n| --- | --- |\n")
+            for name, outcome in outcomes:
+                summary.write(f"| `{name}` | {outcome} |\n")
+
+    return 0 if all(code == 0 for _, code in results) else 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("scope", choices=PYTHON_PROJECTS)
+    parser.add_argument("scope", choices=[*PYTHON_PROJECTS, *RUST_WORKSPACES])
     parser.add_argument("--base", required=True, help="Git ref to compare against")
+    parser.add_argument(
+        "--max-mutants",
+        type=int,
+        default=RUST_MAX_MUTANTS,
+        help="Rust scopes: most mutants to sample from the diff",
+    )
+    parser.add_argument(
+        "--time-budget",
+        type=float,
+        default=RUST_TIME_BUDGET_MINUTES,
+        help="Rust scopes: minutes after which no new mutant starts",
+    )
     arguments = parser.parse_args()
+
+    if arguments.scope in RUST_WORKSPACES:
+        try:
+            return run_rust(arguments.scope, arguments.base, arguments.max_mutants, arguments.time_budget)
+        except RuntimeError as error:
+            parser.error(str(error))
 
     try:
         files = changed_files(arguments.base)

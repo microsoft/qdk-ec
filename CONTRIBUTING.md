@@ -69,14 +69,22 @@ git fetch origin main
 cargo build --profile ci-test -p deq-decoder-reference-plugin
 cargo build --locked --manifest-path qodec/Cargo.toml --profile ci-test -p qodec-c
 
-git diff origin/main | cargo mutants --workspace --in-place --in-diff /dev/stdin
-(cd qodec && git diff --relative origin/main | cargo mutants --workspace --in-place --in-diff /dev/stdin)
+python tools/mutants.py rust --base origin/main
+python tools/mutants.py qodec-rust --base origin/main
 ```
 
 Each workspace's `.cargo/mutants.toml` sets the `ci-test` profile, all
-features, and the Python bindings to skip. Results are written to
-`mutants.out/`. `--in-place` reuses your `target/` build, and edits your
-checkout while it runs, then restores it; do not edit files during the run.
+features, and the Python bindings to skip. Each mutant rebuilds and retests its
+package, so the runner bounds the check: it mutates committed changes only,
+tests a fixed sample of at most 40 mutants from the diff, and starts no new
+mutant after 20 minutes. Use `--max-mutants` and `--time-budget` (minutes) to
+change these limits. Mutants that do not start are reported but do not fail the
+check. The runner skips cargo-mutants' unmutated baseline, because CI has
+already run the tests, so run the tests before mutating locally. Reports are
+written to `target/mutation-reports/rust/` and
+`target/mutation-reports/qodec-rust/`. The runner mutates your checkout in
+place, reusing your `target/` build, then restores it; do not edit files during
+the run.
 
 Python runs the full package test suite for each mutant it checks and requires
 a 100% score on the scored mutants. pytestmut's diff mode caps each package at
