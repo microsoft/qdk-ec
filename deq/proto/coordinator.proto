@@ -36,15 +36,12 @@ service Coordinator {
   // Returns a status when the service cannot report its state.
   rpc GetMemoryStats(google.protobuf.Empty) returns (MemoryStats);
   // reset the system
-  rpc Reset(ResetRequest) returns (google.protobuf.Empty);
-  // Unblock every Decode call that is pending right now, not just future
-  // ones. Used for clean shutdown: when a deq runtime shuts down, any
-  // Decode call still pending (waiting for context that will now never
-  // arrive) must resolve immediately instead of hanging forever.
   //
-  // This is a local, in-process operation on the server's own state; it is
-  // not meant to be invoked by remote clients.
-  rpc CancelPending(google.protobuf.Empty) returns (google.protobuf.Empty);
+  // Implementations must also unblock any `Decode` calls currently pending
+  // (waiting for context that a reset discards) rather than leaving them to
+  // hang; this is relied on by `LocalServer::shutdown` to unblock in-flight
+  // decodes before tearing the server down.
+  rpc Reset(ResetRequest) returns (google.protobuf.Empty);
 }
 
 message UnloadLibrary {

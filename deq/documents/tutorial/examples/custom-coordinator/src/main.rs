@@ -9,18 +9,19 @@ use deq_runtime::coordinator::{
     coordinator_server,
 };
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
 pub struct DummyCoordinator {
-    cancellation: CancellationToken,
+    cancellation: Mutex<CancellationToken>,
 }
 
 impl DummyCoordinator {
+    #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            cancellation: CancellationToken::new(),
+            cancellation: Mutex::new(CancellationToken::new()),
         })
     }
 }
@@ -47,8 +48,11 @@ impl coordinator_server::Coordinator for DummyCoordinator {
 
     async fn decode(&self, req: Request<Outcomes>) -> Result<Response<Readouts>, Status> {
         let gid = req.into_inner().gid;
+        // Keep this shot's token without holding the lock across an await.
+        let token = self.cancellation.lock().unwrap().clone();
         tokio::select! {
-            () = self.cancellation.cancelled() => Err(Status::cancelled("shutting down")),
+            biased;
+            () = token.cancelled() => Err(Status::cancelled("coordinator reset")),
             // Replace with your real decoding logic:
             res = async { Ok(Readouts { gid, ..Default::default() }) } => res.map(Response::new),
         }
@@ -59,13 +63,9 @@ impl coordinator_server::Coordinator for DummyCoordinator {
     }
 
     async fn reset(&self, _req: Request<ResetRequest>) -> Result<Response<()>, Status> {
-        Ok(Response::new(()))
-    }
-
-    /// Unblock every `decode()` call that is pending right now, not just
-    /// future ones, so a shutdown doesn't hang.
-    async fn cancel_pending(&self, _req: Request<()>) -> Result<Response<()>, Status> {
-        self.cancellation.cancel();
+        // New decodes get a fresh token; only the previous shot is cancelled.
+        let previous = std::mem::take(&mut *self.cancellation.lock().unwrap());
+        previous.cancel();
         Ok(Response::new(()))
     }
 }
@@ -73,10 +73,10 @@ impl coordinator_server::Coordinator for DummyCoordinator {
 #[tokio::main]
 async fn main() {
     let coordinator = DynCoordinator::Custom(DummyCoordinator::new());
-    let client = CoordinatorClient::Local(coordinator.clone());
+    let client = CoordinatorClient::Local(coordinator);
 
     let controller = JitController::new(json!({}));
-    controller.start(client).await;
+    controller.start(client.clone()).await;
 
     let stats = controller.memory_stats().await.expect("memory_stats should succeed");
     println!("Started JitController with custom coordinator: {stats:?}");
@@ -84,5 +84,31 @@ async fn main() {
     // Drive the controller normally (load_library, execute / batch_execute, decode_single / batch_decode)...
 
     controller.cancel_pending().await;
-    coordinator.cancel_pending().await;
+    // Unblocks any pending `decode()` calls: every coordinator must cancel
+    // them as part of handling `Reset`, so there's no separate cancellation
+    // RPC to call here.
+    client
+        .reset(ResetRequest::default())
+        .await
+        .expect("reset should succeed");
+}
+
+#[tokio::test]
+async fn reset_cancels_only_the_previous_shot() {
+    let coordinator = DummyCoordinator::new();
+    let client = CoordinatorClient::Local(DynCoordinator::Custom(coordinator.clone()));
+    for gid in 1..=2 {
+        let previous = coordinator.cancellation.lock().unwrap().clone();
+        assert!(!previous.is_cancelled());
+        client.reset(ResetRequest::default()).await.unwrap();
+        assert!(previous.is_cancelled());
+        let readouts = client
+            .decode(Outcomes {
+                gid,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(readouts.gid, gid);
+    }
 }

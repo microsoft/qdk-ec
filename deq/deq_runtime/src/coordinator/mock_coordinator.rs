@@ -626,10 +626,4 @@ impl coordinator_server::Coordinator for MockCoordinator {
         state.next_eid = 1;
         Ok(Response::new(()))
     }
-
-    /// `MockCoordinator` has no cancellation surface for `decode()`; tests
-    /// that need to unblock a pending decode use `execute_blocker` directly.
-    async fn cancel_pending(&self, _request: Request<()>) -> Result<Response<()>, Status> {
-        Ok(Response::new(()))
-    }
 }

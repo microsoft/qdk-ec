@@ -39,10 +39,6 @@ impl coordinator_server::Coordinator for CustomCoordinatorHandle {
     async fn reset(&self, request: Request<ResetRequest>) -> Result<Response<()>, Status> {
         self.0.reset(request).await
     }
-
-    async fn cancel_pending(&self, request: Request<()>) -> Result<Response<()>, Status> {
-        self.0.cancel_pending(request).await
-    }
 }
 
 #[cfg(test)]
@@ -52,9 +48,10 @@ mod custom_coordinator_tests {
     use tokio_util::sync::CancellationToken;
 
     /// Minimal third-party-style coordinator: decodes immediately with empty
-    /// readouts, but blocks forever until `cancel_pending` fires, exercising
-    /// the same shutdown contract documented for
-    /// [`coordinator_server::Coordinator::cancel_pending`].
+    /// readouts, but blocks forever until `reset` fires, exercising the
+    /// shutdown contract documented on [`coordinator_server::Coordinator::reset`]:
+    /// implementations must unblock any pending `decode()` calls, not just
+    /// future ones.
     struct BlockingCustomCoordinator {
         cancellation: CancellationToken,
     }
@@ -93,17 +90,13 @@ mod custom_coordinator_tests {
         }
 
         async fn reset(&self, _request: Request<ResetRequest>) -> Result<Response<()>, Status> {
-            Ok(Response::new(()))
-        }
-
-        async fn cancel_pending(&self, _request: Request<()>) -> Result<Response<()>, Status> {
             self.cancellation.cancel();
             Ok(Response::new(()))
         }
     }
 
     #[tokio::test]
-    async fn custom_coordinator_decode_unblocks_on_cancel_pending() {
+    async fn custom_coordinator_decode_unblocks_on_reset() {
         let custom = BlockingCustomCoordinator::new();
         let dyn_coordinator = DynCoordinator::Custom(custom);
         let client = CoordinatorClient::Local(dyn_coordinator.clone());
@@ -112,7 +105,8 @@ mod custom_coordinator_tests {
         // Give the spawned task a chance to actually reach the pending decode.
         tokio::task::yield_now().await;
 
-        dyn_coordinator.cancel_pending().await;
+        let client = CoordinatorClient::Local(dyn_coordinator);
+        client.reset(ResetRequest::default()).await.unwrap();
 
         let result = pending_decode.await.unwrap();
         let error = result.expect_err("decode must resolve, not hang, once cancelled");
@@ -123,12 +117,11 @@ mod custom_coordinator_tests {
     async fn custom_coordinator_dispatches_other_rpcs_through_inner() {
         let custom = BlockingCustomCoordinator::new();
         let dyn_coordinator = DynCoordinator::Custom(custom);
-        let client = CoordinatorClient::Local(dyn_coordinator.clone());
+        let client = CoordinatorClient::Local(dyn_coordinator);
 
         let response = client.execute(bin::Instruction::default()).await.unwrap();
         assert_eq!(response.id, 1);
 
         client.reset(ResetRequest::default()).await.unwrap();
-        dyn_coordinator.cancel_pending().await;
     }
 }

@@ -1880,10 +1880,7 @@ impl coordinator::coordinator_server::Coordinator for MonolithicCoordinator {
             .ok_or_else(|| Status::unavailable("coordinator reset already in progress"))?;
         // Cancel all pending async tasks, wait for them to finish, then
         // install a fresh token so post-reset operations proceed normally.
-        {
-            let token = self.cancellation.read().await;
-            token.cancel();
-        }
+        self.cancel_pending().await;
         self.task_counter.wait_for_zero().await;
         {
             let mut token = self.cancellation.write().await;
@@ -1930,11 +1927,6 @@ impl coordinator::coordinator_server::Coordinator for MonolithicCoordinator {
                 .map_err(|error| Status::internal(format!("reset gap decoder service error: {error}")))?;
         }
         Ok(().into())
-    }
-
-    async fn cancel_pending(&self, _request: Request<()>) -> Result<Response<()>, Status> {
-        self.cancel_pending().await;
-        Ok(Response::new(()))
     }
 }
 

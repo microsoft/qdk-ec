@@ -407,7 +407,8 @@ jobs:
 
       - name: Check clippy
         run: |
-          cargo clippy --profile ci-test --workspace --exclude deq-runtime --all-targets --all-features -- -D clippy::pedantic
+          # The tutorial depends on deq-runtime; apply pedantic only to selected packages.
+          cargo clippy --profile ci-test --workspace --exclude deq-runtime --all-targets --all-features --no-deps -- -D clippy::pedantic
           cargo clippy --profile ci-test --package deq-runtime --all-targets --all-features -- -D warnings
           cargo clippy --locked --manifest-path qodec/Cargo.toml --profile ci-test --workspace --all-targets --all-features -- -D clippy::pedantic
 

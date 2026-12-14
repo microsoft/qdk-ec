@@ -4,11 +4,11 @@ You can implement a custom coordinator in a Rust crate that depends on `deq_runt
 
 ## I. tl;dr
 
-1. Implement `deq_runtime::coordinator::coordinator_server::Coordinator` on your type: this includes `get_memory_stats` and `cancel_pending`, in addition to the usual `load_library` / `unload` / `execute` / `decode` / `reset` RPCs.
-2. `cancel_pending` must unblock any in-flight `decode()` calls immediately (not just future ones), so shutdown doesn't hang.
+1. Implement `deq_runtime::coordinator::coordinator_server::Coordinator` on your type: this includes `get_memory_stats` and `reset`, in addition to the usual `load_library` / `unload` / `execute` / `decode` RPCs.
+2. `reset` must unblock any in-flight `decode()` calls immediately (not just future ones), so shutdown doesn't hang. (There is no separate cancellation RPC: a dedicated "cancel pending work" endpoint would let any remote client interrupt every other client's in-flight decoding and leave the coordinator stuck until a reset anyway, so that responsibility lives on `reset` instead, which already has to leave the coordinator usable afterward.)
 3. Wrap your coordinator in `DynCoordinator::Custom(...)` and `CoordinatorClient::Local(...)`.
 4. Pass the client to `JitController::start(...)` (or `StaticController::start(...)`).
-5. On shutdown, call `cancel_pending().await` on both controller and coordinator.
+5. On shutdown, call `controller.cancel_pending().await`, then issue a `Reset` through your `CoordinatorClient` (e.g. `client.reset(ResetRequest::default()).await`) to unblock any pending `decode()` calls on the coordinator side. `DynCoordinator` has no separate cancellation method — `Reset` is the only, and sufficient, mechanism.
 
 ## II. Example dummy custom coordinator
 
@@ -18,18 +18,19 @@ use deq_runtime::coordinator::{
     coordinator_server, ExecuteResponse, MemoryStats,
     Outcomes, Readouts, ResetRequest, UnloadLibrary,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
 pub struct DummyCoordinator {
-    cancellation: CancellationToken,
+    cancellation: Mutex<CancellationToken>,
 }
 
 impl DummyCoordinator {
+    #[must_use]
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            cancellation: CancellationToken::new(),
+            cancellation: Mutex::new(CancellationToken::new()),
         })
     }
 }
@@ -56,8 +57,11 @@ impl coordinator_server::Coordinator for DummyCoordinator {
 
     async fn decode(&self, req: Request<Outcomes>) -> Result<Response<Readouts>, Status> {
         let gid = req.into_inner().gid;
+        // Keep this shot's token without holding the lock across an await.
+        let token = self.cancellation.lock().unwrap().clone();
         tokio::select! {
-            () = self.cancellation.cancelled() => Err(Status::cancelled("shutting down")),
+            biased;
+            () = token.cancelled() => Err(Status::cancelled("coordinator reset")),
             // Replace with your real decoding logic:
             res = async { Ok(Readouts { gid, ..Default::default() }) } => res.map(Response::new),
         }
@@ -68,38 +72,34 @@ impl coordinator_server::Coordinator for DummyCoordinator {
     }
 
     async fn reset(&self, _req: Request<ResetRequest>) -> Result<Response<()>, Status> {
-        Ok(Response::new(()))
-    }
-
-    /// Unblock every `decode()` call that is pending right now, not just
-    /// future ones, so a shutdown doesn't hang.
-    async fn cancel_pending(&self, _req: Request<()>) -> Result<Response<()>, Status> {
-        self.cancellation.cancel();
+        // New decodes get a fresh token; only the previous shot is cancelled.
+        let previous = std::mem::take(&mut *self.cancellation.lock().unwrap());
+        previous.cancel();
         Ok(Response::new(()))
     }
 }
 ```
 
-`cancel_pending()` must unblock any `decode()` already waiting (e.g. via `CancellationToken`), not just future calls, otherwise shutdown can hang.
+`reset()` must unblock any `decode()` already waiting (e.g. via `CancellationToken`), not just future calls, otherwise shutdown can hang.
 
 ## III. Using the custom coordinator in a controller
 
 ```rust
 use deq_runtime::controller::JitController;
-use deq_runtime::coordinator::{CoordinatorClient, DynCoordinator};
+use deq_runtime::coordinator::{CoordinatorClient, DynCoordinator, ResetRequest};
 use serde_json::json;
 
 let coordinator = DynCoordinator::Custom(DummyCoordinator::new());
-let client = CoordinatorClient::Local(coordinator.clone());
+let client = CoordinatorClient::Local(coordinator);
 
 let controller = JitController::new(json!({}));
-controller.start(client).await;
+controller.start(client.clone()).await;
 
 // Drive the controller normally (load_library, execute / batch_execute, decode / batch_decode)...
 
 // Clean shutdown:
 controller.cancel_pending().await;
-coordinator.cancel_pending().await;
+client.reset(ResetRequest::default()).await.expect("reset should succeed");
 ```
 
 See the runnable standalone crate in [`examples/custom-coordinator/`](../examples/custom-coordinator/) (`cargo run -p custom-coordinator-example`).
