@@ -6,7 +6,6 @@ authors = ["Microsoft Corporation"]
 description = "High-performance binary arithmetic."
 license = "MIT"
 repository = "https://github.com/microsoft/qdk-ec"
-homepage = "https://github.com/microsoft/qdk-ec"
 publish = false
 
 [lib]

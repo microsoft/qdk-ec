@@ -9,7 +9,6 @@ categories = ["science"]
 default-run = "deq-runtime-cli"
 license = "MIT"
 repository = "https://github.com/microsoft/qdk-ec"
-homepage = "https://github.com/microsoft/qdk-ec"
 documentation = "https://docs.rs/deq-runtime"
 readme = "README.md"
 include = [
