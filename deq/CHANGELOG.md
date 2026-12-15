@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Monolithic decoding reuses error-model hashes across shots. In a 100-round
   distance-5 surface-code benchmark, MWPM decoded 1,000 shots ~6× faster.
+- The Rust `python_binding` feature no longer enables PyO3's deprecated
+  `extension-module` feature; maturin builds extension modules without it.
+  The runtime now builds and tests with `--all-features`.
 
 ### Fixed
 - Program Stim export maps `E`/`ELSE_CORRELATED_ERROR` loss targets (`L<q>`)

@@ -94,15 +94,14 @@ impl TestCommands {
 
 #[cfg(feature = "python")]
 async fn run_python_decoder_test(file: PathBuf, py_config: serde_json::Value) {
+    use crate::decoder::DecoderType;
     use crate::decoder::test_harness::run_standard_suite;
-    use crate::decoder::{DynDecoder, PythonDecoder};
-    use std::sync::Arc;
 
     let config = serde_json::json!({
         "file": file.to_string_lossy(),
         "py_config": py_config,
     });
-    let decoder = DynDecoder::BlackBoxPython(Arc::new(PythonDecoder::new(config)));
+    let decoder = DecoderType::BlackBoxPython.create(config);
     let report = run_standard_suite(&decoder).await;
     for line in report.summary_lines() {
         println!("{line}");

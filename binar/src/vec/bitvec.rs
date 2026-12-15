@@ -507,7 +507,6 @@ impl BitVec {
     /// let bits: Vec<bool> = v.iter().collect();
     /// assert_eq!(bits, vec![false, true, false, true, false]);
     /// ```
-    #[must_use]
     pub fn iter(&self) -> <&Self as IntoBitIterator>::BitIterator {
         <&Self as IntoBitIterator>::iter_bits(self)
     }

@@ -39,7 +39,7 @@ from deq.transpiler.jit_transpiler import regroup_checks
 
 def resolve_checks(inp: CheckPluginInput) -> CheckPluginOutput:
     """Build minimal-weight syndrome checks for *inp*."""
-    metachecks_level = int(inp.plugin_kwargs.pop("metachecks", 0))
+    metachecks_level = int(inp.plugin_kwargs.pop("metachecks", 0))  # type: ignore[arg-type]
     assert inp.plugin_kwargs == {}, f"unexpected plugin kwargs: {inp.plugin_kwargs}"
 
     tester = RowSpaceTester(inp.auto_checks, inp.total_measurements)
