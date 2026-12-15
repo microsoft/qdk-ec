@@ -7,7 +7,7 @@ use std::sync::Arc;
 pub mod backend;
 pub mod executor;
 mod service;
-mod worker_trace;
+pub(crate) mod worker_trace;
 pub use backend::{DecodeError, DecodeRequest, DecoderBackend, DecoderInstance, ExecutorConfig, InstanceBackend};
 pub use executor::{DecoderExecutor, RayonExecutor};
 pub use service::Decoder;

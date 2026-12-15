@@ -234,11 +234,13 @@ impl Decoder {
         let job = self.job(graph, "decoder_job", true);
         self.executor
             .run(job, move |solver, trace| {
-                let result = solver.decode(DecodeRequest {
-                    syndrome: &syndrome,
-                    decoder_seed: seed,
-                    reweights: &reweights,
-                    loss: loss.as_ref(),
+                let result = trace.measure_solver(|| {
+                    solver.decode(DecodeRequest {
+                        syndrome: &syndrome,
+                        decoder_seed: seed,
+                        reweights: &reweights,
+                        loss: loss.as_ref(),
+                    })
                 });
                 let result = result
                     .and_then(|result| validation::validate_parity_factor(result, edges).map_err(DecodeError::Backend));

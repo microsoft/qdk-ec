@@ -183,8 +183,11 @@ pub async fn run_simulation_loop<C: DecoderClient>(
     let mut reset_error = None;
     let simulator_name = client.simulator_name();
     let mut trace_output = config.simulator_trace_output.as_ref().map(|path| {
-        std::io::BufWriter::new(
-            std::fs::File::create(path).unwrap_or_else(|error| panic!("failed to create {path}: {error}")),
+        crate::misc::fastrace::LimitedWriter::new(
+            std::io::BufWriter::new(
+                std::fs::File::create(path).unwrap_or_else(|error| panic!("failed to create {path}: {error}")),
+            ),
+            crate::misc::fastrace::file_size_limit(),
         )
     });
 
@@ -196,8 +199,21 @@ pub async fn run_simulation_loop<C: DecoderClient>(
             break;
         }
 
+        #[cfg(feature = "cli")]
+        let mut direct = crate::misc::fastrace::LatencySpan::new(simulator_name);
+        #[cfg(feature = "cli")]
+        let span = if direct.is_some() {
+            Span::noop()
+        } else {
+            Span::root(simulator_name, SpanContext::random())
+        };
+        #[cfg(not(feature = "cli"))]
         let span = Span::root(simulator_name, SpanContext::random());
         span.add_property(|| ("shot", format!("{shot}")));
+        #[cfg(feature = "cli")]
+        if let Some(record) = direct.as_mut() {
+            record.property("shot", shot.to_string());
+        }
         actual_shots += 1;
         #[cfg(feature = "cli")]
         shot_bar.inc(1);
@@ -208,12 +224,18 @@ pub async fn run_simulation_loop<C: DecoderClient>(
         } else {
             sampler.sample(rng)
         };
-        span.add_property(|| ("sample", format!("{sample:?}")));
+        if !crate::misc::fastrace::latency_only() {
+            span.add_property(|| ("sample", format!("{sample:?}")));
+        }
         rng.jump();
 
         // Decode
-        span.add_event(Event::new("start_decoding"));
         let decode_start = Instant::now();
+        span.add_event(Event::new("start_decoding"));
+        #[cfg(feature = "cli")]
+        if let Some(record) = direct.as_mut() {
+            record.event_at("start_decoding", decode_start);
+        }
         let (gadget_readouts, decoded) = match client.decode(&sample).await {
             Ok(gadget_readouts) => {
                 let decoded = crate::coordinator::Readouts::gather(&gadget_readouts).map_err(Into::into);
@@ -231,6 +253,10 @@ pub async fn run_simulation_loop<C: DecoderClient>(
 
         // Process results
         span.add_event(Event::new("process_result"));
+        #[cfg(feature = "cli")]
+        if let Some(record) = direct.as_mut() {
+            record.event_at("process_result", Instant::now());
+        }
         let is_decode_failure = decoded.is_err();
         failed_shots += usize::from(is_decode_failure);
         let is_logical_error = decoded
@@ -241,8 +267,14 @@ pub async fn run_simulation_loop<C: DecoderClient>(
             #[cfg(feature = "cli")]
             error_bar.inc(1);
         }
-        span.add_property(|| ("readouts", format!("{decoded:?}")));
+        if !crate::misc::fastrace::latency_only() {
+            span.add_property(|| ("readouts", format!("{decoded:?}")));
+        }
         span.add_property(|| ("error", (if is_logical_error { "1" } else { "0" }).to_string()));
+        #[cfg(feature = "cli")]
+        if let Some(record) = direct.as_mut() {
+            record.property("error", usize::from(is_logical_error).to_string());
+        }
 
         if config.print_all || (config.print_on_error && (is_logical_error || is_decode_failure)) {
             let logical_str = if is_decode_failure {
@@ -879,6 +911,83 @@ mod tests {
             trace.shots.iter().map(|shot| shot.logical_error).collect::<Vec<_>>(),
             vec![false, false, false, true, false, false]
         );
+    }
+
+    #[cfg(feature = "cli")]
+    #[tokio::test]
+    async fn full_traces_keep_shot_samples_and_readouts() {
+        const CHILD: &str = "DEQ_TEST_SHOT_TRACE_PAYLOADS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "simulator::common::tests::full_traces_keep_shot_samples_and_readouts",
+                ])
+                .env(CHILD, "1")
+                .env("DEQ_TRACE_MODE", "full")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child exited with {}:\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        struct Client;
+
+        impl DecoderClient for Client {
+            async fn initialize(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                Ok(())
+            }
+            async fn decode(
+                &mut self,
+                _sample: &ErrorSet,
+            ) -> Result<Vec<crate::coordinator::Readouts>, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(vec![crate::coordinator::Readouts {
+                    gid: 1,
+                    readouts: Some(BitVector::default()),
+                    ..Default::default()
+                }])
+            }
+            async fn reset(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                Ok(())
+            }
+            fn simulator_name(&self) -> &'static str {
+                "payload-test"
+            }
+        }
+
+        let (reporter, records) = fastrace::collector::TestReporter::new();
+        crate::misc::fastrace::set_reporter(reporter, fastrace::collector::Config::default());
+        let config: CommonSimulatorConfig = serde_json::from_value(serde_json::json!({"shots": 1, "errors": 1})).unwrap();
+        let (shutdown, receiver) = tokio::sync::oneshot::channel();
+        let engine = crate::simulator::rhai_assert::RhaiAssertEngine::from_source(
+            "test",
+            "fn is_logical_error(shot, readouts, measurements) { false }",
+        );
+        run_simulation_loop(
+            &config,
+            &StimSampler::new("M 0\n", 3, 0, false),
+            &mut DeterministicRng::seed_from_u64(3),
+            &mut Client,
+            shutdown,
+            &engine,
+        )
+        .await
+        .unwrap();
+        receiver.await.unwrap();
+        crate::misc::fastrace::flush();
+        let records = records.lock();
+        let shot = records
+            .iter()
+            .find(|record| record.name == "payload-test")
+            .expect("the shot span must be reported");
+        for key in ["sample", "readouts"] {
+            assert!(shot.properties.iter().any(|(name, _)| name == key), "{key}");
+        }
     }
 
     #[test]

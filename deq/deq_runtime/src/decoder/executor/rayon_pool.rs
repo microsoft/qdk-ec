@@ -145,7 +145,7 @@ impl RayonExecutor {
                 Ok((result, (pooled && reusable).then_some(solver)))
             }));
             trace.event("worker_finished");
-            trace.finish();
+            drop(trace);
             drop(source);
             let result = result.unwrap_or_else(|_| {
                 eprintln!("decoder panicked on a Rayon worker");
