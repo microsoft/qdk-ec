@@ -47,11 +47,53 @@ mod custom_coordinator_tests {
     use crate::coordinator::{CoordinatorClient, DynCoordinator};
     use tokio_util::sync::CancellationToken;
 
-    /// Minimal third-party-style coordinator: decodes immediately with empty
-    /// readouts, but blocks forever until `reset` fires, exercising the
-    /// shutdown contract documented on [`coordinator_server::Coordinator::reset`]:
-    /// implementations must unblock any pending `decode()` calls, not just
-    /// future ones.
+    #[tokio::test]
+    async fn grpc_handle_forwards_requests_responses_and_errors() {
+        use coordinator_server::Coordinator;
+
+        let mock = crate::coordinator::MockCoordinator::new();
+        let handle = CustomCoordinatorHandle(mock.clone());
+        handle
+            .load_library(Request::new(bin::Library {
+                gadget_types: vec![bin::GadgetType::default()],
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let stats = handle.get_memory_stats(Request::new(())).await.unwrap().into_inner();
+        assert_eq!(stats.gadget_types, 1);
+
+        let instruction = bin::Instruction {
+            create: Some(bin::instruction::Create::Gadget(bin::Gadget {
+                gid: 42,
+                ..Default::default()
+            })),
+        };
+        let response = handle.execute(Request::new(instruction)).await.unwrap().into_inner();
+        assert_eq!(response.id, 42);
+        let outcomes = Outcomes {
+            gid: response.id,
+            ..Default::default()
+        };
+        assert_eq!(handle.decode(Request::new(outcomes)).await.unwrap().into_inner().gid, 42);
+
+        mock.state.write().await.unload_error = Some(Status::failed_precondition("in use"));
+        let error = handle.unload(Request::new(UnloadLibrary::default())).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+
+        handle
+            .reset(Request::new(ResetRequest {
+                reset_library: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let state = mock.state.read().await;
+        assert!(state.gadget_types.is_empty());
+        assert!(state.gadgets.is_empty());
+    }
+
+    /// A decode stays pending until reset, as it would when waiting for missing context.
     struct BlockingCustomCoordinator {
         cancellation: CancellationToken,
     }
@@ -101,14 +143,15 @@ mod custom_coordinator_tests {
         let dyn_coordinator = DynCoordinator::Custom(custom);
         let client = CoordinatorClient::Local(dyn_coordinator.clone());
 
-        let pending_decode = tokio::spawn(async move { client.decode(Outcomes::default()).await });
-        // Give the spawned task a chance to actually reach the pending decode.
-        tokio::task::yield_now().await;
+        let mut pending_decode = std::pin::pin!(client.decode(Outcomes::default()));
+        assert!(futures_util::poll!(&mut pending_decode).is_pending());
 
         let client = CoordinatorClient::Local(dyn_coordinator);
         client.reset(ResetRequest::default()).await.unwrap();
 
-        let result = pending_decode.await.unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), pending_decode)
+            .await
+            .expect("reset must unblock the pending decode");
         let error = result.expect_err("decode must resolve, not hang, once cancelled");
         assert_eq!(error.code(), tonic::Code::Cancelled);
     }

@@ -3198,7 +3198,11 @@ async fn reset_cancels_context_wait_without_a_partial_reservation() {
         .await
         .unwrap()
         .unwrap();
-        let error = decoding.await.unwrap().unwrap_err();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), decoding)
+            .await
+            .expect("reset must unblock the pending decode")
+            .unwrap()
+            .unwrap_err();
         assert_eq!(error.code(), tonic::Code::Cancelled);
         assert!(coordinator.gadgets.read().await.is_empty());
         assert!(coordinator.check_models.read().await.is_empty());

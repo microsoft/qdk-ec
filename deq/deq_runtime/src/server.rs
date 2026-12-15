@@ -432,6 +432,32 @@ impl server_server::Server for ServerState {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn shutdown_resets_the_custom_coordinator() {
+        let mut server = ServerConfigs::parse_from(["server"]).build_local().await;
+        let custom = coordinator::MockCoordinator::new();
+        Arc::get_mut(&mut server).unwrap().coordinator = coordinator::DynCoordinator::Custom(custom.clone());
+        let client = server.coordinator_client();
+        client
+            .load_library(crate::bin::Library {
+                gadget_types: vec![crate::bin::GadgetType::default()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        client
+            .execute(crate::bin::Instruction {
+                create: Some(crate::bin::instruction::Create::Gadget(crate::bin::Gadget::default())),
+            })
+            .await
+            .unwrap();
+        assert_eq!(custom.state.read().await.gadgets.len(), 1);
+        server.shutdown().await.unwrap();
+        let state = custom.state.read().await;
+        assert!(state.gadgets.is_empty());
+        assert_eq!(state.gadget_types.len(), 1);
+    }
+
     #[cfg(feature = "relay-bp")]
     #[test]
     fn shared_decoder_thread_pool_preserves_separate_configs() {
