@@ -7,6 +7,7 @@ from deq.transpiler.check_optimizer import (
     checks_to_bitmatrix,
     filter_input_virtual_only,
     optimize_checks,
+    rref_reduce_check_targets,
     rref_reduce_with_priority,
 )
 from deq.transpiler.jit_transpiler import Check
@@ -176,6 +177,44 @@ def test_rref_finds_multi_donor_reduction_missed_by_pairwise_descent() -> None:
 
     assert finished_out == finished
     assert unfinished_out == [C(2, 4)]
+
+
+# iv = [0], physical = [1, 7], ov = [8].  The two metachecks share
+# physical members, so a row that echelonization folded both into
+# needs both at once: either one alone leaves five physical members.
+METACHECKS = [C(2, 3, 4, 5, parity=True), C(4, 5, 6, 7)]
+
+
+def test_unfinished_row_drops_metachecks_needing_several_donors() -> None:
+    _, unfinished_out = optimize_checks(
+        METACHECKS,
+        [C(1, 2, 3, 6, 7, 8)],
+        input_virtual_count=1,
+        ov_start=8,
+    )
+
+    assert unfinished_out == [C(1, 8, parity=True)]
+
+
+def test_time_like_row_drops_metachecks_needing_several_donors() -> None:
+    finished_out, _ = optimize_checks(
+        [*METACHECKS, C(0, 1, 2, 3, 6, 7)],
+        [],
+        input_virtual_count=1,
+        ov_start=8,
+    )
+
+    assert finished_out == [*METACHECKS, C(0, 1, parity=True)]
+
+
+def test_rref_reduces_rows_against_each_other_without_losing_rank() -> None:
+    rows = [({0, 1, 2, 3}, False), ({0, 1, 2, 4}, True)]
+
+    rref_reduce_check_targets(
+        rows, donors=rows, input_virtual_count=0, ov_start=5
+    )
+
+    assert rows == [({3, 4}, True), ({0, 1, 2, 4}, True)]
 
 
 def test_rref_priority_remaps_columns_and_propagates_parity() -> None:

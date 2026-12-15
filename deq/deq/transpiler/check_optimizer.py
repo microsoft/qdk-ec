@@ -9,7 +9,10 @@ substitute lower-weight representatives.
 
 This module implements a small greedy descent that, for each row,
 tries every legal XOR-donor and accepts strict lexicographic
-decreases of ``(input_virtual_count, physical_count)``.
+decreases of ``(input_virtual_count, physical_count)``.  Two
+multi-donor passes follow it: an exact weight-0/weight-1 reduction of
+each row's physical part modulo the physical-only finished rows, and a
+per-row RREF reduction against all finished rows.
 
 Index layout (matches the rest of the JIT pipeline):
 
@@ -108,11 +111,30 @@ def optimize_checks(
         forbid_self=False,
     )
 
+    # Phase B.5: pairwise descent cannot reach a physical part that
+    # needs several metacheck donors at once, as when echelonization
+    # folds a dense combination of redundant checks into a time-like
+    # or output check.  Replace each such physical part with a weight-0
+    # or weight-1 representative modulo the physical-only finished
+    # checks whenever one exists.
+    reduce_physical_cosets(
+        finished_rows,
+        donors=finished_rows,
+        input_virtual_count=input_virtual_count,
+        ov_start=ov_start,
+    )
+    reduce_physical_cosets(
+        unfinished_rows,
+        donors=finished_rows,
+        input_virtual_count=input_virtual_count,
+        ov_start=ov_start,
+    )
+
     # Phase C: per-target RREF reduction against finished donors.
-    # For each unfinished row that still has weight > (2, 0), build
-    # the finished donor space as int bitmasks and RREF-reduce the
-    # target with its set columns placed first.  This finds the
-    # optimal multi-donor combination in O(n * width) per target.
+    # For each unfinished row with more than one input-virtual or
+    # physical member, build the finished donor space as int bitmasks
+    # and RREF-reduce the target with input-virtual columns, then its
+    # own physical columns, prioritized as pivots.
     rref_reduce_check_targets(
         unfinished_rows,
         donors=finished_rows,
@@ -284,11 +306,16 @@ def rref_reduce_check_targets(
 ) -> None:
     """Per-target RREF reduction using int bitmasks for speed.
 
-    For each target with non-OV weight > (2, 0), builds the donor
-    space as bitmasks (restricted to non-OV columns), then RREF-reduces
-    the target row with its set columns placed first in the pivot
-    ordering.  The result is the minimum-weight representative for that
-    particular column ordering.
+    For each target with more than one input-virtual or physical
+    member, builds the donor space as bitmasks (restricted to non-OV
+    columns), then RREF-reduces the target row.  Input-virtual columns
+    are prioritized as pivots so reducing physical members never trades
+    them for extra input-virtual members; the target's own physical
+    columns come next.  The result replaces the target only when it
+    strictly lowers its weight.
+
+    When ``donors is targets``, each target is reduced against the
+    other rows only, so the basis keeps its rank.
 
     Public API: deterministic — column ordering is fixed by sorted
     iteration over the target's set bits.
@@ -300,29 +327,37 @@ def rref_reduce_check_targets(
     parity_col = ov_start
     marker_col = ov_start + 1
     parity_bit = 1 << parity_col
-    donor_masks: list[int] = []
-    for d_members, d_parity in donors:
-        mask = 0
-        for idx in d_members:
+    donors_are_targets = donors is targets
+
+    def _nonov_mask(members: set[int], parity: bool) -> int:
+        mask = parity_bit if parity else 0
+        for idx in members:
             if idx < ov_start:
                 mask |= 1 << idx
-        if d_parity:
-            mask |= parity_bit
-        donor_masks.append(mask)
+        return mask
+
+    donor_masks = [_nonov_mask(members, parity) for members, parity in donors]
 
     nonov_cols = list(range(ov_start))
+    iv_cols = list(range(input_virtual_count))
+    physical_cols = list(range(input_virtual_count, ov_start))
 
     for t_idx, (t_members, t_parity) in enumerate(targets):
         t_w = _weight(t_members, input_virtual_count, ov_start)
-        if t_w <= (2, 0):
+        if t_w[0] <= 1 and t_w[1] <= 1:
             continue
 
         t_ov = {idx for idx in t_members if idx >= ov_start}
         t_nonov = sorted(idx for idx in t_members if idx < ov_start)
+        t_iv = [idx for idx in t_nonov if idx < input_virtual_count]
+        t_physical = [idx for idx in t_nonov if idx >= input_virtual_count]
 
-        # Column ordering: target's set non-OV bits first, then the rest.
-        rest = [idx for idx in nonov_cols if idx not in t_members]
-        col_order = t_nonov + rest
+        col_order = (
+            t_iv
+            + [idx for idx in iv_cols if idx not in t_members]
+            + t_physical
+            + [idx for idx in physical_cols if idx not in t_members]
+        )
 
         t_mask = 1 << marker_col
         for idx in t_nonov:
@@ -331,7 +366,9 @@ def rref_reduce_check_targets(
             t_mask |= parity_bit
 
         result_mask = rref_reduce_with_priority(
-            donor_masks,
+            donor_masks[:t_idx] + donor_masks[t_idx + 1 :]
+            if donors_are_targets
+            else donor_masks,
             t_mask,
             col_order=col_order,
             parity_col=parity_col,
@@ -344,6 +381,106 @@ def rref_reduce_check_targets(
             new_w = _weight(new_members, input_virtual_count, ov_start)
             if new_w < t_w:
                 targets[t_idx] = (new_members, new_parity)
+                if donors_are_targets:
+                    donor_masks[t_idx] = _nonov_mask(new_members, new_parity)
+
+
+def reduce_physical_cosets(
+    targets: list[tuple[set[int], bool]],
+    *,
+    donors: Sequence[tuple[set[int], bool]],
+    input_virtual_count: int,
+    ov_start: int,
+) -> None:
+    """Shrink each target's physical part to weight 0 or 1 when possible.
+
+    The physical-only donors span a space of redundancies among the
+    physical measurements (for example, spatial metachecks of
+    redundant stabilizer measurements).  Adding any member of that span
+    preserves a target's row space, input-virtual and output-virtual
+    members.  This pass computes the RREF of the span once, then for
+    each target looks up whether the coset of its physical part
+    contains the empty set or a single measurement, and substitutes it
+    with the matching parity.  Unlike pairwise descent, this finds
+    representatives that need many donors at once.
+
+    Targets without input-virtual or output-virtual members are skipped:
+    they are physical-only rows, which in the finished basis are the
+    donors themselves.
+
+    Public API: deterministic — ties among weight-1 representatives
+    resolve to the lowest measurement index.
+    """
+    physical_count = ov_start - input_virtual_count
+    physical_donors = [
+        (members, parity)
+        for members, parity in donors
+        if members
+        and all(input_virtual_count <= idx < ov_start for idx in members)
+    ]
+    if not physical_donors:
+        return
+
+    matrix = checks_to_bitmatrix(
+        physical_donors,
+        physical_count + 1,
+        col_of=lambda idx: idx - input_virtual_count,
+    )
+    matrix.echelonize()
+
+    pivot_rows: dict[int, tuple[int, bool]] = {}
+    for row in matrix.sparse_rows():
+        if not row or row[0] == physical_count:
+            break
+        mask = 0
+        for col in row:
+            if col < physical_count:
+                mask |= 1 << col
+        pivot_rows[row[0]] = (mask, row[-1] == physical_count)
+
+    def _reduce(columns: Sequence[int]) -> tuple[int, bool]:
+        residue = 0
+        parity = False
+        for col in columns:
+            residue ^= 1 << col
+        for col in columns:
+            pivot = pivot_rows.get(col)
+            if pivot is not None:
+                residue ^= pivot[0]
+                parity ^= pivot[1]
+        return residue, parity
+
+    single_by_residue: dict[int, tuple[int, bool]] = {}
+    for col in range(physical_count):
+        residue, parity = _reduce([col])
+        single_by_residue.setdefault(residue, (col, parity))
+
+    for t_idx, (t_members, t_parity) in enumerate(targets):
+        physical = [
+            idx - input_virtual_count
+            for idx in t_members
+            if input_virtual_count <= idx < ov_start
+        ]
+        if len(physical) == len(t_members):
+            continue
+        if not physical:
+            continue
+        residue, parity = _reduce(physical)
+        kept = {
+            idx
+            for idx in t_members
+            if idx < input_virtual_count or idx >= ov_start
+        }
+        if residue == 0:
+            targets[t_idx] = (kept, t_parity ^ parity)
+            continue
+        if len(physical) == 1:
+            continue
+        single = single_by_residue.get(residue)
+        if single is not None:
+            col, single_parity = single
+            kept.add(input_virtual_count + col)
+            targets[t_idx] = (kept, t_parity ^ parity ^ single_parity)
 
 
 def _weight(
