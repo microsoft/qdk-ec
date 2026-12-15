@@ -3,6 +3,25 @@
 use deq_runtime::bin::{self, check_model_type, error_model_type};
 use deq_runtime::controller::jit_controller::{CheckModelTypeKey, ErrorModelTypeKey, TypeCache};
 use deq_runtime::visualizer::Position;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+fn hash_of(key: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn tool_metadata() -> Option<prost_types::Struct> {
+    Some(prost_types::Struct {
+        fields: [(
+            "custom.tool".to_owned(),
+            prost_types::Value {
+                kind: Some(prost_types::value::Kind::StringValue("annotation".to_owned())),
+            },
+        )]
+        .into(),
+    })
+}
 
 #[test]
 fn test_check_model_type_key_equality() {
@@ -35,18 +54,20 @@ fn test_check_model_type_key_equality() {
             }],
             naturally_flipped: false,
             relative: Some(Position::default()),
+            metadata: tool_metadata(),
             ..Default::default()
         }],
+        metadata: tool_metadata(),
         ..Default::default()
     };
 
     let key1 = CheckModelTypeKey(cmt1);
-    let key2 = CheckModelTypeKey(cmt2);
+    let mut key2 = CheckModelTypeKey(cmt2);
 
-    assert_eq!(
-        key1, key2,
-        "Keys should be equal despite different ctype, name, tag, and relative"
-    );
+    assert_ne!(key1, key2, "Type interning must preserve distinct metadata");
+    key2.0.metadata = None;
+    key2.0.checks[0].metadata = None;
+    assert_eq!(key1, key2, "IDs and visualization fields do not affect interning");
 }
 
 #[test]
@@ -118,18 +139,20 @@ fn test_error_model_type_key_equality() {
             readout_flips: vec![],
             probability: 0.01,
             relative: Some(Position::default()),
+            metadata: tool_metadata(),
             ..Default::default()
         }],
+        metadata: tool_metadata(),
         ..Default::default()
     };
 
     let key1 = ErrorModelTypeKey(emt1);
-    let key2 = ErrorModelTypeKey(emt2);
+    let mut key2 = ErrorModelTypeKey(emt2);
 
-    assert_eq!(
-        key1, key2,
-        "Keys should be equal despite different etype, name, tag, and relative"
-    );
+    assert_ne!(key1, key2, "Type interning must preserve distinct metadata");
+    key2.0.metadata = None;
+    key2.0.errors[0].metadata = None;
+    assert_eq!(key1, key2, "IDs and visualization fields do not affect interning");
 }
 
 #[test]
@@ -158,6 +181,80 @@ fn test_error_model_type_key_inequality_probability() {
     let key2 = ErrorModelTypeKey(emt2);
 
     assert_ne!(key1, key2, "Keys should differ when probability differs");
+}
+
+/// Annotated variants of one type are interned separately, so they must not
+/// share a hash bucket with the unannotated type.
+#[test]
+fn test_type_keys_hash_metadata_variants_apart() {
+    let check_type = bin::CheckModelType {
+        gtype: 5,
+        checks: vec![check_model_type::Check::default()],
+        ..Default::default()
+    };
+    let mut annotated_check = check_type.clone();
+    annotated_check.metadata = tool_metadata();
+    assert_ne!(
+        hash_of(&CheckModelTypeKey(check_type)),
+        hash_of(&CheckModelTypeKey(annotated_check))
+    );
+
+    let error_type = bin::ErrorModelType {
+        ctype: 5,
+        errors: vec![error_model_type::Error::default()],
+        ..Default::default()
+    };
+    let mut annotated_error = error_type.clone();
+    annotated_error.errors[0].metadata = tool_metadata();
+    assert_ne!(
+        hash_of(&ErrorModelTypeKey(error_type)),
+        hash_of(&ErrorModelTypeKey(annotated_error))
+    );
+}
+
+#[test]
+fn test_cache_preserves_nested_metadata() {
+    let nested = Some(prost_types::Struct {
+        fields: [(
+            "custom.nested".to_owned(),
+            prost_types::Value {
+                kind: Some(prost_types::value::Kind::StructValue(tool_metadata().unwrap())),
+            },
+        )]
+        .into(),
+    });
+    let check_type = bin::CheckModelType {
+        gtype: 1,
+        checks: vec![check_model_type::Check::default()],
+        ..Default::default()
+    };
+    let error_type = bin::ErrorModelType {
+        ctype: 1,
+        errors: vec![error_model_type::Error::default()],
+        ..Default::default()
+    };
+    let mut cache = TypeCache::new();
+    cache.insert_check_model_type(&check_type, 1);
+    cache.insert_error_model_type(&error_type, 1);
+    for (id, on_row) in [(2, false), (3, true)] {
+        let mut annotated_check = check_type.clone();
+        let mut annotated_error = error_type.clone();
+        if on_row {
+            annotated_check.checks[0].metadata = nested.clone();
+            annotated_error.errors[0].metadata = nested.clone();
+        } else {
+            annotated_check.metadata = nested.clone();
+            annotated_error.metadata = nested.clone();
+        }
+        assert_eq!(cache.get_check_model_type(&annotated_check), None);
+        assert_eq!(cache.get_error_model_type(&annotated_error), None);
+        cache.insert_check_model_type(&annotated_check, id);
+        cache.insert_error_model_type(&annotated_error, id);
+        assert_eq!(cache.get_check_model_type(&annotated_check.clone()), Some(id));
+        assert_eq!(cache.get_error_model_type(&annotated_error.clone()), Some(id));
+    }
+    assert_eq!(cache.get_check_model_type(&check_type), Some(1));
+    assert_eq!(cache.get_error_model_type(&error_type), Some(1));
 }
 
 #[test]

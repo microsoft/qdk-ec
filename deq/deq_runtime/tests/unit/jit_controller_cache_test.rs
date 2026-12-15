@@ -2,6 +2,35 @@ use super::*;
 use crate::coordinator::{DynCoordinator, MockCoordinator};
 use futures_util::FutureExt;
 
+#[test]
+fn structural_error_hash_ignores_type_and_row_annotations() {
+    use std::hash::{DefaultHasher, Hasher};
+
+    let structural_hash = |model: &bin::ErrorModelType| {
+        let mut hasher = DefaultHasher::new();
+        hash_error_model_type_structural(model, &mut hasher);
+        hasher.finish()
+    };
+    let mut model = bin::ErrorModelType {
+        errors: vec![bin::error_model_type::Error::default()],
+        ..Default::default()
+    };
+    let expected = structural_hash(&model);
+    let metadata = Some(prost_types::Struct {
+        fields: [(
+            "custom.tool".to_owned(),
+            prost_types::Value {
+                kind: Some(prost_types::value::Kind::StringValue("annotation".to_owned())),
+            },
+        )]
+        .into(),
+    });
+    model.metadata = metadata.clone();
+    assert_eq!(structural_hash(&model), expected);
+    model.errors[0].metadata = metadata;
+    assert_eq!(structural_hash(&model), expected);
+}
+
 #[cfg(feature = "relay-bp")]
 #[tokio::test]
 async fn completed_readouts_can_precede_background_error_model_collection() {

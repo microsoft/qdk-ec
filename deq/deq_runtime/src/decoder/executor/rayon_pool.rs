@@ -86,7 +86,12 @@ impl RayonExecutor {
             };
             drop(removed);
         } else {
-            self.solvers.lock().unwrap().retain(|key, _| key.decoder != decoder);
+            let removed: Vec<_> = {
+                let mut solvers = self.solvers.lock().unwrap();
+                let keys: Vec<_> = solvers.keys().copied().filter(|key| key.decoder == decoder).collect();
+                keys.into_iter().filter_map(|key| solvers.remove(&key)).collect()
+            };
+            drop(removed);
         }
     }
 
@@ -207,11 +212,17 @@ mod tests {
                 target,
                 vec![Box::new(DropProbe {
                     executor: Arc::downgrade(&executor),
-                    dropped: sender,
+                    dropped: sender.clone(),
                 })],
             );
             solvers.insert(retained, vec![]);
-            solvers.insert(other_decoder, vec![]);
+            solvers.insert(
+                other_decoder,
+                vec![Box::new(DropProbe {
+                    executor: Arc::downgrade(&executor),
+                    dropped: sender.clone(),
+                })],
+            );
         }
         executor.evict(1, Some(&HashSet::from_iter([10, 99])));
         assert!(received.try_recv().unwrap(), "solver destruction held the cache mutex");
@@ -222,8 +233,11 @@ mod tests {
             assert!(solvers.contains_key(&other_decoder));
         }
         executor.evict(1, None);
+        assert!(received.try_recv().is_err(), "bulk eviction removed another decoder");
+        executor.evict(2, None);
+        assert!(received.try_recv().unwrap(), "bulk solver destruction held the cache mutex");
         let solvers = executor.solvers.lock().unwrap();
         assert!(!solvers.contains_key(&retained));
-        assert!(solvers.contains_key(&other_decoder));
+        assert!(!solvers.contains_key(&other_decoder));
     }
 }

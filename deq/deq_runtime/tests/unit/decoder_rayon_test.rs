@@ -51,13 +51,17 @@ async fn reset_waits_for_a_returned_solver_until_it_is_cached_or_cancelled() {
             .into_inner()
             .hid;
         let graph = decoder.loaded.read().await[&handle].clone();
-        let (solved, returned) = mpsc::channel();
+        let (started, solver_started) = mpsc::channel();
+        let (release, released) = mpsc::channel();
         let mut solving = Box::pin(decoder.executor.run(decoder.job(graph, "decoder_job", true), move |_, _| {
-            solved.send(()).unwrap();
+            started.send(()).unwrap();
+            released.recv().unwrap();
             Ok(())
         }));
+        // The worker blocks before returning a result, so the first poll cannot complete.
         assert!(solving.as_mut().now_or_never().is_none());
-        returned.recv_timeout(Duration::from_secs(5)).unwrap();
+        solver_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        release.send(()).unwrap();
         let (finished, idle) = mpsc::channel();
         rayon(&decoder).pool().spawn(move || finished.send(()).unwrap());
         idle.recv_timeout(Duration::from_secs(5)).unwrap();
