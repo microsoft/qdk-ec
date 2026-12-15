@@ -80,7 +80,8 @@ checkout while it runs, then restores it; do not edit files during the run.
 
 CI tests every Rust mutant, split across eight parallel `Rust mutants` jobs:
 shard `k` runs `--shard k/8 --sharding round-robin`, and each shard uploads
-its own report. Add those options to reproduce one shard's run.
+its own report. Add those options to reproduce one shard's run. A mutant that
+makes the tests time out counts as caught; any missed mutant fails the check.
 
 Python runs the full package test suite for each mutant it checks and requires
 a 100% score on the scored mutants. pytestmut's diff mode caps each package at

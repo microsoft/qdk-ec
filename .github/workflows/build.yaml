@@ -229,14 +229,22 @@ jobs:
         run: |
           # Some tests load this library from target/.
           cargo build --profile ci-test -p deq-decoder-reference-plugin
-          cargo mutants --workspace --in-place --in-diff "$RUNNER_TEMP/workspace.diff" --shard "$SHARD" --sharding round-robin
+          status=0
+          cargo mutants --workspace --in-place --in-diff "$RUNNER_TEMP/workspace.diff" --shard "$SHARD" --sharding round-robin || status=$?
+          # A mutant that hangs the tests was detected, but exit code 3 for
+          # timeouts takes precedence over missed mutants, so check those too.
+          test "$status" -eq 0 -o "$status" -eq 3
+          test ! -s mutants.out/missed.txt
 
       - name: Mutate changed qodec Rust code
         if: ${{ !cancelled() && steps.select.outputs.qodec != '0' }}
         working-directory: qodec
         run: |
           cargo build --locked --profile ci-test -p qodec-c
-          cargo mutants --workspace --in-place --in-diff "$RUNNER_TEMP/qodec.diff" --shard "$SHARD" --sharding round-robin
+          status=0
+          cargo mutants --workspace --in-place --in-diff "$RUNNER_TEMP/qodec.diff" --shard "$SHARD" --sharding round-robin || status=$?
+          test "$status" -eq 0 -o "$status" -eq 3
+          test ! -s mutants.out/missed.txt
 
       - name: Upload Rust mutation reports
         if: ${{ !cancelled() && (steps.select.outputs.workspace != '0' || steps.select.outputs.qodec != '0') }}
