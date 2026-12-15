@@ -44,7 +44,4 @@ dev = [
     "mypy>=1.0",
 ]
 
-[tool.maturin]
-features = ["pyo3/extension-module"]
-
 [tool.setuptools_scm]

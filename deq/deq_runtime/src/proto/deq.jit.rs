@@ -46,6 +46,8 @@ pub mod jit_port_type {
         pub tag: ::prost::alloc::string::String,
         #[prost(message, optional, tag = "2")]
         pub relative: ::core::option::Option<super::super::visualizer::Position>,
+        #[prost(message, optional, tag = "3")]
+        pub metadata: ::core::option::Option<::prost_types::Struct>,
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]

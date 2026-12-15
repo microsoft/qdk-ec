@@ -24,9 +24,10 @@ def _labels_from_operands(circuit: qodec.gadgets.Circuit) -> list[str]:
     seen: list[str] = []
     for call in circuit.calls():
         for operand in call.operands:
-            label = str(operand)
-            if label not in seen:
-                seen.append(label)
+            for block in operand if isinstance(operand, list) else [operand]:
+                label = str(block)
+                if label not in seen:
+                    seen.append(label)
     return seen
 
 

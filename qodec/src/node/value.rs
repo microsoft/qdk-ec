@@ -269,6 +269,7 @@ impl<'model> Value<'model> {
             (Self::Instruction(value), "description") => Self::Str(&value.description),
             (Self::Instruction(value), "in") => Self::Sequence(Sequence::Operands(&value.inputs)),
             (Self::Instruction(value), "out") => Self::Sequence(Sequence::Operands(&value.outputs)),
+            (Self::Instruction(value), "map") => Self::Bool(value.map),
             (Self::Instruction(value), "parameters") => Self::Sequence(Sequence::Parameters(&value.parameters)),
             (Self::Instruction(value), "flags") => Self::strings(&value.flags),
             (Self::Instruction(value), "action") => Self::Sequence(Sequence::Actions(&value.action)),

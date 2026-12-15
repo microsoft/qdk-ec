@@ -17,7 +17,7 @@ use crate::py_clifford::indexes_where;
 use crate::py_dense_pauli::PyDensePauli;
 
 #[must_use]
-#[pyclass(name = "SparsePauli", module = "paulimer")]
+#[pyclass(name = "SparsePauli", module = "paulimer", from_py_object)]
 #[repr(transparent)]
 #[derive(Clone, Debug, Deref, DerefMut, From)]
 pub struct PySparsePauli {

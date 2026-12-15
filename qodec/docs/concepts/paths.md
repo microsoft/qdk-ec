@@ -55,7 +55,7 @@ implementation language's container types. Both languages use this shape:
 | Qodec | `name`, `description`, `schema_version`, `manifest_filename`, `metadata`, `layers`, `instruction_sets`, `codes` |
 | Layer | `instruction_set`, `codes`, `gadgets` |
 | InstructionSet | `name`, `description`, `metadata`, `blocks`, `instructions` |
-| Instruction | `mnemonic`, `description`, `metadata`, `in`, `out`, `parameters`, `flags`, `action` |
+| Instruction | `mnemonic`, `description`, `metadata`, `in`, `out`, `map`, `parameters`, `flags`, `action` |
 | Code | `name`, `description`, `metadata`, `stabilizers`, `x`, `z` |
 | Gadget | `implements`, `circuit`, `in`, `out`, `parameter_bindings`, `checks`, `readouts`, `frames`, `metadata` |
 | Circuit | `instruction_set`, `source`, `format` |

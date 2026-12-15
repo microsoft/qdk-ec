@@ -1,10 +1,8 @@
 //! Relay-BP decoder backed by the public [`relay-bp`](https://crates.io/crates/relay-bp) crate.
 //!
 
+use crate::decoder::backend::{DecodeError, DecodeRequest, DecoderFactory, DecoderInstance, ExecutorConfig};
 use crate::decoder::blackbox_decoder::{self, ParityFactor};
-use crate::decoder::thread_pooling::{
-    DecodeError, DecodeRequest, DecoderFactory, DecoderInstance, ThreadPoolingConfig, ThreadPoolingDecoder,
-};
 use crate::misc::bit_vector::to_sparse_indices;
 use blackbox_decoder::DecodingHypergraph;
 use core::panic;
@@ -20,15 +18,17 @@ use std::sync::Arc;
 #[cfg(feature = "cli")]
 use structdoc::StructDoc;
 
+/// Graphs with more vertices, hyperedges, or total vertex-edge incidences (including
+/// zero-prior edges) are rejected with `INVALID_ARGUMENT`.
 const MAX_GRAPH_SIZE: usize = 10_000_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "cli", derive(StructDoc))]
 #[serde(deny_unknown_fields)]
 pub struct RelayBPDecoderConfig {
-    /// we want to recognize all the thread pooling config fields
+    /// Rayon worker count (`parallel`).
     #[serde(flatten)]
-    pub thread_pooling_config: ThreadPoolingConfig,
+    pub executor: ExecutorConfig,
     /// BP decoder parameters
     #[serde(flatten)]
     pub min_sum_decoder_config: SerdeMinSumBPDecoderConfig,
@@ -282,10 +282,6 @@ impl<N: RelayBPDecoderDataType + 'static> DecoderInstance for RelayBPDecoderInst
 
     fn reset(&mut self) {}
 }
-
-/// Rejects graphs exceeding 10,000,000 vertices, hyperedges, or total vertex-edge
-/// incidences (including zero-prior edges) with `INVALID_ARGUMENT`.
-pub type RelayBPDecoder<N = f64> = ThreadPoolingDecoder<RelayBPDecoderInstance<N>>;
 
 #[cfg(test)]
 mod tests {

@@ -2,14 +2,14 @@ name: qodec-wheels
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, development]
     paths:
       - "qodec/**"
       - "**/Cargo.toml"
       - "requirements-build.txt"
       - ".github/workflows/qodec-wheels.yaml"
   push:
-    branches: [main]
+    branches: [main, development]
     paths:
       - "qodec/**"
       - "**/Cargo.toml"
