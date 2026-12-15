@@ -4,7 +4,7 @@ You can implement a custom coordinator in a Rust crate that depends on `deq_runt
 
 ## I. tl;dr
 
-1. Implement `deq_runtime::coordinator::coordinator_server::Coordinator` on your type: this includes `get_memory_stats` and `reset`, in addition to the usual `load_library` / `unload` / `execute` / `decode` RPCs.
+1. Implement `deq_runtime::coordinator::coordinator_server::Coordinator` on your type with `type DecodeBatchStream = ReadoutStream`: this includes `execute_batch`, `decode_batch`, `get_memory_stats`, and `reset`, in addition to the usual `load_library` / `unload` / `execute` / `decode` RPCs. You can delegate `execute_batch` and `decode_batch` to `deq_runtime::coordinator::{execute_each, decode_each}`.
 2. `reset` must unblock any in-flight `decode()` calls immediately (not just future ones), so shutdown doesn't hang. (There is no separate cancellation RPC: a dedicated "cancel pending work" endpoint would let any remote client interrupt every other client's in-flight decoding and leave the coordinator stuck until a reset anyway, so that responsibility lives on `reset` instead, which already has to leave the coordinator usable afterward.)
 3. Wrap your coordinator in `DynCoordinator::Custom(...)` and `CoordinatorClient::Local(...)`.
 4. Pass the client to `JitController::start(...)` (or `StaticController::start(...)`).
@@ -15,11 +15,12 @@ You can implement a custom coordinator in a Rust crate that depends on `deq_runt
 ```rust
 use deq_runtime::bin;
 use deq_runtime::coordinator::{
-    coordinator_server, ExecuteResponse, MemoryStats,
-    Outcomes, Readouts, ResetRequest, UnloadLibrary,
+    ExecuteBatchResponse, ExecuteResponse, InstructionBatch, MemoryStats,
+    Outcomes, OutcomesBatch, ReadoutStream, Readouts, ResetRequest,
+    UnloadLibrary, coordinator_server, decode_each, execute_each,
 };
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
@@ -27,20 +28,24 @@ pub struct DummyCoordinator {
     // This example tracks only gadget type IDs, not the full library.
     gadget_types: Mutex<HashSet<u64>>,
     cancellation: Mutex<CancellationToken>,
+    this: Weak<Self>,
 }
 
 impl DummyCoordinator {
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|this| Self {
             gadget_types: Mutex::default(),
             cancellation: Mutex::new(CancellationToken::new()),
+            this: this.clone(),
         })
     }
 }
 
 #[tonic::async_trait]
 impl coordinator_server::Coordinator for DummyCoordinator {
+    type DecodeBatchStream = ReadoutStream;
+
     async fn load_library(&self, req: Request<bin::Library>) -> Result<Response<()>, Status> {
         let mut types = self.gadget_types.lock().unwrap();
         types.extend(req.into_inner().gadget_types.into_iter().map(|g| g.gtype));
@@ -65,6 +70,10 @@ impl coordinator_server::Coordinator for DummyCoordinator {
         Ok(Response::new(ExecuteResponse { id }))
     }
 
+    async fn execute_batch(&self, req: Request<InstructionBatch>) -> Result<Response<ExecuteBatchResponse>, Status> {
+        execute_each(self, req.into_inner()).await
+    }
+
     async fn decode(&self, req: Request<Outcomes>) -> Result<Response<Readouts>, Status> {
         let gid = req.into_inner().gid;
         // Keep this shot's token without holding the lock across an await.
@@ -75,6 +84,12 @@ impl coordinator_server::Coordinator for DummyCoordinator {
             // Replace with your real decoding logic:
             res = async { Ok(Readouts { gid, ..Default::default() }) } => res.map(Response::new),
         }
+    }
+
+    async fn decode_batch(&self, req: Request<OutcomesBatch>) -> Result<Response<Self::DecodeBatchStream>, Status> {
+        decode_each(&self.this, req.into_inner(), |coordinator, outcomes| async move {
+            coordinator_server::Coordinator::decode(coordinator.as_ref(), Request::new(outcomes)).await
+        })
     }
 
     async fn get_memory_stats(&self, _req: Request<()>) -> Result<Response<MemoryStats>, Status> {

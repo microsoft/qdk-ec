@@ -79,7 +79,10 @@ use custom_coordinator::CustomCoordinatorHandle;
 pub type ReadoutStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Readouts, Status>> + Send + 'static>>;
 
 /// Execute a batch in order, retaining instructions accepted before the first error.
-pub(crate) async fn execute_each<C: coordinator_server::Coordinator>(
+///
+/// # Errors
+/// Returns the coordinator's status for the first rejected instruction.
+pub async fn execute_each<C: coordinator_server::Coordinator>(
     coordinator: &C,
     batch: InstructionBatch,
 ) -> Result<tonic::Response<ExecuteBatchResponse>, Status> {
@@ -91,7 +94,10 @@ pub(crate) async fn execute_each<C: coordinator_server::Coordinator>(
 }
 
 /// Decode gadgets concurrently, terminating and releasing pending calls on the first error.
-pub(crate) fn decode_each<C, F>(
+///
+/// # Errors
+/// Returns `FailedPrecondition` if `this` can no longer be upgraded to an `Arc<C>`.
+pub fn decode_each<C, F>(
     this: &std::sync::Weak<C>,
     batch: OutcomesBatch,
     decode: impl Fn(Arc<C>, Outcomes) -> F,
@@ -246,7 +252,7 @@ pub enum DynCoordinator {
     /// A third-party coordinator implementing [`coordinator_server::Coordinator`]
     /// directly, wired in by a library consumer at build time rather than
     /// selected by name.
-    Custom(Arc<dyn coordinator_server::Coordinator>),
+    Custom(Arc<dyn coordinator_server::Coordinator<DecodeBatchStream = ReadoutStream>>),
 }
 
 impl DynCoordinator {

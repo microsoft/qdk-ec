@@ -5,12 +5,12 @@
 use deq_runtime::bin;
 use deq_runtime::controller::JitController;
 use deq_runtime::coordinator::{
-    CoordinatorClient, DynCoordinator, ExecuteResponse, MemoryStats, Outcomes, Readouts, ResetRequest, UnloadLibrary,
-    coordinator_server,
+    CoordinatorClient, DynCoordinator, ExecuteBatchResponse, ExecuteResponse, InstructionBatch, MemoryStats, Outcomes,
+    OutcomesBatch, ReadoutStream, Readouts, ResetRequest, UnloadLibrary, coordinator_server, decode_each, execute_each,
 };
 use serde_json::json;
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
@@ -18,20 +18,24 @@ pub struct DummyCoordinator {
     // This example tracks only gadget type IDs, not the full library.
     gadget_types: Mutex<HashSet<u64>>,
     cancellation: Mutex<CancellationToken>,
+    this: Weak<Self>,
 }
 
 impl DummyCoordinator {
     #[must_use]
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|this| Self {
             gadget_types: Mutex::default(),
             cancellation: Mutex::new(CancellationToken::new()),
+            this: this.clone(),
         })
     }
 }
 
 #[tonic::async_trait]
 impl coordinator_server::Coordinator for DummyCoordinator {
+    type DecodeBatchStream = ReadoutStream;
+
     async fn load_library(&self, req: Request<bin::Library>) -> Result<Response<()>, Status> {
         let mut types = self.gadget_types.lock().unwrap();
         types.extend(req.into_inner().gadget_types.into_iter().map(|g| g.gtype));
@@ -56,6 +60,10 @@ impl coordinator_server::Coordinator for DummyCoordinator {
         Ok(Response::new(ExecuteResponse { id }))
     }
 
+    async fn execute_batch(&self, req: Request<InstructionBatch>) -> Result<Response<ExecuteBatchResponse>, Status> {
+        execute_each(self, req.into_inner()).await
+    }
+
     async fn decode(&self, req: Request<Outcomes>) -> Result<Response<Readouts>, Status> {
         let gid = req.into_inner().gid;
         // Keep this shot's token without holding the lock across an await.
@@ -66,6 +74,12 @@ impl coordinator_server::Coordinator for DummyCoordinator {
             // Replace with your real decoding logic:
             res = async { Ok(Readouts { gid, ..Default::default() }) } => res.map(Response::new),
         }
+    }
+
+    async fn decode_batch(&self, req: Request<OutcomesBatch>) -> Result<Response<Self::DecodeBatchStream>, Status> {
+        decode_each(&self.this, req.into_inner(), |coordinator, outcomes| async move {
+            coordinator_server::Coordinator::decode(coordinator.as_ref(), Request::new(outcomes)).await
+        })
     }
 
     async fn get_memory_stats(&self, _req: Request<()>) -> Result<Response<MemoryStats>, Status> {
@@ -199,4 +213,46 @@ async fn execute_returns_the_requested_id_and_rejects_empty_instructions() {
     }
     let error = client.execute(bin::Instruction::default()).await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
+
+    let batch_ids = client
+        .execute_batch(vec![
+            bin::Instruction {
+                create: Some(Create::Gadget(bin::Gadget {
+                    gid: 10,
+                    ..Default::default()
+                })),
+            },
+            bin::Instruction {
+                create: Some(Create::Gadget(bin::Gadget {
+                    gid: 11,
+                    ..Default::default()
+                })),
+            },
+        ])
+        .await
+        .unwrap();
+    assert_eq!(batch_ids, vec![10, 11]);
+}
+
+#[tokio::test]
+async fn decode_batch_streams_each_gadget_readout() {
+    let client = CoordinatorClient::Local(DynCoordinator::Custom(DummyCoordinator::new()));
+    let mut stream = client
+        .decode_batch(vec![
+            Outcomes {
+                gid: 10,
+                ..Default::default()
+            },
+            Outcomes {
+                gid: 11,
+                ..Default::default()
+            },
+        ])
+        .await;
+    let mut gids = Vec::new();
+    while let Some(readouts) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+        gids.push(readouts.unwrap().gid);
+    }
+    gids.sort_unstable();
+    assert_eq!(gids, vec![10, 11]);
 }

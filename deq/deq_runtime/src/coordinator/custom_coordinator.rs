@@ -1,21 +1,27 @@
 use crate::bin;
 use crate::coordinator::{
-    ExecuteResponse, MemoryStats, Outcomes, Readouts, ResetRequest, UnloadLibrary, coordinator_server,
+    ExecuteBatchResponse, ExecuteResponse, InstructionBatch, MemoryStats, Outcomes, OutcomesBatch, ReadoutStream, Readouts,
+    ResetRequest, UnloadLibrary, coordinator_server,
 };
 use std::sync::Arc;
 use tonic::{Request, Response, Status};
 
-/// Adapts an `Arc<dyn coordinator_server::Coordinator>` to a plain, `Sized`
-/// newtype so it can be registered with [`crate::coordinator::coordinator_server::CoordinatorServer::from_arc`]
+/// Adapts an `Arc<dyn coordinator_server::Coordinator<DecodeBatchStream = ReadoutStream>>`
+/// to a plain, `Sized` newtype so it can be registered with
+/// [`crate::coordinator::coordinator_server::CoordinatorServer::from_arc`]
 /// (which requires a concrete `T`), without relying on trait object
 /// upcasting.
 ///
 /// Used only for [`crate::coordinator::DynCoordinator::Custom`]
 #[derive(Clone)]
-pub(crate) struct CustomCoordinatorHandle(pub(crate) Arc<dyn coordinator_server::Coordinator>);
+pub(crate) struct CustomCoordinatorHandle(
+    pub(crate) Arc<dyn coordinator_server::Coordinator<DecodeBatchStream = ReadoutStream>>,
+);
 
 #[tonic::async_trait]
 impl coordinator_server::Coordinator for CustomCoordinatorHandle {
+    type DecodeBatchStream = ReadoutStream;
+
     async fn load_library(&self, request: Request<bin::Library>) -> Result<Response<()>, Status> {
         self.0.load_library(request).await
     }
@@ -28,8 +34,16 @@ impl coordinator_server::Coordinator for CustomCoordinatorHandle {
         self.0.execute(request).await
     }
 
+    async fn execute_batch(&self, request: Request<InstructionBatch>) -> Result<Response<ExecuteBatchResponse>, Status> {
+        self.0.execute_batch(request).await
+    }
+
     async fn decode(&self, request: Request<Outcomes>) -> Result<Response<Readouts>, Status> {
         self.0.decode(request).await
+    }
+
+    async fn decode_batch(&self, request: Request<OutcomesBatch>) -> Result<Response<Self::DecodeBatchStream>, Status> {
+        self.0.decode_batch(request).await
     }
 
     async fn get_memory_stats(&self, request: Request<()>) -> Result<Response<MemoryStats>, Status> {
@@ -45,6 +59,8 @@ impl coordinator_server::Coordinator for CustomCoordinatorHandle {
 mod custom_coordinator_tests {
     use super::*;
     use crate::coordinator::{CoordinatorClient, DynCoordinator};
+    use futures_util::TryStreamExt as _;
+    use std::sync::Weak;
     use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
@@ -77,6 +93,52 @@ mod custom_coordinator_tests {
         };
         assert_eq!(handle.decode(Request::new(outcomes)).await.unwrap().into_inner().gid, 42);
 
+        let batch_ids = handle
+            .execute_batch(Request::new(InstructionBatch {
+                instructions: vec![
+                    bin::Instruction {
+                        create: Some(bin::instruction::Create::Gadget(bin::Gadget {
+                            gid: 43,
+                            ..Default::default()
+                        })),
+                    },
+                    bin::Instruction {
+                        create: Some(bin::instruction::Create::Gadget(bin::Gadget {
+                            gid: 44,
+                            ..Default::default()
+                        })),
+                    },
+                ],
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .ids;
+        assert_eq!(batch_ids, vec![43, 44]);
+
+        let mut batch_gids: Vec<u64> = handle
+            .decode_batch(Request::new(OutcomesBatch {
+                outcomes: vec![
+                    Outcomes {
+                        gid: 43,
+                        ..Default::default()
+                    },
+                    Outcomes {
+                        gid: 44,
+                        ..Default::default()
+                    },
+                ],
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .map_ok(|r| r.gid)
+            .try_collect()
+            .await
+            .unwrap();
+        batch_gids.sort_unstable();
+        assert_eq!(batch_gids, vec![43, 44]);
+
         mock.state.write().await.unload_error = Some(Status::failed_precondition("in use"));
         let error = handle.unload(Request::new(UnloadLibrary::default())).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::FailedPrecondition);
@@ -96,18 +158,22 @@ mod custom_coordinator_tests {
     /// A decode stays pending until reset, as it would when waiting for missing context.
     struct BlockingCustomCoordinator {
         cancellation: CancellationToken,
+        this: Weak<Self>,
     }
 
     impl BlockingCustomCoordinator {
         fn new() -> Arc<Self> {
-            Arc::new(Self {
+            Arc::new_cyclic(|this| Self {
                 cancellation: CancellationToken::new(),
+                this: this.clone(),
             })
         }
     }
 
     #[tonic::async_trait]
     impl coordinator_server::Coordinator for BlockingCustomCoordinator {
+        type DecodeBatchStream = ReadoutStream;
+
         async fn load_library(&self, _request: Request<bin::Library>) -> Result<Response<()>, Status> {
             Ok(Response::new(()))
         }
@@ -120,11 +186,21 @@ mod custom_coordinator_tests {
             Ok(Response::new(ExecuteResponse { id: 1 }))
         }
 
+        async fn execute_batch(&self, request: Request<InstructionBatch>) -> Result<Response<ExecuteBatchResponse>, Status> {
+            crate::coordinator::execute_each(self, request.into_inner()).await
+        }
+
         async fn decode(&self, _request: Request<Outcomes>) -> Result<Response<Readouts>, Status> {
             tokio::select! {
                 () = self.cancellation.cancelled() => Err(Status::cancelled("coordinator is shutting down")),
                 () = std::future::pending::<()>() => unreachable!(),
             }
+        }
+
+        async fn decode_batch(&self, request: Request<OutcomesBatch>) -> Result<Response<Self::DecodeBatchStream>, Status> {
+            crate::coordinator::decode_each(&self.this, request.into_inner(), |coordinator, outcomes| async move {
+                coordinator_server::Coordinator::decode(coordinator.as_ref(), Request::new(outcomes)).await
+            })
         }
 
         async fn get_memory_stats(&self, _request: Request<()>) -> Result<Response<MemoryStats>, Status> {
