@@ -376,7 +376,8 @@ fn annotate_remote_references(library: &mut jit::JitLibrary) {
     }
 }
 
-#[cfg(all(test, feature = "cli"))]
+#[cfg(test)]
+#[cfg(feature = "cli")]
 mod tests {
     use super::*;
 
