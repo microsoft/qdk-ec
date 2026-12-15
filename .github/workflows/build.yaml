@@ -31,7 +31,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: ${{ runner.os == 'Linux' && github.event_name == 'pull_request' && '2' || '1' }}
       
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
@@ -132,29 +131,118 @@ jobs:
         run: |
           cargo test --package deq-runtime --all-features --profile ci-test
 
-      # Mutation checks reuse this job's ci-test build, so they run in place.
-      # HEAD^1 is the base branch commit this PR merge commit was built from.
+  # Mutation tests split each workspace's mutants of the PR diff across shards
+  # that run in parallel, so large diffs keep full coverage within the job
+  # time limit. HEAD^1 is the base branch commit this PR merge commit was built
+  # from. A shard without mutants stops after listing them.
+  rust-mutants:
+    name: Rust mutants - shard ${{ matrix.shard }}
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      SHARD: ${{ matrix.shard }}/8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
+        with:
+          toolchain: stable
+
       - name: Install cargo-mutants
-        id: cargo-mutants
-        if: runner.os == 'Linux' && github.event_name == 'pull_request'
         uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
         with:
           tool: cargo-mutants@27.1.0
 
+      - name: Select this shard's mutants
+        id: select
+        shell: bash
+        run: |
+          git diff HEAD^1 HEAD > "$RUNNER_TEMP/workspace.diff"
+          git -C qodec diff --relative HEAD^1 HEAD > "$RUNNER_TEMP/qodec.diff"
+          workspace=$(cargo mutants --workspace --in-diff "$RUNNER_TEMP/workspace.diff" --list --shard "$SHARD" --sharding round-robin | wc -l)
+          qodec=$(cd qodec && cargo mutants --workspace --in-diff "$RUNNER_TEMP/qodec.diff" --list --shard "$SHARD" --sharding round-robin | wc -l)
+          echo "Shard $SHARD: $workspace workspace and $qodec qodec mutants"
+          echo "workspace=$workspace" >> "$GITHUB_OUTPUT"
+          echo "qodec=$qodec" >> "$GITHUB_OUTPUT"
+
+      - name: Install protoc
+        if: steps.select.outputs.workspace != '0' || steps.select.outputs.qodec != '0'
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install cmake
+        if: steps.select.outputs.workspace != '0' || steps.select.outputs.qodec != '0'
+        uses: lukka/get-cmake@a1a8216777d3cbbf5602c73b9ddd3e98257ecdc4 # v4.5.1
+
+      - name: Install cbindgen
+        if: steps.select.outputs.qodec != '0'
+        run: cargo install cbindgen --locked
+
+      - name: Cache cargo registry downloads
+        if: steps.select.outputs.workspace != '0' || steps.select.outputs.qodec != '0'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: v3-${{ runner.os }}-cargo-downloads-${{ github.event_name }}-${{ github.ref }}-${{ hashFiles('**/Cargo.toml') }}
+
+      - name: Set up Python
+        if: steps.select.outputs.workspace != '0'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          cache: 'pip'
+
+      - name: Configure Python embedding and test dependencies
+        if: steps.select.outputs.workspace != '0'
+        shell: bash
+        run: |
+          python_libdir="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          python_soname="$(python -c 'import sysconfig; print(sysconfig.get_config_var("INSTSONAME") or sysconfig.get_config_var("LDLIBRARY"))')"
+          python_link_name="$(python -c 'import sys; print(f"libpython{sys.version_info.major}.{sys.version_info.minor}.so")')"
+          test -f "$python_libdir/$python_soname"
+          python_link_dir="$RUNNER_TEMP/python-lib"
+          mkdir -p "$python_link_dir"
+          ln -sf "$python_libdir/$python_soname" "$python_link_dir/$python_link_name"
+          echo "LIBRARY_PATH=$python_link_dir${LIBRARY_PATH:+:$LIBRARY_PATH}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$python_libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          python -m venv qdk_env
+          qdk_env/bin/python -m pip install --upgrade pip
+          qdk_env/bin/python -m pip install numpy scipy stim
+          echo "$GITHUB_WORKSPACE/qdk_env/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=$GITHUB_WORKSPACE/qdk_env" >> "$GITHUB_ENV"
+
       - name: Mutate changed Rust code
-        if: runner.os == 'Linux' && github.event_name == 'pull_request'
-        run: git diff HEAD^1 HEAD | cargo mutants --workspace --in-place --in-diff /dev/stdin
+        id: workspace
+        if: steps.select.outputs.workspace != '0'
+        run: |
+          # Some tests load this library from target/.
+          cargo build --profile ci-test -p deq-decoder-reference-plugin
+          cargo mutants --workspace --in-place --in-diff "$RUNNER_TEMP/workspace.diff" --shard "$SHARD" --sharding round-robin
 
       - name: Mutate changed qodec Rust code
-        if: ${{ !cancelled() && steps.cargo-mutants.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.select.outputs.qodec != '0' }}
         working-directory: qodec
-        run: git diff --relative HEAD^1 HEAD | cargo mutants --workspace --in-place --in-diff /dev/stdin
+        run: |
+          cargo build --locked --profile ci-test -p qodec-c
+          cargo mutants --workspace --in-place --in-diff "$RUNNER_TEMP/qodec.diff" --shard "$SHARD" --sharding round-robin
 
       - name: Upload Rust mutation reports
-        if: ${{ !cancelled() && steps.cargo-mutants.outcome == 'success' }}
+        if: ${{ !cancelled() && (steps.select.outputs.workspace != '0' || steps.select.outputs.qodec != '0') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rust-mutation-reports
+          name: rust-mutation-reports-${{ matrix.shard }}
           path: |
             mutants.out/
             qodec/mutants.out/
@@ -163,7 +251,7 @@ jobs:
   # Remove once the main ruleset requires the Rust, Python, and lint checks.
   legacy-test-checks:
     name: Test - ${{ matrix.os }} - stable
-    needs: [test, python, lint, qodec]
+    needs: [test, rust-mutants, python, lint, qodec]
     if: always()
     runs-on: ubuntu-latest
     strategy:
@@ -177,9 +265,11 @@ jobs:
           test "${{ needs.python.result }}" = success
           test "${{ needs.lint.result }}" = success
 
-      - name: Require qodec checks to pass on pull requests
+      - name: Require qodec and mutation checks to pass on pull requests
         if: github.event_name == 'pull_request'
-        run: test "${{ needs.qodec.result }}" = success
+        run: |
+          test "${{ needs.qodec.result }}" = success
+          test "${{ needs.rust-mutants.result }}" = success
 
   python:
     name: Python - ${{ matrix.os }}
