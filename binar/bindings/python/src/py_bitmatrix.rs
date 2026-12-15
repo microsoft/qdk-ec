@@ -35,7 +35,7 @@ impl PyRowIterator {
 
 #[derive(Clone, Deref, DerefMut, From, Into, PartialEq)]
 #[must_use]
-#[pyclass(name = "BitMatrix", module = "binar", eq)]
+#[pyclass(name = "BitMatrix", module = "binar", eq, from_py_object)]
 pub struct PyBitMatrix {
     #[from]
     #[into]
