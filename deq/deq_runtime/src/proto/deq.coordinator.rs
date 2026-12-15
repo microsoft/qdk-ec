@@ -427,6 +427,11 @@ pub mod coordinator_client {
             self.inner.unary(req, path, codec).await
         }
         /// reset the system
+        ///
+        /// Implementations must also unblock any `Decode` calls currently pending
+        /// (waiting for context that a reset discards) rather than leaving them to
+        /// hang; this is relied on by `LocalServer::shutdown` to unblock in-flight
+        /// decodes before tearing the server down.
         pub async fn reset(
             &mut self,
             request: impl tonic::IntoRequest<super::ResetRequest>,
@@ -523,6 +528,11 @@ pub mod coordinator_server {
             request: tonic::Request<()>,
         ) -> std::result::Result<tonic::Response<super::MemoryStats>, tonic::Status>;
         /// reset the system
+        ///
+        /// Implementations must also unblock any `Decode` calls currently pending
+        /// (waiting for context that a reset discards) rather than leaving them to
+        /// hang; this is relied on by `LocalServer::shutdown` to unblock in-flight
+        /// decodes before tearing the server down.
         async fn reset(
             &self,
             request: tonic::Request<super::ResetRequest>,

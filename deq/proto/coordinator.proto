@@ -36,6 +36,11 @@ service Coordinator {
   // Returns a status when the service cannot report its state.
   rpc GetMemoryStats(google.protobuf.Empty) returns (MemoryStats);
   // reset the system
+  //
+  // Implementations must also unblock any `Decode` calls currently pending
+  // (waiting for context that a reset discards) rather than leaving them to
+  // hang; this is relied on by `LocalServer::shutdown` to unblock in-flight
+  // decodes before tearing the server down.
   rpc Reset(ResetRequest) returns (google.protobuf.Empty);
 }
 

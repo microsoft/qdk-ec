@@ -79,14 +79,18 @@ pub use loss_handler::{EnvelopeReweightPolicy, LossHandler, LossStrategy, Reweig
 
 mod forced_gap_handler;
 
+mod custom_coordinator;
+#[cfg(feature = "cli")]
+use custom_coordinator::CustomCoordinatorHandle;
+
 /// The readouts of a `DecodeBatch` call, one message per gadget.
 pub type ReadoutStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Readouts, Status>> + Send + 'static>>;
 
-/// `ExecuteBatch` for coordinators without native batching: execute each instruction in order.
+/// Execute a batch in order, retaining instructions accepted before the first error.
 ///
 /// # Errors
-/// Returns the first instruction's error; the instructions before it remain executed.
-pub(crate) async fn execute_each<C: coordinator_server::Coordinator>(
+/// Returns the coordinator's status for the first rejected instruction.
+pub async fn execute_each<C: coordinator_server::Coordinator>(
     coordinator: &C,
     batch: InstructionBatch,
 ) -> Result<tonic::Response<ExecuteBatchResponse>, Status> {
@@ -98,7 +102,10 @@ pub(crate) async fn execute_each<C: coordinator_server::Coordinator>(
 }
 
 /// Decode gadgets concurrently, terminating and releasing pending calls on the first error.
-pub(crate) fn decode_each<C, F>(
+///
+/// # Errors
+/// Returns `FailedPrecondition` if `this` can no longer be upgraded to an `Arc<C>`.
+pub fn decode_each<C, F>(
     this: &std::sync::Weak<C>,
     batch: OutcomesBatch,
     decode: impl Fn(Arc<C>, Outcomes) -> F,
@@ -261,6 +268,10 @@ pub enum DynCoordinator {
     Window(Arc<WindowCoordinator>),
     Block(Arc<BlockCoordinator>),
     Mock(Arc<MockCoordinator>),
+    /// A third-party coordinator implementing [`coordinator_server::Coordinator`]
+    /// directly, wired in by a library consumer at build time rather than
+    /// selected by name.
+    Custom(Arc<dyn coordinator_server::Coordinator<DecodeBatchStream = ReadoutStream>>),
 }
 
 impl DynCoordinator {
@@ -272,6 +283,7 @@ impl DynCoordinator {
             DynCoordinator::Window(v) => v.clone(),
             DynCoordinator::Block(v) => v.clone(),
             DynCoordinator::Mock(v) => v.clone(),
+            DynCoordinator::Custom(v) => v.clone(),
         }
     }
 
@@ -290,24 +302,11 @@ impl DynCoordinator {
             DynCoordinator::Window(c) => Self::add_service_by(router, c),
             DynCoordinator::Block(c) => Self::add_service_by(router, c),
             DynCoordinator::Mock(c) => Self::add_service_by(router, c),
+            DynCoordinator::Custom(c) => Self::add_service_by(router, &Arc::new(CustomCoordinatorHandle(c.clone()))),
         }
     }
 
     pub async fn start(&self) {}
-
-    /// Fire each underlying coordinator's cancellation token to abort pending
-    /// decode tasks. Coordinators without a cancellation surface (`Naive`,
-    /// `Mock`) are no-ops. Used by [`crate::server::LocalServer::shutdown`].
-    pub async fn cancel_pending(&self) {
-        match self {
-            DynCoordinator::None => {}
-            DynCoordinator::Naive(_) => {}
-            DynCoordinator::Monolithic(c) => c.cancel_pending().await,
-            DynCoordinator::Window(c) => c.cancel_pending().await,
-            DynCoordinator::Block(c) => c.cancel_pending().await,
-            DynCoordinator::Mock(_) => {}
-        }
-    }
 }
 
 /// a client wrapper that can either be a remote gRPC client or a local reference
