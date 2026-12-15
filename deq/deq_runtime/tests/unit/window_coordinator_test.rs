@@ -71,9 +71,7 @@ async fn shot_resets_retain_history_only_when_tracing_is_enabled() {
 async fn a_panicking_queued_decode_cancels_dependent_waiters() {
     let window = Arc::new(WindowCoordinator::new(
         serde_json::json!({}),
-        DynDecoder::BlackBoxRelayBP(Arc::new(crate::decoder::RelayBPDecoder::new(
-            serde_json::json!({"parallel": 1}),
-        ))),
+        crate::decoder::DecoderType::BlackBoxRelayBP.create(serde_json::json!({"parallel": 1})),
     ));
     window.gadget_types.write().await.insert(
         0,
@@ -173,10 +171,12 @@ async fn local_decode_entry_points_queue_only_when_a_caller_slot_is_available() 
         );
         let window = Arc::new(WindowCoordinator::new(
             serde_json::json!({}),
-            DynDecoder::BlackBoxRelayBP(Arc::new(crate::decoder::RelayBPDecoder::with_thread_pool(
+            crate::decoder::DecoderType::BlackBoxRelayBP.create_with_executor(
                 serde_json::json!({}),
-                Some(Arc::clone(&pool)),
-            ))),
+                Some(Arc::new(crate::decoder::DecoderExecutor::Rayon(
+                    crate::decoder::RayonExecutor::with_pool(Arc::clone(&pool)),
+                ))),
+            ),
         ));
         let client = coordinator::CoordinatorClient::Local(coordinator::DynCoordinator::Window(Arc::clone(&window)));
         crate::misc::pool_executor::block_on(&pool, &runtime, async {
@@ -218,18 +218,17 @@ async fn local_decode_entry_points_queue_only_when_a_caller_slot_is_available() 
 #[tokio::test]
 async fn reset_waits_for_admitted_work_that_has_not_been_polled() {
     for cancel in [false, true] {
-        let decoder = Arc::new(crate::decoder::RelayBPDecoder::new(serde_json::json!({"parallel": 1})));
+        let decoder = Arc::new(crate::decoder::Decoder::with_instance::<
+            crate::decoder::relay_bp_decoder::RelayBPDecoderInstance<f64>,
+        >(serde_json::json!({"parallel": 1})));
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, waiting) = std::sync::mpsc::channel();
-        decoder.thread_pool.spawn(move || {
+        decoder.executor().rayon_pool().unwrap().spawn(move || {
             started.send(()).unwrap();
             waiting.recv().unwrap();
         });
         ready.await.unwrap();
-        let window = Arc::new(WindowCoordinator::new(
-            serde_json::json!({}),
-            DynDecoder::BlackBoxRelayBP(decoder),
-        ));
+        let window = Arc::new(WindowCoordinator::new(serde_json::json!({}), DynDecoder::Native(decoder)));
         let mut decoding = Box::pin(
             window
                 .queue_decode(

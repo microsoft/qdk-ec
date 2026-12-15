@@ -4,10 +4,8 @@
 //! errors become ordinary graph edges, and all other hyperedges are excluded
 //! from the matching graph.
 
+use crate::decoder::backend::{DecodeError, DecodeRequest, DecoderFactory, DecoderInstance, ExecutorConfig};
 use crate::decoder::blackbox_decoder::{self, DecodingHypergraph, ParityFactor};
-use crate::decoder::thread_pooling::{
-    DecodeError, DecodeRequest, DecoderFactory, DecoderInstance, ThreadPoolingConfig, ThreadPoolingDecoder,
-};
 use crate::misc::bit_vector::to_sparse_indices;
 use crate::misc::union_find::ExampleUnionFind;
 use fusion_blossom::mwpm_solver::{PrimalDualSolver, SolverSerial};
@@ -24,7 +22,7 @@ use structdoc::StructDoc;
 #[serde(deny_unknown_fields)]
 pub struct MwpmDecoderConfig {
     #[serde(flatten)]
-    pub thread_pooling_config: ThreadPoolingConfig,
+    pub executor: ExecutorConfig,
     /// largest half-weight used when scaling probability log-odds
     #[serde(default = "default_max_half_weight")]
     pub max_half_weight: u32,
@@ -335,8 +333,6 @@ fn build_initializer(hypergraph: &DecodingHypergraph, max_half_weight: u32) -> (
     )
 }
 
-pub type MwpmDecoder = ThreadPoolingDecoder<MwpmDecoderInstance>;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -472,7 +468,7 @@ mod tests {
             }],
         };
         let syndrome = from_sparse_indices(1, &[0]);
-        let decoder = MwpmDecoder::new(json!({}));
+        let decoder = crate::decoder::Decoder::with_instance::<MwpmDecoderInstance>(json!({}));
         let error = decoder
             .decode_shared(
                 Arc::new(crate::decoder::SharedDecodingHypergraph::new(graph.clone())),
@@ -485,7 +481,7 @@ mod tests {
         assert_eq!(error.code(), tonic::Code::InvalidArgument);
         graph.hyperedges[0].probability = 0.1;
         let graph = Arc::new(crate::decoder::SharedDecodingHypergraph::new(graph));
-        let decoder = MwpmDecoder::new(json!({"max_half_weight": 0}));
+        let decoder = crate::decoder::Decoder::with_instance::<MwpmDecoderInstance>(json!({"max_half_weight": 0}));
         for syndrome in [from_sparse_indices(1, &[]), syndrome] {
             let error = decoder
                 .decode_shared(Arc::clone(&graph), syndrome, None, None)

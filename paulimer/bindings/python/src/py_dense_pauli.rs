@@ -22,7 +22,7 @@ use crate::{validate_pauli_support, validate_qubit_index};
 
 #[derive(Clone, Deref, DerefMut, From, Into)]
 #[must_use]
-#[pyclass(name = "DensePauli", module = "paulimer")]
+#[pyclass(name = "DensePauli", module = "paulimer", from_py_object)]
 pub struct PyDensePauli {
     #[deref]
     #[deref_mut]

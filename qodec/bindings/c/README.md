@@ -19,9 +19,8 @@ Run from the qodec directory, the one containing `examples/` and `tools/`:
 cargo build -p qodec-c --release
 ```
 
-Produces both linkable forms in the qdk-ec workspace's `target/release/`
-(`../target/release/` from the qodec directory), unless `CARGO_TARGET_DIR`
-selects another location:
+This produces both linkable forms in `target/release/` under the qodec
+directory, unless `CARGO_TARGET_DIR` selects another location:
 
 | Artifact | Use |
 | --- | --- |
@@ -34,20 +33,15 @@ custom target directory:
 
 ```bash
 cc -std=c11 -pedantic -Wall -Wextra -Werror -I bindings/c/include \
-    bindings/c/examples/demo.c ../target/release/libqodec_c.a \
+    bindings/c/examples/demo.c target/release/libqodec_c.a \
     -lpthread -ldl -lm -o /tmp/qodec-demo
 /tmp/qodec-demo examples/repetition3/repetition3.qodec.yaml
 ```
 
 For dynamic linking on Linux, replace the archive with
-`-L ../target/release -lqodec_c` and make `../target/release` available to the runtime
+`-L target/release -lqodec_c` and make `target/release` available to the runtime
 loader, for example through `LD_LIBRARY_PATH`. Native system libraries and
 loader settings differ by platform.
-
-The source CI runs the C compiler smoke test on Linux. Its current compiler
-flags and system libraries are Unix-style; passing it does not qualify the
-Windows/MSVC build or other platforms. The vcpkg consumer test checks x64 Linux,
-Windows/MSVC, and macOS.
 
 ### CMake package and vcpkg
 
@@ -128,7 +122,7 @@ an arbitrary key. Remaining entries are looked up by normalized reference
 paths, preserving leading `..` components. Referenced circuit sources may
 be bundle entries or separate files on disk; circuit, check, and readout
 paths are relative to their gadget document. An explicit `schema_version`
-must be 1; other versions are rejected. The C ABI is 1.
+must be 1; other versions are rejected. The C ABI is 2.
 
 Directory paths return `QODEC_STATUS_ERROR`, even when they contain a manifest;
 `qodec_last_error` reports "expected a manifest file path". The path must be a
@@ -242,10 +236,18 @@ Check `circuit.error` before using the calls. `format` is the resolved
 source-format tag (possibly `NULL`); `effective_format` is the format selected
 for parsing, even if no parser is available for it.
 
-A call's `select` stores flag-matching patterns as flat `constraints` with
-offsets. Each pattern matches when all its constraints match; selection matches
-any pattern. `count == 0` means no selection constraint. Do not read offsets
-when `count == 0` or constraints when `total == 0`.
+A mapped call's **stripe** contains the block at the same position in each
+operand group. For groups `[a, b]` and `[u, v]`, the stripes are `(a, u)` and
+`(b, v)`. The action applies once per stripe.
+
+A call's `select` is a run of `QodecSelectChoice` items; selection matches
+any choice, and `count == 0` means no selection constraint. Each choice stores
+patterns as flat `constraints` with offsets, and a pattern matches when all its
+constraints match. When `per_stripe` is false, the choice holds one pattern
+over the call's flags. When `per_stripe` is true, the choice holds one pattern
+per stripe of a mapped call, in stripe order, and matches when every stripe's
+flags match its pattern. Do not read offsets when `count == 0` or constraints
+when `total == 0`.
 
 Inline YAML calls use `{mnemonic: {operands: [...], arguments: {name: value},
 select: [{flag: 0}]}}`. Each inner field is optional and defaults to empty.
@@ -261,6 +263,12 @@ with an integer parameter and a flag also named `select`:
 Both calls project a named `select` argument independently of selection.
 Only the first has a pattern in `QodecInstructionCall.select`.
 
+For `QodecInstruction.map`, each positional operand has the `Group` tag.
+`group.labels.items[stripe_index]` names that operand's block in the stripe: a
+null `name` selects `index`; otherwise use `name`. Apply the action once per
+stripe in order. Each application raises its own flags. Empty groups have count
+zero.
+
 ## Parity and references
 
 `QodecParity` stores equations in compressed-sparse-row form: one flat
@@ -273,8 +281,10 @@ nonempty collection, there are `count + 1` offsets. Never read offsets when
 Both gadget checks and readouts use this storage. Checks declare zero parity;
 readouts define output bits and are not all zero-parity checks. Readouts are
 ordered with the instruction's `observe` outcomes first, followed by its flags.
-`observe_count` is the split point. `readout_names` contains labels, with an empty
-string for each anonymous readout; references use positions, not those labels.
+`observe_count` is the split point. A gadget for a mapped instruction implements
+one application of the action, so its readouts are one stripe's outcomes and
+flags. `readout_names` contains labels, with an empty string for each anonymous
+readout; references use positions, not those labels.
 
 `QodecGadget.frames` uses the same parity storage. `frame_targets` contains one
 output logical-sign path per equation, in sorted key order. Missing entries and
@@ -352,22 +362,23 @@ independent of the package version and the on-disk `schema_version`.
 
 ## Testing
 
-From the repository root, build the static library before running the tests:
+From the qodec directory, build the C libraries before running the tests.
+Use the same Cargo target and profile for both commands:
 
 ```bash
 cargo build -p qodec-c
 cargo test -p qodec-c
 ```
 
-[tests/abi_test.rs](tests/abi_test.rs) traverses the projection from Rust.
-[tests/c_smoke_test.rs](tests/c_smoke_test.rs) runs on Linux and compiles the demo with
-`-std=c11 -pedantic -Wall -Wextra -Werror`, runs it on fixtures and checks the
-output, exercising agreement between the header and library.
+[tests/c_smoke_test.rs](tests/c_smoke_test.rs) compiles and runs the demo on
+Linux and macOS with `cc` (or `CC`) and the static library, and on Windows
+with MSVC and the DLL. It checks mixed numeric/text labels and empty groups
+through the generated header, and compares C sizes and field offsets with Rust.
+[tests/abi_test.rs](tests/abi_test.rs) also checks that unloading a second
+qodec leaves the first qodec's grouped labels readable.
 [tests/header_test.rs](tests/header_test.rs) checks that the cbindgen output
-matches the checked-in header. The Rust ABI and header tests run on every CI
-platform; they do not qualify a compiled C caller outside Linux. On Linux the
-smoke test requires a C compiler and the static library; the header check always
-requires `cbindgen`. Missing prerequisites fail rather than skip these checks.
+matches the checked-in header. These tests require a C compiler and `cbindgen`;
+missing prerequisites fail the checks.
 
 The `qodec-vcpkg` CI job builds qodec from the port's pinned source, installs it,
 then builds and runs [tests/cmake-consumer](tests/cmake-consumer) as C and C++ on

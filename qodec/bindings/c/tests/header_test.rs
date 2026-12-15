@@ -18,6 +18,38 @@ fn header_is_in_sync_with_the_source() {
     );
 }
 
+#[test]
+fn select_choice_fields_are_exact() {
+    let header = include_str!("../include/qodec.h");
+    let before_end = header
+        .split_once("} QodecSelectChoice;")
+        .expect("select choice exists")
+        .0;
+    let body = before_end
+        .rsplit_once("typedef struct {")
+        .expect("select choice is a struct")
+        .1;
+    let fields: std::collections::BTreeSet<_> = body
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if line.starts_with('*') || line.starts_with('/') {
+                return None;
+            }
+            Some(
+                line.strip_suffix(';')?
+                    .split_whitespace()
+                    .last()?
+                    .trim_start_matches('*'),
+            )
+        })
+        .collect();
+    assert_eq!(
+        fields,
+        ["per_stripe", "count", "offsets", "constraints", "total"].into()
+    );
+}
+
 fn generate_header(manifest: &Path) -> String {
     let cbindgen = Command::new("cbindgen")
         .arg("--config")

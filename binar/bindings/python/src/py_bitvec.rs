@@ -13,7 +13,7 @@ use crate::indexing::try_py_index;
 
 #[derive(Clone, PartialEq, Deref, DerefMut, From, Into)]
 #[must_use]
-#[pyclass(name = "BitVector", module = "binar", eq, sequence)]
+#[pyclass(name = "BitVector", module = "binar", eq, sequence, from_py_object)]
 pub struct PyBitVec(BitVec);
 
 impl<'life> From<&'life PyBitVec> for &'life BitVec {

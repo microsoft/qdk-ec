@@ -41,9 +41,11 @@ const SURFACE: &[&str] = &[
     "ReferenceSegment",
     // lowering IR
     "Argument",
+    "BlockLabel",
     "CircuitReadout",
     "InstructionCall",
     "Operand",
+    "SelectChoice",
     "SelectPattern",
     // errors
     "LoadError",
@@ -189,6 +191,47 @@ fn public_surface_is_exactly_the_pinned_list() {
         "public surface drifted.\n  added (not in the pinned list): {added:?}\n  removed (pinned but gone): {removed:?}\n\
          Update SURFACE in this file if the change is intended."
     );
+}
+
+#[test]
+fn instruction_call_and_select_choice_names_are_exact() {
+    let source = include_str!("../src/ir.rs");
+    let call_fields = source
+        .split_once("pub struct InstructionCall {")
+        .expect("InstructionCall exists")
+        .1
+        .lines()
+        .take_while(|line| *line != "}")
+        .filter_map(|line| line.trim_start().strip_prefix("pub "))
+        .filter_map(|field| field.split_once(':').map(|(name, _)| name.to_owned()));
+    let call_methods = source
+        .split("impl InstructionCall {")
+        .skip(1)
+        .flat_map(|block| block.lines().take_while(|line| *line != "}"))
+        .filter_map(|line| line.trim_start().strip_prefix("pub ").and_then(declared_name));
+    let names: std::collections::BTreeSet<_> = call_fields.chain(call_methods).collect();
+    let expected = ["mnemonic", "operands", "arguments", "select", "stripes"]
+        .map(str::to_owned)
+        .into_iter()
+        .collect();
+    assert_eq!(names, expected);
+
+    let variants: std::collections::BTreeSet<String> = source
+        .split_once("pub enum SelectChoice {")
+        .expect("SelectChoice exists")
+        .1
+        .lines()
+        .take_while(|line| *line != "}")
+        .filter_map(|line| {
+            let line = line.trim_start();
+            line.chars().next()?.is_ascii_uppercase().then(|| {
+                line.chars()
+                    .take_while(|character| character.is_alphanumeric() || *character == '_')
+                    .collect()
+            })
+        })
+        .collect();
+    assert_eq!(variants, ["Pattern", "PerStripe"].map(str::to_owned).into());
 }
 
 #[test]
