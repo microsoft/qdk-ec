@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 struct WakeStamp {
     time: Instant,
-    cpu: i32,
+    cpu: Option<u32>,
     self_wake: bool,
 }
 
@@ -51,19 +51,15 @@ impl Wake for WakeProbe {
     }
 }
 
-/// Recorded when the platform cannot report the CPU.
-#[cfg(not(target_os = "linux"))]
-const UNAVAILABLE_CPU: i32 = -1;
-
-fn current_cpu() -> i32 {
+fn current_cpu() -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
-        // sched_getcpu is thread-local observation; -1 records an unavailable observation.
-        unsafe { libc::sched_getcpu() }
+        // sched_getcpu is thread-local observation; it returns -1 when unavailable.
+        u32::try_from(unsafe { libc::sched_getcpu() }).ok()
     }
     #[cfg(not(target_os = "linux"))]
     {
-        UNAVAILABLE_CPU
+        None
     }
 }
 
@@ -76,8 +72,8 @@ struct PollStatistics {
     wake_delay: Duration,
     max_wake_delay: Duration,
     self_delay: Duration,
-    poll_cpus: BTreeSet<i32>,
-    wake_cpus: BTreeSet<i32>,
+    poll_cpus: BTreeSet<u32>,
+    wake_cpus: BTreeSet<u32>,
     completed: bool,
 }
 
@@ -171,9 +167,9 @@ impl<F: Future> Future for TracedPolls<F> {
             if wake.self_wake {
                 statistics.self_delay += delay;
             }
-            statistics.wake_cpus.insert(wake.cpu);
+            statistics.wake_cpus.extend(wake.cpu);
         }
-        statistics.poll_cpus.insert(current_cpu());
+        statistics.poll_cpus.extend(current_cpu());
         if statistics.polls == 0 {
             statistics.trace.event_at("first_poll", entered);
         }
@@ -282,7 +278,7 @@ mod tests {
             let mut pinned: libc::cpu_set_t = unsafe { std::mem::zeroed() };
             unsafe { libc::CPU_SET(cpu, &mut pinned) };
             assert_eq!(unsafe { libc::sched_setaffinity(0, size, &raw const pinned) }, 0);
-            assert_eq!(current_cpu(), i32::try_from(cpu).unwrap());
+            assert_eq!(current_cpu(), Some(u32::try_from(cpu).unwrap()));
         })
         .join()
         .unwrap();
@@ -291,7 +287,7 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn current_cpu_is_unavailable_off_linux() {
-        assert_eq!(current_cpu(), -1);
+        assert_eq!(current_cpu(), None);
     }
 
     #[test]
