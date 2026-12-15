@@ -164,7 +164,7 @@ pub struct AlignedBitMatrix {
 
 impl Hash for AlignedBitMatrix {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        const WORD_BIT_COUNT: usize = size_of::<Word>() * 8;
+        const WORD_BIT_COUNT: usize = Word::BITS as usize;
         self.shape().hash(state);
         let full_word_count = self.column_count / WORD_BIT_COUNT;
         let remaining_bit_count = self.column_count % WORD_BIT_COUNT;
@@ -390,11 +390,10 @@ impl AlignedBitMatrix {
         let row_count = block_count / rowstride;
 
         let blocks: Vec<BitBlock> = words
-            .chunks_exact(BIT_BLOCK_WORD_COUNT)
-            .map(|chunk| {
-                let arr: [u64; BIT_BLOCK_WORD_COUNT] = chunk.try_into().unwrap();
-                BitBlock::from(arr)
-            })
+            .as_chunks::<BIT_BLOCK_WORD_COUNT>()
+            .0
+            .iter()
+            .map(|chunk| BitBlock::from(*chunk))
             .collect();
 
         let mut result = Self::from_blocks(blocks, (row_count, column_count));
@@ -425,8 +424,8 @@ impl AlignedBitMatrix {
             .chunks_exact(block_size)
             .map(|chunk| {
                 let mut block = BitBlock::default();
-                for (i, word_bytes) in chunk.chunks_exact(8).enumerate() {
-                    block.blocks[i] = u64::from_ne_bytes(word_bytes.try_into().unwrap());
+                for (i, word_bytes) in chunk.as_chunks::<8>().0.iter().enumerate() {
+                    block.blocks[i] = u64::from_ne_bytes(*word_bytes);
                 }
                 block
             })
@@ -639,7 +638,6 @@ impl AlignedBitMatrix {
         }
     }
 
-    #[must_use]
     pub fn rows(&self) -> impl ExactSizeIterator<Item = Row<'_>> {
         self.row_iterator(0..self.row_count())
     }
@@ -734,7 +732,6 @@ impl AlignedBitMatrix {
         }
     }
 
-    #[must_use]
     pub fn columns(&self) -> impl ExactSizeIterator<Item = Column<'_>> {
         let indexes = 0..self.column_count();
         indexes.map(|index| self.column(index))
@@ -1367,8 +1364,7 @@ where
         let rowstride = AlignedBitMatrix::rowstride_of(matrix.column_count());
         // Copy rows in logical order (through row pointers) rather than
         // physical block order, so that swap_rows/permute_rows are respected.
-        for r in 0..matrix.row_count() {
-            let row_ptr = matrix.rows[r];
+        for &row_ptr in matrix.rows.iter().take(matrix.row_count()) {
             let row_blocks = unsafe { std::slice::from_raw_parts(row_ptr, rowstride) };
             buffer.extend_from_slice(row_blocks);
         }

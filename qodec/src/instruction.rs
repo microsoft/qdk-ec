@@ -47,6 +47,10 @@ pub struct Instruction {
     /// Output block operands, in order, sharing the input flat index space.
     #[serde(rename = "out", default, skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<BlockOperand>,
+    /// Apply the whole action once per stripe of the variadic operand groups.
+    /// A stripe contains the block at the same position in each group.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub map: bool,
     /// Classical parameters a call supplies arguments for, in declaration order.
     #[serde(default, with = "parameters_serde", skip_serializing_if = "Vec::is_empty")]
     pub parameters: Vec<Parameter>,
@@ -63,7 +67,7 @@ pub struct Instruction {
 }
 
 impl Instruction {
-    /// The total number of outcomes declared by all `Observe` actions.
+    /// The number of outcomes in one application of the action.
     ///
     /// In a gadget's `readouts` list, outcomes precede [`flags`](Self::flags).
     /// This method does not validate the action.

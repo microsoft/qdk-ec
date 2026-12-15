@@ -254,7 +254,7 @@ def simulate__ler(
     from deq.transpiler.jit_library_builder import build_jit_library
     from deq.transpiler.loss import create_loss_model
     from deq.compiler.jit_compiler import static_jit_compiler
-    from deq.cli.jit import compile_program_for_jit, export_program_stim
+    from deq.cli.jit import compile_program_for_jit, iter_program_stim
     from deq.transpiler.jit_transpiler import flatten_body
     from deq.transpiler.jit_annotate import expand_compose_circuit
     from deq.circuit.mako_support import parse_mako_vars
@@ -280,10 +280,6 @@ def simulate__ler(
     selected_loss_model = (
         create_loss_model(loss_model or "neutral-atom") if jit is None else None
     )
-    selected_loss_config = (
-        selected_loss_model.config if selected_loss_model is not None else None
-    )
-
     # Use a temp dir unless --save is given.
     tmpdir_ctx = tempfile.TemporaryDirectory() if save is None else None
     out = save if save is not None else tmpdir_ctx.__enter__()  # type: ignore[union-attr]
@@ -318,7 +314,6 @@ def simulate__ler(
             print(f"Loading pre-compiled JIT library from {jit}...")
             with open(jit, "rb") as f:
                 jit_library = jit_pb.JitLibrary.FromString(f.read())
-            selected_loss_config = _resolve_jit_loss_config(jit_library, loss_model)
 
             # Private helpers are intentionally absent from the runtime library.
             jit_names = {gt.base.name for gt in jit_library.gadget_types}
@@ -343,10 +338,6 @@ def simulate__ler(
                 loss_model=selected_loss_model,
             )
 
-        assert selected_loss_config is not None
-        if simulation_loss_config is None:
-            simulation_loss_config = selected_loss_config
-
         # Compile program into JIT instructions
         print("Compiling program...")
         compiled, assertions = compile_program_for_jit(
@@ -357,6 +348,12 @@ def simulate__ler(
                 d.name: d for d in merged.definitions if isinstance(d, CodeDefinition)
             },
         )
+        selected_loss_config: QdkLossConfig = _resolve_jit_loss_config(
+            jit_library, loss_model if jit is not None else None  # pytestmut: skip[cmp.identity] -- explicit --jit presence gate; identity inversion is an equivalent branch predicate under this CLI contract
+        )
+        if simulation_loss_config is None:
+            simulation_loss_config = selected_loss_config
+        del jit_library.program[:]
         for instr, _src in compiled:
             jit_library.program.append(instr)
 
@@ -387,15 +384,6 @@ def simulate__ler(
                 body=list(in_ports) + list(circuit_stmts) + list(out_ports),  # type: ignore[arg-type]
             )
         gtype_to_name = {gt.base.gtype: gt.base.name for gt in jit_library.gadget_types}
-        stim_text = export_program_stim(
-            jit_library,
-            gadgets_by_name,
-            gtype_to_name,
-            flatten_body,
-            program_def,
-            [src for _instr, src in compiled],
-            assertions,
-        )
         stim_path = os.path.join(out, f"{program}.stim")
         if stim is not None:
             # User-provided stim file overrides the auto-generated one
@@ -403,7 +391,17 @@ def simulate__ler(
             print(f"  Stim circuit (override): {stim_path} (from {stim})")
         else:
             with open(stim_path, "w", encoding="utf-8") as f:
-                f.write(stim_text)
+                f.writelines(
+                    iter_program_stim(
+                        jit_library,
+                        gadgets_by_name,
+                        gtype_to_name,
+                        flatten_body,
+                        program_def,
+                        [src for _instr, src in compiled],
+                        assertions,
+                    )
+                )
             print(f"  Stim circuit: {stim_path}")
 
         bin_path = os.path.join(out, f"{program}.deq.bin")
@@ -560,7 +558,7 @@ def simulate__ler(
 
 
 def _resolve_jit_loss_config(jit_library, requested_name: str | None):
-    """Load persisted overrides, defaulting legacy JIT artifacts to none."""
+    """Resolve effective overrides, defaulting legacy JIT artifacts to none."""
 
     from deq.transpiler.loss import QdkLossConfig, create_loss_model
 
@@ -570,7 +568,7 @@ def _resolve_jit_loss_config(jit_library, requested_name: str | None):
     has_stored_config = "loss_strategy" in metadata
     stored_config_object = metadata.get("loss_strategy", {})
     if not isinstance(stored_config_object, dict):
-        raise ValueError("precompiled JIT loss-strategy metadata must be an object")
+        raise ValueError("JIT loss-strategy metadata must be an object")
     stored_config = QdkLossConfig.from_json_object(stored_config_object)
     if (
         has_stored_config

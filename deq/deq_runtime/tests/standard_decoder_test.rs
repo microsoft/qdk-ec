@@ -15,7 +15,7 @@ use deq_runtime::decoder::blackbox_decoder::{
 };
 use deq_runtime::decoder::test_harness::{Outcome, Path, SuiteReport, run_standard_suite};
 use deq_runtime::decoder::test_problems::standard_test_problems;
-use deq_runtime::decoder::{DecoderFeatures, DynDecoder, MockDecoder, NaiveDecoder};
+use deq_runtime::decoder::{DecoderFeatures, DynDecoder, MockDecoder};
 use deq_runtime::util::BitVector;
 
 type ExpectedPassFn = fn(problem: &str, case: &str, path: Path) -> bool;
@@ -23,9 +23,8 @@ type ExpectedPassFn = fn(problem: &str, case: &str, path: Path) -> bool;
 #[cfg(feature = "relay-bp")]
 #[tokio::test]
 async fn relay_bp_nonconvergence_is_an_explicit_failure_not_an_invalid_success() {
-    let decoder = DynDecoder::BlackBoxRelayBP(Arc::new(deq_runtime::decoder::RelayBPDecoder::new(
-        serde_json::json!({"parallel":1,"num_sets":0,"pre_iter":20}),
-    )));
+    let decoder = deq_runtime::decoder::DecoderType::BlackBoxRelayBP
+        .create(serde_json::json!({"parallel":1,"num_sets":0,"pre_iter":20}));
     let graph = DecodingHypergraph {
         vertex_num: 2,
         hyperedges: vec![Hyperedge {
@@ -239,7 +238,7 @@ async fn assert_accepts_isolated_zero_vertex(decoder: &DynDecoder) {
 
 #[tokio::test]
 async fn test_naive_decoder() {
-    let decoder = DynDecoder::BlackBoxNaive(Arc::new(NaiveDecoder::new(serde_json::json!({}))));
+    let decoder = deq_runtime::decoder::DecoderType::BlackBoxNaive.create(serde_json::json!({}));
     assert_accepts_all_features(&decoder).await;
     assert_accepts_isolated_zero_vertex(&decoder).await;
     let report = run_standard_suite(&decoder).await;
@@ -259,8 +258,7 @@ async fn test_mock_decoder() {
 #[cfg(feature = "mwpm")]
 #[tokio::test]
 async fn test_mwpm_decoder() {
-    use deq_runtime::decoder::MwpmDecoder;
-    let decoder = DynDecoder::BlackBoxMwpm(Arc::new(MwpmDecoder::new(serde_json::json!({}))));
+    let decoder = deq_runtime::decoder::DecoderType::BlackBoxMwpm.create(serde_json::json!({}));
     assert_accepts_isolated_zero_vertex(&decoder).await;
     let report = run_standard_suite(&decoder).await;
     assert_full_coverage(&report);
@@ -270,8 +268,7 @@ async fn test_mwpm_decoder() {
 #[cfg(feature = "mwpf")]
 #[tokio::test]
 async fn test_mwpf_decoder() {
-    use deq_runtime::decoder::MwpfDecoder;
-    let decoder = DynDecoder::BlackBoxMwpf(Arc::new(MwpfDecoder::new(serde_json::json!({}))));
+    let decoder = deq_runtime::decoder::DecoderType::BlackBoxMwpf.create(serde_json::json!({}));
     assert_accepts_isolated_zero_vertex(&decoder).await;
     let report = run_standard_suite(&decoder).await;
     assert_full_coverage(&report);
@@ -281,8 +278,7 @@ async fn test_mwpf_decoder() {
 #[cfg(feature = "mwpm")]
 #[tokio::test]
 async fn test_uf_decoder() {
-    use deq_runtime::decoder::UfDecoder;
-    let decoder = DynDecoder::BlackBoxUf(Arc::new(UfDecoder::new(serde_json::json!({}))));
+    let decoder = deq_runtime::decoder::DecoderType::BlackBoxUf.create(serde_json::json!({}));
     assert_accepts_isolated_zero_vertex(&decoder).await;
     let report = run_standard_suite(&decoder).await;
     assert_full_coverage(&report);
@@ -292,8 +288,7 @@ async fn test_uf_decoder() {
 #[cfg(feature = "mwpf")]
 #[tokio::test]
 async fn test_huf_decoder() {
-    use deq_runtime::decoder::HufDecoder;
-    let decoder = DynDecoder::BlackBoxHuf(Arc::new(HufDecoder::new(serde_json::json!({}))));
+    let decoder = deq_runtime::decoder::DecoderType::BlackBoxHuf.create(serde_json::json!({}));
     assert_accepts_isolated_zero_vertex(&decoder).await;
     let report = run_standard_suite(&decoder).await;
     assert_full_coverage(&report);
@@ -303,8 +298,7 @@ async fn test_huf_decoder() {
 #[cfg(feature = "relay-bp")]
 #[tokio::test]
 async fn test_relay_bp_decoder() {
-    use deq_runtime::decoder::RelayBPDecoder;
-    let decoder = DynDecoder::BlackBoxRelayBP(Arc::new(RelayBPDecoder::new(serde_json::json!({}))));
+    let decoder = deq_runtime::decoder::DecoderType::BlackBoxRelayBP.create(serde_json::json!({}));
     assert_accepts_isolated_zero_vertex(&decoder).await;
     let report = run_standard_suite(&decoder).await;
     assert_full_coverage(&report);
@@ -314,8 +308,7 @@ async fn test_relay_bp_decoder() {
 #[cfg(feature = "tesseract")]
 #[tokio::test]
 async fn test_tesseract_decoder() {
-    use deq_runtime::decoder::TesseractDecoder;
-    let decoder = DynDecoder::BlackBoxTesseract(Arc::new(TesseractDecoder::new(serde_json::json!({}))));
+    let decoder = deq_runtime::decoder::DecoderType::BlackBoxTesseract.create(serde_json::json!({}));
     assert_accepts_isolated_zero_vertex(&decoder).await;
     let report = run_standard_suite(&decoder).await;
     assert_full_coverage(&report);
@@ -325,11 +318,12 @@ async fn test_tesseract_decoder() {
 #[cfg(feature = "tesseract")]
 #[tokio::test]
 async fn zero_probability_edge_is_not_selected() {
-    use deq_runtime::decoder::TesseractDecoder;
     use deq_runtime::decoder::blackbox_decoder::black_box_decoder_server::BlackBoxDecoder;
     use tonic::Request;
 
-    let decoder = TesseractDecoder::new(serde_json::json!({}));
+    let decoder = deq_runtime::decoder::Decoder::with_instance::<
+        deq_runtime::decoder::tesseract_decoder::TesseractDecoderInstance,
+    >(serde_json::json!({}));
     let hid = BlackBoxDecoder::load_hypergraph(
         &decoder,
         Request::new(DecodingHypergraph {
@@ -403,11 +397,12 @@ async fn zero_probability_edge_is_not_selected() {
 #[cfg(feature = "tesseract")]
 #[tokio::test]
 async fn merged_zero_probability_edges_can_be_reweighted() {
-    use deq_runtime::decoder::TesseractDecoder;
     use deq_runtime::decoder::blackbox_decoder::black_box_decoder_server::BlackBoxDecoder;
     use tonic::Request;
 
-    let decoder = TesseractDecoder::new(serde_json::json!({}));
+    let decoder = deq_runtime::decoder::Decoder::with_instance::<
+        deq_runtime::decoder::tesseract_decoder::TesseractDecoderInstance,
+    >(serde_json::json!({}));
     let hid = BlackBoxDecoder::load_hypergraph(
         &decoder,
         Request::new(DecodingHypergraph {
@@ -471,11 +466,12 @@ async fn merged_zero_probability_edges_can_be_reweighted() {
 #[cfg(feature = "tesseract")]
 #[tokio::test]
 async fn merged_edges_use_a_currently_possible_original() {
-    use deq_runtime::decoder::TesseractDecoder;
     use deq_runtime::decoder::blackbox_decoder::black_box_decoder_server::BlackBoxDecoder;
     use tonic::Request;
 
-    let decoder = TesseractDecoder::new(serde_json::json!({}));
+    let decoder = deq_runtime::decoder::Decoder::with_instance::<
+        deq_runtime::decoder::tesseract_decoder::TesseractDecoderInstance,
+    >(serde_json::json!({}));
     let hid = BlackBoxDecoder::load_hypergraph(
         &decoder,
         Request::new(DecodingHypergraph {
@@ -539,9 +535,8 @@ async fn merged_edges_use_a_currently_possible_original() {
 #[cfg(feature = "python")]
 #[tokio::test]
 async fn test_python_naive_decoder() {
-    use deq_runtime::decoder::PythonDecoder;
     let config = serde_json::json!({ "file": "@naive_decoder" });
-    let decoder = DynDecoder::BlackBoxPython(Arc::new(PythonDecoder::new(config)));
+    let decoder = deq_runtime::decoder::DecoderType::BlackBoxPython.create(config);
     assert_accepts_all_features(&decoder).await;
     assert_accepts_isolated_zero_vertex(&decoder).await;
     let report = run_standard_suite(&decoder).await;
@@ -553,7 +548,6 @@ async fn test_python_naive_decoder() {
 #[tokio::test]
 async fn test_python_named_decoder_without_supported_features() {
     use deq_runtime::decoder::DecoderFeatures;
-    use deq_runtime::decoder::PythonDecoder;
 
     let mut decoder_file = tempfile::Builder::new().suffix(".py").tempfile().unwrap();
     decoder_file
@@ -572,10 +566,10 @@ class LegacyDecoder:
         )
         .unwrap();
 
-    let decoder = DynDecoder::BlackBoxPython(Arc::new(PythonDecoder::new(serde_json::json!({
+    let decoder = deq_runtime::decoder::DecoderType::BlackBoxPython.create(serde_json::json!({
         "file": decoder_file.path(),
         "name": "LegacyDecoder",
-    }))));
+    }));
 
     assert_eq!(decoder.features(), DecoderFeatures::empty());
     assert_accepts_isolated_zero_vertex(&decoder).await;
@@ -587,8 +581,6 @@ class LegacyDecoder:
 #[cfg(feature = "python")]
 #[tokio::test]
 async fn test_python_decoder_receives_reweights_and_loss_together() {
-    use deq_runtime::decoder::PythonDecoder;
-
     let mut decoder_file = tempfile::Builder::new().suffix(".py").tempfile().unwrap();
     decoder_file
         .write_all(
@@ -627,7 +619,7 @@ class CombinedDecoder:
         "file": decoder_file.path(),
         "name": "CombinedDecoder",
     });
-    let decoder = DynDecoder::BlackBoxPython(Arc::new(PythonDecoder::new(config)));
+    let decoder = deq_runtime::decoder::DecoderType::BlackBoxPython.create(config);
     assert_eq!(
         decoder.features(),
         DecoderFeatures::REWEIGHTS | DecoderFeatures::LOSS | DecoderFeatures::OBSERVABLES
@@ -699,8 +691,6 @@ class CombinedDecoder:
 #[cfg(feature = "python")]
 #[tokio::test]
 async fn test_python_decoder_receives_decoder_seed() {
-    use deq_runtime::decoder::PythonDecoder;
-
     let mut decoder_file = tempfile::Builder::new().suffix(".py").tempfile().unwrap();
     decoder_file
         .write_all(
@@ -732,7 +722,7 @@ class SeededDecoder:
         "file": decoder_file.path(),
         "name": "SeededDecoder",
     });
-    let decoder = DynDecoder::BlackBoxPython(Arc::new(PythonDecoder::new(config)));
+    let decoder = deq_runtime::decoder::DecoderType::BlackBoxPython.create(config);
     assert_eq!(decoder.features(), DecoderFeatures::SEED);
 
     let hid = decoder
@@ -780,8 +770,6 @@ class SeededDecoder:
 #[test]
 #[should_panic(expected = "unsupported Python decoder feature")]
 fn test_python_decoder_rejects_unknown_supported_feature() {
-    use deq_runtime::decoder::PythonDecoder;
-
     let mut decoder_file = tempfile::Builder::new().suffix(".py").tempfile().unwrap();
     decoder_file
         .write_all(
@@ -794,19 +782,21 @@ class Decoder:
         )
         .unwrap();
 
-    let _ = PythonDecoder::new(serde_json::json!({ "file": decoder_file.path() }));
+    let _ = deq_runtime::decoder::Decoder::with_instance::<deq_runtime::decoder::python_decoder::PythonDecoderInstance>(
+        serde_json::json!({ "file": decoder_file.path() }),
+    );
 }
 
 #[cfg(feature = "python")]
 #[test]
 #[should_panic(expected = "invalid PythonDecoderConfig")]
 fn test_python_decoder_rejects_supported_features_in_config() {
-    use deq_runtime::decoder::PythonDecoder;
-
-    let _ = PythonDecoder::new(serde_json::json!({
-        "file": "@naive_decoder",
-        "supported_features": ["loss"],
-    }));
+    let _ = deq_runtime::decoder::Decoder::with_instance::<deq_runtime::decoder::python_decoder::PythonDecoderInstance>(
+        serde_json::json!({
+            "file": "@naive_decoder",
+            "supported_features": ["loss"],
+        }),
+    );
 }
 
 /// Skip the test (with an explanatory message) when one of the listed Python
@@ -837,12 +827,11 @@ fn python_modules_available(test_name: &str, modules: &[&str]) -> bool {
 #[cfg(feature = "python")]
 #[tokio::test]
 async fn test_python_relay_bp_decoder() {
-    use deq_runtime::decoder::PythonDecoder;
     if !python_modules_available("test_python_relay_bp_decoder", &["numpy", "scipy.sparse", "relay_bp"]) {
         return;
     }
     let config = serde_json::json!({ "file": "@relay_bp_decoder" });
-    let decoder = DynDecoder::BlackBoxPython(Arc::new(PythonDecoder::new(config)));
+    let decoder = deq_runtime::decoder::DecoderType::BlackBoxPython.create(config);
     assert_accepts_isolated_zero_vertex(&decoder).await;
     let report = run_standard_suite(&decoder).await;
     assert_full_coverage(&report);
@@ -852,12 +841,11 @@ async fn test_python_relay_bp_decoder() {
 #[cfg(feature = "python")]
 #[tokio::test]
 async fn test_python_tesseract_decoder() {
-    use deq_runtime::decoder::PythonDecoder;
     if !python_modules_available("test_python_tesseract_decoder", &["numpy", "stim", "tesseract_decoder"]) {
         return;
     }
     let config = serde_json::json!({ "file": "@tesseract_decoder" });
-    let decoder = DynDecoder::BlackBoxPython(Arc::new(PythonDecoder::new(config)));
+    let decoder = deq_runtime::decoder::DecoderType::BlackBoxPython.create(config);
     assert_accepts_isolated_zero_vertex(&decoder).await;
     let report = run_standard_suite(&decoder).await;
     assert_full_coverage(&report);
@@ -867,7 +855,6 @@ async fn test_python_tesseract_decoder() {
 #[cfg(feature = "python")]
 #[tokio::test]
 async fn test_python_mle_loss_decoder_accepts_isolated_zero_vertex() {
-    use deq_runtime::decoder::PythonDecoder;
     if !python_modules_available(
         "test_python_mle_loss_decoder_accepts_isolated_zero_vertex",
         &["numpy", "scipy.optimize", "scipy.sparse"],
@@ -875,14 +862,13 @@ async fn test_python_mle_loss_decoder_accepts_isolated_zero_vertex() {
         return;
     }
     let config = serde_json::json!({ "file": "@mle_loss_decoder" });
-    let decoder = DynDecoder::BlackBoxPython(Arc::new(PythonDecoder::new(config)));
+    let decoder = deq_runtime::decoder::DecoderType::BlackBoxPython.create(config);
     assert_accepts_isolated_zero_vertex(&decoder).await;
 }
 
 #[cfg(feature = "python")]
 #[tokio::test]
 async fn test_python_mle_loss_decoder_returns_solver_failures() {
-    use deq_runtime::decoder::PythonDecoder;
     use deq_runtime::decoder::blackbox_decoder::black_box_decoder_server::BlackBoxDecoder;
     use tonic::{Code, Request};
 
@@ -892,7 +878,9 @@ async fn test_python_mle_loss_decoder_returns_solver_failures() {
     ) {
         return;
     }
-    let decoder = PythonDecoder::new(serde_json::json!({ "file": "@mle_loss_decoder" }));
+    let decoder = deq_runtime::decoder::Decoder::with_instance::<deq_runtime::decoder::python_decoder::PythonDecoderInstance>(
+        serde_json::json!({ "file": "@mle_loss_decoder" }),
+    );
     let result = BlackBoxDecoder::decode(
         &decoder,
         Request::new(DecodingProblem {

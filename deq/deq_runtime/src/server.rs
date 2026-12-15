@@ -163,7 +163,7 @@ impl ServerConfigs {
             Some(
                 self.gap_decoder
                     .unwrap_or(self.decoder)
-                    .create_with_thread_pool(gap_config, hard.thread_pool().cloned()),
+                    .create_with_executor(gap_config, hard.executor().cloned()),
             )
         };
         (hard, gap)
@@ -427,19 +427,20 @@ mod tests {
             }
             let config = ServerConfigs::try_parse_from(arguments).unwrap();
             let (hard, gap) = config.create_decoders();
-            let decoder::DynDecoder::BlackBoxRelayBP(hard) = hard else {
-                panic!("expected relay-bp hard decoder")
+            let decoder::DynDecoder::Native(hard) = hard else {
+                panic!("expected a native hard decoder")
             };
-            let Some(decoder::DynDecoder::BlackBoxRelayBP(gap)) = gap else {
-                panic!("expected relay-bp gap decoder")
+            let Some(decoder::DynDecoder::Native(gap)) = gap else {
+                panic!("expected a native gap decoder")
             };
             assert!(!Arc::ptr_eq(&hard, &gap));
-            assert!(Arc::ptr_eq(&hard.thread_pool, &gap.thread_pool));
-            assert_eq!(hard.thread_pool.current_num_threads(), 2);
-            assert_eq!(gap.thread_pool.current_num_threads(), 2);
-            assert_eq!(gap.config.parallel, 2);
-            assert_eq!(hard.original_config["seed"], 17);
-            assert_eq!(gap.original_config["seed"], 23);
+            assert!(Arc::ptr_eq(hard.executor(), gap.executor()));
+            assert_eq!(gap.executor().capacity(), 2);
+            for decoder in [&hard, &gap] {
+                assert!(decoder.backend().name().contains("RelayBPDecoderInstance"));
+            }
+            assert_eq!(hard.backend().configuration()["seed"], 17);
+            assert_eq!(gap.backend().configuration()["seed"], 23);
         }
     }
 
@@ -622,8 +623,15 @@ mod tests {
     fn omitted_gap_options_reuse_the_hard_decoder() {
         let config = ServerConfigs::try_parse_from(["server", "--decoder", "mock"]).unwrap();
         let (hard, gap) = config.create_decoders();
-        assert!(matches!(hard, decoder::DynDecoder::Mock(_)));
+        assert!(backend_name(&hard).contains("MockDecoderInstance"));
         assert!(gap.is_none());
+    }
+
+    fn backend_name(decoder: &decoder::DynDecoder) -> &'static str {
+        let decoder::DynDecoder::Native(decoder) = decoder else {
+            panic!("expected a native decoder")
+        };
+        decoder.backend().name()
     }
 
     #[cfg(feature = "relay-bp")]
@@ -640,19 +648,19 @@ mod tests {
         ])
         .unwrap();
         let (hard, gap) = config.create_decoders();
-        assert!(matches!(hard, decoder::DynDecoder::BlackBoxRelayBP(_)));
-        assert!(matches!(gap, Some(decoder::DynDecoder::Mock(_))));
+        assert!(backend_name(&hard).contains("RelayBPDecoderInstance"));
+        assert!(backend_name(&gap.unwrap()).contains("MockDecoderInstance"));
     }
 
     #[test]
     fn gap_config_only_selects_the_primary_decoder_type() {
         let config = ServerConfigs::try_parse_from(["server", "--decoder", "mock", "--gap-decoder-config", "{}"]).unwrap();
         let (hard, gap) = config.create_decoders();
-        let decoder::DynDecoder::Mock(hard) = hard else {
-            panic!("expected mock hard decoder")
-        };
-        let Some(decoder::DynDecoder::Mock(gap)) = gap else {
-            panic!("expected mock gap decoder")
+        let gap = gap.unwrap();
+        assert!(backend_name(&hard).contains("MockDecoderInstance"));
+        assert!(backend_name(&gap).contains("MockDecoderInstance"));
+        let (decoder::DynDecoder::Native(hard), decoder::DynDecoder::Native(gap)) = (hard, gap) else {
+            panic!("expected native decoders")
         };
         assert!(!Arc::ptr_eq(&hard, &gap));
     }

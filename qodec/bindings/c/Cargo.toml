@@ -24,3 +24,6 @@ serde_json = "1.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+
+[target.'cfg(target_env = "msvc")'.dev-dependencies]
+find-msvc-tools = "0.1"

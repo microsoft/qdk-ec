@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Instructions can set `map` to apply the whole action once per stripe, pairing
+  blocks at matching positions in variadic operand groups. Flat calls and schema
+  version `1` are unchanged.
+- Mapped calls produce flags once per stripe. Each gadget describes one action
+  application; each `select` choice contains one flag pattern per stripe. Rust
+  represents both selection shapes with `SelectChoice`.
+- C ABI `2` exposes mapped instructions, grouped labels, and per-stripe selection
+  through `QodecSelectChoice`. Rust `Operand` distinguishes one `BlockLabel` from
+  a group.
+
 ## 0.2.2 - 2026-11-18
 
 On-disk schema and C ABI versions remain `1`.
