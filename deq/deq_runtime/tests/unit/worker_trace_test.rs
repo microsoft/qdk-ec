@@ -217,6 +217,14 @@ fn timing_properties_survive_an_overflowing_event_queue() {
     );
 }
 
+#[cfg(feature = "cli")]
+#[test]
+fn pipeline_sampling_selects_about_one_gadget_in_the_sample_rate() {
+    let gadgets = 64 * PIPELINE_SAMPLE_RATE;
+    let sampled = (0..gadgets).filter(|&gid| sampled_pipeline_gid(gid)).count();
+    assert!((32..=128).contains(&sampled), "{sampled} of {gadgets} gadgets sampled");
+}
+
 #[cfg(all(feature = "cli", target_os = "linux"))]
 #[test]
 fn resource_times_convert_seconds_and_microseconds() {
