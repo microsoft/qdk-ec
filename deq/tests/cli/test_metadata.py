@@ -411,6 +411,26 @@ def test_accepted_metadata_numbers_survive_inheritance():
     assert metadata_from(inherited_decorators([], values)) == values
 
 
+def test_inlined_compose_outputs_keep_metadata():
+    from deq.circuit.metadata import metadata_from
+    from deq.transpiler.compose_builder import expand_compose_circuit
+
+    definitions = {item.name: item for item in parse('''
+CODE C [[1,1]] { LOGICAL X0 Z0 }
+GADGET Pass { INPUT C 0 OUTPUT C 0 }
+COMPOSE Wrapped {
+    INPUT C 0
+    Pass 0
+    @METADATA(tool="outer-out")
+    OUTPUT C 0
+}
+''').definitions}
+    _, _, outputs = expand_compose_circuit(
+        definitions["Wrapped"], {"Pass": definitions["Pass"]}, {}, {"Pass"}, {"C": definitions["C"]}
+    )
+    assert metadata_from(outputs[0].decorators) == {"tool": "outer-out"}
+
+
 @pytest.mark.parametrize("key", ["loss_strategy", "private_gadgets"])
 @pytest.mark.parametrize("target", [
     "PROGRAM Main {}",

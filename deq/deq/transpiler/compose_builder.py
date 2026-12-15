@@ -846,7 +846,8 @@ def expand_compose_circuit(
         wire_idx = port.qubit_indices[0]
         dense_outputs.append(
             OutputPort(
-                code_name=port.code_name, qubit_indices=list(wire_qubits[wire_idx])
+                code_name=port.code_name, qubit_indices=list(wire_qubits[wire_idx]),
+                decorators=list(port.decorators),
             )
         )
 
