@@ -55,12 +55,16 @@ def _static_triples(library) -> tuple[dict, list]:
     return triples, library
 
 
-@pytest.mark.parametrize("use_3aux", [False, True])
-def test_static_periodic_extension_equals_direct_static_compilation(tmp_path: Path, use_3aux: bool) -> None:
+@pytest.mark.parametrize("use_3aux,feedforward", [(False, True), (True, True), (True, False)])
+def test_static_periodic_extension_equals_direct_static_compilation(
+    tmp_path: Path, use_3aux: bool, feedforward: bool
+) -> None:
     import deq.proto.deq_bin_pb2 as bin_pb
     from deq.compiler.jit_compiler import static_jit_compiler
 
-    settings = {**SETTINGS, "use_3aux": use_3aux, "noise": "measurement" if use_3aux else "circuit"}
+    settings = {
+        **SETTINGS, "use_3aux": use_3aux, "noise": "measurement" if use_3aux else "circuit", "feedforward": feedforward
+    }
     template = tmp_path / "template"
     compile_case(template, width=5, layers=TEMPLATE_LAYERS, **settings)
     for layers in (TEMPLATE_LAYERS, TEMPLATE_LAYERS + 3):

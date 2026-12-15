@@ -313,6 +313,7 @@ PROGRAM_NAMES = {"brickwall": "Brickwall", "ladder": "Ladder"}
 def surgery_library(
     distance: int, probability: float, block_seconds: float | None = None,
     *, use_3aux: bool = False, noise: str = "circuit", circuit: str = "brickwall",
+    feedforward: bool = True,
 ) -> str:
     """Build the surgery library, optionally using pairwise 3aux extraction.
 
@@ -320,7 +321,20 @@ def surgery_library(
     measurements; ``noise="measurement"`` keeps only measurement flips.
     ``circuit="ladder"`` adds ``RX1_MZZ`` and ``MXX_MZ0``, which prepare and
     measure the CNOT ancilla inside the merges, and a two-block ``CNOT``.
+
+    ``feedforward=False`` (ladder only) drops the CNOT's classical feedforward,
+    its ``CONDITIONAL`` Pauli corrections. With them, each XX readout of a
+    ladder layer waits for the next CNOT's XX readout, whose correction it
+    reads, so one slow readout stalls every CNOT before it along the ladder.
+    Every correction is a Pauli and the circuit is Clifford, so a client can
+    instead track them as a Pauli frame and apply it to the readouts in
+    post-processing; readouts then depend on no other readout. This works only
+    because the corrections are Pauli: a non-Pauli correction, such as the S
+    correction of a T gate by teleportation, changes later operations and must
+    be applied in the middle of the circuit.
     """
+    if not feedforward and circuit != "ladder":
+        raise ValueError("only the ladder circuit can drop its feedforward")
     if distance < 3 or distance % 2 != 1:
         raise ValueError("distance must be odd and at least 3")
     if not 0 <= probability < 0.5:
@@ -535,7 +549,7 @@ def surgery_library(
                         f"RX1_{code_name}Begin 0",
                         *([f"{code_name}Round 0"] * (distance - 1)),
                         f"{code_name}End 0 1",
-                        "CONDITIONAL rec[-1] X0 1",
+                        *(["CONDITIONAL rec[-1] X0 1"] if feedforward else []),
                     ],
                     1,
                     2,
@@ -565,7 +579,7 @@ def surgery_library(
                         f"{code_name}Begin 0 1",
                         *([f"{code_name}Round 0"] * (distance - 1)),
                         f"{code_name}End_MZ0 0",
-                        "CONDITIONAL rec[-2] Z0 0",
+                        *(["CONDITIONAL rec[-2] Z0 0"] if feedforward else []),
                     ],
                     2,
                     1,
@@ -575,16 +589,21 @@ def surgery_library(
     block_ns = block_duration_ns(distance, block_seconds)
     round_ns = block_ns // distance
     if circuit == "ladder":
+        corrections = (
+            """
+    # MXX_MZ0 already applies the ancilla's Z readout to the target's frame.
+    CONDITIONAL rec[-2] Z0 0
+    CONDITIONAL rec[-3] X0 1"""
+            if feedforward
+            else ""
+        )
         parts.append(f"""PROGRAM CNOT {{
     INPUT SurfaceCode 0
     INPUT SurfaceCode 1
     {start_annotation(0, block_ns)}
     RX1_MZZ 0 2
     {start_annotation(block_ns, block_ns)}
-    MXX_MZ0 IN(2 1) OUT(1)
-    # MXX_MZ0 already applies the ancilla's Z readout to the target's frame.
-    CONDITIONAL rec[-2] Z0 0
-    CONDITIONAL rec[-3] X0 1
+    MXX_MZ0 IN(2 1) OUT(1){corrections}
     OUTPUT SurfaceCode 0
     OUTPUT SurfaceCode 1
 }}""")
@@ -669,7 +688,7 @@ def brickwall_program(
 
 def ladder_program(
     width: int, layers: int, basis: str, seed: int, wire_stride: int = 1,
-    *, distance: int = 7, block_seconds: float | None = None,
+    *, distance: int = 7, block_seconds: float | None = None, feedforward: bool = True,
 ) -> str:
     """Write ``layers`` CNOT ladders ``CX 0 1, CX 1 2, ...`` with data qubit ``i`` on wire ``wire_stride * i``.
 
@@ -677,6 +696,17 @@ def ladder_program(
     acts as a control before it acts as a target, so a layer applies the CNOTs
     from the last pair to the first: every target receives its control's value
     from before the layer.
+
+    With ``feedforward=False`` the CNOT is just its two merges, so the layer
+    calls them directly, the ancilla of control ``k`` on wire
+    ``wire_stride * width + k``: first every ZZ merge, then every XX merge,
+    each with even controls before odd ones. Gadgets that complete together
+    keep this order, and a block-coordinator window waits for the windows of
+    earlier gadgets whose errors touch the checks it reads. Neighbouring ZZ
+    merges both reach the XX merge between them, so in the CNOTs' order, from
+    the last pair to the first, each ZZ window would wait for the next one along
+    the ladder. In even-then-odd order each waits for at most its two
+    neighbours, which wait for none.
     """
     if width < 1 or layers < 1 or basis not in ("X", "Z") or wire_stride < 1:
         raise ValueError(
@@ -697,16 +727,30 @@ def ladder_program(
             f"    {start_annotation(layer_start, block_ns)}\n"
             f"    Syndrome {(width - 1) * wire_stride}"
         )
-        for control in reversed(range(width - 1)):
-            target = control + 1
-            body.append(
+        if feedforward:
+            body.extend(
                 f"    {start_annotation(layer_start, 2 * block_ns)}\n"
-                f"    CNOT {control * wire_stride} {target * wire_stride}"
+                f"    CNOT {control * wire_stride} {(control + 1) * wire_stride}"
+                for control in reversed(range(width - 1))
             )
+        else:
+            controls = [*range(0, width - 1, 2), *range(1, width - 1, 2)]
+            body.extend(
+                f"    {start_annotation(layer_start, block_ns)}\n"
+                f"    RX1_MZZ {control * wire_stride} {wire_stride * width + control}"
+                for control in controls
+            )
+            body.extend(
+                f"    {start_annotation(layer_start + block_ns, block_ns)}\n"
+                f"    MXX_MZ0 IN({wire_stride * width + control} {(control + 1) * wire_stride}) "
+                f"OUT({(control + 1) * wire_stride})"
+                for control in controls
+            )
+        for control in reversed(range(width - 1)):
             if basis == "Z":
-                bits[target] ^= bits[control]
+                bits[control + 1] ^= bits[control]
             else:
-                bits[control] ^= bits[target]
+                bits[control] ^= bits[control + 1]
         body.append(
             f"    {start_annotation(layer_start + block_ns, block_ns)}\n"
             f"    Syndrome 0"
@@ -735,17 +779,19 @@ def circuit_source(
     use_3aux: bool = False,
     noise: str = "circuit",
     circuit: str = "brickwall",
+    feedforward: bool = True,
 ) -> str:
     program = ladder_program if circuit == "ladder" else brickwall_program
     return (
         surgery_library(
             distance, probability, block_seconds, use_3aux=use_3aux, noise=noise,
-            circuit=circuit,
+            circuit=circuit, feedforward=feedforward,
         )
         + "\n"
         + program(
             width, layers, basis, seed, wire_stride, distance=distance,
             block_seconds=block_seconds,
+            **({"feedforward": feedforward} if circuit == "ladder" else {}),
         )
     )
 
@@ -771,6 +817,7 @@ def compile_case(
     use_3aux: bool = False,
     noise: str = "circuit",
     circuit: str = "brickwall",
+    feedforward: bool = True,
 ) -> dict:
     directory.mkdir(parents=True, exist_ok=True)
     if not export_physical and (directory / "circuit.stim").exists():
@@ -780,7 +827,7 @@ def compile_case(
     block_ns = block_duration_ns(distance, block_seconds)
     source = circuit_source(
         distance, probability, width, layers, basis, seed, block_seconds=block_seconds,
-        use_3aux=use_3aux, noise=noise, circuit=circuit,
+        use_3aux=use_3aux, noise=noise, circuit=circuit, feedforward=feedforward,
     )
     program_name = PROGRAM_NAMES[circuit]
     _write_case_artifact(directory / "circuit.deq", source.encode(), max_file_bytes)
@@ -851,6 +898,7 @@ def compile_case(
         "basis": basis,
         "seed": seed,
         "circuit": circuit,
+        "feedforward": feedforward,
         "blocks_per_layer": 2 if circuit == "ladder" else 3,
         "block_ns": block_ns,
         "ancilla_preparation_rounds": 0 if circuit == "ladder" else 1,

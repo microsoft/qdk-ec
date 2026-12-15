@@ -142,7 +142,36 @@ simulator at least three CPUs of its own: its delivery and readout threads spin.
 On an Intel Core Ultra 9 285K, a depth-1000 ladder with 7 ms blocks returns
 readouts about 440 µs after their latest input at W=128, and 110 µs at W=20.
 Each XX readout also waits for the frame of the next CNOT along the ladder, so
-latency grows with width (see the chapter). On the earlier brickwall workload,
+latency grows with width (see the chapter).
+
+That wait is the CNOT's classical feedforward. The CNOT corrects its control
+with a Z conditioned on its XX readout, and the control's next X-type
+measurement is the previous CNOT's XX merge in the same layer. Each XX readout
+of a layer therefore reads the next one, and one slow readout stalls every CNOT
+before it along the ladder. `generate_large_jit.py --no-feedforward` (or
+`feedforward=False` in `lattice_surgery.compile_case`) drops these corrections,
+so no readout depends on another. Nothing is lost: every correction is a Pauli
+and the circuit is Clifford, so a client can track the corrections as a Pauli
+frame and apply it to the readouts in post-processing. That works only for
+Pauli corrections; a non-Pauli one, such as the S correction of a
+teleported T gate, changes later operations and must be fed forward in the
+middle of the circuit. Without feedforward, the ladder also emits each
+layer's ZZ merges, then its XX merges, with even controls before odd ones.
+A block-coordinator window waits for the windows of earlier gadgets whose
+errors touch the checks it reads, and neighbouring ZZ merges both reach the
+XX merge between them, so in the CNOTs' order each ZZ window would wait for
+the next one along the ladder: a chain of W windows in every layer. In
+even-then-odd order each waits for at most its two neighbours.
+
+Sample such a program with `sample-jit --fixed-gauge`: the sampler takes the
+`ASSERT_EQ` values as the noiseless final readouts, and a
+fixed gauge sets every other logical outcome to 0, so the Pauli frame the
+corrections would have applied is trivial and those values are the physical
+ones. With random outcomes, a device would read the final values flipped by
+that frame. The `run-block-latency-timeline` and `run-block-100us` evaluations
+use this circuit.
+
+On the earlier brickwall workload,
 ten 10-million-CNOT shots averaged 363 µs with no logical error and a 1.9 GB
 peak memory, and one 100-million-CNOT shot (1.1 billion gadgets, 9.2 hours)
 averaged 318 µs with 1.6 GiB. A program's final readouts use decoder templates seen nowhere else, so

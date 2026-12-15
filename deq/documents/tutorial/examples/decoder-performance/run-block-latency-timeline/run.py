@@ -6,10 +6,17 @@ For each case (width W, physical error rate p), this script
    circuit: d=7, pairwise 3aux extraction, measurement-flip noise) with 100 us
    syndrome-extraction rounds, so 0.7 ms blocks, after checking that the disk
    can hold it. Every case has the same 7,874,016 layers: one billion CNOTs at
-   W=128 and about 244 million at W=32;
+   W=128 and about 244 million at W=32. The CNOTs apply no classical
+   feedforward (``--no-feedforward``): their corrections are Paulis, which a
+   client can apply in post-processing instead, so no readout waits for
+   another, and each layer's merges are emitted with even controls first, so
+   no decoding window waits for a chain along the ladder (see ``../README.md``,
+   "Real-time decoding with the block coordinator");
 2. decodes one shot in real time with MWPM on the block coordinator, streaming
    the compact static program from disk and fast-DEM samples through a FIFO,
-   so that no sample file is stored;
+   so that no sample file is stored. The samples have a fixed gauge
+   (``--fixed-gauge``), whose trivial Pauli frame keeps the asserted final
+   values physical without feedforward;
 3. records the ``from_latest_input`` latency of every 1/100 of the program's
    readouts (1/1000 for W=128 at p=1e-4, which stops early) as one
    log-histogram JSON line, and the server's resident and peak memory every
@@ -216,7 +223,7 @@ def generate(case: Path, width: int, probability: float, layers: int) -> dict:
                 "--width", str(width),
                 "--layers", str(layers),
                 "--block-seconds", str(BLOCK_SECONDS),
-                "--use-3aux", "--noise", "measurement",
+                "--use-3aux", "--noise", "measurement", "--no-feedforward",
                 "--probability", str(probability),
                 "--static",
             ],
@@ -293,7 +300,7 @@ def measure(case: Path, program: dict, bins: int, window: int) -> None:
     sampler = [
         sys.executable, "-m", "deq.runtime", "sample-jit",
         str(directory / "circuit.deq.jit.gz"), str(fifo),
-        "--shots", "1", "--seed", str(SAMPLE_SEED), "--threads", str(len(SAMPLER_CPUS)),
+        "--shots", "1", "--seed", str(SAMPLE_SEED), "--threads", str(len(SAMPLER_CPUS)), "--fixed-gauge",
     ]
     (case / "commands.json").write_text(
         json.dumps({"server": server, "sampler": sampler, "environment": ENVIRONMENT}, indent=2) + "\n"

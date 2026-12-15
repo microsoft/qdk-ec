@@ -223,11 +223,35 @@ def test_merges_prepare_and_measure_the_ancilla(tmp_path: Path, distance: int):
     assert max(configuration["epochs"].values()) == 4
 
 
+def test_ladder_without_feedforward_reads_no_other_readout(tmp_path: Path):
+    settings = dict(
+        circuit="ladder", distance=3, probability=0.001, width=4, layers=2, basis="Z", seed=42,
+        export_physical=False, use_3aux=True, noise="measurement",
+    )
+    configurations, remote_readouts = {}, {}
+    for feedforward in (True, False):
+        directory = tmp_path / str(feedforward)
+        configurations[feedforward] = compile_case(directory, feedforward=feedforward, **settings)
+        library = JitLibrary.FromString((directory / "circuit.deq.jit").read_bytes())
+        remote_readouts[feedforward] = sum(
+            len(item.gadget.modifier.remote_conditional_correction.remote_readouts) for item in library.program
+        )
+    assert remote_readouts[True] > 0
+    assert remote_readouts[False] == 0
+    for key in ("measurements", "assertions", "cnot_count"):
+        assert configurations[False][key] == configurations[True][key]
+    source = (tmp_path / "False" / "circuit.deq").read_text().partition("PROGRAM Ladder")[2]
+    controls = [int(line.split()[1]) for line in source.splitlines() if line.strip().startswith("RX1_MZZ")]
+    assert controls == [0, 2, 1] * 2
+
+
 def test_invalid_parameters_fail_explicitly():
     with pytest.raises(ValueError, match="distance"):
         surgery_library(4, 0.001)
     with pytest.raises(ValueError, match="probability"):
         surgery_library(5, -0.001)
+    with pytest.raises(ValueError, match="feedforward"):
+        surgery_library(5, 0.001, feedforward=False)
     with pytest.raises(ValueError, match="width"):
         ladder_program(0, 50, "Z", 42)
     with pytest.raises(ValueError, match="distance"):

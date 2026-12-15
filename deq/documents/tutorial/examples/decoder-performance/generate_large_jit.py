@@ -529,6 +529,11 @@ def main() -> None:
         help="circuit: every operation is noisy; measurement: only measurement flips",
     )
     parser.add_argument(
+        "--no-feedforward", dest="feedforward", action="store_false",
+        help="drop the CNOT's Pauli corrections, so that no readout waits for another; "
+        "sample with --fixed-gauge to keep the assertions exact (see lattice_surgery.surgery_library)",
+    )
+    parser.add_argument(
         "--static", action="store_true",
         help="also write the compact static library circuit.deq.bin.gz for streamed block-coordinator decoding",
     )
@@ -548,12 +553,14 @@ def main() -> None:
         "use_3aux": arguments.use_3aux,
         "noise": arguments.noise,
         "circuit": "ladder",
+        "feedforward": arguments.feedforward,
     }
     if (template / "configuration.json").exists():
         existing = json.loads((template / "configuration.json").read_text())
         existing.setdefault("use_3aux", False)
         existing.setdefault("noise", "circuit")
         existing.setdefault("circuit", "brickwall")
+        existing.setdefault("feedforward", True)
         mismatched = sorted(key for key, value in requested.items() if existing[key] != value)
         if mismatched:
             raise ValueError(f"existing template differs in {mismatched}; use a fresh --directory")
@@ -571,6 +578,7 @@ def main() -> None:
             use_3aux=arguments.use_3aux,
             noise=arguments.noise,
             circuit="ladder",
+            feedforward=arguments.feedforward,
         )
     compress = not arguments.uncompressed
     output = arguments.directory / ("circuit.deq.jit.gz" if compress else "circuit.deq.jit")

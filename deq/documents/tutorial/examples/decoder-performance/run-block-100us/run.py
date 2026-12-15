@@ -1,36 +1,56 @@
 """Block-coordinator latency against width with 100 us syndrome-extraction rounds.
 
-The block-coordinator sweep of ``../run-block-coordinator/run.py`` again, with
-the same ladder (d=7, circuit-level noise), the same two configurations (MWPM
-and MWPF c=10 on the block coordinator), widths (1, 2, 4, ... 1024), and
-shots per width with one discarded warm-up shot, but with rounds 100 times
-faster and error rates 5e-4, 1e-4 and 1e-5. At 1e-3, MWPM already falls
-behind at W=4 and MWPF at W=1, so 5e-4 replaces it, and only MWPM runs there:
-MWPF falls behind at W=2 even at 1e-4. Blocks are 0.7 ms instead of 70 ms.
-Each shot has 10,000 ladder layers (20,002 blocks, 14.0 s),
-so a configuration that cannot keep up falls ever further behind within the
-shot, and its latency jumps above the width where it stops keeping up. A
-series stops after its first width with a mean latency above one second; a
-run whose first measured shot is already over one second ends there, and that
-shot stands for the width.
+The block-coordinator sweep of ``../run-block-coordinator/run.py`` (MWPM and
+MWPF c=10, widths 2, 4, ... 1024) on the circuit of
+``../run-block-latency-timeline/run.py``: the GigaQuop ladder (d=7, pairwise
+3aux extraction, measurement flips as the only noise) with 100 us rounds, so
+0.7 ms blocks, and no classical feedforward. The W=128 points therefore decode
+the same circuit as the timeline's one-billion-CNOT shots, only 78.7 times
+shorter: 100,000 ladder layers (200,002 blocks, 140 s) per shot. A
+configuration that cannot keep up falls ever further behind within a shot, so
+its latency jumps above the width where it stops keeping up.
 
-Programs this long are too large for the parent sweep's compiler, so each
-width's program is built with ``../generate_large_jit.py``. Its shots are
-sampled into a file before decoding, so that sampling never limits the
-replay, and the static simulator replays them against a block-coordinator
-server in real time, as in ``../run-block-latency-timeline/run.py``.
+The ladder's CNOTs apply no classical feedforward (``--no-feedforward``).
+Their corrections are Paulis, which a client can track as a Pauli frame and
+apply to the readouts in post-processing; fed forward, they would make each XX
+readout of a layer wait for the next one along the ladder. This works only
+because the corrections are Pauli: a non-Pauli correction must be applied in
+the middle of the circuit. Without feedforward, each layer's merges are also
+emitted with even controls before odd ones, so that no decoding window waits
+for a chain of windows along the ladder either. The samples have a fixed
+gauge (``--fixed-gauge``), so the frame is trivial and the asserted final
+values are physical (see ``../README.md``, "Real-time decoding with the block
+coordinator").
 
-Latency is measured as in the parent sweep, from the scheduled completion of
-the latest gadget a readout depended on to its arrival at the client. The
-left panel holds every readout (the final readouts are fewer than one in
-10,000 of them for W >= 2), the right panel only the final readouts. The
-first few tens of milliseconds of every shot deliver inputs late while the
-server starts the shot; they are a small tail of each 14 s shot.
+The error rates are 1e-3, 1e-4 and 1e-5, each with both decoders. A series
+stops after its first width with a mean latency above one second; a run whose
+first measured shot is already over one second ends there, and that shot
+stands for the width. Each width decodes five shots after one discarded warm-up shot: only the
+intermediate readouts matter here, over a million of them per shot at W=2, so
+the final readouts, a few per shot, are not shown. W=1 has no intermediate
+readouts and is skipped.
 
-The placement and host preparation are the timeline's: block coordinator on
-CPUs 0-7, replay threads on 8-10, other server threads on 11-23 (kept awake),
-the decoder pool on 24-46, jemalloc with background purging, and CPU 47 for
-everything else on the host (see ``../run-block-latency-timeline/run.py``).
+Each width's program is built with ``../generate_large_jit.py``. Its shots are
+sampled into an uncompressed file before decoding, so that neither sampling
+nor decompression limits the replay; a width whose six shots do not fit on the
+disk (W=1024, about 1.3 TB) gets as many as fit, and at least two. The static
+simulator replays them against a block-coordinator server in real time, as in
+the timeline. Latency is measured from the scheduled completion of the latest
+gadget a readout depended on to its arrival at the client. The first few tens
+of milliseconds of every shot deliver inputs late while the server starts the
+shot; they are a small tail of each 140 s shot.
+
+The server's placement and host preparation are the timeline's, so the two
+measure the same configuration: block coordinator on CPUs 0-7 (six workers,
+owner, planner), replay threads on 8-10, other server threads on 11-23 (kept
+awake), the decoder pool on 24-38, jemalloc with background purging, and CPU 47
+for everything else on the host (see ``../run-block-latency-timeline/run.py``).
+CPUs 39-46 hold the timeline's sampler and stay idle here; giving them to the
+pool did not change the latency. The configurations differ only once a run
+falls behind: here the coordinator holds up to 2^22 live gadgets, so that a run
+falling behind reports its latency instead of failing. A width falls behind
+when the coordinator's owner thread, which dispatches every decoder call,
+cannot keep up; adding workers or pool threads does not help.
 Every result and raw run stays in this folder, one ``p*/`` directory per error
 rate (git-ignored); only ``performance.png`` is tracked. Rerunning resumes
 after the last finished run.
@@ -59,8 +79,6 @@ HERE = Path(__file__).resolve().parent
 PARENT = HERE.parent
 sys.path.insert(0, str(PARENT))
 
-from study_utils import sampling_plan
-
 
 def load(name: str, path: Path):
     specification = importlib.util.spec_from_file_location(name, path)
@@ -73,21 +91,25 @@ def load(name: str, path: Path):
 timeline = load("block_latency_timeline_run", PARENT / "run-block-latency-timeline" / "run.py")
 figure = load("block_100us_plot", HERE / "plot.py")
 
-PROBABILITIES = (5e-4, 1e-4, 1e-5)
-SERIES_BY_PROBABILITY = {5e-4: ("block",)}
+PROBABILITIES = (1e-3, 1e-4, 1e-5)
 SERIES = {
     "block": {"label": "Block MWPM", "decoder": "mwpm", "config": {}},
     "block_mwpf": {"label": "Block MWPF c=10", "decoder": "mwpf", "config": {"cluster_node_limit": 10}},
 }
-LAYERS = 10_000
+LAYERS = 100_000
+FIRST_WIDTH = 2
 MAX_WIDTH = 1024
+SHOTS = 5
 BLOCK_SECONDS = 0.0007
 REGISTRATION_LEAD_SECONDS = 2 * BLOCK_SECONDS
 WARMUP_SHOTS = 1
 STOP_MEAN_MS = 1_000
 SAMPLE_SEED = 1
 SAMPLER_THREADS = 44
-POOL_CPUS = "24-46"
+POOL_CPUS = timeline.POOL_CPUS
+COORDINATOR_WORKERS = 6
+COORDINATOR_CPUS = timeline.COORDINATOR_CPUS
+SERVER_CPUS = timeline.SERVER_CPUS
 # Live gadgets the block coordinator holds. Its default, 2^16, ends a shot
 # that falls about three seconds behind at W=8 with an error rather than the
 # latency this sweep measures.
@@ -96,6 +118,8 @@ MEMORY_FRACTION = 0.85
 POLL_SECONDS = 2
 QUANTILES = 1_000
 LARGE_FILES = ("circuit.deq.jit.gz", "circuit.deq.bin.gz", "samples.b8")
+# Disk kept free beside the samples, for the next width's program and the results.
+DISK_MARGIN_BYTES = 40 << 30
 
 
 def log(message: str) -> None:
@@ -124,6 +148,7 @@ def generate(case: Path, width: int, probability: float, layers: int) -> dict:
                 "--width", str(width),
                 "--layers", str(layers),
                 "--block-seconds", str(BLOCK_SECONDS),
+                "--use-3aux", "--noise", "measurement", "--no-feedforward",
                 "--probability", str(probability),
                 "--static",
             ],
@@ -143,6 +168,7 @@ def sample(case: Path, shots: int) -> Path:
                 sys.executable, "-m", "deq.runtime", "sample-jit",
                 str(case / "program" / "circuit.deq.jit.gz"), str(partial),
                 "--shots", str(shots), "--seed", str(SAMPLE_SEED), "--threads", str(SAMPLER_THREADS),
+                "--fixed-gauge",
             ],
             check=True, stdout=output, stderr=subprocess.STDOUT,
             env={**os.environ, **timeline.ENVIRONMENT},
@@ -156,7 +182,7 @@ def overloaded_shot(log_file: Path) -> dict | None:
     for line in log_file.read_text(errors="replace").splitlines():
         if line.startswith("{") and '"shot"' in line and '"warmup":false' in line:
             shot = json.loads(line)
-            if max(shot["from_latest_input"]["mean_us"], shot["final"]["mean_us"]) > 1000 * STOP_MEAN_MS:
+            if shot["from_latest_input"]["mean_us"] > 1000 * STOP_MEAN_MS:
                 return shot
             return None
     return None
@@ -190,7 +216,7 @@ def measure(run: Path, program: Path, samples: Path, series: str, shots: int, ga
         }),
         "--coordinator", "block",
         "--coordinator-config", json.dumps(
-            {"worker_threads": 6, "cpus": timeline.COORDINATOR_CPUS, "slots": COORDINATOR_SLOTS}
+            {"worker_threads": COORDINATOR_WORKERS, "cpus": COORDINATOR_CPUS, "slots": COORDINATOR_SLOTS}
         ),
         "--controller", "static",
         "--controller-config", json.dumps({"filepath": str(program / "circuit.deq.bin.gz"), "stream_program": True}),
@@ -203,12 +229,12 @@ def measure(run: Path, program: Path, samples: Path, series: str, shots: int, ga
     stopped = None
     early = None
     started = time.monotonic()
-    with timeline.keep_awake(timeline.SERVER_CPUS), (run / "server.log").open("w") as server_log, (
+    with timeline.keep_awake(SERVER_CPUS), (run / "server.log").open("w") as server_log, (
         run / "rss.jsonl"
     ).open("w") as rss_log:
         decoding = subprocess.Popen(
             server, stdout=server_log, stderr=subprocess.STDOUT, env={**os.environ, **timeline.ENVIRONMENT}, cwd=run,
-            preexec_fn=lambda: os.sched_setaffinity(0, set(timeline.SERVER_CPUS)),
+            preexec_fn=lambda: os.sched_setaffinity(0, set(SERVER_CPUS)),
         )
         try:
             while decoding.poll() is None:
@@ -274,11 +300,12 @@ def point(series: str, width: int, shots: int, summary: dict | None, run: Path) 
         return {**result, "stopped": json.loads((run / "stopped.json").read_text())}
     if summary.get("stopped_after_first_shot"):
         result["shots"] = 1
-    everything = summary["from_latest_input"]
-    intermediate = everything if width > 1 else {"samples": 0}
     return {
         **result,
-        "populations": {"intermediate": population(intermediate), "final": population(summary["final"])},
+        "populations": {
+            "intermediate": population(summary["from_latest_input"]),
+            "final": population(summary["final"]),
+        },
         "logical_error_shots": summary["logical_error_shots"],
         "peak_rss_gib": summary["peak_rss_gib"],
         "wall_seconds": summary["wall_seconds"],
@@ -286,11 +313,17 @@ def point(series: str, width: int, shots: int, summary: dict | None, run: Path) 
 
 
 def overloaded(result: dict) -> bool:
-    if "stopped" in result:
-        return True
-    return any(
-        group["mean_ms"] is not None and group["mean_ms"] > STOP_MEAN_MS for group in result["populations"].values()
-    )
+    return "stopped" in result or result["populations"]["intermediate"]["mean_ms"] > STOP_MEAN_MS
+
+
+def planned_shots(case: Path, program: dict) -> int:
+    """Shots to sample at this width: ``SHOTS`` after the warm-up, or as many as the disk holds."""
+    shot_bytes = -(-program["measurements"] // 8)
+    fitting = (shutil.disk_usage(case).free - DISK_MARGIN_BYTES) // shot_bytes
+    shots = min(SHOTS + WARMUP_SHOTS, fitting)
+    if shots < WARMUP_SHOTS + 1:
+        raise RuntimeError(f"{case}: the disk holds no measured shot of {shot_bytes / 1e9:.0f} GB")
+    return shots
 
 
 def evaluate(probability: float, layers: int, max_width: int, keep_files: bool) -> None:
@@ -305,10 +338,7 @@ def evaluate(probability: float, layers: int, max_width: int, keep_files: bool) 
             "layers": layers,
             "block_seconds": BLOCK_SECONDS,
             "program_seconds": program_seconds(layers),
-            "series": [
-                {"key": key, "label": SERIES[key]["label"]}
-                for key in SERIES_BY_PROBABILITY.get(probability, tuple(SERIES))
-            ],
+            "series": [{"key": key, "label": value["label"]} for key, value in SERIES.items()],
             "points": [],
         }
     )
@@ -320,15 +350,20 @@ def evaluate(probability: float, layers: int, max_width: int, keep_files: bool) 
         for series in document["series"]
         if not any(overloaded(item) for item in document["points"] if item["series"] == series["key"])
     ]
-    width = 1
+    width = FIRST_WIDTH
     while width <= max_width and active:
         pending = [key for key in active if (key, width) not in done]
         if pending:
             case = root / f"w{width}"
-            plan = sampling_plan([width], layers)[0]
-            shots = plan["shots"] + WARMUP_SHOTS
-            log(f"p={probability:g} W={width}: generating {layers} layers and sampling {shots} shots")
+            log(f"p={probability:g} W={width}: generating {layers} layers")
             program = generate(case, width, probability, layers)
+            samples = case / "program" / "samples.b8"
+            shots = (
+                samples.stat().st_size // -(-program["measurements"] // 8)
+                if samples.exists()
+                else planned_shots(case, program)
+            )
+            log(f"p={probability:g} W={width}: sampling {shots} shots")
             samples = sample(case, shots)
             log(
                 f"p={probability:g} W={width}: {program['cnots']} CNOTs per shot, "
