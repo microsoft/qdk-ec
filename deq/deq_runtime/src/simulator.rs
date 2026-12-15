@@ -141,28 +141,25 @@ pub enum DynSimulator {
 
 impl DynSimulator {
     #[cfg(feature = "cli")]
-    pub async fn start(self, endpoint: tonic::transport::Endpoint, shutdown_signal: Sender<()>) {
+    pub async fn start(
+        self,
+        controller: crate::controller::ControllerClient,
+        shutdown_signal: Sender<()>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         match self {
             DynSimulator::None => {
                 let _ = std::mem::ManuallyDrop::new(shutdown_signal);
-                let _ = endpoint;
+                let _ = controller;
+                Ok(())
             }
             #[cfg(feature = "simulator")]
-            DynSimulator::Static(simulator) => {
-                simulator.start(endpoint, shutdown_signal).await;
-            }
+            DynSimulator::Static(simulator) => simulator.start(controller, shutdown_signal).await,
             #[cfg(feature = "simulator")]
-            DynSimulator::JitStatic(simulator) => {
-                simulator.start(endpoint, shutdown_signal).await;
-            }
+            DynSimulator::JitStatic(simulator) => simulator.start(controller, shutdown_signal).await,
             #[cfg(feature = "simulator")]
-            DynSimulator::Preselect(simulator) => {
-                simulator.start(endpoint, shutdown_signal).await;
-            }
+            DynSimulator::Preselect(simulator) => simulator.start(controller, shutdown_signal).await,
             #[cfg(all(feature = "simulator", feature = "python"))]
-            DynSimulator::Python(simulator) => {
-                simulator.start(endpoint, shutdown_signal).await;
-            }
+            DynSimulator::Python(simulator) => simulator.start(controller, shutdown_signal).await,
         }
     }
 }

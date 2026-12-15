@@ -121,6 +121,9 @@ pub struct DelayBatch {
 }
 
 /// Run the common simulation loop with the given decoder client.
+///
+/// # Errors
+/// Returns client initialization/reset failures after shutdown and trace flushing.
 #[cfg(feature = "simulator")]
 pub async fn run_simulation_loop<C: DecoderClient>(
     config: &CommonSimulatorConfig,
@@ -129,12 +132,12 @@ pub async fn run_simulation_loop<C: DecoderClient>(
     client: &mut C,
     shutdown: Sender<()>,
     rhai_engine: &crate::simulator::rhai_assert::RhaiAssertEngine,
-) {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Initialize the client
     if let Err(e) = client.initialize().await {
         eprintln!("Failed to initialize client: {e}");
         shutdown.send(()).unwrap();
-        return;
+        return Err(e);
     }
 
     let mut max_shots = if config.shots == 0 { usize::MAX } else { config.shots };
@@ -177,7 +180,7 @@ pub async fn run_simulation_loop<C: DecoderClient>(
     let mut logical_errors = 0;
     let mut failed_shots = 0;
     let mut interrupted = false;
-    let mut reset_failed = false;
+    let mut reset_error = None;
     let simulator_name = client.simulator_name();
     let mut trace_output = config.simulator_trace_output.as_ref().map(|path| {
         std::io::BufWriter::new(
@@ -292,7 +295,7 @@ pub async fn run_simulation_loop<C: DecoderClient>(
         span.add_event(Event::new("reset"));
         if let Err(e) = client.reset().await {
             eprintln!("Failed to reset client: {e}");
-            reset_failed = true;
+            reset_error = Some(e);
             break;
         }
 
@@ -330,7 +333,7 @@ pub async fn run_simulation_loop<C: DecoderClient>(
     }
 
     // Print summary
-    let status = if reset_failed {
+    let status = if reset_error.is_some() {
         "Failed"
     } else if interrupted {
         "Interrupted"
@@ -404,6 +407,7 @@ pub async fn run_simulation_loop<C: DecoderClient>(
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
     shutdown.send(()).unwrap();
+    reset_error.map_or(Ok(()), Err)
 }
 
 #[cfg(feature = "simulator")]
@@ -854,7 +858,8 @@ mod tests {
             shutdown,
             &engine,
         )
-        .await;
+        .await
+        .unwrap();
         receiver.await.unwrap();
         assert_eq!((client.attempts, client.resets), (6, 6));
         let trace = SimulatorTrace::decode(std::fs::read(output.path()).unwrap().as_slice()).unwrap();
