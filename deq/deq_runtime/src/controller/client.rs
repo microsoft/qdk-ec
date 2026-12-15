@@ -266,31 +266,53 @@ mod tests {
                 if kind == "static" {
                     let mut client = controller.static_controller().await.unwrap();
                     client.reset().await.unwrap();
-                    results.push(
-                        client
-                            .decode_gadgets(Outcomes {
-                                outcomes: measurements,
-                                ..Default::default()
-                            })
-                            .await
-                            .unwrap(),
-                    );
+                    let readouts = client
+                        .decode_gadgets(Outcomes {
+                            outcomes: measurements,
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(readouts.iter().map(|readout| readout.gid).collect::<Vec<_>>(), [1]);
+                    results.push(readouts);
                 } else {
                     let mut client = controller.jit_controller().await.unwrap();
                     client.reset(ResetRequest::default()).await.unwrap();
-                    let gid = client.execute(instruction.clone()).await.unwrap().id;
+                    let first = client.execute(instruction.clone()).await.unwrap().id;
+                    let mut second_instruction = instruction.clone();
+                    second_instruction.gadget.as_mut().unwrap().gid = 2;
+                    let second = client.execute(second_instruction).await.unwrap().id;
+                    let stats = client.get_memory_stats().await.unwrap();
+                    assert_eq!((stats.gadget_types, stats.jit_gadgets), (1, 2));
                     let mut decoding = client.duplicate().await.unwrap();
-                    results.push(vec![
+                    let mut readouts = vec![
                         decoding
                             .decode(Outcomes {
-                                gid,
-                                outcomes: measurements,
+                                gid: first,
+                                outcomes: measurements.clone(),
                                 ..Default::default()
                             })
                             .await
                             .unwrap(),
-                    ]);
-                    client.get_memory_stats().await.unwrap();
+                    ];
+                    readouts.extend(
+                        decoding
+                            .batch_decode(BatchOutcomes {
+                                outcomes: vec![Outcomes {
+                                    gid: second,
+                                    outcomes: measurements,
+                                    ..Default::default()
+                                }],
+                            })
+                            .await
+                            .unwrap()
+                            .readouts,
+                    );
+                    assert_eq!(
+                        readouts.iter().map(|readout| readout.gid).collect::<Vec<_>>(),
+                        [first, second]
+                    );
+                    results.push(readouts);
                 }
             }
             assert_eq!(results[0], results[1], "{kind} transport changed the reply");
