@@ -320,7 +320,10 @@ mod tests {
         crate::misc::fastrace::set_reporter(reporter, fastrace::collector::Config::default());
         let mut pending = 2;
         let mut future = TracedPolls {
-            future: Box::pin(std::future::poll_fn(move |_| {
+            future: Box::pin(std::future::poll_fn(move |context| {
+                if pending == 2 {
+                    context.waker().wake_by_ref();
+                }
                 if pending == 0 {
                     Poll::Ready(())
                 } else {
@@ -355,9 +358,11 @@ mod tests {
         };
         assert_eq!(values("first_poll_offset_ns").len(), 1);
         assert_eq!(values("polls"), ["3"]);
-        assert_eq!(values("wake_calls"), ["2"]);
+        assert_eq!(values("wake_calls"), ["3"]);
+        assert_eq!(values("self_wake_calls"), ["1"]);
         assert_eq!(values("wake_polls"), ["2"]);
         assert_eq!(values("completed"), ["true"]);
         assert!(values("wake_delay_ns")[0].parse::<u128>().unwrap() >= 4_000_000);
+        assert!(values("self_wake_delay_ns")[0].parse::<u128>().unwrap() >= 2_000_000);
     }
 }
