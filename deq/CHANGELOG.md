@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `extension-module` feature; maturin builds extension modules without it.
   The runtime now builds and tests with `--all-features`.
 
+### Fixed
+- Program Stim export maps `E`/`ELSE_CORRELATED_ERROR` loss targets (`L<q>`)
+  through each gadget's qubit map, so correlated loss no longer strikes the
+  gadget-local qubit index. Exports without simulated loss (`--detectors` or the
+  `none` loss model) drop only those targets, keeping Pauli targets and chain
+  probabilities.
+
 ## [0.8.0] - 2026-11-18
 
 ### Changed
