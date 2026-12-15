@@ -4,6 +4,7 @@ use hashbrown::{HashMap, HashSet};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 #[cfg(feature = "cli")]
 use structdoc::StructDoc;
 use tokio::sync::Mutex;
@@ -39,6 +40,9 @@ pub struct NaiveCoordinator {
     pub next_gid: AtomicU64,
     pub next_cid: AtomicU64,
     pub next_eid: AtomicU64,
+    /// This coordinator's own `Arc`, set by [`Self::into_shared`], so that
+    /// `DecodeBatch` can stream decodes that outlive the call.
+    this: Weak<Self>,
 }
 
 impl NaiveCoordinator {
@@ -54,12 +58,40 @@ impl NaiveCoordinator {
             next_gid: AtomicU64::new(id_bias),
             next_cid: AtomicU64::new(id_bias),
             next_eid: AtomicU64::new(id_bias),
+            this: Weak::new(),
         }
+    }
+
+    /// Share the coordinator; `DecodeBatch` requires it.
+    #[must_use]
+    pub fn into_shared(self) -> Arc<Self> {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
+            ..self
+        })
     }
 }
 
 #[tonic::async_trait]
 impl coordinator::coordinator_server::Coordinator for NaiveCoordinator {
+    type DecodeBatchStream = crate::coordinator::ReadoutStream;
+
+    async fn execute_batch(
+        &self,
+        request: Request<crate::coordinator::InstructionBatch>,
+    ) -> Result<Response<crate::coordinator::ExecuteBatchResponse>, Status> {
+        crate::coordinator::execute_each(self, request.into_inner()).await
+    }
+
+    async fn decode_batch(
+        &self,
+        request: Request<crate::coordinator::OutcomesBatch>,
+    ) -> Result<Response<Self::DecodeBatchStream>, Status> {
+        crate::coordinator::decode_each(&self.this, request.into_inner(), |coordinator, outcomes| async move {
+            coordinator::coordinator_server::Coordinator::decode(coordinator.as_ref(), Request::new(outcomes)).await
+        })
+    }
+
     async fn get_memory_stats(&self, _request: Request<()>) -> Result<Response<coordinator::MemoryStats>, Status> {
         Ok(Response::new(coordinator::MemoryStats {
             gadget_types: self.gadget_types.lock().await.len() as u64,

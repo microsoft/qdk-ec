@@ -23,6 +23,24 @@ use tonic::{Request, Response, Status};
 
 #[tonic::async_trait]
 impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
+    type DecodeBatchStream = crate::coordinator::ReadoutStream;
+
+    async fn execute_batch(
+        &self,
+        request: Request<crate::coordinator::InstructionBatch>,
+    ) -> Result<Response<crate::coordinator::ExecuteBatchResponse>, Status> {
+        crate::coordinator::execute_each(self, request.into_inner()).await
+    }
+
+    async fn decode_batch(
+        &self,
+        request: Request<crate::coordinator::OutcomesBatch>,
+    ) -> Result<Response<Self::DecodeBatchStream>, Status> {
+        crate::coordinator::decode_each(&self.this, request.into_inner(), |coordinator, outcomes| async move {
+            coordinator.decode(Request::new(outcomes)).await
+        })
+    }
+
     async fn get_memory_stats(&self, _request: Request<()>) -> Result<Response<coordinator::MemoryStats>, Status> {
         let port_types = self.port_types.read().await.len() as u64;
         let gadget_types = self.gadget_types.read().await.len() as u64;

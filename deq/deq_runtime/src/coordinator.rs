@@ -71,6 +71,49 @@ pub use loss_handler::{EnvelopeReweightPolicy, LossHandler, LossStrategy, Reweig
 
 mod forced_gap_handler;
 
+/// The readouts of a `DecodeBatch` call, one message per gadget.
+pub type ReadoutStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Readouts, Status>> + Send + 'static>>;
+
+/// Execute a batch in order, retaining instructions accepted before the first error.
+pub(crate) async fn execute_each<C: coordinator_server::Coordinator>(
+    coordinator: &C,
+    batch: InstructionBatch,
+) -> Result<tonic::Response<ExecuteBatchResponse>, Status> {
+    let mut ids = Vec::with_capacity(batch.instructions.len());
+    for instruction in batch.instructions {
+        ids.push(coordinator.execute(Request::new(instruction)).await?.into_inner().id);
+    }
+    Ok(tonic::Response::new(ExecuteBatchResponse { ids }))
+}
+
+/// Decode gadgets concurrently, terminating and releasing pending calls on the first error.
+pub(crate) fn decode_each<C, F>(
+    this: &std::sync::Weak<C>,
+    batch: OutcomesBatch,
+    decode: impl Fn(Arc<C>, Outcomes) -> F,
+) -> Result<tonic::Response<ReadoutStream>, Status>
+where
+    F: std::future::Future<Output = Result<tonic::Response<Readouts>, Status>> + Send + 'static,
+{
+    use futures_util::StreamExt as _;
+    let coordinator = this
+        .upgrade()
+        .ok_or_else(|| Status::failed_precondition("DecodeBatch needs a coordinator created through into_shared"))?;
+    let readouts = batch
+        .outcomes
+        .into_iter()
+        .map(|outcomes| {
+            let decoding = decode(Arc::clone(&coordinator), outcomes);
+            async move { decoding.await.map(tonic::Response::into_inner) }
+        })
+        .collect::<futures_util::stream::FuturesUnordered<_>>();
+    let responses = futures_util::stream::try_unfold(readouts, |mut pending| async move {
+        let next = pending.next().await.transpose()?;
+        Ok(next.map(|readouts| (readouts, pending)))
+    });
+    Ok(tonic::Response::new(Box::pin(responses)))
+}
+
 /// One solving problem and one ready preparation per worker; input waits do not consume this budget.
 const READY_PROBLEMS_PER_WORKER: usize = 2;
 
@@ -166,14 +209,12 @@ impl CoordinatorType {
         gap_decoder: Option<DynDecoder>,
     ) -> DynCoordinator {
         match self {
-            Self::Naive => DynCoordinator::Naive(Arc::new(NaiveCoordinator::new(config))),
-            Self::Monolithic => DynCoordinator::Monolithic(Arc::new(MonolithicCoordinator::with_gap_decoder(
-                config,
-                decoder,
-                gap_decoder,
-            ))),
+            Self::Naive => DynCoordinator::Naive(NaiveCoordinator::new(config).into_shared()),
+            Self::Monolithic => DynCoordinator::Monolithic(
+                MonolithicCoordinator::with_gap_decoder(config, decoder, gap_decoder).into_shared(),
+            ),
             Self::Window => {
-                DynCoordinator::Window(Arc::new(WindowCoordinator::with_gap_decoder(config, decoder, gap_decoder)))
+                DynCoordinator::Window(WindowCoordinator::with_gap_decoder(config, decoder, gap_decoder).into_shared())
             }
         }
     }
@@ -201,7 +242,7 @@ pub enum DynCoordinator {
 }
 
 impl DynCoordinator {
-    pub fn inner(&self) -> Arc<dyn coordinator_server::Coordinator> {
+    pub fn inner(&self) -> Arc<dyn coordinator_server::Coordinator<DecodeBatchStream = ReadoutStream>> {
         match self {
             DynCoordinator::None => panic!("DynCoordinator::None has no inner coordinator"),
             DynCoordinator::Naive(v) => v.clone(),
@@ -337,11 +378,55 @@ impl CoordinatorClient {
         })
         .map(|v| v.into_inner())
     }
+
+    /// Execute instructions in order and return their IDs.
+    ///
+    /// # Errors
+    /// Returns the coordinator's status for the first rejected instruction.
+    pub async fn execute_batch(&self, instructions: Vec<crate::bin::Instruction>) -> Result<Vec<u64>, Status> {
+        let request = Request::new(InstructionBatch { instructions });
+        (match self {
+            #[cfg(feature = "cli")]
+            CoordinatorClient::Remote(client) => client.clone().execute_batch(request).await,
+            CoordinatorClient::Local(local) => local.inner().execute_batch(request).await,
+        })
+        .map(|response| response.into_inner().ids)
+    }
+
+    /// Decode gadgets and stream each response as it finishes.
+    ///
+    /// The local call is polled immediately; pending network calls proceed as
+    /// the returned stream is polled. The first error terminates the stream;
+    /// results not yet delivered are not guaranteed.
+    pub async fn decode_batch(&self, outcomes: Vec<Outcomes>) -> ReadoutStream {
+        use futures_util::TryStreamExt as _;
+        let client = self.clone();
+        let mut call = Box::pin(async move {
+            let request = Request::new(OutcomesBatch { outcomes });
+            match client {
+                #[cfg(feature = "cli")]
+                CoordinatorClient::Remote(mut client) => client
+                    .decode_batch(request)
+                    .await
+                    .map(|response| -> ReadoutStream { Box::pin(response.into_inner()) }),
+                CoordinatorClient::Local(local) => {
+                    local.inner().decode_batch(request).await.map(tonic::Response::into_inner)
+                }
+            }
+        });
+        match tokio::task::unconstrained(futures_util::future::poll_immediate(&mut call)).await {
+            Some(Ok(readouts)) => readouts,
+            Some(Err(status)) => Box::pin(futures_util::stream::once(std::future::ready(Err(status)))),
+            None => Box::pin(futures_util::stream::once(call).try_flatten()),
+        }
+    }
 }
 
 #[cfg(any(feature = "cli", feature = "simulator"))]
 impl Readouts {
     /// Concatenate per-gadget readouts and accumulate their decoding statistics.
+    /// The aggregated `latest_input_gid` is the maximum reported ID; it has
+    /// temporal meaning only when gadget IDs increase chronologically.
     ///
     /// # Errors
     /// Returns an internal status if a gadget response contains no readout vector.
@@ -363,7 +448,13 @@ impl Readouts {
             result.syndrome_count += gadget.syndrome_count;
             result.correction_count += gadget.correction_count;
             result.correction_weight += gadget.correction_weight;
+            result.latest_input_gid = result.latest_input_gid.max(gadget.latest_input_gid);
         }
+
         Ok(result)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/coordinator_test.rs"]
+mod tests;
