@@ -51,15 +51,22 @@ async fn reset_waits_for_a_returned_solver_until_it_is_cached_or_cancelled() {
             .into_inner()
             .hid;
         let graph = decoder.loaded.read().await[&handle].clone();
-        let (release, release_rx) = mpsc::channel();
-        let solving = Box::pin(decoder.executor.run(decoder.job(graph, "decoder_job", true), move |_, _| {
-            release_rx.recv().unwrap();
+        let (started, solver_started) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let mut solving = Box::pin(decoder.executor.run(decoder.job(graph, "decoder_job", true), move |_, _| {
+            started.send(()).unwrap();
+            released.recv().unwrap();
             Ok(())
         }));
+        // The worker blocks before returning a result, so the first poll cannot complete.
+        assert!(solving.as_mut().now_or_never().is_none());
+        solver_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        release.send(()).unwrap();
         let (finished, idle) = mpsc::channel();
         rayon(&decoder).pool().spawn(move || finished.send(()).unwrap());
         idle.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(*decoder.in_flight().borrow(), 1);
+        assert_eq!(idle_solvers(&decoder, handle).await, 0);
 
         let mut resetting = Box::pin(decoder.reset(Request::new(blackbox_decoder::ResetRequest {
             reset_hypergraphs: true,
@@ -68,9 +75,7 @@ async fn reset_waits_for_a_returned_solver_until_it_is_cached_or_cancelled() {
         assert!(resetting.as_mut().now_or_never().is_none());
         if cancel {
             drop(solving);
-            let _ = release.send(());
         } else {
-            release.send(()).unwrap();
             solving.await.unwrap();
             assert_eq!(idle_solvers(&decoder, handle).await, 1);
         }
