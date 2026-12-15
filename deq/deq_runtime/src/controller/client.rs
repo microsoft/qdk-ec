@@ -266,14 +266,24 @@ mod tests {
                 if kind == "static" {
                     let mut client = controller.static_controller().await.unwrap();
                     client.reset().await.unwrap();
-                    let readouts = client
+                    let mut readouts = client
                         .decode_gadgets(Outcomes {
-                            outcomes: measurements,
+                            outcomes: measurements.clone(),
                             ..Default::default()
                         })
                         .await
                         .unwrap();
                     assert_eq!(readouts.iter().map(|readout| readout.gid).collect::<Vec<_>>(), [1]);
+                    client.reset().await.unwrap();
+                    let gathered = client
+                        .decode(Outcomes {
+                            outcomes: measurements,
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap();
+                    assert_ne!(gathered, Readouts::default());
+                    readouts.push(gathered);
                     results.push(readouts);
                 } else {
                     let mut client = controller.jit_controller().await.unwrap();
