@@ -219,6 +219,38 @@ fn timing_properties_survive_an_overflowing_event_queue() {
 
 #[cfg(feature = "cli")]
 #[test]
+fn root_traces_require_both_the_caller_and_a_reporter() {
+    const CHILD: &str = "DEQ_WORKER_TRACE_ROOT_GATES";
+    if std::env::var_os(CHILD).is_some() {
+        assert!(!WorkerTrace::root("no_reporter", true).is_active());
+        crate::misc::fastrace::set_reporter(
+            fastrace::collector::TestReporter::new().0,
+            fastrace::collector::Config::default(),
+        );
+        assert!(!WorkerTrace::root("disabled", false).is_active());
+        assert!(WorkerTrace::root("enabled", true).is_active());
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "decoder::worker_trace::tests::root_traces_require_both_the_caller_and_a_reporter",
+        ])
+        .env(CHILD, "1")
+        .env("DEQ_TRACE_MODE", "full")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child exited with {}:\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[cfg(feature = "cli")]
+#[test]
 fn pipeline_sampling_selects_about_one_gadget_in_the_sample_rate() {
     let gadgets = 64 * PIPELINE_SAMPLE_RATE;
     let sampled = (0..gadgets).filter(|&gid| sampled_pipeline_gid(gid)).count();
