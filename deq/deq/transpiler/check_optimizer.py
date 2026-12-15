@@ -412,19 +412,18 @@ def reduce_physical_cosets(
     resolve to the lowest measurement index.
     """
     physical_count = ov_start - input_virtual_count
-    physical_donors = [
-        (members, parity)
+    physical_donor_rows = [
+        [idx - input_virtual_count for idx in members]
+        + ([physical_count] if parity else [])
         for members, parity in donors
         if members
         and all(input_virtual_count <= idx < ov_start for idx in members)
     ]
-    if not physical_donors:
+    if not physical_donor_rows:
         return
 
-    matrix = checks_to_bitmatrix(
-        physical_donors,
-        physical_count + 1,
-        col_of=lambda idx: idx - input_virtual_count,
+    matrix = BitMatrix.from_sparse_rows(
+        physical_donor_rows, len(physical_donor_rows), physical_count + 1
     )
     matrix.echelonize()
 

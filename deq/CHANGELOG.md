@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gadget-local qubit index. Exports without simulated loss (`--detectors` or the
   `none` loss model) drop only those targets, keeping Pauli targets and chain
   probabilities.
+- The default `auto` check basis no longer folds dense combinations of
+  redundant stabilizer measurements into time-like and output checks.
+  Gadgets that measure more checks than the code's independent stabilizers,
+  such as high-rate bivariate bicycle codes, could leave checks with dozens of
+  measurements, inflating logical error rates and slowing decoding. The
+  per-check RREF reduction now runs on the checks it was meant to cover.
 
 ## [0.8.0] - 2026-11-18
 
