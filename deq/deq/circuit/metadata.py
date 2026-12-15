@@ -12,6 +12,15 @@ from google.protobuf.struct_pb2 import Struct
 MetadataValue = Union[None, bool, str, int, float, list["MetadataValue"], dict[str, "MetadataValue"]]
 METADATA_DECORATORS = frozenset({"METADATA", "METADATA_OVERRIDE"})
 COMPILER_METADATA_KEYS = frozenset({"loss_strategy", "private_gadgets"})
+_UNQUOTED_INTEGER_ERROR = "@METADATA integers beyond 2**53 must be quoted to preserve precision"
+
+
+def _binary64(value: float) -> float:
+    # Every binary64 value beyond 2**53 is integral, so it must satisfy the
+    # integer rule or a later round-trip through source text rejects it.
+    if abs(value) > 2**53:
+        raise ValueError(_UNQUOTED_INTEGER_ERROR)
+    return value
 
 
 def _value(value: object) -> MetadataValue:
@@ -22,18 +31,18 @@ def _value(value: object) -> MetadataValue:
             raise ValueError("@METADATA requires finite JSON-compatible values")
         if value == value.to_integral_value():
             if value.copy_abs() > 2**53:
-                raise ValueError("@METADATA integers beyond 2**53 must be quoted to preserve precision")
+                raise ValueError(_UNQUOTED_INTEGER_ERROR)
             return int(value)
         converted = float(value)
         if not math.isfinite(converted) or (value != 0 and converted == 0):
             raise ValueError("@METADATA number is outside the finite binary64 range")
-        return converted
+        return _binary64(converted)
     if isinstance(value, int):
         if abs(value) > 2**53:
-            raise ValueError("@METADATA integers beyond 2**53 must be quoted to preserve precision")
+            raise ValueError(_UNQUOTED_INTEGER_ERROR)
         return value
     if isinstance(value, float) and math.isfinite(value):
-        return value
+        return _binary64(value)
     if isinstance(value, list):
         return [_value(item) for item in value]
     if isinstance(value, dict) and all(isinstance(key, str) for key in value):

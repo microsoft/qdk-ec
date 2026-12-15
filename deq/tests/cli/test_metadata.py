@@ -391,6 +391,7 @@ PROGRAM Main { REPEAT 2 { A() B() } }
     '@METADATA(key=9007199254740993)',
     '@METADATA(key={"nested": 9007199254740993})',
     '@METADATA(key=9007199254740993.0)',
+    '@METADATA(key=9007199254740993.5)',
     '@METADATA(key={"nested": 1e999})',
     '@METADATA(key={"nested": 1e-999})',
     '@METADATA(key=1) @METADATA(key=2)',
@@ -399,6 +400,15 @@ PROGRAM Main { REPEAT 2 { A() B() } }
 def test_invalid_metadata_is_not_silently_discarded(annotation):
     with pytest.raises((ValueError, SyntaxError), match="METADATA"):
         parse(f"{annotation} GADGET G {{ R 0 M 0 }}")
+
+
+def test_accepted_metadata_numbers_survive_inheritance():
+    from deq.circuit.metadata import inherited_decorators, metadata_from
+
+    gadget = parse("@METADATA(edge=9007199254740992.5, small=0.1) GADGET G { R 0 M 0 }").definitions[0]
+    values = metadata_from(gadget.decorators)
+    assert values == {"edge": 2.0**53, "small": 0.1}
+    assert metadata_from(inherited_decorators([], values)) == values
 
 
 @pytest.mark.parametrize("key", ["loss_strategy", "private_gadgets"])
