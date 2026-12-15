@@ -10,7 +10,22 @@ use rand::{RngExt, SeedableRng};
 use sorted_iter::SortedIterator;
 use sorted_iter::assume::AssumeSortedByItemExt;
 use std::collections::{BTreeMap, HashSet};
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::str::FromStr;
+
+#[test]
+fn matrix_hashing_uses_shape_and_contents() {
+    let hasher = BuildHasherDefault::<DefaultHasher>::default();
+    let zero = AlignedBitMatrix::zeros(1, 65);
+    let zero_hash = hasher.hash_one(&zero);
+    assert_ne!(zero_hash, hasher.hash_one(AlignedBitMatrix::zeros(2, 65)));
+
+    for column in [0, 64] {
+        let mut matrix = zero.clone();
+        matrix.set((0, column), true);
+        assert_ne!(zero_hash, hasher.hash_one(matrix), "column {column}");
+    }
+}
 
 #[test]
 fn matrix_hashing_uses_logical_row_order() {

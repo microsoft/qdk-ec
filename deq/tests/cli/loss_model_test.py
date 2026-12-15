@@ -4,6 +4,7 @@ import pickle
 from pathlib import Path
 
 import pytest
+import stim
 from google.protobuf.json_format import MessageToDict
 
 import deq.proto.deq_jit_pb2 as jit_pb
@@ -50,6 +51,44 @@ GADGET Meas {
 PROGRAM Run {
     Prep 0
     Meas 0
+}
+"""
+
+
+# The ancilla's local index 2 collides with the second wire's physical qubit 2,
+# so its loss targets must follow the gadget's qubit map to physical qubit 4.
+_CORRELATED_LOSS_PROGRAM_SOURCE = """
+CODE Rep2 [[2,1,1]] {
+    LOGICAL X0*X1 Z0
+    STABILIZER Z0*Z1
+}
+GADGET PreparePairs {
+    R 0 1 2 3
+    H 0 2
+    CX 0 1 2 3
+    OUTPUT Rep2 0 1
+    OUTPUT Rep2 2 3
+}
+GADGET MeasureAncilla {
+    INPUT Rep2 0 1
+    R 2
+    E(0.5) L2
+    ELSE_CORRELATED_ERROR(0.25) L2 Z0
+    ELSE_CORRELATED_ERROR(0.1) X1
+    CX 0 2 1 2
+    M 2
+    OUTPUT Rep2 0 1
+}
+GADGET Measure {
+    INPUT Rep2 0 1
+    M 0 1
+    READOUT M0
+}
+PROGRAM Run {
+    PreparePairs OUT(0 1)
+    MeasureAncilla IN(0) OUT(0)
+    Measure IN(0)
+    Measure IN(1)
 }
 """
 
@@ -290,6 +329,58 @@ def test_platform_loss_model_keeps_loss_error_in_stim(tmp_path: Path) -> None:
     stim_text = (tmp_path / "program.stim").read_text(encoding="utf-8")
 
     assert "LOSS_ERROR(0.1)" in stim_text
+
+
+@pytest.mark.parametrize(
+    ("loss_model", "detectors", "expected"),
+    [
+        (
+            "neutral-atom",
+            False,
+            [
+                "E(0.5) L4",
+                "ELSE_CORRELATED_ERROR(0.25) L4 Z0",
+                "ELSE_CORRELATED_ERROR(0.1) X1",
+            ],
+        ),
+        (
+            "none",
+            False,
+            ["E(0.5)", "ELSE_CORRELATED_ERROR(0.25) Z0", "ELSE_CORRELATED_ERROR(0.1) X1"],
+        ),
+        (
+            "neutral-atom",
+            True,
+            ["E(0.5)", "ELSE_CORRELATED_ERROR(0.25) Z0", "ELSE_CORRELATED_ERROR(0.1) X1"],
+        ),
+    ],
+)
+def test_correlated_loss_targets_follow_the_program_qubit_map(
+    tmp_path: Path, loss_model: str, detectors: bool, expected: list[str]
+) -> None:
+    source = tmp_path / "program.deq"
+    output = tmp_path / "program.deq.jit"
+    source.write_text(_CORRELATED_LOSS_PROGRAM_SOURCE, encoding="utf-8")
+
+    transpile(
+        str(source),
+        out=str(output),
+        program="Run",
+        jobs=1,
+        loss_model=loss_model,
+        skip_mako_warning=True,
+        detectors=detectors,
+    )
+    stim_text = (tmp_path / "program.stim").read_text(encoding="utf-8")
+
+    assert "# qubit map (local->physical): 0->0, 1->1, 2->4" in stim_text
+    assert [
+        line
+        for line in stim_text.splitlines()
+        if line.startswith(("E(", "ELSE_CORRELATED_ERROR("))
+    ] == expected
+    if expected[0] == "E(0.5)":
+        assert stim.Circuit(stim_text).num_qubits == 5
 
 
 def test_none_loss_model_annotates_without_loss_statements(tmp_path: Path) -> None:

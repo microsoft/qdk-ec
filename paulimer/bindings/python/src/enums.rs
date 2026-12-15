@@ -3,7 +3,7 @@ use paulimer::UnitaryOp;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-#[pyclass(eq, eq_int, str, name = "UnitaryOpcode", module = "paulimer")]
+#[pyclass(eq, eq_int, str, name = "UnitaryOpcode", module = "paulimer", from_py_object)]
 #[derive(PartialEq, Clone, FromStr, Display, TryInto)]
 pub enum PyUnitaryOp {
     I = UnitaryOp::I as isize,

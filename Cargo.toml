@@ -11,9 +11,6 @@ members = [
     "deq/deq_decoder_abi/reference_plugin",
     "deq/deqagram",
     "deq/deqagram/bindings/python",
-    "qodec",
-    "qodec/bindings/python",
-    "qodec/bindings/c",
 ]
 default-members = [
     "binar",
@@ -21,8 +18,8 @@ default-members = [
     "pauliverse",
     "deq/deq_runtime",
     "deq/deqagram",
-    "qodec",
 ]
+exclude = ["qodec"]
 resolver = "2"
 
 [profile.release]

@@ -221,7 +221,11 @@ impl StaticSimulator {
     /// Panics if the static controller cannot be reached, or for Python
     /// PROGRAM sampling without the local controller.
     #[cfg(feature = "cli")]
-    pub async fn start(mut self, controller: crate::controller::ControllerClient, shutdown: Sender<()>) {
+    pub async fn start(
+        mut self,
+        controller: crate::controller::ControllerClient,
+        shutdown: Sender<()>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if let Some(samples) = &self.config.samples_filepath {
             let config = &self.config;
             let replay = replay::ReplayConfig {
@@ -246,7 +250,7 @@ impl StaticSimulator {
                 schedule_window: config.schedule_window,
             };
             replay::run(replay, controller, shutdown).await;
-            return;
+            return Ok(());
         }
         let client = controller
             .static_controller()
@@ -304,7 +308,7 @@ impl StaticSimulator {
             shutdown,
             &rhai_engine,
         )
-        .await;
+        .await
     }
 }
 

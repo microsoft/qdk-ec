@@ -4,7 +4,6 @@
 //! This allows simulating circuits that are compiled at runtime using the JIT compiler.
 
 #[cfg(feature = "cli")]
-#[cfg(feature = "cli")]
 use crate::coordinator;
 use crate::jit;
 #[cfg(feature = "cli")]
@@ -152,7 +151,11 @@ impl JitStaticSimulator {
     }
 
     #[cfg(feature = "cli")]
-    pub async fn start(mut self, controller: crate::controller::ControllerClient, shutdown: Sender<()>) {
+    pub async fn start(
+        mut self,
+        controller: crate::controller::ControllerClient,
+        shutdown: Sender<()>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         if let Some(samples_filepath) = self.config.samples_filepath.clone() {
             let lead = self
                 .config
@@ -168,7 +171,7 @@ impl JitStaticSimulator {
                 common: self.config.common.clone(),
             };
             replay::run(config, controller, shutdown).await;
-            return;
+            return Ok(());
         }
         let rhai_engine = crate::simulator::rhai_assert::RhaiAssertEngine::build(
             &self.config.filepath,
@@ -201,7 +204,7 @@ impl JitStaticSimulator {
             shutdown,
             &rhai_engine,
         )
-        .await;
+        .await
     }
 }
 
@@ -469,7 +472,8 @@ fn annotate_remote_references(library: &mut jit::JitLibrary) {
     }
 }
 
-#[cfg(all(test, feature = "cli"))]
+#[cfg(test)]
+#[cfg(feature = "cli")]
 mod tests {
     use super::*;
 

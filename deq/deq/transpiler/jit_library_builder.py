@@ -54,6 +54,7 @@ from deq.transpiler.compose_builder import (
     validate_compose,
 )
 from deq.transpiler.jit_transpiler import (
+    Check,
     flatten_body,
     num_frame_columns,
     resolve_measurement_ref_global,
@@ -63,7 +64,7 @@ from deq.transpiler.jit_transpiler import (
     PortColumnLayout,
     parse_checks_manual,
 )
-from deq.circuit.metadata import metadata_from
+from deq.circuit.metadata import MetadataValue, metadata_from
 from decimal import Decimal
 from deqagram import CheckStatement
 from deq.transpiler.check_plugins import (
@@ -839,7 +840,7 @@ def _build_jit_gadget_type(
             f"present-measurement list"
         )
 
-    check_metadata = {}
+    check_metadata: dict[Check, list[dict[str, MetadataValue]]] = {}
     check_statements = [item for item in flatten_body(list(gadget.body)) if isinstance(item, CheckStatement)]
     if any(metadata_from(item.decorators) for item in check_statements):
         manual_checks, _ = parse_checks_manual(gadget, codes)

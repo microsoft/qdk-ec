@@ -76,10 +76,23 @@ impl RayonExecutor {
     }
 
     pub(super) fn evict(&self, decoder: u64, graphs: Option<&HashSet<u64>>) {
-        self.solvers
-            .lock()
-            .unwrap()
-            .retain(|key, _| key.decoder != decoder || graphs.is_some_and(|ids| !ids.contains(&key.graph)));
+        if let Some(graphs) = graphs {
+            let removed: Vec<_> = {
+                let mut solvers = self.solvers.lock().unwrap();
+                graphs
+                    .iter()
+                    .filter_map(|&graph| solvers.remove(&CacheKey { decoder, graph }))
+                    .collect()
+            };
+            drop(removed);
+        } else {
+            let removed: Vec<_> = {
+                let mut solvers = self.solvers.lock().unwrap();
+                let keys: Vec<_> = solvers.keys().copied().filter(|key| key.decoder == decoder).collect();
+                keys.into_iter().filter_map(|key| solvers.remove(&key)).collect()
+            };
+            drop(removed);
+        }
     }
 
     pub(super) async fn run<R: Send + 'static>(
@@ -133,7 +146,7 @@ impl RayonExecutor {
                 Ok((result, (pooled && reusable).then_some(solver)))
             }));
             trace.event("worker_finished");
-            trace.finish();
+            drop(trace);
             drop(source);
             let result = result.unwrap_or_else(|_| {
                 eprintln!("decoder panicked on a Rayon worker");
@@ -148,13 +161,84 @@ impl RayonExecutor {
             .await
             .map_err(|_| Status::internal("decoder worker stopped before returning a result"))?;
         let (result, solver) = result.map_err(|error| decode_error_status(&error))?;
-        if let Some(solver) = solver
-            && !graph.retired.load(Ordering::Acquire)
-        {
-            self.solvers.lock().unwrap().entry(key).or_default().push(solver);
+        if let Some(solver) = solver {
+            let mut solvers = self.solvers.lock().unwrap();
+            if !graph.retired.load(Ordering::Acquire) {
+                solvers.entry(key).or_default().push(solver);
+            }
         }
         drop(slot);
         drop(in_flight);
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decoder::backend::DecodeRequest;
+    use crate::decoder::blackbox_decoder::ParityFactor;
+    use std::sync::{Weak, mpsc};
+
+    struct DropProbe {
+        executor: Weak<RayonExecutor>,
+        dropped: mpsc::Sender<bool>,
+    }
+
+    impl Solver for DropProbe {
+        fn decode(&mut self, _request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
+            unreachable!("eviction must not decode")
+        }
+
+        fn reset(&mut self) {}
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            let executor = self.executor.upgrade().unwrap();
+            self.dropped.send(executor.solvers.try_lock().is_ok()).unwrap();
+        }
+    }
+
+    #[test]
+    fn targeted_eviction_drops_only_requested_solvers_outside_the_cache_lock() {
+        let executor = Arc::new(RayonExecutor::new(1));
+        let (sender, received) = mpsc::channel();
+        let target = CacheKey { decoder: 1, graph: 10 };
+        let retained = CacheKey { decoder: 1, graph: 20 };
+        let other_decoder = CacheKey { decoder: 2, graph: 10 };
+        {
+            let mut solvers = executor.solvers.lock().unwrap();
+            solvers.insert(
+                target,
+                vec![Box::new(DropProbe {
+                    executor: Arc::downgrade(&executor),
+                    dropped: sender.clone(),
+                })],
+            );
+            solvers.insert(retained, vec![]);
+            solvers.insert(
+                other_decoder,
+                vec![Box::new(DropProbe {
+                    executor: Arc::downgrade(&executor),
+                    dropped: sender.clone(),
+                })],
+            );
+        }
+        executor.evict(1, Some(&HashSet::from_iter([10, 99])));
+        assert!(received.try_recv().unwrap(), "solver destruction held the cache mutex");
+        {
+            let solvers = executor.solvers.lock().unwrap();
+            assert!(!solvers.contains_key(&target));
+            assert!(solvers.contains_key(&retained));
+            assert!(solvers.contains_key(&other_decoder));
+        }
+        executor.evict(1, None);
+        assert!(received.try_recv().is_err(), "bulk eviction removed another decoder");
+        executor.evict(2, None);
+        assert!(received.try_recv().unwrap(), "bulk solver destruction held the cache mutex");
+        let solvers = executor.solvers.lock().unwrap();
+        assert!(!solvers.contains_key(&retained));
+        assert!(!solvers.contains_key(&other_decoder));
     }
 }

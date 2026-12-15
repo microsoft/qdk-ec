@@ -37,6 +37,99 @@ fn single_edge_hypergraph() -> DecodingHypergraph {
 }
 
 #[tokio::test]
+async fn reset_waits_for_a_returned_solver_until_it_is_cached_or_cancelled() {
+    use futures_util::FutureExt;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    for cancel in [false, true] {
+        let decoder = Decoder::with_instance::<crate::decoder::naive_decoder::NaiveDecoderInstance>(
+            serde_json::json!({"parallel": 1}),
+        );
+        let handle = decoder
+            .load_hypergraph(Request::new(single_edge_hypergraph()))
+            .await
+            .unwrap()
+            .into_inner()
+            .hid;
+        let graph = decoder.loaded.read().await[&handle].clone();
+        let (started, solver_started) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let mut solving = Box::pin(decoder.executor.run(decoder.job(graph, "decoder_job", true), move |_, _| {
+            started.send(()).unwrap();
+            released.recv().unwrap();
+            Ok(())
+        }));
+        // The worker blocks before returning a result, so the first poll cannot complete.
+        assert!(solving.as_mut().now_or_never().is_none());
+        solver_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        release.send(()).unwrap();
+        let (finished, idle) = mpsc::channel();
+        rayon(&decoder).pool().spawn(move || finished.send(()).unwrap());
+        idle.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(*decoder.in_flight().borrow(), 1);
+        assert_eq!(idle_solvers(&decoder, handle).await, 0);
+
+        let mut resetting = Box::pin(decoder.reset(Request::new(blackbox_decoder::ResetRequest {
+            reset_hypergraphs: true,
+            ..Default::default()
+        })));
+        assert!(resetting.as_mut().now_or_never().is_none());
+        if cancel {
+            drop(solving);
+        } else {
+            solving.await.unwrap();
+            assert_eq!(idle_solvers(&decoder, handle).await, 1);
+        }
+        tokio::time::timeout(Duration::from_secs(5), resetting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(decoder.loaded.read().await.is_empty());
+        assert!(rayon(&decoder).solvers.lock().unwrap().is_empty());
+        assert_eq!(*decoder.in_flight().borrow(), 0);
+        assert_eq!(rayon(&decoder).work_slots.available_permits(), 1);
+    }
+}
+
+#[tokio::test]
+async fn cancelled_load_releases_a_cached_solver_before_handle_publication() {
+    use futures_util::FutureExt;
+    use std::sync::{OnceLock, mpsc};
+    use std::time::Duration;
+
+    static CONSTRUCTED: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+    struct Instance;
+    impl DecoderInstance for Instance {
+        fn new(_graph: &DecodingHypergraph, _config: &serde_json::Value) -> Self {
+            CONSTRUCTED.get().unwrap().send(()).unwrap();
+            Self
+        }
+        fn decode(&mut self, _request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
+            unreachable!()
+        }
+        fn reset(&mut self) {}
+    }
+
+    let (constructed, ready) = mpsc::channel();
+    CONSTRUCTED.set(constructed).unwrap();
+    let decoder = Decoder::with_instance::<Instance>(serde_json::json!({"parallel": 1}));
+    let loaded = decoder.loaded.write().await;
+    let mut loading = Box::pin(decoder.load_hypergraph(Request::new(single_edge_hypergraph())));
+    assert!(loading.as_mut().now_or_never().is_none());
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (finished, idle) = mpsc::channel();
+    rayon(&decoder).pool().spawn(move || finished.send(()).unwrap());
+    idle.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(loading.as_mut().now_or_never().is_none());
+    assert_eq!(rayon(&decoder).solvers.lock().unwrap().len(), 1);
+    drop(loading);
+    assert!(rayon(&decoder).solvers.lock().unwrap().is_empty());
+    assert!(loaded.is_empty());
+    assert_eq!(*decoder.in_flight().borrow(), 0);
+}
+
+#[tokio::test]
 async fn execution_capacity_defers_construction_and_pooled_instance_checkout() {
     use futures_util::FutureExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -105,6 +198,70 @@ async fn execution_capacity_defers_construction_and_pooled_instance_checkout() {
     assert_eq!(idle_solvers(&decoder, hid).await, 1);
     assert_eq!(rayon(&decoder).work_slots.available_permits(), 1);
     assert_eq!(*decoder.in_flight().borrow(), 0);
+}
+
+#[tokio::test]
+async fn shared_executor_isolates_decoder_caches_and_releases_only_their_owner() {
+    struct Instance<const EDGE: u64>;
+    impl<const EDGE: u64> DecoderInstance for Instance<EDGE> {
+        fn new(_graph: &DecodingHypergraph, _config: &serde_json::Value) -> Self {
+            Self
+        }
+        fn decode(&mut self, _request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
+            Ok(ParityFactor { subgraph: vec![EDGE] })
+        }
+        fn reset(&mut self) {}
+    }
+
+    let executor = Arc::new(DecoderExecutor::Rayon(RayonExecutor::new(1)));
+    let hard = Decoder::new(
+        Arc::new(crate::decoder::InstanceBackend::<Instance<0>>::new(serde_json::json!({}))),
+        Arc::clone(&executor),
+    );
+    let gap = Decoder::new(
+        Arc::new(crate::decoder::InstanceBackend::<Instance<1>>::new(serde_json::json!({}))),
+        Arc::clone(&executor),
+    );
+    let mut graph = single_edge_hypergraph();
+    graph.hyperedges.push(graph.hyperedges[0].clone());
+    let hard_handle = hard
+        .load_hypergraph(Request::new(graph.clone()))
+        .await
+        .unwrap()
+        .into_inner()
+        .hid;
+    let gap_handle = gap.load_hypergraph(Request::new(graph)).await.unwrap().into_inner().hid;
+    assert_eq!(hard_handle, gap_handle);
+    let request = || {
+        Request::new(blackbox_decoder::LoadedDecodingProblem {
+            hid: hard_handle,
+            syndrome: Some(BitVector {
+                size: 1,
+                data: vec![0x80],
+            }),
+            ..Default::default()
+        })
+    };
+    for _ in 0..2 {
+        assert_eq!(hard.decode_loaded(request()).await.unwrap().into_inner().subgraph, vec![0]);
+        assert_eq!(gap.decode_loaded(request()).await.unwrap().into_inner().subgraph, vec![1]);
+    }
+    hard.reset(Request::new(blackbox_decoder::ResetRequest {
+        reset_hypergraphs: true,
+        ..Default::default()
+    }))
+    .await
+    .unwrap();
+    assert_eq!(hard.decode_loaded(request()).await.unwrap_err().code(), tonic::Code::NotFound);
+    assert_eq!(gap.decode_loaded(request()).await.unwrap().into_inner().subgraph, vec![1]);
+    let DecoderExecutor::Rayon(rayon) = executor.as_ref() else {
+        panic!("expected a Rayon executor");
+    };
+    assert_eq!(rayon.solvers.lock().unwrap().len(), 1);
+    drop(hard);
+    assert_eq!(rayon.solvers.lock().unwrap().len(), 1);
+    drop(gap);
+    assert!(rayon.solvers.lock().unwrap().is_empty());
 }
 
 #[cfg(feature = "relay-bp")]

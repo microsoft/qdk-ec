@@ -35,7 +35,7 @@ impl PyRowIterator {
 
 #[derive(Clone, Deref, DerefMut, From, Into, PartialEq)]
 #[must_use]
-#[pyclass(name = "BitMatrix", module = "binar", eq)]
+#[pyclass(name = "BitMatrix", module = "binar", eq, from_py_object)]
 pub struct PyBitMatrix {
     #[from]
     #[into]
@@ -304,7 +304,7 @@ impl PyBitMatrix {
     pub fn column(&self, index: isize) -> PyResult<PyBitVec> {
         let index = try_py_index(index, self.column_count())?;
         let column = BitMatrix::column(self, index);
-        Ok(BitVec::from_iter(column.iter()).into())
+        Ok(column.iter().collect::<BitVec>().into())
     }
 
     pub fn copy(&self) -> PyBitMatrix {

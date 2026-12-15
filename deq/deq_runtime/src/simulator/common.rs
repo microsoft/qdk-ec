@@ -131,6 +131,9 @@ pub struct DelayBatch {
 }
 
 /// Run the common simulation loop with the given decoder client.
+///
+/// # Errors
+/// Returns client initialization/reset failures after shutdown and trace flushing.
 #[cfg(feature = "simulator")]
 pub async fn run_simulation_loop<C: DecoderClient>(
     config: &CommonSimulatorConfig,
@@ -139,12 +142,12 @@ pub async fn run_simulation_loop<C: DecoderClient>(
     client: &mut C,
     shutdown: Sender<()>,
     rhai_engine: &crate::simulator::rhai_assert::RhaiAssertEngine,
-) {
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Initialize the client
     if let Err(e) = client.initialize().await {
         eprintln!("Failed to initialize client: {e}");
         shutdown.send(()).unwrap();
-        return;
+        return Err(e);
     }
 
     let mut max_shots = if config.shots == 0 { usize::MAX } else { config.shots };
@@ -187,7 +190,7 @@ pub async fn run_simulation_loop<C: DecoderClient>(
     let mut logical_errors = 0;
     let mut failed_shots = 0;
     let mut interrupted = false;
-    let mut reset_failed = false;
+    let mut reset_error = None;
     let simulator_name = client.simulator_name();
     let mut trace_output = config.simulator_trace_output.as_ref().map(|path| {
         crate::misc::fastrace::LimitedWriter::new(
@@ -334,7 +337,7 @@ pub async fn run_simulation_loop<C: DecoderClient>(
         span.add_event(Event::new("reset"));
         if let Err(e) = client.reset().await {
             eprintln!("Failed to reset client: {e}");
-            reset_failed = true;
+            reset_error = Some(e);
             break;
         }
 
@@ -372,7 +375,7 @@ pub async fn run_simulation_loop<C: DecoderClient>(
     }
 
     // Print summary
-    let status = if reset_failed {
+    let status = if reset_error.is_some() {
         "Failed"
     } else if interrupted {
         "Interrupted"
@@ -446,6 +449,7 @@ pub async fn run_simulation_loop<C: DecoderClient>(
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
     shutdown.send(()).unwrap();
+    reset_error.map_or(Ok(()), Err)
 }
 
 #[cfg(feature = "simulator")]
@@ -912,7 +916,8 @@ mod tests {
             shutdown,
             &engine,
         )
-        .await;
+        .await
+        .unwrap();
         receiver.await.unwrap();
         assert_eq!((client.attempts, client.resets), (6, 6));
         let trace = SimulatorTrace::decode(std::fs::read(output.path()).unwrap().as_slice()).unwrap();
@@ -932,6 +937,83 @@ mod tests {
             trace.shots.iter().map(|shot| shot.logical_error).collect::<Vec<_>>(),
             vec![false, false, false, true, false, false]
         );
+    }
+
+    #[cfg(feature = "cli")]
+    #[tokio::test]
+    async fn full_traces_keep_shot_samples_and_readouts() {
+        const CHILD: &str = "DEQ_TEST_SHOT_TRACE_PAYLOADS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "simulator::common::tests::full_traces_keep_shot_samples_and_readouts",
+                ])
+                .env(CHILD, "1")
+                .env("DEQ_TRACE_MODE", "full")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child exited with {}:\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        struct Client;
+
+        impl DecoderClient for Client {
+            async fn initialize(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                Ok(())
+            }
+            async fn decode(
+                &mut self,
+                _sample: &ErrorSet,
+            ) -> Result<Vec<crate::coordinator::Readouts>, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(vec![crate::coordinator::Readouts {
+                    gid: 1,
+                    readouts: Some(BitVector::default()),
+                    ..Default::default()
+                }])
+            }
+            async fn reset(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                Ok(())
+            }
+            fn simulator_name(&self) -> &'static str {
+                "payload-test"
+            }
+        }
+
+        let (reporter, records) = fastrace::collector::TestReporter::new();
+        crate::misc::fastrace::set_reporter(reporter, fastrace::collector::Config::default());
+        let config: CommonSimulatorConfig = serde_json::from_value(serde_json::json!({"shots": 1, "errors": 1})).unwrap();
+        let (shutdown, receiver) = tokio::sync::oneshot::channel();
+        let engine = crate::simulator::rhai_assert::RhaiAssertEngine::from_source(
+            "test",
+            "fn is_logical_error(shot, readouts, measurements) { false }",
+        );
+        run_simulation_loop(
+            &config,
+            &StimSampler::new("M 0\n", 3, 0, false),
+            &mut DeterministicRng::seed_from_u64(3),
+            &mut Client,
+            shutdown,
+            &engine,
+        )
+        .await
+        .unwrap();
+        receiver.await.unwrap();
+        crate::misc::fastrace::flush();
+        let records = records.lock();
+        let shot = records
+            .iter()
+            .find(|record| record.name == "payload-test")
+            .expect("the shot span must be reported");
+        for key in ["sample", "readouts"] {
+            assert!(shot.properties.iter().any(|(name, _)| name == key), "{key}");
+        }
     }
 
     #[test]
@@ -974,6 +1056,7 @@ mod tests {
                 gid: 17,
                 readouts: Some(BitVector::default()),
                 frame_probabilities: vec![0.2, 0.05],
+                latest_input_gid: 23,
                 syndrome_count: 2,
                 correction_count: 3,
                 correction_weight: 7.0,
@@ -996,6 +1079,7 @@ mod tests {
         let aggregate = crate::coordinator::Readouts::gather(&gadget_readouts).unwrap();
         assert_eq!((aggregate.syndrome_count, aggregate.correction_count), (3, 5));
         assert_eq!(aggregate.correction_weight, 11.0);
+        assert_eq!(aggregate.latest_input_gid, 23);
         let shot = SimulatorShot {
             shot: 0,
             decode_result: Some(aggregate),

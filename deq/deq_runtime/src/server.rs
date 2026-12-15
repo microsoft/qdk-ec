@@ -200,7 +200,7 @@ impl ServerConfigs {
         let simulator_result = simulator_task.await;
         #[cfg(feature = "cli")]
         crate::misc::fastrace::flush();
-        simulator_result.expect("simulator task failed");
+        simulator_result.expect("simulator task failed").expect("simulation failed");
     }
 
     fn create_decoders(&self) -> (decoder::DynDecoder, Option<decoder::DynDecoder>) {

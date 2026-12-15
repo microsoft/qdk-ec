@@ -2,6 +2,8 @@
 //!
 //! The `cli` feature enables fastrace spans and events; `FileReporter` exports them.
 //! Register reporters through `set_reporter` to enable optional decoder worker timing.
+//! Latency mode omits successful windows with no committed logical readouts, but retains
+//! unknown or failed windows and sampled diagnostics.
 //! Without `cli`, span and event shims discard tracing calls.
 
 #[cfg(feature = "cli")]
@@ -142,7 +144,6 @@ mod inner {
 
     pub struct FileReporter {
         writer: Arc<FileWriter>,
-        latency_only: bool,
     }
 
     impl FileReporter {
@@ -174,23 +175,20 @@ mod inner {
                 worker: Some(worker),
                 failed,
             });
-            *FILE_WRITER.lock().unwrap() = Arc::downgrade(&writer);
-            Self { writer, latency_only }
+            Self { writer }
         }
     }
 
+    pub(super) fn set_reporter(reporter: impl Reporter, config: fastrace::collector::Config) {
+        let writer = (&reporter as &dyn std::any::Any)
+            .downcast_ref::<FileReporter>()
+            .map_or_else(Weak::new, |reporter| Arc::downgrade(&reporter.writer));
+        fastrace::set_reporter(reporter, config);
+        *FILE_WRITER.lock().unwrap() = writer;
+    }
+
     impl Reporter for FileReporter {
-        fn report(&mut self, mut spans: Vec<fastrace::prelude::SpanRecord>) {
-            if self.latency_only {
-                spans.retain(|span| match span.name.as_ref() {
-                    "static_simulator" | "jit_static_simulator" => true,
-                    "decode_window" => !span
-                        .properties
-                        .iter()
-                        .any(|(key, value)| key == "readout_count" && value == "0"),
-                    _ => false,
-                });
-            }
+        fn report(&mut self, spans: Vec<fastrace::prelude::SpanRecord>) {
             self.writer
                 .send(WriteCommand::Spans(spans))
                 .expect("timing trace writer stopped");
@@ -210,7 +208,12 @@ mod inner {
                 WriteCommand::Spans(spans) => {
                     for span in spans {
                         let mut record = convert(span);
-                        if latency_only {
+                        if latency_only
+                            && matches!(
+                                record.name.as_str(),
+                                "static_simulator" | "jit_static_simulator" | "decode_window"
+                            )
+                        {
                             record.properties.retain(|property| {
                                 matches!(
                                     property.key.as_str(),
@@ -221,16 +224,11 @@ mod inner {
                                 .events
                                 .retain(|event| matches!(event.name.as_str(), "start_decoding" | "process_result"));
                         }
-                        let content = TraceFile { spans: vec![record] };
-                        buffer.clear();
-                        content.encode(&mut buffer).unwrap();
-                        writer.write_all(&buffer)?;
+                        write_record(&mut writer, &mut buffer, record, latency_only)?;
                     }
                 }
                 WriteCommand::Record(record) => {
-                    buffer.clear();
-                    TraceFile { spans: vec![record] }.encode(&mut buffer).unwrap();
-                    writer.write_all(&buffer)?;
+                    write_record(&mut writer, &mut buffer, record, latency_only)?;
                 }
                 WriteCommand::Flush(completed) => {
                     writer.flush()?;
@@ -239,6 +237,28 @@ mod inner {
             }
         }
         writer.flush()
+    }
+
+    fn write_record(
+        writer: &mut impl Write,
+        buffer: &mut Vec<u8>,
+        record: SpanRecord,
+        latency_only: bool,
+    ) -> io::Result<()> {
+        // Unknown and failed windows remain diagnostic records, not proven zero-readout observations.
+        if latency_only
+            && record.name == "decode_window"
+            && record
+                .properties
+                .iter()
+                .any(|property| property.key == "readout_count" && property.value == "0")
+            && !record.properties.iter().any(|property| property.key == "error")
+        {
+            return Ok(());
+        }
+        buffer.clear();
+        TraceFile { spans: vec![record] }.encode(&mut *buffer).unwrap();
+        writer.write_all(buffer)
     }
 
     pub(super) fn flush_file_writer() {
@@ -298,6 +318,114 @@ mod inner {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn run_installation_test(name: &str, check: impl FnOnce()) {
+            const CHILD: &str = "DEQ_TEST_REPORTER_INSTALLATION";
+            if std::env::var_os(CHILD).is_some() {
+                check();
+                return;
+            }
+            for mode in ["full", "latency"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &format!("misc::fastrace::inner::tests::{name}")])
+                    .env(CHILD, "1")
+                    .env("DEQ_TRACE_MODE", mode)
+                    .env("DEQ_TRACE_DIAGNOSTICS", "0")
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{mode} child exited with {}:\nstdout:\n{}\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+        }
+
+        fn install(reporter: impl Reporter) {
+            crate::misc::fastrace::set_reporter(
+                reporter,
+                fastrace::collector::Config::default().report_interval(std::time::Duration::from_hours(1)),
+            );
+        }
+
+        fn emit_shot() {
+            if super::super::latency_only() {
+                drop(LatencySpan::new("static_simulator").expect("installed file writer"));
+            } else {
+                drop(fastrace::Span::root(
+                    "static_simulator",
+                    fastrace::prelude::SpanContext::random(),
+                ));
+            }
+        }
+
+        fn read_trace(file: &tempfile::NamedTempFile) -> TraceFile {
+            TraceFile::decode(std::fs::read(file.path()).unwrap().as_slice()).unwrap()
+        }
+
+        #[test]
+        fn reporter_installation_ignores_uninstalled_files() {
+            run_installation_test("reporter_installation_ignores_uninstalled_files", || {
+                let first = tempfile::NamedTempFile::new().unwrap();
+                let second = tempfile::NamedTempFile::new().unwrap();
+                install(FileReporter::new(first.path().to_str().unwrap()));
+                let unused = FileReporter::new(second.path().to_str().unwrap());
+                emit_shot();
+                crate::misc::fastrace::flush();
+                assert_eq!(read_trace(&first).spans.len(), 1);
+                assert!(read_trace(&second).spans.is_empty());
+                drop(unused);
+                emit_shot();
+                crate::misc::fastrace::flush();
+                assert_eq!(read_trace(&first).spans.len(), 2);
+            });
+        }
+
+        #[test]
+        fn reporter_installation_is_required_for_direct_traces() {
+            run_installation_test("reporter_installation_is_required_for_direct_traces", || {
+                let output = tempfile::NamedTempFile::new().unwrap();
+                let reporter = FileReporter::new(output.path().to_str().unwrap());
+                assert!(LatencySpan::new("static_simulator").is_none());
+                crate::misc::fastrace::flush();
+                assert!(read_trace(&output).spans.is_empty());
+                drop(reporter);
+            });
+        }
+
+        #[test]
+        fn reporter_installation_replaces_and_clears_file_binding() {
+            run_installation_test("reporter_installation_replaces_and_clears_file_binding", || {
+                let first = tempfile::NamedTempFile::new().unwrap();
+                let second = tempfile::NamedTempFile::new().unwrap();
+                install(FileReporter::new(first.path().to_str().unwrap()));
+                let outstanding = LatencySpan::new("old_shot");
+                emit_shot();
+                crate::misc::fastrace::flush();
+                install(FileReporter::new(second.path().to_str().unwrap()));
+                let second_outstanding = LatencySpan::new("second_old_shot");
+                emit_shot();
+                crate::misc::fastrace::flush();
+                assert_eq!(read_trace(&first).spans.len(), 1);
+                assert_eq!(read_trace(&second).spans.len(), 1);
+                let (reporter, records) = fastrace::collector::TestReporter::new();
+                install(reporter);
+                assert!(LatencySpan::new("not_a_file_trace").is_none());
+                drop(outstanding);
+                drop(second_outstanding);
+                drop(fastrace::Span::root(
+                    "custom_reporter",
+                    fastrace::prelude::SpanContext::random(),
+                ));
+                crate::misc::fastrace::flush();
+                let expected = if super::super::latency_only() { 2 } else { 1 };
+                assert_eq!(read_trace(&first).spans.len(), expected);
+                assert_eq!(read_trace(&second).spans.len(), expected);
+                assert!(records.lock().iter().any(|span| span.name == "custom_reporter"));
+            });
+        }
 
         #[test]
         fn system_diagnostic_roots_use_lossless_transport_without_a_parent() {
@@ -421,6 +549,13 @@ mod inner {
 
         #[test]
         fn required_latency_records_survive_concurrent_bursts() {
+            let test_started_unix_ns = u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+            )
+            .unwrap();
             let output = tempfile::NamedTempFile::new().unwrap();
             let reporter = FileReporter::with_options(output.path().to_str().unwrap(), true, Some(10_000_000));
             let handles: Vec<_> = (0..4)
@@ -457,9 +592,20 @@ mod inner {
             assert_eq!(shots.len(), 16_000);
             for span in trace.spans {
                 assert_eq!(span.events.len(), 2);
+                assert!(span.begin_time_unix_ns + 60_000_000_000 >= test_started_unix_ns);
                 assert!(span.begin_time_unix_ns <= span.events[0].timestamp_unix_ns);
                 assert!(span.events[0].timestamp_unix_ns <= span.events[1].timestamp_unix_ns);
                 assert!(span.events[1].timestamp_unix_ns <= span.begin_time_unix_ns + span.duration_ns);
+                assert_eq!(span.events[0].name, "start_decoding");
+                assert_eq!(span.events[1].name, "process_result");
+                assert_eq!(
+                    span.events[0].delta_ns,
+                    span.events[0].timestamp_unix_ns - span.begin_time_unix_ns
+                );
+                assert_eq!(
+                    span.events[1].delta_ns,
+                    span.events[1].timestamp_unix_ns - span.events[0].timestamp_unix_ns
+                );
             }
         }
 
@@ -478,11 +624,18 @@ mod inner {
                 ],
                 ..Default::default()
             };
+            let mut failed_window = window("0");
+            failed_window.properties.push(("error".into(), "cancelled".into()));
             reporter.report(vec![
                 window("0"),
                 window("2"),
                 fastrace::collector::SpanRecord {
                     name: "decoder_job".into(),
+                    properties: vec![("worker_sample_rate".into(), "4".into())],
+                    events: vec![fastrace::collector::EventRecord {
+                        name: "solver_started".into(),
+                        ..Default::default()
+                    }],
                     ..Default::default()
                 },
                 fastrace::collector::SpanRecord {
@@ -495,13 +648,21 @@ mod inner {
                     }],
                     ..Default::default()
                 },
+                failed_window,
+                fastrace::collector::SpanRecord {
+                    name: "decode_window".into(),
+                    ..Default::default()
+                },
             ]);
             flush_sender(&reporter.writer);
             let trace = TraceFile::decode(std::fs::read(output.path()).unwrap().as_slice()).unwrap();
-            assert_eq!(trace.spans.len(), 2);
+            assert_eq!(trace.spans.len(), 5);
             assert_eq!(trace.spans[0].properties.len(), 4);
-            assert_eq!(trace.spans[1].properties.len(), 1);
-            assert_eq!(trace.spans[1].events[0].timestamp_unix_ns, 100);
+            assert_eq!(trace.spans[1].properties[1].key, "worker_sample_rate");
+            assert_eq!(trace.spans[1].events[0].name, "solver_started");
+            assert_eq!(trace.spans[2].properties.len(), 1);
+            assert_eq!(trace.spans[2].events[0].timestamp_unix_ns, 100);
+            assert!(trace.spans[3].properties.iter().any(|property| property.key == "error"));
         }
 
         #[test]
@@ -511,9 +672,98 @@ mod inner {
                 let mut writer = super::super::LimitedWriter::new(&mut bytes, Some(4));
                 writer.write_all(&[1, 2, 3]).unwrap();
                 assert!(writer.write_all(&[4, 5]).is_err());
+                writer.write_all(&[4]).unwrap();
+                assert!(writer.write_all(&[5]).is_err());
                 writer.flush().unwrap();
             }
-            assert_eq!(bytes, [1, 2, 3]);
+            assert_eq!(bytes, [1, 2, 3, 4]);
+        }
+
+        #[test]
+        fn trace_mode_and_diagnostics_follow_the_environment() {
+            const CHILD: &str = "DEQ_TEST_TRACE_MODE_EXPECTED";
+            if let Some(expected) = std::env::var_os(CHILD) {
+                let actual = format!(
+                    "{},{}",
+                    super::super::latency_only(),
+                    super::super::system_diagnostics_enabled()
+                );
+                assert_eq!(actual, expected.to_str().unwrap());
+                return;
+            }
+            let run = |mode: &str, diagnostics: &str, expected: &str| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "misc::fastrace::inner::tests::trace_mode_and_diagnostics_follow_the_environment",
+                    ])
+                    .env(CHILD, expected)
+                    .env("DEQ_TRACE_MODE", mode)
+                    .env("DEQ_TRACE_DIAGNOSTICS", diagnostics)
+                    .output()
+                    .unwrap()
+            };
+            for (mode, diagnostics, expected) in [
+                ("full", "0", "false,false"),
+                ("full", "1", "false,false"),
+                ("latency", "0", "true,false"),
+                ("latency", "1", "true,true"),
+            ] {
+                let output = run(mode, diagnostics, expected);
+                assert!(
+                    output.status.success(),
+                    "{mode}, diagnostics={diagnostics}: child exited with {}:\nstdout:\n{}\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+            let invalid = run("verbose", "0", "true,false");
+            assert!(!invalid.status.success());
+            let message = format!(
+                "{}{}",
+                String::from_utf8_lossy(&invalid.stdout),
+                String::from_utf8_lossy(&invalid.stderr)
+            );
+            assert!(message.contains("DEQ_TRACE_MODE must be full or latency"), "{message}");
+        }
+
+        #[test]
+        fn trace_size_limit_comes_from_the_environment() {
+            const CHILD: &str = "DEQ_TEST_TRACE_SIZE_LIMIT";
+            if std::env::var_os(CHILD).is_some() {
+                assert_eq!(super::super::file_size_limit(), Some(1234));
+                return;
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "misc::fastrace::inner::tests::trace_size_limit_comes_from_the_environment",
+                ])
+                .env(CHILD, "1")
+                .env("DEQ_TRACE_MAX_BYTES", "1234")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child exited with {}:\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+
+        #[test]
+        fn dropping_the_last_writer_handle_waits_for_queued_records() {
+            let output = tempfile::NamedTempFile::new().unwrap();
+            let reporter = FileReporter::with_options(output.path().to_str().unwrap(), true, None);
+            for shot in 0..20_000 {
+                let mut span = LatencySpan::with_sender("static_simulator", Arc::clone(&reporter.writer));
+                span.property("shot", shot.to_string());
+            }
+            drop(reporter);
+            let trace = TraceFile::decode(std::fs::read(output.path()).unwrap().as_slice()).unwrap();
+            assert_eq!(trace.spans.len(), 20_000);
         }
 
         #[test]
@@ -635,9 +885,11 @@ pub(crate) fn system_diagnostics_enabled() -> bool {
 static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Install the reporter and enable optional worker timing. Use this instead of fastrace's setter.
+/// Installing a `FileReporter` also binds direct latency records and file flushing to that writer;
+/// installing any other reporter clears that binding. Outstanding records retain their original writer.
 #[cfg(feature = "cli")]
 pub fn set_reporter(reporter: impl fastrace::collector::Reporter, config: fastrace::collector::Config) {
-    fastrace::set_reporter(reporter, config);
+    inner::set_reporter(reporter, config);
     RECORDING.store(true, std::sync::atomic::Ordering::Release);
 }
 

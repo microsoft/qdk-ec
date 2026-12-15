@@ -94,7 +94,8 @@ async fn simulate(program: &Path, samples: &Path, output: &Path, lead_seconds: f
             crate::controller::ControllerClient::Local(crate::controller::DynController::Static(controller)),
             shutdown,
         )
-        .await;
+        .await
+        .unwrap();
     serde_json::from_str(&std::fs::read_to_string(output).unwrap()).unwrap()
 }
 

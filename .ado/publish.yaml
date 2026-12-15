@@ -26,6 +26,10 @@ parameters:
     displayName: 'Build and test native packages (required for deqagram/qodec Python publication)'
     type: boolean
     default: true
+  - name: testQdk
+    displayName: 'Run QDK Python tests (latest stable and dev) against the built wheels before publishing'
+    type: boolean
+    default: true
   - name: buildAndTestDeqRuntime
     displayName: 'Build deq-runtime abi3, 3.14t, and abi3t wheels (no publish)'
     type: boolean
@@ -133,6 +137,7 @@ extends:
         platforms: ${{ parameters.platforms }}
         buildAndTest: ${{ or(parameters.buildAndTest, parameters.publishDeqagramPython, parameters.publishQodecPython) }}
         buildDeqRuntime: ${{ or(parameters.publishDeqRuntimePython, parameters.buildAndTestDeqRuntime) }}
+        testQdk: ${{ parameters.testQdk }}
 
     - template: stages/publish_crate.yaml@self
       parameters:

@@ -462,7 +462,7 @@ impl PinnedPools {
                 lease.cache_removed(key);
             }
             trace.event("worker_finished");
-            trace.finish();
+            drop(trace);
             // Free the worker before answering, so that the caller's next
             // request finds it idle with its solver cached.
             drop(lease);
