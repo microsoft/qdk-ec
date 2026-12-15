@@ -175,7 +175,7 @@ fn timing_properties_survive_an_overflowing_event_queue() {
         .join()
         .unwrap();
         // Publish the root on an uncongested sender: flush cannot drain another sender's backlog.
-        trace.finish();
+        drop(trace);
         resume.send(()).unwrap();
         flushing.join().unwrap();
         fastrace::flush();
@@ -215,6 +215,16 @@ fn timing_properties_survive_an_overflowing_event_queue() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
+}
+
+#[cfg(all(feature = "cli", target_os = "linux"))]
+#[test]
+fn resource_times_convert_seconds_and_microseconds() {
+    let time = libc::timeval {
+        tv_sec: 3,
+        tv_usec: 250_007,
+    };
+    assert_eq!(microseconds(time), 3_250_007);
 }
 
 #[test]

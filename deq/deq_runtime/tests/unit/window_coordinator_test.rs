@@ -103,7 +103,13 @@ async fn live_window_traces_classify_logical_readouts_and_preserve_failures() {
                     assert!(!latency, "zero-readout windows are not latency observations");
                     assert_eq!(property("readout_count").unwrap().value, "0");
                 }
-                "2" => assert_eq!(property("readout_count").unwrap().value, "2"),
+                "2" => {
+                    assert_eq!(property("readout_count").unwrap().value, "2");
+                    assert!(
+                        property("outcomes_ready_offset_ns").is_some(),
+                        "a committed window records its stage timings"
+                    );
+                }
                 "4" => assert!(
                     property("readout_count").is_none(),
                     "failed windows must not be classified as empty"

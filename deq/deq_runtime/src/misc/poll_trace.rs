@@ -51,6 +51,10 @@ impl Wake for WakeProbe {
     }
 }
 
+/// Recorded when the platform cannot report the CPU.
+#[cfg(not(target_os = "linux"))]
+const UNAVAILABLE_CPU: i32 = -1;
+
 fn current_cpu() -> i32 {
     #[cfg(target_os = "linux")]
     {
@@ -59,7 +63,7 @@ fn current_cpu() -> i32 {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        -1
+        UNAVAILABLE_CPU
     }
 }
 
@@ -247,5 +251,113 @@ mod tests {
         let calls = counter.0.load(Ordering::Relaxed);
         stored.lock().unwrap().take().unwrap().wake();
         assert_eq!(counter.0.load(Ordering::Relaxed), calls);
+    }
+
+    #[test]
+    fn wake_probe_counts_every_wake_and_identifies_self_wakes() {
+        let probe = Arc::new(WakeProbe::default());
+        let waker = Waker::from(Arc::clone(&probe));
+        waker.wake_by_ref();
+        Waker::from(Arc::clone(&probe)).wake();
+        probe.state.lock().unwrap().polling = Some(std::thread::current().id());
+        waker.wake_by_ref();
+        let state = probe.state.lock().unwrap();
+        assert_eq!((state.calls, state.self_calls), (3, 1));
+        assert!(!state.first.as_ref().unwrap().self_wake);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn current_cpu_reports_the_cpu_running_the_thread() {
+        std::thread::spawn(|| {
+            // Pin to a CPU numbered 2 or more, so no constant observation can match it.
+            let size = std::mem::size_of::<libc::cpu_set_t>();
+            let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::sched_getaffinity(0, size, &raw mut allowed) }, 0);
+            let Some(cpu) =
+                (2..usize::try_from(libc::CPU_SETSIZE).unwrap()).find(|&cpu| unsafe { libc::CPU_ISSET(cpu, &allowed) })
+            else {
+                return;
+            };
+            let mut pinned: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            unsafe { libc::CPU_SET(cpu, &mut pinned) };
+            assert_eq!(unsafe { libc::sched_setaffinity(0, size, &raw const pinned) }, 0);
+            assert_eq!(current_cpu(), i32::try_from(cpu).unwrap());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn current_cpu_is_unavailable_off_linux() {
+        assert_eq!(current_cpu(), -1);
+    }
+
+    #[test]
+    fn recorded_statistics_follow_polls_and_wakes() {
+        const CHILD: &str = "DEQ_TEST_POLL_STATISTICS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "misc::poll_trace::tests::recorded_statistics_follow_polls_and_wakes",
+                ])
+                .env(CHILD, "1")
+                .env("DEQ_TRACE_MODE", "full")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child exited with {}:\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        let (reporter, records) = fastrace::collector::TestReporter::new();
+        crate::misc::fastrace::set_reporter(reporter, fastrace::collector::Config::default());
+        let mut pending = 2;
+        let mut future = TracedPolls {
+            future: Box::pin(std::future::poll_fn(move |_| {
+                if pending == 0 {
+                    Poll::Ready(())
+                } else {
+                    pending -= 1;
+                    Poll::Pending
+                }
+            })),
+            statistics: Some(Box::new(PollStatistics::new(WorkerTrace::root("traced_polls", true)))),
+        };
+        let waker = Waker::from(Arc::new(WakeCounter::default()));
+        let mut context = Context::from_waker(&waker);
+        assert!(Pin::new(&mut future).poll(&mut context).is_pending());
+        for _ in 0..2 {
+            Waker::from(Arc::clone(&future.statistics.as_ref().unwrap().probe)).wake();
+            std::thread::sleep(Duration::from_millis(2));
+            let _ = Pin::new(&mut future).poll(&mut context);
+        }
+        drop(future);
+        crate::misc::fastrace::flush();
+        let records = records.lock();
+        let record = records
+            .iter()
+            .find(|record| record.name == "traced_polls")
+            .expect("the traced future's record must be reported");
+        let values = |key: &str| {
+            record
+                .properties
+                .iter()
+                .filter(|(name, _)| name == key)
+                .map(|(_, value)| value.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values("first_poll_offset_ns").len(), 1);
+        assert_eq!(values("polls"), ["3"]);
+        assert_eq!(values("wake_calls"), ["2"]);
+        assert_eq!(values("wake_polls"), ["2"]);
+        assert_eq!(values("completed"), ["true"]);
+        assert!(values("wake_delay_ns")[0].parse::<u128>().unwrap() >= 4_000_000);
     }
 }

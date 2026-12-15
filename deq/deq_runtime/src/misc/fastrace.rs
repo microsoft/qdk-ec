@@ -549,6 +549,13 @@ mod inner {
 
         #[test]
         fn required_latency_records_survive_concurrent_bursts() {
+            let test_started_unix_ns = u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+            )
+            .unwrap();
             let output = tempfile::NamedTempFile::new().unwrap();
             let reporter = FileReporter::with_options(output.path().to_str().unwrap(), true, Some(10_000_000));
             let handles: Vec<_> = (0..4)
@@ -585,9 +592,20 @@ mod inner {
             assert_eq!(shots.len(), 16_000);
             for span in trace.spans {
                 assert_eq!(span.events.len(), 2);
+                assert!(span.begin_time_unix_ns + 60_000_000_000 >= test_started_unix_ns);
                 assert!(span.begin_time_unix_ns <= span.events[0].timestamp_unix_ns);
                 assert!(span.events[0].timestamp_unix_ns <= span.events[1].timestamp_unix_ns);
                 assert!(span.events[1].timestamp_unix_ns <= span.begin_time_unix_ns + span.duration_ns);
+                assert_eq!(span.events[0].name, "start_decoding");
+                assert_eq!(span.events[1].name, "process_result");
+                assert_eq!(
+                    span.events[0].delta_ns,
+                    span.events[0].timestamp_unix_ns - span.begin_time_unix_ns
+                );
+                assert_eq!(
+                    span.events[1].delta_ns,
+                    span.events[1].timestamp_unix_ns - span.events[0].timestamp_unix_ns
+                );
             }
         }
 
@@ -654,9 +672,98 @@ mod inner {
                 let mut writer = super::super::LimitedWriter::new(&mut bytes, Some(4));
                 writer.write_all(&[1, 2, 3]).unwrap();
                 assert!(writer.write_all(&[4, 5]).is_err());
+                writer.write_all(&[4]).unwrap();
+                assert!(writer.write_all(&[5]).is_err());
                 writer.flush().unwrap();
             }
-            assert_eq!(bytes, [1, 2, 3]);
+            assert_eq!(bytes, [1, 2, 3, 4]);
+        }
+
+        #[test]
+        fn trace_mode_and_diagnostics_follow_the_environment() {
+            const CHILD: &str = "DEQ_TEST_TRACE_MODE_EXPECTED";
+            if let Some(expected) = std::env::var_os(CHILD) {
+                let actual = format!(
+                    "{},{}",
+                    super::super::latency_only(),
+                    super::super::system_diagnostics_enabled()
+                );
+                assert_eq!(actual, expected.to_str().unwrap());
+                return;
+            }
+            let run = |mode: &str, diagnostics: &str, expected: &str| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "misc::fastrace::inner::tests::trace_mode_and_diagnostics_follow_the_environment",
+                    ])
+                    .env(CHILD, expected)
+                    .env("DEQ_TRACE_MODE", mode)
+                    .env("DEQ_TRACE_DIAGNOSTICS", diagnostics)
+                    .output()
+                    .unwrap()
+            };
+            for (mode, diagnostics, expected) in [
+                ("full", "0", "false,false"),
+                ("full", "1", "false,false"),
+                ("latency", "0", "true,false"),
+                ("latency", "1", "true,true"),
+            ] {
+                let output = run(mode, diagnostics, expected);
+                assert!(
+                    output.status.success(),
+                    "{mode}, diagnostics={diagnostics}: child exited with {}:\nstdout:\n{}\nstderr:\n{}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
+            let invalid = run("verbose", "0", "true,false");
+            assert!(!invalid.status.success());
+            let message = format!(
+                "{}{}",
+                String::from_utf8_lossy(&invalid.stdout),
+                String::from_utf8_lossy(&invalid.stderr)
+            );
+            assert!(message.contains("DEQ_TRACE_MODE must be full or latency"), "{message}");
+        }
+
+        #[test]
+        fn trace_size_limit_comes_from_the_environment() {
+            const CHILD: &str = "DEQ_TEST_TRACE_SIZE_LIMIT";
+            if std::env::var_os(CHILD).is_some() {
+                assert_eq!(super::super::file_size_limit(), Some(1234));
+                return;
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "misc::fastrace::inner::tests::trace_size_limit_comes_from_the_environment",
+                ])
+                .env(CHILD, "1")
+                .env("DEQ_TRACE_MAX_BYTES", "1234")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child exited with {}:\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
+
+        #[test]
+        fn dropping_the_last_writer_handle_waits_for_queued_records() {
+            let output = tempfile::NamedTempFile::new().unwrap();
+            let reporter = FileReporter::with_options(output.path().to_str().unwrap(), true, None);
+            for shot in 0..20_000 {
+                let mut span = LatencySpan::with_sender("static_simulator", Arc::clone(&reporter.writer));
+                span.property("shot", shot.to_string());
+            }
+            drop(reporter);
+            let trace = TraceFile::decode(std::fs::read(output.path()).unwrap().as_slice()).unwrap();
+            assert_eq!(trace.spans.len(), 20_000);
         }
 
         #[test]
@@ -811,10 +918,6 @@ pub struct Span;
 
 #[cfg(not(feature = "cli"))]
 impl Span {
-    #[inline]
-    pub fn noop() -> Self {
-        Self
-    }
     #[inline]
     pub fn root(_name: &'static str, _context: SpanContext) -> Self {
         Self

@@ -913,6 +913,83 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "cli")]
+    #[tokio::test]
+    async fn full_traces_keep_shot_samples_and_readouts() {
+        const CHILD: &str = "DEQ_TEST_SHOT_TRACE_PAYLOADS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "simulator::common::tests::full_traces_keep_shot_samples_and_readouts",
+                ])
+                .env(CHILD, "1")
+                .env("DEQ_TRACE_MODE", "full")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child exited with {}:\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        struct Client;
+
+        impl DecoderClient for Client {
+            async fn initialize(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                Ok(())
+            }
+            async fn decode(
+                &mut self,
+                _sample: &ErrorSet,
+            ) -> Result<Vec<crate::coordinator::Readouts>, Box<dyn std::error::Error + Send + Sync>> {
+                Ok(vec![crate::coordinator::Readouts {
+                    gid: 1,
+                    readouts: Some(BitVector::default()),
+                    ..Default::default()
+                }])
+            }
+            async fn reset(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                Ok(())
+            }
+            fn simulator_name(&self) -> &'static str {
+                "payload-test"
+            }
+        }
+
+        let (reporter, records) = fastrace::collector::TestReporter::new();
+        crate::misc::fastrace::set_reporter(reporter, fastrace::collector::Config::default());
+        let config: CommonSimulatorConfig = serde_json::from_value(serde_json::json!({"shots": 1, "errors": 1})).unwrap();
+        let (shutdown, receiver) = tokio::sync::oneshot::channel();
+        let engine = crate::simulator::rhai_assert::RhaiAssertEngine::from_source(
+            "test",
+            "fn is_logical_error(shot, readouts, measurements) { false }",
+        );
+        run_simulation_loop(
+            &config,
+            &StimSampler::new("M 0\n", 3, 0, false),
+            &mut DeterministicRng::seed_from_u64(3),
+            &mut Client,
+            shutdown,
+            &engine,
+        )
+        .await
+        .unwrap();
+        receiver.await.unwrap();
+        crate::misc::fastrace::flush();
+        let records = records.lock();
+        let shot = records
+            .iter()
+            .find(|record| record.name == "payload-test")
+            .expect("the shot span must be reported");
+        for key in ["sample", "readouts"] {
+            assert!(shot.properties.iter().any(|(name, _)| name == key), "{key}");
+        }
+    }
+
     #[test]
     fn streamed_trace_roundtrips_hard_and_scored_readouts() {
         let shots = vec![
