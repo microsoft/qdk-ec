@@ -17,7 +17,7 @@ use structdoc::StructDoc;
 #[cfg_attr(feature = "cli", derive(StructDoc))]
 #[serde(deny_unknown_fields)]
 pub struct TesseractDecoderConfig {
-    /// Rayon worker count (`parallel`).
+    /// where its solvers run (`parallel` or `pools`)
     #[serde(flatten)]
     pub executor: ExecutorConfig,
     /// beam cutoff (max number of active detectors in a search state)

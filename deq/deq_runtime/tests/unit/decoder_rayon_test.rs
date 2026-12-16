@@ -10,7 +10,9 @@ use std::sync::Arc;
 use tonic::Request;
 
 fn rayon(decoder: &Decoder) -> &RayonExecutor {
-    let DecoderExecutor::Rayon(executor) = decoder.executor().as_ref();
+    let DecoderExecutor::Rayon(executor) = decoder.executor().as_ref() else {
+        panic!("expected a Rayon executor");
+    };
     executor
 }
 
@@ -252,7 +254,9 @@ async fn shared_executor_isolates_decoder_caches_and_releases_only_their_owner()
     .unwrap();
     assert_eq!(hard.decode_loaded(request()).await.unwrap_err().code(), tonic::Code::NotFound);
     assert_eq!(gap.decode_loaded(request()).await.unwrap().into_inner().subgraph, vec![1]);
-    let DecoderExecutor::Rayon(rayon) = executor.as_ref();
+    let DecoderExecutor::Rayon(rayon) = executor.as_ref() else {
+        panic!("expected a Rayon executor");
+    };
     assert_eq!(rayon.solvers.lock().unwrap().len(), 1);
     drop(hard);
     assert_eq!(rayon.solvers.lock().unwrap().len(), 1);

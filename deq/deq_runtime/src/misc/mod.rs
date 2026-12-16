@@ -15,6 +15,7 @@ pub mod pool_executor;
 pub mod python;
 pub mod relative_program;
 pub mod sync;
+pub mod topology;
 pub mod union_find;
 pub mod util;
 pub mod validation;

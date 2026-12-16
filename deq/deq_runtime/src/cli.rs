@@ -42,6 +42,12 @@ enum Commands {
         #[clap(subcommand)]
         command: BenchmarkCommands,
     },
+    /// Print the detected CPU topology and the default thread placement as JSON
+    ///
+    /// The `decoder_config` object can be edited and passed to
+    /// `server --decoder-config`; the environment variables apply to the server
+    /// process.
+    ThreadPlan,
     /// Run the standard decoder test suite against a user-provided decoder
     #[cfg(feature = "python")]
     Test {
@@ -73,6 +79,13 @@ impl Cli {
             Commands::Benchmark { command } => {
                 command.run().await;
             }
+            Commands::ThreadPlan => match thread_plan_json() {
+                Ok(text) => println!("{text}"),
+                Err(error) => {
+                    eprintln!("cannot detect the CPU topology: {error}");
+                    std::process::exit(1);
+                }
+            },
             #[cfg(feature = "python")]
             Commands::Test { command } => {
                 command.run().await;
@@ -127,4 +140,33 @@ pub async fn execute_in_cli<'a>(iter: impl Iterator<Item = &'a String> + Clone, 
         println!();
     }
     Cli::parse_from(iter).run().await;
+}
+
+/// The detected topology and its default thread placement.
+///
+/// # Errors
+/// Fails when the topology cannot be detected.
+pub fn thread_plan_json() -> std::io::Result<String> {
+    use crate::misc::topology::{Topology, format_cpus};
+    let topology = Topology::detect()?;
+    let plan = topology.plan();
+    let document = serde_json::json!({
+        "topology": topology,
+        "frontend_cpus": format_cpus(&plan.frontend_cpus),
+        "environment": {"TOKIO_WORKER_THREADS": plan.tokio_worker_threads.to_string()},
+        "decoder_config": {"pools": plan.decoder_pools},
+    });
+    Ok(serde_json::to_string_pretty(&document).unwrap())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #[test]
+    fn thread_plan_lists_the_detected_topology_and_decoder_pools() {
+        let document: serde_json::Value = serde_json::from_str(&super::thread_plan_json().unwrap()).unwrap();
+        assert!(!document["topology"]["cores"].as_array().unwrap().is_empty());
+        assert!(!document["frontend_cpus"].as_str().unwrap().is_empty());
+        assert_eq!(document["environment"]["TOKIO_WORKER_THREADS"], "2");
+        assert!(!document["decoder_config"]["pools"].as_array().unwrap().is_empty());
+    }
 }

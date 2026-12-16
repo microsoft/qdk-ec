@@ -123,6 +123,7 @@ impl RayonExecutor {
             None
         };
         let mut trace = WorkerTrace::new(name);
+        trace.event("admitted");
         trace.property("created_instance", || cached.is_none().to_string());
         let (response, received) = oneshot::channel();
         let source = Arc::clone(&graph.source);

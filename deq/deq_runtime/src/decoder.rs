@@ -9,7 +9,7 @@ pub mod executor;
 mod service;
 pub(crate) mod worker_trace;
 pub use backend::{DecodeError, DecodeRequest, DecoderBackend, DecoderInstance, ExecutorConfig, InstanceBackend};
-pub use executor::{DecoderExecutor, RayonExecutor};
+pub use executor::{DecoderExecutor, DecoderPoolConfig, PinnedPools, RayonExecutor};
 pub use service::Decoder;
 pub(crate) use service::SharedDecodingHypergraph;
 #[cfg(feature = "cli")]
@@ -141,10 +141,10 @@ mod tesseract_ffi;
 #[cfg(feature = "mwpm")]
 pub mod uf_decoder;
 
-/// The Rayon executor selected by a decoder configuration's `parallel`.
+/// The executor selected by a decoder configuration's `parallel` or `pools`.
 ///
 /// # Errors
-/// Fails for an invalid executor configuration.
+/// Fails for an invalid executor configuration or pools that cannot start.
 pub fn executor_from(configuration: &serde_json::Value) -> Result<DecoderExecutor, String> {
     let config: ExecutorConfig = serde_json::from_value(configuration.clone()).map_err(|error| error.to_string())?;
     DecoderExecutor::from_config(&config)
@@ -160,10 +160,15 @@ impl DecoderType {
     /// # Panics
     /// Panics on an invalid configuration, including executor settings alongside
     /// a shared executor.
-    pub fn create_with_executor(self, config: serde_json::Value, executor: Option<Arc<DecoderExecutor>>) -> DynDecoder {
+    pub fn create_with_executor(self, mut config: serde_json::Value, executor: Option<Arc<DecoderExecutor>>) -> DynDecoder {
+        if config.get("pools").and_then(serde_json::Value::as_str) == Some("auto") {
+            let plan = crate::misc::topology::default_plan()
+                .unwrap_or_else(|error| panic!("cannot derive automatic decoder pools: {error}"));
+            config["pools"] = serde_json::to_value(plan.decoder_pools).unwrap();
+        }
         let executor = if let Some(executor) = executor {
             assert!(
-                config.get("parallel").is_none(),
+                config.get("parallel").is_none() && config.get("pools").is_none(),
                 "a shared decoder executor owns the worker configuration"
             );
             executor

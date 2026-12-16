@@ -4,12 +4,16 @@
 //! executor owns solver state and runs solves for any backend. Executors are
 //! shared, so a hard decoder and its gap decoder can use the same workers.
 
+mod pinned_pools;
 mod rayon_pool;
 
 use super::SharedDecodingHypergraph;
 use super::backend::{DecodeError, DecoderBackend, ExecutorConfig, Solver};
 use super::worker_trace::WorkerTrace;
 use hashbrown::HashSet;
+pub use pinned_pools::{DecoderPoolConfig, PinnedPools};
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use pinned_pools::{numa_node, tests};
 pub use rayon_pool::RayonExecutor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,18 +21,31 @@ use tokio::sync::watch;
 use tonic::Status;
 
 /// Where a decoder's solvers run.
+///
+/// Further executors can serve the same jobs elsewhere, for example solver
+/// hosts reached over RDMA for distributed decoding across a datacenter:
+/// a job needs only the graph, backend, and request, and returns a correction.
 pub enum DecoderExecutor {
     /// One Rayon pool; solvers move between its threads.
     Rayon(RayonExecutor),
+    /// CPU-pinned workers grouped into NUMA-local pools; each worker keeps the
+    /// solvers it builds and serves requests for their graphs.
+    PinnedPools(PinnedPools),
 }
 
 impl DecoderExecutor {
-    /// The Rayon executor selected by a decoder configuration's `parallel`.
+    /// The executor selected by a decoder configuration's `parallel` or `pools`.
     ///
-    /// # Panics
-    /// Panics when the pool cannot be created.
+    /// # Errors
+    /// Fails when both are set or the pools cannot be started.
     pub fn from_config(config: &ExecutorConfig) -> Result<Self, String> {
-        Ok(Self::Rayon(RayonExecutor::new(config.parallel)))
+        match (config.parallel, config.pools.is_empty()) {
+            (_, true) => Ok(Self::Rayon(RayonExecutor::new(config.parallel))),
+            (0, false) => PinnedPools::new(&config.pools)
+                .map(Self::PinnedPools)
+                .map_err(|error| format!("cannot create decoder pools: {error}")),
+            _ => Err("configure either parallel or pools, not both".into()),
+        }
     }
 
     /// Solvers that can run at once.
@@ -36,6 +53,7 @@ impl DecoderExecutor {
     pub fn capacity(&self) -> usize {
         match self {
             Self::Rayon(executor) => executor.capacity(),
+            Self::PinnedPools(pools) => pools.capacity(),
         }
     }
 
@@ -44,6 +62,7 @@ impl DecoderExecutor {
     pub fn rayon_pool(&self) -> Option<&Arc<rayon::ThreadPool>> {
         match self {
             Self::Rayon(executor) => Some(executor.pool()),
+            Self::PinnedPools(_) => None,
         }
     }
 
@@ -54,6 +73,7 @@ impl DecoderExecutor {
     ) -> Result<R, Status> {
         match self {
             Self::Rayon(executor) => executor.run(job, operation).await,
+            Self::PinnedPools(pools) => pools.run(job, operation).await,
         }
     }
 
@@ -64,13 +84,20 @@ impl DecoderExecutor {
                 executor.evict(decoder, graphs.as_deref());
                 Ok(())
             }
+            Self::PinnedPools(pools) => pools.evict(decoder, graphs).await,
         }
     }
 
-    /// Drop a decoder's idle solvers without waiting for admitted work.
+    /// Start dropping a decoder's idle solvers for `graphs`, or for every graph, without waiting.
     pub(super) fn release(&self, decoder: u64, graphs: Option<&HashSet<u64>>) {
         match self {
             Self::Rayon(executor) => executor.evict(decoder, graphs),
+            Self::PinnedPools(pools) => {
+                let graphs = graphs.map(|graphs| Arc::new(graphs.clone()));
+                if let Err(error) = pools.enqueue_eviction(decoder, graphs.as_ref()) {
+                    eprintln!("decoder cache cleanup failed: {error}");
+                }
+            }
         }
     }
 }

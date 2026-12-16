@@ -64,7 +64,7 @@ mod builtin_decoders {
 #[cfg_attr(feature = "cli", derive(StructDoc))]
 #[serde(deny_unknown_fields)]
 pub struct PythonDecoderConfig {
-    /// Rayon worker count (`parallel`).
+    /// where its solvers run (`parallel` or `pools`)
     #[serde(flatten)]
     pub executor: ExecutorConfig,
     /// Where to find the Python decoder.

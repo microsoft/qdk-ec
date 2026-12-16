@@ -5,6 +5,28 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+/// Poll until `poll` returns a value or `duration` passes, spinning between
+/// attempts; `None` once the time is up, after which the caller sleeps.
+///
+/// Spinning avoids the OS wakeup and CPU idle-state exit latency of sleeping,
+/// at the cost of the CPU's idle time, so a bounded spin keeps busy threads
+/// responsive while letting idle ones sleep.
+pub fn spin_for<T>(duration: std::time::Duration, mut poll: impl FnMut() -> Option<T>) -> Option<T> {
+    if duration.is_zero() {
+        return None;
+    }
+    let deadline = std::time::Instant::now().checked_add(duration);
+    loop {
+        if let Some(value) = poll() {
+            return Some(value);
+        }
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return None;
+        }
+        std::hint::spin_loop();
+    }
+}
+
 pub fn get_or_receiver<T: Send + Sync + Clone + 'static>(
     sender: &watch::Sender<Option<T>>,
     token: CancellationToken,
@@ -174,6 +196,42 @@ pub struct TaskCounterPause {
 impl Drop for TaskCounterPause {
     fn drop(&mut self) {
         self.counter.accepting.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod spin_for_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn zero_duration_sleeps_without_polling() {
+        let mut polled = false;
+        assert_eq!(
+            spin_for(Duration::ZERO, || {
+                polled = true;
+                Some(())
+            }),
+            None
+        );
+        assert!(!polled);
+    }
+
+    #[test]
+    fn spinning_returns_the_first_value_before_the_deadline() {
+        let mut attempts = 0;
+        let value = spin_for(Duration::from_secs(60), || {
+            attempts += 1;
+            (attempts == 3).then_some(attempts)
+        });
+        assert_eq!(value, Some(3));
+    }
+
+    #[test]
+    fn spinning_stops_once_the_duration_passes() {
+        let start = Instant::now();
+        assert_eq!(spin_for(Duration::from_millis(5), || None::<()>), None);
+        assert!(start.elapsed() >= Duration::from_millis(5));
     }
 }
 

@@ -84,6 +84,11 @@ fn validate_gap_decoder_config(config: serde_json::Value) -> Result<serde_json::
                 .into(),
         );
     }
+    if config.get("pools").is_some() {
+        return Err(
+            "gap decoder configuration must not contain 'pools'; configure the shared pools in decoder-config".into(),
+        );
+    }
     Ok(config)
 }
 
@@ -532,6 +537,34 @@ mod tests {
                 assert_eq!(gap.thread_pool().unwrap().current_num_threads(), 1);
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_pool_hard_and_gap_decoders_share_one_executor() {
+        let cpu = unsafe { libc::sched_getcpu() };
+        assert!(cpu >= 0);
+        let pools = serde_json::json!({"pools": [{"cpus": cpu.to_string()}]}).to_string();
+        let config = ServerConfigs::try_parse_from([
+            "server",
+            "--decoder",
+            "relay-bp",
+            "--decoder-config",
+            &pools,
+            "--gap-decoder",
+            "relay-bp-f32",
+        ])
+        .unwrap();
+        let (hard, gap) = config.create_decoders();
+        let gap = gap.unwrap();
+        let (Some(hard_executor), Some(gap_executor)) = (hard.executor(), gap.executor()) else {
+            panic!("expected native decoders");
+        };
+        assert!(matches!(hard_executor.as_ref(), decoder::DecoderExecutor::PinnedPools(_)));
+        assert!(Arc::ptr_eq(hard_executor, gap_executor));
+        assert_eq!(hard.execution_capacity(), Some(1));
+        assert_eq!(gap.execution_capacity(), Some(1));
+        assert!(validate_gap_decoder_config(serde_json::json!({"pools": []})).is_err());
     }
 
     #[test]
