@@ -24,14 +24,9 @@ pub const DEFAULT_MAX_TEMPLATES: usize = 2048;
 pub const DEFAULT_SLOTS: usize = 1 << 16;
 
 /// Microseconds idle workers and the owner poll before sleeping when each has
-/// a CPU of its own (`idle_spin_us` unset): longer than the gaps between a
-/// running program's measurements, so busy workers never sleep, yet an idle
-/// coordinator stops using its CPUs within a second.
-///
-/// Speed only. Too short: workers sleep between measurements and wake late, by
-/// the OS wakeup and CPU idle-state exit latency (up to a millisecond). Too
-/// long: an idle coordinator keeps its CPUs busy longer.
-pub const DEDICATED_IDLE_SPIN_US: u64 = 1_000_000;
+/// a CPU of its own (`idle_spin_us` unset); the same value as dedicated
+/// decoder pools use.
+pub use crate::misc::topology::DEDICATED_IDLE_SPIN_US;
 
 // Limits on accepted programs.
 

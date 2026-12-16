@@ -7,7 +7,8 @@ row space) and extends the basis with auto-derived rows that are
 linearly independent from the manual set.
 
 The merged set is regrouped into finished/unfinished, optimized via
-greedy pairwise XOR, and stripped of input-virtual-only finished checks.
+greedy pairwise XOR and multi-donor reduction, and stripped of
+input-virtual-only finished checks.
 """
 
 from deq.transpiler.check_plugins import CheckPluginInput, CheckPluginOutput

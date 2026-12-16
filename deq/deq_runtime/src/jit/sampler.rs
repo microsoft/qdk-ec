@@ -45,7 +45,7 @@ use prost::Message;
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use std::fmt;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 
 /// Metadata key linking an error row to the next mutually exclusive row.
@@ -897,10 +897,9 @@ pub fn create_sample_file_with_threads(path: &Path, threads: usize) -> std::io::
 pub fn open_sample_file(path: &Path) -> std::io::Result<Box<dyn Read + Send>> {
     if is_compressed_sample_path(path) {
         #[cfg(feature = "simulator")]
-        return Ok(Box::new(flate2::read::MultiGzDecoder::new(BufReader::with_capacity(
-            1 << 20,
-            std::fs::File::open(path)?,
-        ))));
+        return Ok(Box::new(flate2::read::MultiGzDecoder::new(
+            std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?),
+        )));
         #[cfg(not(feature = "simulator"))]
         return Err(gzip_unsupported());
     }
@@ -911,28 +910,15 @@ pub fn open_sample_file(path: &Path) -> std::io::Result<Box<dyn Read + Send>> {
 // Streaming reader
 // ---------------------------------------------------------------------------
 
-/// Open a `.deq.jit` file for sequential reading.
-///
-/// Gzip input, including concatenated members, is decompressed on the fly
-/// with the `simulator` feature. A serialized `JitLibrary` cannot start with
-/// the gzip magic bytes, so plain files are detected unambiguously.
+/// Open a `.deq.jit` file for sequential reading, plain or gzip-compressed
+/// (see [`crate::misc::program_stream::open_library_file`]).
 ///
 /// # Errors
 ///
 /// Returns an error when the file cannot be opened or read, or for gzip input
 /// without the `simulator` feature.
 pub fn open_jit_file(path: impl AsRef<Path>) -> Result<Box<dyn Read + Send>> {
-    let mut file = BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
-    if file.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
-        #[cfg(feature = "simulator")]
-        return Ok(Box::new(BufReader::with_capacity(
-            1 << 20,
-            flate2::bufread::MultiGzDecoder::new(file),
-        )));
-        #[cfg(not(feature = "simulator"))]
-        return Err(gzip_unsupported().into());
-    }
-    Ok(Box::new(file))
+    Ok(crate::misc::program_stream::open_library_file(path)?)
 }
 
 /// Read and decode a whole `.deq.jit` file, plain or gzip-compressed.

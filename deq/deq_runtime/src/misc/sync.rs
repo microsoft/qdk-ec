@@ -278,6 +278,42 @@ mod read_mostly_lock_tests {
 }
 
 #[cfg(test)]
+mod spin_for_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn zero_duration_sleeps_without_polling() {
+        let mut polled = false;
+        assert_eq!(
+            spin_for(Duration::ZERO, || {
+                polled = true;
+                Some(())
+            }),
+            None
+        );
+        assert!(!polled);
+    }
+
+    #[test]
+    fn spinning_returns_the_first_value_before_the_deadline() {
+        let mut attempts = 0;
+        let value = spin_for(Duration::from_secs(60), || {
+            attempts += 1;
+            (attempts == 3).then_some(attempts)
+        });
+        assert_eq!(value, Some(3));
+    }
+
+    #[test]
+    fn spinning_stops_once_the_duration_passes() {
+        let start = Instant::now();
+        assert_eq!(spin_for(Duration::from_millis(5), || None::<()>), None);
+        assert!(start.elapsed() >= Duration::from_millis(5));
+    }
+}
+
+#[cfg(test)]
 mod watch_future_tests {
     use super::*;
     use std::task::Poll;
