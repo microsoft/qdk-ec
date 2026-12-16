@@ -14,6 +14,16 @@ def _has_lost_operand(gate: LossGate, state: LossAnalysisState) -> bool:
     return any(state.active_event_ids(qubit) for qubit in gate.qubits)
 
 
+# The Pauli each controlled-Pauli gate applies to each operand's partner when
+# that operand is in an eigenstate of it: Z for a control, the target Pauli for
+# a target.
+_CONTROLLED_PAULI_LOCAL_AXES = {
+    "CZ": ("Z", "Z"),
+    "CX": ("Z", "X"),
+    "CY": ("Z", "Y"),
+}
+
+
 def handle_loss_source(event_id: int, state: LossAnalysisState) -> None:
     """Model the reset accompanying physical loss as a full Pauli envelope."""
 
@@ -21,7 +31,11 @@ def handle_loss_source(event_id: int, state: LossAnalysisState) -> None:
 
 
 def handle_measurement(gate: LossGate, state: LossAnalysisState) -> None:
-    """Record a loss herald and the unresolved value of a lost measurement."""
+    """Record a loss herald and the unresolved value of a lost measurement.
+
+    The nominal measurement leaves the re-randomized lost qubit in a Z
+    eigenstate, which later skipped couplings must account for.
+    """
 
     if len(gate.qubits) != 1 or gate.measurement_index is None:
         raise UnsupportedLossModelError(
@@ -30,6 +44,7 @@ def handle_measurement(gate: LossGate, state: LossAnalysisState) -> None:
     qubit = gate.qubits[0]
     state.add_continuation_pauli_insertion(qubit, gate.boundary_before)
     state.record_loss_measurement(qubit, gate.measurement_index)
+    state.apply_skip_entangling_axis(qubit, "Z", gate.boundary_after)
 
 
 def handle_reset(gate: LossGate, state: LossAnalysisState) -> None:
@@ -40,7 +55,13 @@ def handle_reset(gate: LossGate, state: LossAnalysisState) -> None:
 
 
 def handle_skip(gate: LossGate, state: LossAnalysisState) -> None:
-    """Apply the exact SKIP envelope rules supported by the loss graph."""
+    """Apply the exact SKIP envelope rules supported by the loss graph.
+
+    A skipped controlled-Pauli gate leaves its surviving partner unchanged
+    when the lost operand is an eigenstate of the gate's local Pauli on it.
+    The envelope therefore tracks that axis per loss branch and re-randomizes
+    the lost qubit only before a coupling along a different axis.
+    """
 
     if gate.control_measurement_index is not None:
         controlled_pauli = {"CX": "X", "CY": "Y", "CZ": "Z"}.get(gate.name)
@@ -54,36 +75,45 @@ def handle_skip(gate: LossGate, state: LossAnalysisState) -> None:
             gate.boundary_after,
             (controlled_pauli,),
         )
+        # On a lost target, the nominal Pauli flips the tracked axis's sign
+        # whenever the record reads 1, so its sign is no longer known.
+        state.add_continuation_pauli_insertion(gate.qubits[0], gate.boundary_after)
         return
 
     if not _has_lost_operand(gate, state):
         return
-    if gate.name == "H":
-        for qubit in gate.qubits:
-            state.add_continuation_pauli_insertion(qubit, gate.boundary_after)
+    if len(gate.qubits) == 1:
+        state.conjugate_skip_axis(gate.qubits[0], gate.name)
         return
-    if gate.name in {"S", "CZ"}:
-        return
-    if gate.name in {"SQRT_X", "SQRT_X_DAG"}:
-        for qubit in gate.qubits:
-            state.add_continuation_pauli_insertion(qubit, gate.boundary_after)
-        return
-    if gate.name in {"CX", "CY"}:
-        _, target = gate.qubits
-        state.add_continuation_pauli_insertion(target, gate.boundary_after)
-        return
-    raise UnsupportedLossModelError(
-        f"exact SKIP envelope for gate {gate.source_name} is not implemented"
-    )
+    local_axes = _CONTROLLED_PAULI_LOCAL_AXES.get(gate.name)
+    if local_axes is None:
+        raise UnsupportedLossModelError(
+            f"exact SKIP envelope for gate {gate.source_name} is not implemented"
+        )
+    for qubit, axis in zip(gate.qubits, local_axes):
+        state.apply_skip_entangling_axis(qubit, axis, gate.boundary_before)
 
 
 def handle_propagate(gate: LossGate, state: LossAnalysisState) -> None:
-    """Propagate each event with a lost operand to every gate operand."""
+    """Propagate each event with a lost operand to every gate operand.
+
+    The nominal gate still acts on an operand that was already lost. For a
+    controlled-Pauli gate that operand is tracked as a coupling along its local
+    axis, so the gate cannot entangle it; any other gate re-randomizes it.
+    """
 
     active_sources: dict[int, int] = {}
     for qubit in gate.qubits:
         for event_id in state.active_event_ids(qubit):
             active_sources.setdefault(event_id, qubit)
+    local_axes = _CONTROLLED_PAULI_LOCAL_AXES.get(gate.name)
+    for position, qubit in enumerate(gate.qubits):
+        if local_axes is None:
+            state.add_continuation_pauli_insertion(qubit, gate.boundary_after)
+        else:
+            state.apply_skip_entangling_axis(
+                qubit, local_axes[position], gate.boundary_before
+            )
     for event_id, lost_qubit in active_sources.items():
         for new_qubit in gate.qubits:
             state.propagate_loss(
@@ -118,7 +148,11 @@ def handle_degrade(gate: LossGate, state: LossAnalysisState) -> None:
 
 
 def handle_residual_s_dagger(gate: LossGate, state: LossAnalysisState) -> None:
-    """Add the ``{I, Z}`` Pauli envelope of S-dagger to each survivor."""
+    """Add the ``{I, Z}`` Pauli envelope of S-dagger to each survivor.
+
+    This describes one CZ compilation, so each lost operand is tracked as a
+    skipped coupling along Z.
+    """
 
     if not _has_lost_operand(gate, state):
         return
@@ -126,6 +160,7 @@ def handle_residual_s_dagger(gate: LossGate, state: LossAnalysisState) -> None:
     for qubit in gate.qubits:
         for event_id in state.active_event_ids(qubit):
             active_sources.setdefault(event_id, qubit)
+        state.apply_skip_entangling_axis(qubit, "Z", gate.boundary_before)
     for event_id, branch_qubit in active_sources.items():
         for qubit in gate.qubits:
             if not state.event_has_active_loss(event_id, qubit):
