@@ -65,7 +65,7 @@ enum Commands {
         threads: usize,
         /// optional Stim `b8` file (or `.gz`) receiving the heralded loss mask
         #[clap(long)]
-        loss_b8: Option<PathBuf>,
+        loss_b8: Option<std::path::PathBuf>,
     },
     /// Print the detected CPU topology and the default thread placement as JSON
     ///
@@ -216,4 +216,16 @@ pub fn thread_plan_json() -> std::io::Result<String> {
         "coordinator_config": coordinator_config,
     });
     Ok(serde_json::to_string_pretty(&document).unwrap())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #[test]
+    fn thread_plan_lists_the_detected_topology_and_decoder_pools() {
+        let document: serde_json::Value = serde_json::from_str(&super::thread_plan_json().unwrap()).unwrap();
+        assert!(!document["topology"]["cores"].as_array().unwrap().is_empty());
+        assert!(!document["frontend_cpus"].as_str().unwrap().is_empty());
+        assert_eq!(document["environment"]["TOKIO_WORKER_THREADS"], "2");
+        assert!(!document["decoder_config"]["pools"].as_array().unwrap().is_empty());
+    }
 }

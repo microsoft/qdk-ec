@@ -7,7 +7,7 @@ use paulimer::clifford::{
 use paulimer::pauli::{as_sparse, DensePauli, SparsePauli};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyIterator, PySliceIndices};
+use pyo3::types::{slice::PySliceIndices, PyIterator};
 
 use crate::enums::PyUnitaryOp;
 use crate::format_spec::parse_format_spec;

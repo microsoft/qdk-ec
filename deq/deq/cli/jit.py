@@ -11,7 +11,7 @@ import deq.proto.deq_bin_pb2 as pb
 from deq.compiler.jit_compiler import static_jit_compiler
 from deq.spec.common import bitmatrix_from_sparse
 from deq.transpiler.program_timing import Clock, Schedule, Timing, gadget_timing, has_timing, order_program
-from deq.circuit.metadata import MetadataValue, has_metadata, inherited_decorators, metadata_from
+from deq.circuit.metadata import COMPILER_METADATA_KEYS, MetadataValue, has_metadata, inherited_decorators, metadata_from
 
 if TYPE_CHECKING:
     from deqagram import CodeDefinition, DeqFile, GadgetApplication, Instruction, ProgramDefinition
@@ -137,6 +137,9 @@ def jit_compile_program_to_file(
     *jit_library.program*, and writes the ``.deq.jit``,
     ``.deq.jit.txt``, and companion ``.stim`` files.
 
+    Only compiler-owned root metadata survives program selection; other root
+    annotations are replaced by the selected PROGRAM's annotations.
+
     When *program* is ``None`` the library is written as-is (no program
     compilation, no ``.stim`` output).
 
@@ -163,7 +166,6 @@ def jit_compile_program_to_file(
     program_def: ProgramDefinition | None = None
     assertions: list[tuple[list[int], bool, str]] = []
     if program is not None:
-        del jit_library.program[:]
         for d in merged.definitions:
             if isinstance(d, ProgramDefinition) and d.name == program:
                 program_def = d
@@ -183,6 +185,7 @@ def jit_compile_program_to_file(
                 d.name: d for d in merged.definitions if isinstance(d, CodeDefinition)
             },
         )
+        del jit_library.program[:]
         for instr, _src in compiled:
             jit_library.program.append(instr)
 
@@ -727,7 +730,7 @@ def _expand_program_calls(
     *,
     gadget_types: dict[str, pb.GadgetType],
     port_types: dict[str, int],
-    call_types: dict[str, pb.GadgetType],
+    call_types: dict[str, pb.GadgetType] | None = None,
     private_gadgets: set[str] | None = None,
     clock: Clock | None = None,
     metadata_defaults: dict[str, MetadataValue] | None = None,
@@ -751,6 +754,9 @@ def _expand_program_calls(
         RepeatBlock,
         VirtualCorrection,
     )
+
+    if call_types is None:
+        call_types = _program_call_types(program_defs, port_types) | gadget_types
     from deq.circuit.body_validation import validate_metadata
 
     result: list[object] = []
@@ -829,12 +835,14 @@ def _expand_program_calls(
 
         sub_prog = program_defs[name]
         assert isinstance(sub_prog, ProgramDefinition)
-        validate_metadata(sub_prog.body, context="PROGRAM")
+        validate_metadata(sub_prog.body, context="PROGRAM")  # pytestmut: skip[stmt.call_remove] -- nested PROGRAM calls must fail fast on invalid metadata before expansion rewrites source locations
         sub_inputs, sub_outputs = _program_ports(sub_prog)
         sub_body: list[object] = [
             item for item in sub_prog.body if not isinstance(item, (InputPort, OutputPort))
         ]
         declared_body = _flatten_repeats(sub_body)
+        if not has_metadata(sub_body) and not has_timing(sub_body):
+            sub_body = declared_body
         sub_body = _expand_program_calls(
             sub_body,
             program_defs,
@@ -942,6 +950,10 @@ def compile_program_for_jit(
     so callers can render a faithful header (gadget name + IN/OUT
     indices) when emitting derived artifacts.
 
+    On success, replaces noncompiler root metadata with this PROGRAM's
+    annotations, then applies explicit compiler-key overrides. The caller
+    installs the returned instructions into the library.
+
     This entry program must be closed. Callable PROGRAMs declare their typed
     INPUT/OUTPUT interfaces explicitly; omission means zero ports.
     Wires (the
@@ -1003,7 +1015,7 @@ def compile_program_for_jit(
     ptype_to_k: dict[int, int] = {pt.base.ptype: pt.k for pt in jit_library.port_types}
 
     instructions: list[tuple[jit_pb.JitInstruction, GadgetApplication]] = []
-    jit_library.metadata.update(metadata_from(program_def.decorators))
+    program_metadata = metadata_from(program_def.decorators)
     assertions: list[tuple[list[int], bool, str]] = []
     # wire_id -> producer (gadget id, output port slot, port type, description)
     wire_producer: dict[int, _WireProducer] = {}
@@ -1029,7 +1041,7 @@ def compile_program_for_jit(
     # Pre-expand sub-program calls and REPEAT blocks.
     body: list[object] = list(program_def.body)
     schedule = Schedule()
-    if program_defs is not None or has_timing(body) or has_metadata(body):
+    if program_defs or has_timing(body) or has_metadata(body):
         program_defs = program_defs or {}
         port_types = {pt.base.name: pt.base.ptype for pt in jit_library.port_types}
         gadget_types = {gt.base.name: gt.base for gt in jit_library.gadget_types}
@@ -1377,6 +1389,10 @@ def compile_program_for_jit(
         assertions,
         {gadget_type.base.gtype: len(gadget_type.base.readouts) for gadget_type in jit_library.gadget_types},
     )
+    for key in list(jit_library.metadata):
+        if key not in COMPILER_METADATA_KEYS:
+            del jit_library.metadata[key]
+    jit_library.metadata.update(program_metadata)
     return instructions, assertions
 
 
@@ -1499,6 +1515,7 @@ def iter_program_stim(
     """
     from deqagram import (
         Instruction,
+        LossTarget,
         PauliTarget,
         PhysicalMeasurementTarget,
         PreselectStatement,
@@ -1643,7 +1660,7 @@ def iter_program_stim(
         for stmt in flattened:
             if isinstance(stmt, Instruction):
                 for t in stmt.targets:
-                    if isinstance(t, (QubitTarget, PauliTarget)):
+                    if isinstance(t, (QubitTarget, PauliTarget, LossTarget)):
                         body_qubits.add(t.index)
         for local_q in sorted(body_qubits):
             if local_q not in local_to_physical:
@@ -1734,6 +1751,13 @@ def iter_program_stim(
                             inverted=t.inverted,
                         )
                     )
+                elif isinstance(t, LossTarget):
+                    # Drop only the loss target, so Pauli targets and the
+                    # correlated-error chain's probabilities are preserved.
+                    if library_models_loss and include_passthrough_noise:
+                        new_targets.append(
+                            LossTarget(index=local_to_physical[t.index])
+                        )
                 else:
                     new_targets.append(t)
             remapped = Instruction(

@@ -186,7 +186,7 @@ fn place_error_models(library: &mut bin::Library, errors: Vec<bin::ErrorModel>) 
     use bin::instruction::Create;
     let gadgets_and_checks = std::mem::take(&mut library.program);
     assert_eq!(gadgets_and_checks.len(), 2 * errors.len(), "one error model per gadget");
-    library.program.reserve(gadgets_and_checks.len() + errors.len());
+    library.program.reserve_exact(gadgets_and_checks.len() + errors.len());
     let mut errors = errors.into_iter();
     let mut instructions = gadgets_and_checks.into_iter();
     while let (Some(gadget), Some(check)) = (instructions.next(), instructions.next()) {
@@ -203,6 +203,8 @@ fn place_error_models(library: &mut bin::Library, errors: Vec<bin::ErrorModel>) 
     }
 }
 
+/// Gadgets compiled between garbage collections of an ordered export.
+const GARBAGE_COLLECTION_INTERVAL: usize = 256;
 fn program_is_dependency_ordered(program: &[JitInstruction]) -> bool {
     let mut preceding = std::collections::HashSet::with_capacity(program.len());
     program.iter().all(|instruction| {
@@ -223,33 +225,34 @@ async fn static_jit_compile_ordered(
     let mut cache = TypeCache::new();
     let mut pending_errors = FuturesOrdered::new();
     let mut errors = Vec::with_capacity(program.len());
-    for (index, instruction) in program.into_iter().enumerate() {
-        let (gadget, check_type, mut check, error_future) =
-            compile_for_export(&compiler, instruction, token.clone(), true).await;
-        let gid = gadget.gid;
-        check.terminal_error_model = None;
-        cache_check_type(&mut library, &mut cache, check_type, &mut check);
-        library.program.push(bin::Instruction {
-            create: Some(bin::instruction::Create::Gadget(gadget)),
-        });
-        library.program.push(bin::Instruction {
-            create: Some(bin::instruction::Create::CheckModel(check)),
-        });
-        let error_compiler = std::sync::Arc::clone(&compiler);
-        pending_errors.push_back(AbortOnDropHandle::new(tokio::spawn(async move {
-            let result = error_future.await;
-            error_compiler.mark_error_model_ready(gid).await;
-            result
-        })));
-        // Poll unresolved errors without waiting for successors that are still uncompiled.
-        while let Some(Some(result)) = pending_errors.next().now_or_never() {
-            let (definition, mut model) = result.expect("error model export task failed");
-            cache_error_type(&mut library, &mut cache, &definition, &mut model);
-            errors.push(model);
+    let mut instructions = program.into_iter().peekable();
+    while instructions.peek().is_some() {
+        for instruction in instructions.by_ref().take(GARBAGE_COLLECTION_INTERVAL) {
+            let (gadget, check_type, mut check, error_future) =
+                compile_for_export(&compiler, instruction, token.clone(), true).await;
+            let gid = gadget.gid;
+            check.terminal_error_model = None;
+            cache_check_type(&mut library, &mut cache, check_type, &mut check);
+            library.program.push(bin::Instruction {
+                create: Some(bin::instruction::Create::Gadget(gadget)),
+            });
+            library.program.push(bin::Instruction {
+                create: Some(bin::instruction::Create::CheckModel(check)),
+            });
+            let error_compiler = std::sync::Arc::clone(&compiler);
+            pending_errors.push_back(AbortOnDropHandle::new(tokio::spawn(async move {
+                let result = error_future.await;
+                error_compiler.mark_error_model_ready(gid).await;
+                result
+            })));
+            // Poll unresolved errors without waiting for successors that are still uncompiled.
+            while let Some(Some(result)) = pending_errors.next().now_or_never() {
+                let (definition, mut model) = result.expect("error model export task failed");
+                cache_error_type(&mut library, &mut cache, &definition, &mut model);
+                errors.push(model);
+            }
         }
-        if (index + 1).is_multiple_of(256) {
-            compiler.collect_garbage(compiler.gadgets.write().await).await;
-        }
+        compiler.collect_garbage(compiler.gadgets.write().await).await;
     }
     while let Some(result) = pending_errors.next().await {
         let (definition, mut model) = result.expect("error model export task failed");
@@ -599,9 +602,35 @@ mod tests {
                 .flat_map(|gid| [("gadget", gid), ("check", gid), ("error", gid)])
                 .collect();
             assert_eq!(ids, execution_order);
+            assert_eq!(library.program.capacity(), library.program.len());
         }
     }
 
+    #[test]
+    fn dependency_order_requires_every_connector_to_precede_its_gadget() {
+        let program = |gids: &[(u64, Option<u64>)]| -> Vec<JitInstruction> {
+            gids.iter()
+                .map(|&(gid, input)| JitInstruction {
+                    gadget: Some(bin::Gadget {
+                        gid,
+                        connectors: input
+                            .map(|input| bin::gadget::Connector { gid: input, port: 0 })
+                            .into_iter()
+                            .collect(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .collect()
+        };
+        assert!(program_is_dependency_ordered(&program(&[
+            (1, None),
+            (2, Some(1)),
+            (3, Some(2))
+        ])));
+        assert!(!program_is_dependency_ordered(&program(&[(2, Some(1)), (1, None)])));
+        assert!(!program_is_dependency_ordered(&program(&[(1, Some(1))])));
+    }
     #[tokio::test]
     async fn static_compile_preserves_metadata() {
         let metadata = prost_types::Struct {

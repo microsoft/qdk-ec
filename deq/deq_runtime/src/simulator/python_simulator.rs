@@ -96,7 +96,11 @@ impl PythonSimulator {
     }
 
     #[cfg(feature = "cli")]
-    pub async fn start(mut self, controller: crate::controller::ControllerClient, shutdown: Sender<()>) {
+    pub async fn start(
+        mut self,
+        controller: crate::controller::ControllerClient,
+        shutdown: Sender<()>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let rhai_engine = crate::simulator::rhai_assert::RhaiAssertEngine::build(
             &self.config.filepath,
             self.embedded_rhai_script.as_deref(),
@@ -122,7 +126,7 @@ impl PythonSimulator {
             shutdown,
             &rhai_engine,
         )
-        .await;
+        .await
     }
 }
 
@@ -171,13 +175,13 @@ impl DecoderClient for PythonSimDecoderClient {
         let n_batches = self.delay_schedule.len();
 
         for (i, batch) in self.delay_schedule.iter().enumerate() {
-            let sleep_duration = if i == 0 {
+            let sleep_ns = if i == 0 {
                 batch.delay_ns
             } else {
-                batch.delay_ns - self.delay_schedule[i - 1].delay_ns
+                batch.delay_ns.saturating_sub(self.delay_schedule[i - 1].delay_ns)
             };
-            if sleep_duration > 0 {
-                tokio::time::sleep(std::time::Duration::from_nanos(sleep_duration)).await;
+            if sleep_ns > 0 {
+                tokio::time::sleep(std::time::Duration::from_nanos(sleep_ns)).await;
             }
 
             let end = batch.cumulative_count.min(all_bits.len());

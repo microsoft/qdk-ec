@@ -1709,8 +1709,8 @@ impl TypePlan {
                 indices
                     .iter()
                     .map(|&value| {
-                        let value = usize::try_from(value)
-                            .map_err(|_| context(format!("{what} index {value} exceeds usize")))?;
+                        let value =
+                            usize::try_from(value).map_err(|_| context(format!("{what} index {value} exceeds usize")))?;
                         if value >= limit {
                             return Err(context(format!("{what} index {value} out of range 0..{limit}")));
                         }
@@ -1744,7 +1744,11 @@ impl TypePlan {
                 inputs.push(InputLossPlan {
                     continuation_errors: checked(&input_loss.continuation_errors, errors.len(), "input continuation_error")?,
                     child_losses: checked(&input_loss.child_losses, num_nodes, "input child_loss")?,
-                    child_output_qubits: checked(&input_loss.child_output_qubits, num_output_qubits, "input child_output_qubit")?,
+                    child_output_qubits: checked(
+                        &input_loss.child_output_qubits,
+                        num_output_qubits,
+                        "input child_output_qubit",
+                    )?,
                     loss_measurements: checked(&input_loss.loss_measurements, num_measurements, "input loss_measurement")?,
                 });
             }
@@ -2336,8 +2340,7 @@ impl ShotState<'_> {
                 fired,
             );
             if originated > 0 {
-                self.losses
-                    .fetch_add(originated, std::sync::atomic::Ordering::Relaxed);
+                self.losses.fetch_add(originated, std::sync::atomic::Ordering::Relaxed);
             }
             if heralded > 0 {
                 self.loss_measurements

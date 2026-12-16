@@ -27,51 +27,6 @@ pub fn spin_for<T>(duration: std::time::Duration, mut poll: impl FnMut() -> Opti
     }
 }
 
-/// Write-preferring async access with a cheap shared-reader release path.
-///
-/// Acquisitions retain Tokio's cooperative budget even when no writer is waiting.
-/// This avoids moving reader-release contention into a global semaphore mutex.
-#[derive(Debug)]
-pub struct ReadMostlyRwLock<T> {
-    inner: async_lock::RwLock<T>,
-}
-
-impl<T> ReadMostlyRwLock<T> {
-    /// Create an unlocked value.
-    #[must_use]
-    pub const fn new(value: T) -> Self {
-        Self {
-            inner: async_lock::RwLock::new(value),
-        }
-    }
-
-    /// Acquire shared access while respecting pending writers and the task budget.
-    pub async fn read(&self) -> async_lock::RwLockReadGuard<'_, T> {
-        tokio::task::coop::cooperative(self.inner.read()).await
-    }
-
-    /// Acquire exclusive access without blocking the executor thread.
-    pub async fn write(&self) -> async_lock::RwLockWriteGuard<'_, T> {
-        tokio::task::coop::cooperative(self.inner.write()).await
-    }
-
-    /// Acquire shared access immediately, or return `None` if a writer prevents it.
-    pub fn try_read(&self) -> Option<async_lock::RwLockReadGuard<'_, T>> {
-        self.inner.try_read()
-    }
-
-    /// Acquire exclusive access immediately, or return `None` if it is unavailable.
-    pub fn try_write(&self) -> Option<async_lock::RwLockWriteGuard<'_, T>> {
-        self.inner.try_write()
-    }
-}
-
-impl<T: Default> Default for ReadMostlyRwLock<T> {
-    fn default() -> Self {
-        Self::new(T::default())
-    }
-}
-
 pub fn get_or_receiver<T: Send + Sync + Clone + 'static>(
     sender: &watch::Sender<Option<T>>,
     token: CancellationToken,
@@ -245,35 +200,38 @@ impl Drop for TaskCounterPause {
 }
 
 #[cfg(test)]
-mod read_mostly_lock_tests {
+mod spin_for_tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
-    #[tokio::test]
-    async fn uncontended_reads_still_yield_to_other_tasks() {
-        let progressed = Arc::new(AtomicBool::new(false));
-        let other = tokio::spawn({
-            let progressed = Arc::clone(&progressed);
-            async move { progressed.store(true, Ordering::Release) }
-        });
-        let lock = ReadMostlyRwLock::new(());
-        for _ in 0..1024 {
-            drop(lock.read().await);
-        }
-        assert!(progressed.load(Ordering::Acquire));
-        other.await.unwrap();
+    #[test]
+    fn zero_duration_sleeps_without_polling() {
+        let mut polled = false;
+        assert_eq!(
+            spin_for(Duration::ZERO, || {
+                polled = true;
+                Some(())
+            }),
+            None
+        );
+        assert!(!polled);
     }
 
-    #[tokio::test]
-    async fn pending_writers_exclude_new_readers_and_cancellation_reopens_access() {
-        let lock = ReadMostlyRwLock::new(());
-        let reader = lock.read().await;
-        let mut writer = Box::pin(lock.write());
-        assert!(futures_util::poll!(writer.as_mut()).is_pending());
-        assert!(lock.try_read().is_none());
-        drop(writer);
-        assert!(lock.try_read().is_some());
-        drop(reader);
-        assert!(lock.try_write().is_some());
+    #[test]
+    fn spinning_returns_the_first_value_before_the_deadline() {
+        let mut attempts = 0;
+        let value = spin_for(Duration::from_secs(60), || {
+            attempts += 1;
+            (attempts == 3).then_some(attempts)
+        });
+        assert_eq!(value, Some(3));
+    }
+
+    #[test]
+    fn spinning_stops_once_the_duration_passes() {
+        let start = Instant::now();
+        assert_eq!(spin_for(Duration::from_millis(5), || None::<()>), None);
+        assert!(start.elapsed() >= Duration::from_millis(5));
     }
 }
 

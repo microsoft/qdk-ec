@@ -68,6 +68,67 @@ pub(super) struct DecodedReadouts {
     writer: Option<std::thread::JoinHandle<std::io::Result<std::fs::File>>>,
 }
 
+#[cfg(unix)]
+fn write_all_at(file: &std::fs::File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    file.write_all_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn write_all_at(file: &std::fs::File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt as _;
+    while !buf.is_empty() {
+        let written = file.seek_write(buf, offset)?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            ));
+        }
+        buf = &buf[written..];
+        offset += written as u64;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(file: &std::fs::File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt as _;
+    while !buf.is_empty() {
+        let read = file.seek_read(buf, offset)?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
+        }
+        buf = &mut buf[read..];
+        offset += read as u64;
+    }
+    Ok(())
+}
+
+fn create_anonymous_temp_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    std::fs::remove_file(path)?;
+    Ok(file)
+}
+
 impl DecodedReadouts {
     /// A store whose writer thread runs on `cpus` (the creating thread's when `None`).
     pub(super) fn new(cpus: Option<Vec<usize>>) -> std::io::Result<Self> {
@@ -75,19 +136,13 @@ impl DecodedReadouts {
     }
 
     fn with_chunk_words(chunk_words: usize, cpus: Option<Vec<usize>>) -> std::io::Result<Self> {
-        use std::os::unix::fs::FileExt as _;
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "deq-readouts-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
-        std::fs::remove_file(&path)?;
+        let file = create_anonymous_temp_file(&path)?;
         let (stored, chunks) = mpsc::channel::<(usize, Box<[u64]>)>();
         let (recycle, recycled) = mpsc::channel();
         let writer = std::thread::Builder::new().name("deq-readout-store".into()).spawn(move || {
@@ -98,7 +153,7 @@ impl DecodedReadouts {
             for (chunk, mut words) in chunks {
                 bytes.clear();
                 bytes.extend(words.iter().flat_map(|word| word.to_le_bytes()));
-                file.write_all_at(&bytes, u64::try_from(chunk * bytes.len()).unwrap())?;
+                write_all_at(&file, &bytes, u64::try_from(chunk * bytes.len()).unwrap())?;
                 words.fill(0);
                 let _ = recycle.send(words);
             }
@@ -200,7 +255,6 @@ pub(super) struct FinishedReadouts {
 
 impl FinishedReadouts {
     pub(super) fn get(&self, index: usize) -> Result<bool, String> {
-        use std::os::unix::fs::FileExt as _;
         let chunk = index / self.chunk_bits;
         let local = index % self.chunk_bits;
         let resident = chunk
@@ -211,8 +265,7 @@ impl FinishedReadouts {
             Some(None) | None if chunk < self.first_chunk + self.resident.len() => {
                 let mut word = [0; 8];
                 let offset = u64::try_from(chunk * self.chunk_bits / 8 + local / 64 * 8).unwrap();
-                self.file
-                    .read_exact_at(&mut word, offset)
+                read_exact_at(&self.file, &mut word, offset)
                     .map_err(|error| format!("cannot read stored readout {index}: {error}"))?;
                 Ok(u64::from_le_bytes(word) >> (local % 64) & 1 != 0)
             }

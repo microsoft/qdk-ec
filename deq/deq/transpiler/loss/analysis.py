@@ -55,6 +55,31 @@ class LossAnalysisResult:
     input_event_id_by_qubit: dict[int, int]
 
 
+# Every single-qubit Clifford that a SKIP-lost qubit can absorb, keyed by
+# canonical Stim name. Conjugating the lost qubit's stabilizing Pauli by them
+# keeps its sign, which matters: a skipped controlled-Pauli gate is trivial only
+# when the lost qubit is the +1 eigenstate of its local Pauli.
+_SINGLE_QUBIT_CLIFFORDS: dict[str, stim.Tableau] = {
+    gate.name: gate.tableau
+    for gate in stim.gate_data().values()
+    if gate.is_unitary and gate.is_single_qubit_gate
+}
+
+
+@dataclass(frozen=True)
+class _SkipAxisState:
+    """SKIP envelope state of one lost qubit since its last re-randomization.
+
+    ``axis`` is the one-qubit Pauli, with sign, whose +1 eigenstate the lost
+    qubit is taken to be, or ``None`` while it is fully random.
+    ``predecessors`` holds the axes of earlier linked losses that do not share
+    this branch's source Paulis, until the next coupling settles them.
+    """
+
+    axis: stim.PauliString | None = None
+    predecessors: tuple[tuple[_PendingLossBranch, stim.PauliString], ...] = ()
+
+
 @dataclass
 class _PendingLossBranch:
     qubit: int
@@ -63,6 +88,7 @@ class _PendingLossBranch:
     continuation_pauli_insertions: set[PauliInsertion] = field(default_factory=set)
     active: bool = True
     successor_event_id: int | None = None
+    skip: _SkipAxisState = _SkipAxisState()
 
     def finish(self) -> LossBranch:
         return LossBranch(
@@ -115,11 +141,16 @@ class _MutableLossAnalysisState(LossAnalysisState):
         probability: float,
         boundary: int,
     ) -> None:
+        predecessors: tuple[tuple[_PendingLossBranch, stim.PauliString], ...] = ()
         if len(source_qubits) == 1:
             (qubit,) = source_qubits
-            self._link_prior_losses_to_new_source(qubit, event_id)
+            predecessors = self._link_prior_losses_to_new_source(qubit, event_id)
         branches = [
-            _PendingLossBranch(qubit=qubit, loss_boundary=boundary)
+            _PendingLossBranch(
+                qubit=qubit,
+                loss_boundary=boundary,
+                skip=_SkipAxisState(predecessors=predecessors),
+            )
             for qubit in source_qubits
         ]
         event = _PendingLossEvent(
@@ -135,18 +166,27 @@ class _MutableLossAnalysisState(LossAnalysisState):
         for branch in branches:
             self.pending[branch.qubit].append((event, branch))
 
-    def _link_prior_losses_to_new_source(self, qubit: int, successor_event_id: int) -> None:
+    def _link_prior_losses_to_new_source(
+        self, qubit: int, successor_event_id: int
+    ) -> tuple[tuple[_PendingLossBranch, stim.PauliString], ...]:
         """Share suffixes only between single-source events on this branch.
 
         Successor links include the whole event, so linking joint sources can
-        introduce loss effects from another source qubit.
+        introduce loss effects from another source qubit. The successor's
+        source Paulis are not shared, so each predecessor already committed to
+        a SKIP axis is returned with that axis: a later coupling along another
+        axis must re-randomize the predecessor without touching the successor.
         """
 
         retained: list[tuple[_PendingLossEvent, _PendingLossBranch]] = []
+        predecessors: list[tuple[_PendingLossBranch, stim.PauliString]] = []
         for event, branch in self.pending.get(qubit, ()):
             if branch.active and len(event.source_qubits) == 1:
                 branch.active = False
                 branch.successor_event_id = successor_event_id
+                if branch.skip.axis is not None:
+                    predecessors.append((branch, branch.skip.axis))
+                predecessors.extend(branch.skip.predecessors)
             else:
                 retained.append((event, branch))
         # Linked branches continue through the successor instead of pending here.
@@ -154,6 +194,7 @@ class _MutableLossAnalysisState(LossAnalysisState):
             self.pending[qubit] = retained
         else:
             self.pending.pop(qubit, None)
+        return tuple(predecessors)
 
     def active_event_ids(self, qubit: int) -> tuple[int, ...]:
         return tuple(
@@ -171,14 +212,16 @@ class _MutableLossAnalysisState(LossAnalysisState):
         boundary: int,
         generators: tuple[str, ...] = ("X", "Z"),
     ) -> None:
+        insertion = PauliInsertion(
+            boundary=boundary,
+            qubit=qubit,
+            generators=generators,
+        )
+        randomizes_qubit = insertion.generators == ("X", "Z")
         for _, branch in self.pending.get(qubit, ()):
-            branch.continuation_pauli_insertions.add(
-                PauliInsertion(
-                    boundary=boundary,
-                    qubit=qubit,
-                    generators=generators,
-                )
-            )
+            branch.continuation_pauli_insertions.add(insertion)
+            if randomizes_qubit:
+                branch.skip = _SkipAxisState()
 
     # This is the event-specific form of the broadcast operation above.
     def add_event_continuation_pauli_insertion(
@@ -255,18 +298,19 @@ class _MutableLossAnalysisState(LossAnalysisState):
 
         if self.event_has_active_loss(event.event_id, qubit):
             return
-        insertions = (
-            {PauliInsertion(boundary=boundary, qubit=qubit)}
-            if add_continuation_insertion
-            else set()
-        )
-        branch = _PendingLossBranch(
-            qubit=qubit,
-            loss_boundary=boundary,
-            continuation_pauli_insertions=insertions,
-        )
+        branch = self._new_branch(event, qubit, boundary)
+        if add_continuation_insertion:
+            branch.continuation_pauli_insertions.add(
+                PauliInsertion(boundary=boundary, qubit=qubit)
+            )
+
+    def _new_branch(
+        self, event: _PendingLossEvent, qubit: int, boundary: int
+    ) -> _PendingLossBranch:
+        branch = _PendingLossBranch(qubit=qubit, loss_boundary=boundary)
         event.branches.append(branch)
         self.pending[qubit].append((event, branch))
+        return branch
 
     def propagate_loss(
         self,
@@ -293,23 +337,62 @@ class _MutableLossAnalysisState(LossAnalysisState):
         event = self.events[event_id]
         first_lost = self.event_has_active_loss(event_id, first_qubit)
         second_lost = self.event_has_active_loss(event_id, second_qubit)
-        if first_lost == second_lost:
+        if first_lost and second_lost:
+            first = self._event_branch(event_id, first_qubit)
+            second = self._event_branch(event_id, second_qubit)
+            first.skip, second.skip = second.skip, first.skip
+            return
+        if not first_lost and not second_lost:
             return
         source = first_qubit if first_lost else second_qubit
         destination = second_qubit if first_lost else first_qubit
-        retained = []
-        for candidate_event, branch in self.pending.get(source, ()):
-            if candidate_event.event_id == event_id:
-                branch.active = False
-            else:
-                retained.append((candidate_event, branch))
+        moved = self._event_branch(event_id, source)
+        moved.active = False
+        retained = [entry for entry in self.pending[source] if entry[1].active]
         if retained:
             self.pending[source] = retained
         else:
             self.pending.pop(source, None)
-        self._add_active_branch(
-            event, destination, boundary, add_continuation_insertion=False
+        self._new_branch(event, destination, boundary).skip = moved.skip
+
+    def _event_branch(self, event_id: int, qubit: int) -> _PendingLossBranch:
+        return next(
+            branch
+            for event, branch in self.pending[qubit]
+            if event.event_id == event_id
         )
+
+    def conjugate_skip_axis(self, qubit: int, gate_name: str) -> None:
+        clifford = _SINGLE_QUBIT_CLIFFORDS.get(gate_name)
+        if clifford is None:
+            raise UnsupportedLossModelError(
+                f"exact SKIP envelope for single-qubit gate {gate_name} is not implemented"
+            )
+        for _, branch in self.pending.get(qubit, ()):
+            axis = branch.skip.axis
+            branch.skip = _SkipAxisState(
+                axis=None if axis is None else clifford(axis),
+                predecessors=tuple(
+                    (predecessor, clifford(predecessor_axis))
+                    for predecessor, predecessor_axis in branch.skip.predecessors
+                ),
+            )
+
+    def apply_skip_entangling_axis(
+        self, qubit: int, axis: str, boundary: int
+    ) -> None:
+        if axis not in {"X", "Y", "Z"}:
+            raise ValueError(f"unsupported SKIP axis {axis!r}")
+        coupling_axis = stim.PauliString(axis)
+        insertion = PauliInsertion(boundary=boundary, qubit=qubit)
+        for _, branch in self.pending.get(qubit, ()):
+            tracked_axis = branch.skip.axis
+            if tracked_axis is not None and tracked_axis != coupling_axis:
+                branch.continuation_pauli_insertions.add(insertion)
+            for predecessor, predecessor_axis in branch.skip.predecessors:
+                if predecessor_axis != coupling_axis:
+                    predecessor.continuation_pauli_insertions.add(insertion)
+            branch.skip = _SkipAxisState(axis=coupling_axis)
 
     def finish(self, measurement_count: int) -> LossEventGraph:
         return build_loss_event_graph(

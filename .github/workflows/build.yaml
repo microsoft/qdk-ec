@@ -2,9 +2,9 @@ name: build
 
 on:
   pull_request:
-    branches: [ main ]
+    branches: [ main, development ]
   push:
-    branches: [ main ]
+    branches: [ main, development ]
   workflow_dispatch:
 
 permissions:
@@ -12,9 +12,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Test runtime features without enabling Python extension-module linking.
-  DEQ_RUNTIME_TEST_FEATURES: >-
-    cli simulator mwpm mwpf tesseract python dylib relay-bp
 
 jobs:
   test:
@@ -36,7 +33,7 @@ jobs:
           persist-credentials: false
       
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ matrix.toolchain }}
 
@@ -110,12 +107,14 @@ jobs:
           # The reference-plugin cdylib is loaded by path in the ABI integration
           # tests and the deq-runtime dynlib test; `cargo test` does not build a
           # cdylib artifact, so build it before any test that loads it.
-          cargo build --profile ci-test -p deq-decoder-reference-plugin -p qodec-c
+          cargo build --profile ci-test -p deq-decoder-reference-plugin
+          cargo build --locked --manifest-path qodec/Cargo.toml --profile ci-test -p qodec-c
 
       - name: Test workspace crates
         shell: bash
         run: |
-          cargo test --workspace --exclude deq-runtime --exclude binar-python --exclude paulimer-bindings --exclude deqagram-python --exclude qodec-python --all-features --profile ci-test
+          cargo test --workspace --exclude deq-runtime --exclude binar-python --exclude paulimer-bindings --exclude deqagram-python --all-features --profile ci-test
+          cargo test --locked --manifest-path qodec/Cargo.toml --workspace --exclude qodec-python --all-features --profile ci-test
 
       - name: Test deq-runtime without optional features
         shell: bash
@@ -127,15 +126,140 @@ jobs:
         run: |
           cargo test --package deq-runtime --no-default-features --features cli --lib --no-run --profile ci-test
 
-      - name: Test deq-runtime with all runtime features
+      - name: Test deq-runtime with all features
         shell: bash
         run: |
-          cargo test --package deq-runtime --features "$DEQ_RUNTIME_TEST_FEATURES" --profile ci-test
+          cargo test --package deq-runtime --all-features --profile ci-test
+
+  # Mutation tests split each workspace's mutants of the PR diff across shards
+  # that run in parallel, so large diffs keep full coverage within the job
+  # time limit. HEAD^1 is the base branch commit this PR merge commit was built
+  # from. A shard without mutants stops after listing them.
+  rust-mutants:
+    name: Rust mutants - shard ${{ matrix.shard }}
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    env:
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      SHARD: ${{ matrix.shard }}/8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-mutants@27.1.0
+
+      - name: Select this shard's mutants
+        id: select
+        shell: bash
+        run: |
+          git diff HEAD^1 HEAD > "$RUNNER_TEMP/workspace.diff"
+          git -C qodec diff --relative HEAD^1 HEAD > "$RUNNER_TEMP/qodec.diff"
+          workspace=$(cargo mutants --workspace --in-diff "$RUNNER_TEMP/workspace.diff" --list --shard "$SHARD" --sharding round-robin | wc -l)
+          qodec=$(cd qodec && cargo mutants --workspace --in-diff "$RUNNER_TEMP/qodec.diff" --list --shard "$SHARD" --sharding round-robin | wc -l)
+          echo "Shard $SHARD: $workspace workspace and $qodec qodec mutants"
+          echo "workspace=$workspace" >> "$GITHUB_OUTPUT"
+          echo "qodec=$qodec" >> "$GITHUB_OUTPUT"
+
+      - name: Install protoc
+        if: steps.select.outputs.workspace != '0' || steps.select.outputs.qodec != '0'
+        uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install cmake
+        if: steps.select.outputs.workspace != '0' || steps.select.outputs.qodec != '0'
+        uses: lukka/get-cmake@a1a8216777d3cbbf5602c73b9ddd3e98257ecdc4 # v4.5.1
+
+      - name: Install cbindgen
+        if: steps.select.outputs.qodec != '0'
+        run: cargo install cbindgen --locked
+
+      - name: Cache cargo registry downloads
+        if: steps.select.outputs.workspace != '0' || steps.select.outputs.qodec != '0'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: v3-${{ runner.os }}-cargo-downloads-${{ github.event_name }}-${{ github.ref }}-${{ hashFiles('**/Cargo.toml') }}
+
+      - name: Set up Python
+        if: steps.select.outputs.workspace != '0'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+          cache: 'pip'
+
+      - name: Configure Python embedding and test dependencies
+        if: steps.select.outputs.workspace != '0'
+        shell: bash
+        run: |
+          python_libdir="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+          python_soname="$(python -c 'import sysconfig; print(sysconfig.get_config_var("INSTSONAME") or sysconfig.get_config_var("LDLIBRARY"))')"
+          python_link_name="$(python -c 'import sys; print(f"libpython{sys.version_info.major}.{sys.version_info.minor}.so")')"
+          test -f "$python_libdir/$python_soname"
+          python_link_dir="$RUNNER_TEMP/python-lib"
+          mkdir -p "$python_link_dir"
+          ln -sf "$python_libdir/$python_soname" "$python_link_dir/$python_link_name"
+          echo "LIBRARY_PATH=$python_link_dir${LIBRARY_PATH:+:$LIBRARY_PATH}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$python_libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+          python -m venv qdk_env
+          qdk_env/bin/python -m pip install --upgrade pip
+          qdk_env/bin/python -m pip install numpy scipy stim
+          echo "$GITHUB_WORKSPACE/qdk_env/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=$GITHUB_WORKSPACE/qdk_env" >> "$GITHUB_ENV"
+
+      - name: Mutate changed Rust code
+        id: workspace
+        if: steps.select.outputs.workspace != '0'
+        run: |
+          # Some tests load this library from target/.
+          cargo build --profile ci-test -p deq-decoder-reference-plugin
+          status=0
+          cargo mutants --workspace --in-place --in-diff "$RUNNER_TEMP/workspace.diff" --shard "$SHARD" --sharding round-robin || status=$?
+          # A mutant that hangs the tests was detected, but exit code 3 for
+          # timeouts takes precedence over missed mutants, so check those too.
+          test "$status" -eq 0 -o "$status" -eq 3
+          test ! -s mutants.out/missed.txt
+
+      - name: Mutate changed qodec Rust code
+        if: ${{ !cancelled() && steps.select.outputs.qodec != '0' }}
+        working-directory: qodec
+        run: |
+          cargo build --locked --profile ci-test -p qodec-c
+          status=0
+          cargo mutants --workspace --in-place --in-diff "$RUNNER_TEMP/qodec.diff" --shard "$SHARD" --sharding round-robin || status=$?
+          test "$status" -eq 0 -o "$status" -eq 3
+          test ! -s mutants.out/missed.txt
+
+      - name: Upload Rust mutation reports
+        if: ${{ !cancelled() && (steps.select.outputs.workspace != '0' || steps.select.outputs.qodec != '0') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-mutation-reports-${{ matrix.shard }}
+          path: |
+            mutants.out/
+            qodec/mutants.out/
+          if-no-files-found: ignore
 
   # Remove once the main ruleset requires the Rust, Python, and lint checks.
   legacy-test-checks:
     name: Test - ${{ matrix.os }} - stable
-    needs: [test, python, lint]
+    needs: [test, rust-mutants, python, lint, qodec]
     if: always()
     runs-on: ubuntu-latest
     strategy:
@@ -148,6 +272,12 @@ jobs:
           test "${{ needs.test.result }}" = success
           test "${{ needs.python.result }}" = success
           test "${{ needs.lint.result }}" = success
+
+      - name: Require qodec and mutation checks to pass on pull requests
+        if: github.event_name == 'pull_request'
+        run: |
+          test "${{ needs.qodec.result }}" = success
+          test "${{ needs.rust-mutants.result }}" = success
 
   python:
     name: Python - ${{ matrix.os }}
@@ -162,8 +292,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Fetch PR base for mutation checks
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        run: git fetch --no-tags --depth=1 origin "$GITHUB_BASE_REF:refs/remotes/origin/$GITHUB_BASE_REF"
+
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
 
@@ -285,6 +419,25 @@ jobs:
           (cd paulimer/bindings/python && pytest tests)
           (cd deq/deqagram/bindings/python && pytest tests)
 
+      - name: Test mutation runner
+        run: python -m unittest discover -s tools -p 'test_mutants.py'
+
+      - name: Install pytestmut
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        run: python -m pip install pytestmut==0.1.0
+
+      - name: Mutate changed Python code
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        run: python tools/mutants.py python --base "origin/$GITHUB_BASE_REF"
+
+      - name: Upload Python mutation reports
+        if: always() && runner.os == 'Linux' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-mutation-reports
+          path: target/mutation-reports/*.log
+          if-no-files-found: ignore
+
       - name: Check DEQ wheel dependency upgrade and minimums
         if: runner.os == 'Linux'
         shell: bash
@@ -314,13 +467,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
           components: clippy, rustfmt
 
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+      - name: Check qodec formatting
+        run: cargo fmt --manifest-path qodec/Cargo.toml --all -- --check
 
       - name: Install protoc
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
@@ -349,8 +505,10 @@ jobs:
 
       - name: Check clippy
         run: |
-          cargo clippy --profile ci-test --workspace --exclude deq-runtime --all-targets --all-features -- -D clippy::pedantic
-          cargo clippy --profile ci-test --package deq-runtime --all-targets --features "$DEQ_RUNTIME_TEST_FEATURES" -- -D warnings
+          # The tutorial depends on deq-runtime; apply pedantic only to selected packages.
+          cargo clippy --profile ci-test --workspace --exclude deq-runtime --all-targets --all-features --no-deps -- -D clippy::pedantic
+          cargo clippy --profile ci-test --package deq-runtime --all-targets --all-features -- -D warnings
+          cargo clippy --locked --manifest-path qodec/Cargo.toml --profile ci-test --workspace --all-targets --all-features -- -D clippy::pedantic
 
       - name: Build benchmarks
         run: |
@@ -376,8 +534,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Fetch PR base for mutation checks
+        if: matrix.full && github.event_name == 'pull_request'
+        run: git fetch --no-tags --depth=1 origin "$GITHUB_BASE_REF:refs/remotes/origin/$GITHUB_BASE_REF"
+
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           components: clippy, rustfmt, llvm-tools-preview
           toolchain: stable
@@ -412,11 +574,19 @@ jobs:
           python -m pip install -r requirements-build.txt mypy pytest packaging PyYAML types-PyYAML ipython "stim>=1.16,<2"
           python -m pip install -r qodec/bindings/python/docs/requirements.txt
 
+      - name: Install pytestmut
+        if: matrix.full && github.event_name == 'pull_request'
+        run: python -m pip install pytestmut==0.1.0
+
       - name: qodec Rust gates
         run: python qodec/tools/check.py rust
 
       - name: qodec Python binding gates
         run: python qodec/tools/check.py python
+
+      - name: Mutate changed qodec Python code
+        if: matrix.full && github.event_name == 'pull_request'
+        run: python tools/mutants.py qodec-python --base "origin/$GITHUB_BASE_REF"
 
       - name: qodec documentation gates
         if: matrix.full
@@ -429,3 +599,73 @@ jobs:
       - name: qodec packaging gates
         if: matrix.full
         run: python qodec/tools/check.py packaging
+
+      - name: Upload qodec mutation reports
+        if: always() && matrix.full && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: qodec-python-mutation-reports
+          path: target/mutation-reports/*.log
+          if-no-files-found: ignore
+
+  qodec-vcpkg:
+    name: qodec vcpkg - ${{ matrix.triplet }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { triplet: x64-linux, os: ubuntu-latest }
+          - { triplet: x64-windows, os: windows-latest }
+          - { triplet: x64-osx, os: macos-15-intel }
+    env:
+      VCPKG_ROOT: ${{ github.workspace }}/vcpkg-src
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microsoft/vcpkg
+          ref: 9eec002df1cd109f8f104cd966a763daf9751489 # 2026.10.16
+          path: vcpkg-src
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Bootstrap vcpkg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\vcpkg-src\bootstrap-vcpkg.bat -disableMetrics
+
+      - name: Bootstrap vcpkg
+        if: runner.os != 'Windows'
+        run: ./vcpkg-src/bootstrap-vcpkg.sh -disableMetrics
+
+      - name: Install qodec through the source port
+        run: |
+          vcpkg="$VCPKG_ROOT/vcpkg"
+          if [[ "$RUNNER_OS" == Windows ]]; then vcpkg="$vcpkg.exe"; fi
+          "$vcpkg" install "qodec:${{ matrix.triplet }}" \
+            --overlay-ports="$GITHUB_WORKSPACE/ports" \
+            --x-install-root="$RUNNER_TEMP/installed"
+
+      - name: Build and test C and C++ consumers
+        run: |
+          build="$RUNNER_TEMP/qodec-consumer"
+          cmake -S qodec/bindings/c/tests/cmake-consumer -B "$build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET="${{ matrix.triplet }}" \
+            -DVCPKG_INSTALLED_DIR="$RUNNER_TEMP/installed" \
+            -DVCPKG_MANIFEST_MODE=OFF
+          cmake --build "$build" --config Release
+          ctest --test-dir "$build" -C Release --output-on-failure

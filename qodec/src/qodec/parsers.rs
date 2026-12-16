@@ -155,7 +155,7 @@ mod tests {
         assert_eq!(instruction_set.name, "Test");
         Ok(vec![InstructionCall {
             mnemonic: "M".to_owned(),
-            operands: vec![crate::Operand::Index(7)],
+            operands: vec![crate::Operand::from(7)],
             arguments: BTreeMap::new(),
             select: Vec::new(),
         }])
@@ -189,7 +189,7 @@ mod tests {
         let mut source = circuit("yaml");
         assert_eq!(source.calls_with(measurement).unwrap().len(), 1);
         source.source = "- M: [7]".to_owned();
-        assert_eq!(source.calls().unwrap()[0].operands, [crate::Operand::Index(7)]);
+        assert_eq!(source.calls().unwrap()[0].operands, [crate::Operand::from(7)]);
     }
 
     #[test]
@@ -201,10 +201,10 @@ mod tests {
         let source = circuit("yaml");
         let parser = registry.parsers.read().unwrap()["yaml"].clone();
         let current = parser(&source.source, &source.instruction_set).unwrap();
-        assert_eq!(current[0].operands, [crate::Operand::Index(7)]);
+        assert_eq!(current[0].operands, [crate::Operand::from(7)]);
         assert_eq!(
             previous("- M: [8]", &source.instruction_set).unwrap()[0].operands,
-            [crate::Operand::Index(8)]
+            [crate::Operand::from(8)]
         );
     }
 
@@ -240,7 +240,7 @@ mod tests {
         )
         .unwrap();
         let source = circuit("replace-in-callback");
-        assert_eq!(source.calls().unwrap()[0].operands, [crate::Operand::Index(7)]);
+        assert_eq!(source.calls().unwrap()[0].operands, [crate::Operand::from(7)]);
         assert_eq!(source.calls().unwrap(), []);
     }
 

@@ -42,6 +42,132 @@ use tonic::{Request, Status};
 #[path = "window_coordinator_automatic_collection_test.rs"]
 mod automatic_collection_tests;
 
+#[cfg(feature = "cli")]
+mod timing_proto {
+    include!("../../src/proto/deq.misc.fastrace.rs");
+}
+
+#[cfg(feature = "cli")]
+#[tokio::test]
+async fn live_window_traces_classify_logical_readouts_and_preserve_failures() {
+    const CHILD: &str = "DEQ_TEST_WINDOW_READOUT_TRACE";
+    if std::env::var_os(CHILD).is_some() {
+        let output = tempfile::NamedTempFile::new().unwrap();
+        crate::misc::fastrace::set_reporter(
+            crate::misc::fastrace::FileReporter::new(output.path().to_str().unwrap()),
+            fastrace::collector::Config::default().report_interval(std::time::Duration::from_hours(1)),
+        );
+        let coordinator = WindowCoordinator::new(serde_json::json!({}), DynDecoder::Mock(Arc::new(MockDecoder::new())));
+        for (gid, readout_count) in [(1, 0), (2, 2), (3, 4)] {
+            let mut gadget_type = (*empty_readout_gadget_type()).clone();
+            gadget_type.readouts = vec![bin::gadget_type::Readout::default(); readout_count];
+            gadget_type.readout_propagation.as_mut().unwrap().rows = readout_count as u64;
+            gadget_type.logical_correction.as_mut().unwrap().cols = readout_count as u64;
+            gadget_type.measurements = vec![bin::gadget_type::Measurement::default()];
+            gadget_type.physical_correction = Some(crate::util::BitMatrix {
+                rows: 0,
+                cols: 1,
+                ..Default::default()
+            });
+            let outcomes = BitVector { size: 1, data: vec![0] };
+            let mut gadget = history_gadget(gid, GadgetState::default(), None);
+            gadget.binding_cid = None;
+            gadget.outputs.clear();
+            gadget.outcomes.send_replace(Some(outcomes.clone()));
+            coordinator.gadgets.write().await.insert(gid, gadget);
+            let mut tracker = coordinator.pauli_frame_tracker.lock().await;
+            tracker.add_gadget(gid, &gadget_type, None, &HashMap::new(), &[]);
+            tracker.load_raw(gid, &vec![false; readout_count], &outcomes);
+        }
+        for gid in [1, 2] {
+            coordinator
+                .decode_and_commit(gid, &HashSet::from([gid]), &HashSet::new(), &HashSet::from([gid, 3]))
+                .await
+                .unwrap();
+        }
+        assert!(
+            coordinator
+                .decode_and_commit(4, &HashSet::from([4]), &HashSet::new(), &HashSet::from([1]))
+                .await
+                .is_err()
+        );
+        crate::misc::fastrace::flush();
+        let trace = timing_proto::TraceFile::decode(std::fs::read(output.path()).unwrap().as_slice()).unwrap();
+        let windows: Vec<_> = trace.spans.iter().filter(|span| span.name == "decode_window").collect();
+        let latency = crate::misc::fastrace::latency_only();
+        assert_eq!(windows.len(), if latency { 2 } else { 3 });
+        for record in windows {
+            let property = |name| record.properties.iter().find(|property| property.key == name);
+            match property("center_gid").unwrap().value.as_str() {
+                "1" => {
+                    assert!(!latency, "zero-readout windows are not latency observations");
+                    assert_eq!(property("readout_count").unwrap().value, "0");
+                }
+                "2" => {
+                    assert_eq!(property("readout_count").unwrap().value, "2");
+                    assert!(
+                        property("outcomes_ready_offset_ns").is_some(),
+                        "a committed window records its stage timings"
+                    );
+                }
+                "4" => assert!(
+                    property("readout_count").is_none(),
+                    "failed windows must not be classified as empty"
+                ),
+                other => panic!("unexpected window {other}"),
+            }
+        }
+
+        let output = tempfile::NamedTempFile::new().unwrap();
+        crate::misc::fastrace::set_reporter(
+            crate::misc::fastrace::FileReporter::new(output.path().to_str().unwrap()),
+            fastrace::collector::Config::default().report_interval(std::time::Duration::from_hours(1)),
+        );
+        let (coordinator, _) = shared_context_coordinator(false, true).await;
+        Coordinator::decode(
+            coordinator.as_ref(),
+            Request::new(coordinator::Outcomes {
+                gid: 1,
+                outcomes: Some(BitVector::default()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        crate::misc::fastrace::flush();
+        let trace = timing_proto::TraceFile::decode(std::fs::read(output.path()).unwrap().as_slice()).unwrap();
+        let windows: Vec<_> = trace.spans.iter().filter(|span| span.name == "decode_window").collect();
+        assert_eq!(windows.len(), 1);
+        assert!(
+            windows[0]
+                .properties
+                .iter()
+                .any(|property| property.key == "readout_count" && property.value == "1"),
+            "only committed logical readouts count, not the history buffer's readouts",
+        );
+        return;
+    }
+    for mode in ["full", "latency"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "coordinator::window_coordinator::tests::live_window_traces_classify_logical_readouts_and_preserve_failures",
+            ])
+            .env(CHILD, "1")
+            .env("DEQ_TRACE_MODE", mode)
+            .env("DEQ_TRACE_DIAGNOSTICS", "0")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{mode} child exited with {}:\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
 #[tokio::test]
 async fn shot_resets_retain_history_only_when_tracing_is_enabled() {
     let output = tempfile::NamedTempFile::new().unwrap();
@@ -69,11 +195,10 @@ async fn shot_resets_retain_history_only_when_tracing_is_enabled() {
 #[cfg(feature = "relay-bp")]
 #[tokio::test]
 async fn a_panicking_queued_decode_cancels_dependent_waiters() {
-    let window = WindowCoordinator::new(
+    let window = Arc::new(WindowCoordinator::new(
         serde_json::json!({}),
         crate::decoder::DecoderType::BlackBoxRelayBP.create(serde_json::json!({"parallel": 1})),
-    )
-    .into_shared();
+    ));
     window.gadget_types.write().await.insert(
         0,
         Arc::new(bin::GadgetType {
@@ -170,7 +295,7 @@ async fn local_decode_entry_points_queue_only_when_a_caller_slot_is_available() 
                 .build()
                 .unwrap(),
         );
-        let window = WindowCoordinator::new(
+        let window = Arc::new(WindowCoordinator::new(
             serde_json::json!({}),
             crate::decoder::DecoderType::BlackBoxRelayBP.create_with_executor(
                 serde_json::json!({}),
@@ -178,8 +303,7 @@ async fn local_decode_entry_points_queue_only_when_a_caller_slot_is_available() 
                     crate::decoder::RayonExecutor::with_pool(Arc::clone(&pool)),
                 ))),
             ),
-        )
-        .into_shared();
+        ));
         let client = coordinator::CoordinatorClient::Local(coordinator::DynCoordinator::Window(Arc::clone(&window)));
         crate::misc::pool_executor::block_on(&pool, &runtime, async {
             let request = || coordinator::Outcomes {
@@ -230,7 +354,7 @@ async fn reset_waits_for_admitted_work_that_has_not_been_polled() {
             waiting.recv().unwrap();
         });
         ready.await.unwrap();
-        let window = WindowCoordinator::new(serde_json::json!({}), DynDecoder::Native(decoder)).into_shared();
+        let window = Arc::new(WindowCoordinator::new(serde_json::json!({}), DynDecoder::Native(decoder)));
         let mut decoding = Box::pin(
             window
                 .queue_decode(
@@ -2216,11 +2340,10 @@ async fn collection_preserves_overlapping_in_flight_pins_and_releases_cancelled_
     use crate::coordinator::coordinator_server::Coordinator;
     use futures_util::FutureExt;
 
-    let coordinator = WindowCoordinator::new(
+    let coordinator = Arc::new(WindowCoordinator::new(
         serde_json::json!({"buffer_radius": 0, "persistent_decoder": false}),
         DynDecoder::Mock(Arc::new(MockDecoder::new())),
-    )
-    .into_shared();
+    ));
     coordinator.gadget_types.write().await.insert(0, empty_readout_gadget_type());
     coordinator
         .execute(Request::new(bin::Instruction {
@@ -2704,10 +2827,10 @@ async fn shared_context_coordinator(
 ) -> (Arc<WindowCoordinator>, Arc<crate::decoder::MockDecoder>) {
     let mock = Arc::new(crate::decoder::MockDecoder::new());
     mock.set_response(vec![0x80], vec![0]).await;
-    let coordinator = WindowCoordinator::new(
+    let coordinator = Arc::new(WindowCoordinator::new(
         serde_json::json!({"buffer_radius": 1, "lookahead_radius": 0, "persistent_decoder": persistent_decoder, "merge_hyperedges": false, "loss_strategy": "ignore"}),
         DynDecoder::Mock(Arc::clone(&mock)),
-    ).into_shared();
+    ));
     let gadget_type = empty_readout_gadget_type();
     coordinator.gadget_types.write().await.insert(0, Arc::clone(&gadget_type));
     add_shared_context_gadgets(&coordinator, &gadget_type, disconnected).await;
@@ -3201,7 +3324,11 @@ async fn reset_cancels_context_wait_without_a_partial_reservation() {
         .await
         .unwrap()
         .unwrap();
-        let error = decoding.await.unwrap().unwrap_err();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), decoding)
+            .await
+            .expect("reset must unblock the pending decode")
+            .unwrap()
+            .unwrap_err();
         assert_eq!(error.code(), tonic::Code::Cancelled);
         assert!(coordinator.gadgets.read().await.is_empty());
         assert!(coordinator.check_models.read().await.is_empty());

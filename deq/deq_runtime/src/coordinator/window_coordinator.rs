@@ -335,8 +335,7 @@ pub struct WindowCoordinator {
     pub trace_shot: Arc<Mutex<trace::Shot>>,
     /// accumulated trace across all shots
     pub trace: Mutex<trace::WindowCoordinatorTrace>,
-    /// This coordinator's own `Arc`, set by [`Self::into_shared`], so that
-    /// `DecodeBatch` can stream decodes that outlive the call.
+    /// This coordinator's shared owner, used by streamed batch decodes.
     this: std::sync::Weak<Self>,
 }
 

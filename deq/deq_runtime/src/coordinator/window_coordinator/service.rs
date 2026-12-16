@@ -37,7 +37,6 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
         request: Request<crate::coordinator::OutcomesBatch>,
     ) -> Result<Response<Self::DecodeBatchStream>, Status> {
         crate::coordinator::decode_each(&self.this, request.into_inner(), |coordinator, outcomes| async move {
-            // The `Arc`-backed inherent decode keeps caller-pool scheduling.
             coordinator.decode(Request::new(outcomes)).await
         })
     }
@@ -969,10 +968,7 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
             .ok_or_else(|| Status::unavailable("coordinator reset already in progress"))?;
         // Cancel all pending async tasks, wait for them to finish, then
         // install a fresh token so post-reset operations proceed normally.
-        {
-            let token = self.cancellation.read().await;
-            token.cancel();
-        }
+        self.cancel_pending().await;
         self.task_counter.wait_for_zero().await;
         self.prepared_windows.lock().unwrap().clear();
         {

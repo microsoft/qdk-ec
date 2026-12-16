@@ -1,8 +1,8 @@
 //! The controller of a static program: it executes the program in every shot
 //! and splits each batch of measurements into its gadgets' decode requests.
 //!
-//! Static programs are prepared offline, as the static compiler and
-//! `generate_large_jit.py --static` write them, and executed as they are:
+//! Static programs are prepared offline, as the static compiler writes them,
+//! and executed as they are:
 //! - in file order, each gadget followed by its check model, then that check
 //!   model's error model, the order the coordinators expect;
 //! - with every instruction ID, gadgets numbered by their position in the
@@ -371,7 +371,8 @@ impl StaticController {
             }
         } else {
             let mut data = Vec::new();
-            std::io::Read::read_to_end(&mut crate::jit::sampler::open_jit_file(&path).unwrap(), &mut data).unwrap();
+            std::io::Read::read_to_end(&mut crate::misc::program_stream::open_library_file(&path).unwrap(), &mut data)
+                .unwrap();
             prost::Message::decode(data.as_slice()).unwrap()
         };
         let measurements = library
@@ -538,7 +539,7 @@ impl Shot {
     /// executed gadget they complete, up to `limit` gadgets, after each
     /// executed measurement-free gadget. Each request is sliced as it is
     /// taken, so the first go out before the last are sliced.
-    fn ready_gadgets(&mut self, limit: Option<usize>) -> ReadyGadgets {
+    fn ready_gadgets(&mut self, limit: Option<usize>) -> impl Iterator<Item = coordinator::Outcomes> + Send + use<> {
         let mut ready = Vec::new();
         let mut offset = 0;
         let available = usize::try_from(self.outcomes.size).unwrap();
@@ -569,12 +570,16 @@ impl Shot {
             let rest = window(bits, offset, available - offset);
             std::mem::replace(bits, rest)
         };
-        ReadyGadgets {
-            ready: ready.into_iter(),
-            outcomes: split(&mut self.outcomes),
-            loss_mask: self.loss_mask.as_mut().map(split),
-            seed: self.decoder_seed.flatten(),
-        }
+        let outcomes = split(&mut self.outcomes);
+        let loss_mask = self.loss_mask.as_mut().map(split);
+        let seed = self.decoder_seed.flatten();
+        ready.into_iter().map(move |(index, start, length)| coordinator::Outcomes {
+            gid: u64::try_from(index + 1).unwrap(),
+            outcomes: Some(window(&outcomes, start, length)),
+            modifiers: vec![],
+            loss_mask: loss_mask.as_ref().map(|mask| window(mask, start, length)),
+            decoder_seed: seed,
+        })
     }
 }
 
@@ -585,32 +590,6 @@ fn window(source: &BitVector, start: usize, length: usize) -> BitVector {
         BitVector::default()
     } else {
         bit_vector::slice(source, start, length)
-    }
-}
-
-/// The decode requests of gadgets whose measurements were received, each
-/// `(index, start, length)` in the measurements received.
-#[cfg(feature = "cli")]
-struct ReadyGadgets {
-    ready: std::vec::IntoIter<(usize, usize, usize)>,
-    outcomes: BitVector,
-    loss_mask: Option<BitVector>,
-    seed: Option<u64>,
-}
-
-#[cfg(feature = "cli")]
-impl Iterator for ReadyGadgets {
-    type Item = coordinator::Outcomes;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let (index, start, length) = self.ready.next()?;
-        Some(coordinator::Outcomes {
-            gid: u64::try_from(index + 1).unwrap(),
-            outcomes: Some(window(&self.outcomes, start, length)),
-            modifiers: vec![],
-            loss_mask: self.loss_mask.as_ref().map(|mask| window(mask, start, length)),
-            decoder_seed: self.seed,
-        })
     }
 }
 
@@ -646,14 +625,14 @@ impl StaticController {
         &self,
         coordinator: &CoordinatorClient,
         shot: &mut Shot,
-        requests: ReadyGadgets,
+        requests: impl Iterator<Item = coordinator::Outcomes> + Send,
     ) -> Result<(), Status> {
         use futures_util::StreamExt as _;
         let batch_size = self.config.decode_task_batch_size;
         let mut eager = true;
         let mut group: Vec<coordinator::ReadoutStream> = Vec::new();
         let mut grouped = Vec::new();
-        let mut group_gid = 0;
+        let mut group_gid = None;
         let spawn = |shot: &mut Shot, group: &mut Vec<coordinator::ReadoutStream>, gid: u64| {
             let readouts = futures_util::stream::select_all(std::mem::take(group));
             let collecting = Box::pin(collect_readouts(readouts));
@@ -672,26 +651,24 @@ impl StaticController {
                     Some(None) => return Err(Status::internal("the coordinator returned no readouts")),
                     None => {
                         eager = false;
-                        group_gid = gid;
+                        group_gid = Some(gid);
                         group.push(readouts);
                     }
                 }
             } else {
-                if group.is_empty() && grouped.is_empty() {
-                    group_gid = request.gid;
-                }
+                group_gid.get_or_insert(request.gid);
                 grouped.push(request);
             }
             if group.len() + grouped.len() == batch_size {
                 group.push(coordinator.decode_batch(std::mem::take(&mut grouped)).await);
-                spawn(shot, &mut group, group_gid);
+                spawn(shot, &mut group, group_gid.take().unwrap_or_default());
             }
         }
         if !grouped.is_empty() {
             group.push(coordinator.decode_batch(grouped).await);
         }
         if !group.is_empty() {
-            spawn(shot, &mut group, group_gid);
+            spawn(shot, &mut group, group_gid.take().unwrap_or_default());
         }
         Ok(())
     }
@@ -791,16 +768,21 @@ impl StaticController {
             }
         }
         shot.decoder_seed = seed;
-        let carried = shot.outcomes.size > 0;
+        let carried = shot.outcomes.size != 0;
         if carried {
             bit_vector::append(&mut shot.outcomes, &outcomes);
         } else {
             shot.outcomes = outcomes;
         }
         if let Some(bits) = loss_bits {
-            match shot.loss_mask.as_mut() {
-                Some(mask) if carried => bit_vector::append(mask, &bits),
-                _ => shot.loss_mask = Some(bits),
+            if carried {
+                let mask = shot
+                    .loss_mask
+                    .as_mut()
+                    .ok_or_else(|| Status::internal("carried outcomes lack their loss flags"))?;
+                bit_vector::append(mask, &bits);
+            } else {
+                shot.loss_mask = Some(bits);
             }
         }
         phases.event("outcomes_buffered");

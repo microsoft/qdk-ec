@@ -255,7 +255,7 @@ deq server \
 | `file`                | string         | Path to your `*.py` file, or an `@name` sentinel that resolves a compile-time-embedded reference decoder (`@naive_decoder`, `@relay_bp_decoder`, `@tesseract_decoder`, `@mle_loss_decoder`). |
 | `name`                | string         | Optional. Name of the decoder class inside the file. Defaults to `"Decoder"`.                                                                                                |
 | `py_config`           | any JSON value | Forwarded to your `Decoder.__init__` as the `config` argument. Omit for `{}`.                                                                                                |
-| `parallel`            | int (optional) | Number of decoder worker threads in the decoder's executor (a Rayon pool); `pools` selects pinned NUMA-local workers instead.                                                |
+| `parallel`            | int (optional) | Number of decoder worker threads in the decoder's executor (a Rayon pool).                                                                                                   |
 
 Optional request fields are keyword arguments declared by
 `Decoder.supported_features()`. A decoder declaring `reweights` receives

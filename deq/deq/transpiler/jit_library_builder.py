@@ -54,6 +54,7 @@ from deq.transpiler.compose_builder import (
     validate_compose,
 )
 from deq.transpiler.jit_transpiler import (
+    Check,
     flatten_body,
     num_frame_columns,
     resolve_measurement_ref_global,
@@ -63,7 +64,7 @@ from deq.transpiler.jit_transpiler import (
     PortColumnLayout,
     parse_checks_manual,
 )
-from deq.circuit.metadata import metadata_from
+from deq.circuit.metadata import MetadataValue, metadata_from
 from decimal import Decimal
 from deqagram import CheckStatement
 from deq.transpiler.check_plugins import (
@@ -78,7 +79,6 @@ from deq.transpiler.jit_noise_builder import (
     compute_implicit_readout_propagation,
     compute_physical_correction,
     iter_noise_errors_with_origin,
-    link_exclusive_errors,
     resolve_propagations,
 )
 from deq.transpiler.loss.transpiler import transpile_inferred_loss_model
@@ -839,7 +839,7 @@ def _build_jit_gadget_type(
             f"present-measurement list"
         )
 
-    check_metadata = {}
+    check_metadata: dict[Check, list[dict[str, MetadataValue]]] = {}
     check_statements = [item for item in flatten_body(list(gadget.body)) if isinstance(item, CheckStatement)]
     if any(metadata_from(item.decorators) for item in check_statements):
         manual_checks, _ = parse_checks_manual(gadget, codes)
@@ -959,14 +959,14 @@ def _build_jit_gadget_type(
         if isinstance(statement, ErrorStatement)
     ]
     ordered_errors = [
-        (body_index, False, error_row, None)
+        (body_index, False, error_row)
         for body_index, error_row in zip(
             declared_error_positions, declared_errors, strict=True
         )
     ]
-    noise_groups: list[int | None] = []
-    noise_rows = list(
-        iter_noise_errors_with_origin(
+    ordered_errors.extend(
+        (body_index, True, error_row)
+        for body_index, error_row in iter_noise_errors_with_origin(
             gadget,
             codes,
             output_ports=output_ports,
@@ -976,19 +976,14 @@ def _build_jit_gadget_type(
             ov_start=ov_start,
             readouts=readouts_pb,
             physical_correction=physical_correction_pb,
-            exclusive_groups=noise_groups,
         )
-    )
-    ordered_errors.extend(
-        (body_index, True, error_row, group)
-        for (body_index, error_row), group in zip(noise_rows, noise_groups, strict=True)
     )
     ordered_errors.sort(key=lambda item: item[0])
 
     errors_pb: list[jit_pb.JitGadgetType.Error] = []
     noise_error_origins: list[ErrorOrigin] = []
     declared_error_origins: list[ErrorOrigin] = []
-    for body_index, is_noise_error, error_row, _group in ordered_errors:
+    for body_index, is_noise_error, error_row in ordered_errors:
         if is_noise_error:
             noise_error_origins.append(
                 ErrorOrigin(body_index=body_index, error_index=len(errors_pb))
@@ -998,7 +993,6 @@ def _build_jit_gadget_type(
                 ErrorOrigin(body_index=body_index, error_index=len(errors_pb))
             )
         errors_pb.append(error_row)
-    link_exclusive_errors(errors_pb, [group for *_, group in ordered_errors])
 
     base = pb.GadgetType(
         gtype=gtype,

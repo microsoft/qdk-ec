@@ -26,8 +26,10 @@ from deqagram import (
     Instruction,
     LossStatement,
     LossTarget,
+    LogicalOperator,
     MeasurementRecordTarget,
     OutputPort,
+    PauliProduct,
     PauliTarget,
     PhysicalMeasurementTarget,
     PreselectStatement,
@@ -42,7 +44,7 @@ from deq.transpiler.stim_constants import (
     instruction_num_measurements,
     validate_non_clifford_instruction,
 )
-from deq.circuit.metadata import metadata_from
+from deq.circuit.metadata import METADATA_DECORATORS, metadata_from
 
 
 def _at(item: Any) -> str:
@@ -346,10 +348,11 @@ def validate_definitions(definitions: Sequence[Definition]) -> None:
         if any(item.name in ("START", "DELAY") for item in getattr(definition, "decorators", ())):
             raise SyntaxError("START and DELAY belong on PROGRAM calls, not definitions")
         if isinstance(definition, CodeDefinition):
-            for record in [*definition.logicals, *definition.stabilizers]:
+            records: list[LogicalOperator | PauliProduct] = [*definition.logicals, *definition.stabilizers]
+            for record in records:
                 metadata_from(record.decorators)
-                if any(decorator.name != "METADATA" for decorator in record.decorators):
-                    raise SyntaxError("only @METADATA is supported on LOGICAL and STABILIZER")
+                if any(decorator.name not in METADATA_DECORATORS for decorator in record.decorators):
+                    raise SyntaxError("only @METADATA and @METADATA_OVERRIDE are supported on LOGICAL and STABILIZER")
             continue
         validate_metadata(
             definition.body,

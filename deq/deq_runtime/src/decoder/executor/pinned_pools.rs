@@ -275,7 +275,9 @@ impl PinnedPools {
 
     fn try_reserve(&self, key: CacheKey) -> Option<WorkerLease> {
         let mut domains: Vec<_> = self.domains.iter().collect();
-        domains.sort_by_key(|domain| domain.busy.load(Ordering::Relaxed) * self.workers.len() / domain.workers.len());
+        domains.sort_by_key(|domain| {
+            scaled_load(domain.busy.load(Ordering::Relaxed), domain.workers.len(), self.workers.len())
+        });
         for cached in [true, false] {
             for domain in &domains {
                 for &index in &domain.workers {
@@ -430,12 +432,7 @@ impl PinnedPools {
                 lease.initialized();
                 let result = operation(instance.solver.as_mut(), &mut trace);
                 // A solver that cannot reset is discarded; its correction stands.
-                let reusable = result.is_ok()
-                    && (!reset
-                        || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| instance.solver.reset())).is_ok());
-                if result.is_ok() && !reusable {
-                    eprintln!("decoder reset panicked in pool {pool}, worker {worker}; discarding its instance");
-                }
+                let reusable = result.is_ok() && (!reset || reset_solver(instance.solver.as_mut(), pool, worker));
                 if reusable && retained(&graph) {
                     cache.insert(
                         key,
@@ -462,7 +459,7 @@ impl PinnedPools {
                 lease.cache_removed(key);
             }
             trace.event("worker_finished");
-            trace.finish();
+            drop(trace);
             // Free the worker before answering, so that the caller's next
             // request finds it idle with its solver cached.
             drop(lease);
@@ -475,6 +472,20 @@ impl PinnedPools {
             .map_err(|_| Status::internal("decoder worker stopped before returning a result"))?
             .map_err(|error| decode_error_status(&error))
     }
+}
+
+/// Reset `solver` for reuse; a panicking reset discards it.
+fn reset_solver(solver: &mut dyn Solver, pool: usize, worker: usize) -> bool {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| solver.reset())).is_ok() {
+        return true;
+    }
+    eprintln!("decoder reset panicked in pool {pool}, worker {worker}; discarding its instance");
+    false
+}
+
+/// The busy fraction of a pool of `size` workers, scaled by all `total` workers.
+fn scaled_load(busy: usize, size: usize, total: usize) -> usize {
+    busy * total / size
 }
 
 /// Whether a solver may outlive its request: its graph is still registered
@@ -614,57 +625,61 @@ fn validate_pools(configurations: &[DecoderPoolConfig]) -> io::Result<Vec<(&Deco
     Ok(parsed)
 }
 
-#[cfg(target_os = "linux")]
 pub(crate) fn numa_node(cpu: usize) -> io::Result<Option<usize>> {
-    for entry in std::fs::read_dir(format!("/sys/devices/system/cpu/cpu{cpu}"))? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if let Some(node) = name.to_str().and_then(|name| name.strip_prefix("node")) {
-            return node
-                .parse()
-                .map(Some)
-                .map_err(|_| io::Error::other("invalid NUMA node identifier"));
+    #[cfg(target_os = "linux")]
+    {
+        for entry in std::fs::read_dir(format!("/sys/devices/system/cpu/cpu{cpu}"))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(node) = name.to_str().and_then(|name| name.strip_prefix("node")) {
+                return node
+                    .parse()
+                    .map(Some)
+                    .map_err(|_| io::Error::other("invalid NUMA node identifier"));
+            }
+        }
+        Ok(None)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cpu;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "CPU-list decoder pools currently require Linux",
+        ))
+    }
+}
+
+fn bind_cpu(cpu: usize) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // cpu_set_t is an integer bitset; CPU_SET is only called with an in-range index.
+        let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        if cpu >= usize::try_from(libc::CPU_SETSIZE).unwrap() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CPU exceeds the supported affinity mask",
+            ));
+        }
+        let result = unsafe {
+            libc::CPU_ZERO(&mut mask);
+            libc::CPU_SET(cpu, &mut mask);
+            libc::sched_setaffinity(0, std::mem::size_of_val(&mask), &raw const mask)
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
         }
     }
-    Ok(None)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn numa_node(_cpu: usize) -> io::Result<Option<usize>> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "CPU-list decoder pools currently require Linux",
-    ))
-}
-
-#[cfg(target_os = "linux")]
-fn bind_cpu(cpu: usize) -> io::Result<()> {
-    // cpu_set_t is an integer bitset; CPU_SET is only called with an in-range index.
-    let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    if cpu >= usize::try_from(libc::CPU_SETSIZE).unwrap() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "CPU exceeds the supported affinity mask",
-        ));
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cpu;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "CPU-list decoder pools currently require Linux",
+        ))
     }
-    let result = unsafe {
-        libc::CPU_ZERO(&mut mask);
-        libc::CPU_SET(cpu, &mut mask);
-        libc::sched_setaffinity(0, std::mem::size_of_val(&mask), &raw const mask)
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn bind_cpu(_cpu: usize) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "CPU-list decoder pools currently require Linux",
-    ))
 }
 
 #[cfg(test)]

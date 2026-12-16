@@ -12,6 +12,19 @@ homepage = "https://github.com/microsoft/qdk-ec"
 keywords = ["quantum", "qec", "error-correction", "stabilizer", "codec"]
 categories = ["science", "encoding"]
 
+[workspace]
+members = ["bindings/c", "bindings/python"]
+resolver = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[profile.ci-test]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+
 [package.metadata.release]
 release = true
 shared-version = "qodec"

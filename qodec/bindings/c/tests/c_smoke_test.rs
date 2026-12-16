@@ -1,26 +1,9 @@
-//! Compile `examples/demo.c` against the generated header and the staticlib,
-//! run it, and check the output.
-//!
-//! This is the only test that proves the header and the library actually work
-//! from a C compiler; the other tests call the shims from Rust, which cannot
-//! catch a bad header. Missing build prerequisites fail the test.
+//! Compile a C caller and a layout probe against the generated header.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "macos", target_env = "msvc"))]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-fn staticlib() -> PathBuf {
-    let executable = std::env::current_exe().expect("locate test executable");
-    let profile = profile_directory(&executable);
-    let library = profile.join("libqodec_c.a");
-    assert!(
-        library.is_file(),
-        "{} is missing; run cargo build -p qodec-c with the same target and profile",
-        library.display()
-    );
-    library
-}
 
 fn profile_directory(executable: &Path) -> &Path {
     // Cargo 1.100 puts tests under build/<crate>/<hash>/out instead of deps.
@@ -46,66 +29,75 @@ fn finds_the_profile_in_both_cargo_test_layouts() {
     }
 }
 
-fn c_compiler() -> Option<String> {
-    std::env::var("CC").ok().or_else(|| {
-        ["cc", "gcc", "clang"]
-            .iter()
-            .find(|name| {
-                Command::new(name)
-                    .arg("--version")
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .is_ok_and(|status| status.success())
-            })
-            .map(|name| (*name).to_owned())
-    })
+#[cfg(not(target_env = "msvc"))]
+fn c_compiler(output: &Path) -> Command {
+    let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
+    cc.args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-o"])
+        .arg(output)
+        .arg("-I");
+    cc
+}
+
+#[cfg(target_env = "msvc")]
+fn c_compiler(output: &Path) -> Command {
+    let mut cl = find_msvc_tools::find(std::env::consts::ARCH, "cl.exe").expect("find the native MSVC compiler");
+    cl.args(["/nologo", "/std:c11", "/W3", "/WX"])
+        .arg(format!("/Fe{}", output.display()))
+        .arg("/I");
+    cl
+}
+
+fn compile_c(source: &str, directory: &Path, link: impl FnOnce(&mut Command)) -> PathBuf {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source = manifest.join(source);
+    let binary = directory
+        .join(source.file_stem().unwrap())
+        .with_extension(std::env::consts::EXE_EXTENSION);
+    let mut cc = c_compiler(&binary);
+    cc.current_dir(directory).arg(manifest.join("include")).arg(&source);
+    link(&mut cc);
+    let output = cc.output().expect("run the C compiler");
+    assert!(
+        output.status.success(),
+        "{cc:?} failed:\n{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    binary
 }
 
 #[test]
 fn a_c_program_can_drive_the_abi() {
-    let compiler = c_compiler().expect("no C compiler found; set CC to override");
-    let library = staticlib();
-    let (_out_dir, binary) = compile_demo(&compiler, &library);
+    let directory = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().expect("locate test executable");
+    let profile = profile_directory(&executable);
+    let binary = compile_c("examples/demo.c", directory.path(), |cc| {
+        #[cfg(not(target_env = "msvc"))]
+        cc.arg(profile.join("libqodec_c.a"));
+        #[cfg(target_os = "linux")]
+        cc.args(["-lpthread", "-ldl", "-lm"]);
+        #[cfg(target_env = "msvc")]
+        {
+            std::fs::copy(profile.join("qodec_c.dll"), directory.path().join("qodec_c.dll"))
+                .expect("copy the built DLL next to the demo");
+            cc.arg(profile.join("qodec_c.dll.lib"));
+        }
+    });
     assert_demo_reads_protocol(&binary);
     assert_demo_preserves_argument_shapes(&binary);
+    let mapped = successful_output(run_demo(&binary, "tests/fixtures/mapped.qodec.yaml"));
+    assert!(
+        mapped
+            .lines()
+            .any(|line| line.trim() == "pair [q7 seven] [x q0] select[{reject=0} {}]"),
+        "{mapped}"
+    );
+    assert!(
+        mapped.lines().any(|line| line.trim() == "pair [] [] select[]"),
+        "{mapped}"
+    );
     assert_demo_reports_unparsable_circuit(&binary);
     assert_demo_rejects_directory(&binary);
-}
-
-fn compile_demo(compiler: &str, library: &Path) -> (tempfile::TempDir, PathBuf) {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    // A TempDir rather than a name derived from the process id: the compiled
-    // binary must not land on a predictable path in a shared /tmp, and it is
-    // removed when the test ends.
-    let out_dir = tempfile::tempdir().expect("create temp dir");
-    let binary = out_dir.path().join("demo");
-
-    let compile = Command::new(compiler)
-        .arg("-std=c11")
-        .arg("-Wall")
-        .arg("-Wextra")
-        .arg("-Werror")
-        // -pedantic keeps the generated header valid ISO C rather than merely
-        // GCC-acceptable: it is what catches constructs like a zero-length
-        // array, which MSVC also rejects.
-        .arg("-pedantic")
-        .arg("-I")
-        .arg(manifest.join("include"))
-        .arg(manifest.join("examples/demo.c"))
-        .arg(library)
-        // A Rust staticlib pulls in the platform's threading, dl and math bits.
-        .args(["-lpthread", "-ldl", "-lm"])
-        .arg("-o")
-        .arg(&binary)
-        .output()
-        .expect("run the C compiler");
-    assert!(
-        compile.status.success(),
-        "compiling demo.c failed:\n{}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
-    (out_dir, binary)
 }
 
 fn run_demo(binary: &Path, fixture: &str) -> std::process::Output {
@@ -193,34 +185,20 @@ fn assert_demo_rejects_directory(binary: &Path) {
 
 #[test]
 fn argument_layout_matches_between_c_and_rust() {
-    let compiler = c_compiler().expect("no C compiler found; set CC to override");
-    let directory = std::env::temp_dir().join(format!("qodec-c-argument-layout-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).expect("create temp dir");
-    let binary = directory.join("argument_layout");
-    compile_argument_layout_probe(&compiler, &binary);
+    let directory = tempfile::tempdir().unwrap();
+    let binary = compile_c("tests/argument_layout.c", directory.path(), |_| {});
     let run = Command::new(&binary).output().expect("run argument layout checks");
     assert!(run.status.success());
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert_eq!(stdout.trim(), rust_argument_layout());
-    eprintln!("ABI 1 argument layout: {}", stdout.trim());
-    std::fs::remove_dir_all(directory).expect("remove temp dir");
-}
-
-fn compile_argument_layout_probe(compiler: &str, binary: &Path) {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let compile = Command::new(compiler)
-        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-I"])
-        .arg(manifest.join("include"))
-        .arg(manifest.join("tests/argument_layout.c"))
-        .arg("-o")
-        .arg(binary)
-        .output()
-        .expect("compile argument layout checks");
-    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    eprintln!("ABI 2 argument layout: {}", stdout.trim());
 }
 
 fn rust_argument_layout() -> String {
-    use qodec_c::{QodecArgument, QodecArgumentValue};
+    use qodec_c::{
+        QodecArgument, QodecArgumentValue, QodecBlockLabel, QodecBlockLabels, QodecGadget, QodecInstruction,
+        QodecSelect, QodecSelectChoice,
+    };
     use std::mem::{align_of, offset_of, size_of};
     let argument = QodecArgumentValue::Boolean { value: true };
     let QodecArgumentValue::Boolean { value } = &argument else {
@@ -230,11 +208,31 @@ fn rust_argument_layout() -> String {
     let tag = unsafe { *std::ptr::from_ref(&argument).cast::<u8>() };
     assert_eq!(tag, 7);
     format!(
-        "value size={} align={} payload={payload_offset}; argument size={} align={} value={}; Boolean tag={tag}",
+        "value size={} align={} payload={payload_offset}; argument size={} align={} value={}; Boolean tag={tag}; \
+         label size={} align={} name={} index={}; group size={} align={} count={} items={}; \
+         select size={} items={}; choice size={} per_stripe={} count={} total={}; \
+         instruction size={} map={}; gadget size={}",
         size_of::<QodecArgumentValue>(),
         align_of::<QodecArgumentValue>(),
         size_of::<QodecArgument>(),
         align_of::<QodecArgument>(),
         offset_of!(QodecArgument, value),
+        size_of::<QodecBlockLabel>(),
+        align_of::<QodecBlockLabel>(),
+        offset_of!(QodecBlockLabel, name),
+        offset_of!(QodecBlockLabel, index),
+        size_of::<QodecBlockLabels>(),
+        align_of::<QodecBlockLabels>(),
+        offset_of!(QodecBlockLabels, count),
+        offset_of!(QodecBlockLabels, items),
+        size_of::<QodecSelect>(),
+        offset_of!(QodecSelect, items),
+        size_of::<QodecSelectChoice>(),
+        offset_of!(QodecSelectChoice, per_stripe),
+        offset_of!(QodecSelectChoice, count),
+        offset_of!(QodecSelectChoice, total),
+        size_of::<QodecInstruction>(),
+        offset_of!(QodecInstruction, map),
+        size_of::<QodecGadget>(),
     )
 }

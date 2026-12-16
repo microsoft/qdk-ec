@@ -1,11 +1,11 @@
 [build-system]
-requires = ["setuptools>=64", "grpcio-tools==1.85.3"]
+requires = ["setuptools>=64", "grpcio-tools==1.86.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "deq"
 dynamic = []
-version = "0.9.0"
+version = "0.9.0.dev2"
 description = "deq: quantum error correction decoding system."
 readme = "README.md"
 license = { text = "MIT" }
@@ -30,9 +30,9 @@ dependencies = [
     # See https://protobuf.dev/support/cross-version-runtime-guarantee.
     "protobuf>=7.35.1,<8",
     "grpcio>=1.83.1",
-    "grpcio-tools>=1.83.1,<1.86",
-    "deqagram==0.9.0",
-    "deq-runtime==0.9.0",
+    "grpcio-tools>=1.83.1,<1.87",
+    "deqagram==0.9.0.dev2",
+    "deq-runtime==0.9.0.dev2",
     "mako",
     "stim",
     "networkx",
@@ -47,7 +47,6 @@ Repository = "https://github.com/microsoft/qdk-ec"
 "Bug Tracker" = "https://github.com/microsoft/qdk-ec/issues"
 
 [project.optional-dependencies]
-benchmark = ["psutil>=5.9", "numpy>=1.26", "matplotlib>=3.8"]
 document = [
     "jinja2<3.2",
     "sphinx-rtd-theme",
@@ -83,3 +82,9 @@ exclude = ["deq_runtime*"]
 [tool.setuptools.package-data]
 deq = ["py.typed"]
 "deq.proto" = ["*.pyi", "proto_src/*.proto"]
+
+[tool.pytestmut]
+paths = ["deq"]
+
+[tool.pytestmut.pytest]
+args = ["tests"]

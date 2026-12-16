@@ -21,8 +21,8 @@ fn assert_roundtrip(input: &str) {
 }
 
 #[test]
-fn timing_literals_roundtrip_without_float_rounding() {
-    let source = "PROGRAM P { @START(at=16777216.000000001, duration=0.100000000000000001) G 0 @DELAY(1e-400) G 1 }";
+fn decorator_literals_roundtrip_without_float_rounding() {
+    let source = "PROGRAM P { @CUSTOM(value=16777216.000000001, weight=0.100000000000000001) G 0 @CUSTOM(1e-400) G 1 }";
     let ast: DeqFile = source.parse().unwrap();
     let text = ast.to_string();
     for literal in ["16777216.000000001", "0.100000000000000001", "1e-400"] {

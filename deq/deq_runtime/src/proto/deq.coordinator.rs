@@ -148,9 +148,12 @@ pub struct Readouts {
     /// uncertainty. Does not add or change logical bits.
     #[prost(double, repeated, tag = "7")]
     pub frame_probabilities: ::prost::alloc::vec::Vec<f64>,
-    /// The gid of the latest gadget whose measurements these readouts depended
-    /// on, when the coordinator tracks it; 0 when unknown. Clients can time
-    /// decoding from that gadget's measurements.
+    /// The maximum gid in the decoding window, when tracked; 0 when unknown.
+    /// Decoding can depend on future gadgets. Tools can use this gadget's
+    /// measurement time as the reference for an operation's decoding latency.
+    /// This is meaningful only when gids increase in chronological gadget order.
+    /// Otherwise the numeric maximum does not identify the latest input and
+    /// must not be used to infer latency. Aggregated readouts also take the maximum.
     #[prost(uint64, tag = "8")]
     pub latest_input_gid: u64,
 }
@@ -318,6 +321,7 @@ pub mod coordinator_client {
             self.inner.unary(req, path, codec).await
         }
         /// Execute instructions in order and return their IDs in the same order.
+        /// On the first error, stop; earlier accepted instructions remain executed.
         pub async fn execute_batch(
             &mut self,
             request: impl tonic::IntoRequest<super::InstructionBatch>,
@@ -368,6 +372,8 @@ pub mod coordinator_client {
         }
         /// Decode several gadgets, as `Decode` does for each, and stream one
         /// `Readouts` message per gadget as soon as it is decoded.
+        /// The first decoding error terminates the stream and cancels pending calls.
+        /// Previously delivered results remain valid; other results are not guaranteed.
         pub async fn decode_batch(
             &mut self,
             request: impl tonic::IntoRequest<super::OutcomesBatch>,
@@ -421,6 +427,11 @@ pub mod coordinator_client {
             self.inner.unary(req, path, codec).await
         }
         /// reset the system
+        ///
+        /// Implementations must also unblock any `Decode` calls currently pending
+        /// (waiting for context that a reset discards) rather than leaving them to
+        /// hang; this is relied on by `LocalServer::shutdown` to unblock in-flight
+        /// decodes before tearing the server down.
         pub async fn reset(
             &mut self,
             request: impl tonic::IntoRequest<super::ResetRequest>,
@@ -475,6 +486,7 @@ pub mod coordinator_server {
             request: tonic::Request<super::super::bin::Instruction>,
         ) -> std::result::Result<tonic::Response<super::ExecuteResponse>, tonic::Status>;
         /// Execute instructions in order and return their IDs in the same order.
+        /// On the first error, stop; earlier accepted instructions remain executed.
         async fn execute_batch(
             &self,
             request: tonic::Request<super::InstructionBatch>,
@@ -497,6 +509,8 @@ pub mod coordinator_server {
             + 'static;
         /// Decode several gadgets, as `Decode` does for each, and stream one
         /// `Readouts` message per gadget as soon as it is decoded.
+        /// The first decoding error terminates the stream and cancels pending calls.
+        /// Previously delivered results remain valid; other results are not guaranteed.
         async fn decode_batch(
             &self,
             request: tonic::Request<super::OutcomesBatch>,
@@ -514,6 +528,11 @@ pub mod coordinator_server {
             request: tonic::Request<()>,
         ) -> std::result::Result<tonic::Response<super::MemoryStats>, tonic::Status>;
         /// reset the system
+        ///
+        /// Implementations must also unblock any `Decode` calls currently pending
+        /// (waiting for context that a reset discards) rather than leaving them to
+        /// hang; this is relied on by `LocalServer::shutdown` to unblock in-flight
+        /// decodes before tearing the server down.
         async fn reset(
             &self,
             request: tonic::Request<super::ResetRequest>,
