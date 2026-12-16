@@ -404,6 +404,22 @@ def test_lost_measurement_skips_classically_controlled_pauli(
     )
 
 
+def test_record_controlled_pauli_rerandomizes_a_lost_target() -> None:
+    # When the record reads 1, the nominal Z flips the lost target from +X to
+    # -X, so the second CX target is not a same-axis match.
+    (event,) = _discover("""
+        GADGET G {
+            LOSS_ERROR(0.1) 0
+            CX 1 0
+            M 2
+            CZ rec[-1] 0
+            CX 3 0
+        }
+        """).events
+
+    assert event.continuation_pauli_insertions == (PauliInsertion(5, 0),)
+
+
 def test_nonlost_measurement_control_adds_no_pauli_insertion() -> None:
     (event,) = _discover("""
         GADGET G {

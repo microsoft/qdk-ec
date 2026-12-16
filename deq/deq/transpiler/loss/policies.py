@@ -75,6 +75,9 @@ def handle_skip(gate: LossGate, state: LossAnalysisState) -> None:
             gate.boundary_after,
             (controlled_pauli,),
         )
+        # On a lost target, the nominal Pauli flips the tracked axis's sign
+        # whenever the record reads 1, so its sign is no longer known.
+        state.add_continuation_pauli_insertion(gate.qubits[0], gate.boundary_after)
         return
 
     if not _has_lost_operand(gate, state):
