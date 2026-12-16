@@ -359,11 +359,7 @@ class _MutableLossAnalysisState(LossAnalysisState):
         destination = second_qubit if first_lost else first_qubit
         moved = self._event_branch(event_id, source)
         moved.active = False
-        retained = [
-            (candidate_event, branch)
-            for candidate_event, branch in self.pending[source]
-            if branch is not moved
-        ]
+        retained = [entry for entry in self.pending[source] if entry[1].active]
         if retained:
             self.pending[source] = retained
         else:

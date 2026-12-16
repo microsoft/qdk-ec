@@ -261,21 +261,23 @@ def test_single_qubit_cliffords_on_a_lost_qubit_insert_nothing() -> None:
     )
 
 
-def test_neutral_atom_model_moves_loss_through_physical_swap() -> None:
+@pytest.mark.parametrize("lost_qubit", [0, 1])
+def test_neutral_atom_model_moves_loss_through_physical_swap(lost_qubit: int) -> None:
+    other = 1 - lost_qubit
     (event,) = analyze_loss_events(
-        _gadget("""
-            GADGET G {
-                LOSS_ERROR(0.1) 0
+        _gadget(f"""
+            GADGET G {{
+                LOSS_ERROR(0.1) {lost_qubit}
                 SWAP 0 1
                 M 0 1
-            }
+            }}
             """),
         NeutralAtomLossModel(),
     ).graph.events
 
-    assert event.loss_measurements == (1,)
-    assert event.source_pauli_insertions == (PauliInsertion(0, 0),)
-    assert event.continuation_pauli_insertions == (PauliInsertion(1, 1),)
+    assert event.loss_measurements == (other,)
+    assert event.source_pauli_insertions == (PauliInsertion(0, lost_qubit),)
+    assert event.continuation_pauli_insertions == (PauliInsertion(1, other),)
 
 
 def test_overlapping_multi_target_swap() -> None:
