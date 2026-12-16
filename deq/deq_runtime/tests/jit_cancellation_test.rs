@@ -1,10 +1,12 @@
 //! Reset/cancellation tests that exercise the generic `JitController` only.
 
 use deq_runtime::bin;
+use deq_runtime::controller::jit_controller::BatchReadouts;
 use deq_runtime::controller::jit_controller::JitController;
 use deq_runtime::coordinator::{CoordinatorClient, MockCoordinator, Outcomes, ResetRequest};
 use deq_runtime::jit;
 use deq_runtime::util::BitVector;
+use prost::Message;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -222,4 +224,44 @@ async fn reset_drains_single_execute_before_admitting_a_new_batch() {
     assert_eq!(readouts.iter().map(|readout| readout.gid).collect::<Vec<_>>(), vec![1, 2]);
     assert_eq!(controller.compiler.gadgets.read().await.len(), 2);
     assert_eq!(mock.state.read().await.gadgets.len(), 2);
+}
+
+#[tokio::test]
+async fn batch_decode_partial_preserves_valid_readouts_on_single_failure() {
+    let (controller, _mock) = setup_jit(test_jit_library()).await;
+    assert_eq!(controller.batch_execute(chain_instructions()).await.unwrap(), vec![1, 2]);
+
+    let mut mixed_outcomes = chain_outcomes();
+    let second = mixed_outcomes.pop().unwrap();
+    let invalid = Outcomes {
+        gid: 999,
+        ..Default::default()
+    };
+    mixed_outcomes.push(invalid);
+    mixed_outcomes.push(second);
+
+    let error = controller.batch_decode(mixed_outcomes).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    let resp = BatchReadouts::decode(error.details()).unwrap();
+    assert_eq!(resp.readouts.len(), 2);
+    assert_eq!(resp.readouts[0].gid, 1);
+    assert_eq!(resp.readouts[1].gid, 2);
+    assert_eq!(resp.errors.len(), 1);
+    assert_eq!(resp.errors[0].index, 1);
+    assert_eq!(resp.errors[0].gid, 999);
+    assert_eq!(resp.errors[0].code, tonic::Code::InvalidArgument as i32);
+}
+
+#[tokio::test]
+async fn batch_decode_preserves_readouts_on_backend_failure() {
+    let (controller, mock) = setup_jit(test_jit_library()).await;
+    controller.batch_execute(chain_instructions()).await.unwrap();
+    mock.state.write().await.decode_error = Some((2, tonic::Status::internal("decode failed")));
+
+    let error = controller.batch_decode(chain_outcomes()).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
+    let details = BatchReadouts::decode(error.details()).unwrap();
+    assert_eq!(details.readouts.iter().map(|item| item.gid).collect::<Vec<_>>(), vec![1]);
+    assert_eq!(details.errors[0].gid, 2);
+    assert_eq!(details.errors[0].index, 1);
 }
