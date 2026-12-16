@@ -110,6 +110,7 @@ impl crate::controller::ParseByName for DecoderType {
 
 pub mod blackbox_decoder {
     include!("proto/deq.decoder.blackbox_decoder.rs");
+    include!("proto/deq.decoder.blackbox_decoder.fields.rs");
 }
 
 pub mod blackbox_util;

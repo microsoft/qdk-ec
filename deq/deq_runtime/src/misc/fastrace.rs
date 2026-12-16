@@ -16,6 +16,7 @@ mod inner {
     use std::thread::JoinHandle;
 
     include!("../proto/deq.misc.fastrace.rs");
+    include!("../proto/deq.misc.fastrace.fields.rs");
 
     enum WriteCommand {
         Spans(Vec<fastrace::prelude::SpanRecord>),
