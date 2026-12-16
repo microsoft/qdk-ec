@@ -625,11 +625,6 @@ fn validate_pools(configurations: &[DecoderPoolConfig]) -> io::Result<Vec<(&Deco
     Ok(parsed)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn unsupported() -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, "CPU-list decoder pools currently require Linux")
-}
-
 pub(crate) fn numa_node(cpu: usize) -> io::Result<Option<usize>> {
     #[cfg(target_os = "linux")]
     {
@@ -648,7 +643,10 @@ pub(crate) fn numa_node(cpu: usize) -> io::Result<Option<usize>> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = cpu;
-        Err(unsupported())
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "CPU-list decoder pools currently require Linux",
+        ))
     }
 }
 
@@ -677,7 +675,10 @@ fn bind_cpu(cpu: usize) -> io::Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = cpu;
-        Err(unsupported())
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "CPU-list decoder pools currently require Linux",
+        ))
     }
 }
 
