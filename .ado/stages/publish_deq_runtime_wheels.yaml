@@ -47,7 +47,7 @@ stages:
           platforms=("$(System.DefaultWorkingDirectory)/artifacts"/*)
           [[ "${#platforms[@]}" -gt 0 ]] || { echo "No platform artifacts" >&2; exit 1; }
           for platform in "${platforms[@]}"; do
-            for tag in cp38-abi3 cp314-cp314t cp315-abi3.abi3t; do
+            for tag in cp39-abi3 cp314-cp314t cp315-abi3.abi3t; do
               wheels=("$platform"/deq_runtime-*-"$tag"-*.whl)
               if [[ "${#wheels[@]}" -ne 1 ]]; then
                 echo "Expected one deq-runtime $tag wheel in $platform" >&2
