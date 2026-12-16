@@ -128,6 +128,24 @@ pub fn binar_bitvec_to_bit_vector(bit_vec: &binar::BitVec, length: usize) -> Bit
     }
 }
 
+pub(crate) fn bit_vector_to_binar_bitvec(bit_vector: &BitVector) -> binar::BitVec {
+    let length = usize::try_from(bit_vector.size).expect("bit vector length exceeds addressable memory");
+    let mut words: Vec<_> = bit_vector.data[..bit_vector_len(bit_vector.size)]
+        .chunks(8)
+        .map(|chunk| {
+            let mut bytes = [0; 8];
+            bytes[..chunk.len()].copy_from_slice(chunk);
+            u64::from_be_bytes(bytes).reverse_bits()
+        })
+        .collect();
+    if let Some(last) = words.last_mut()
+        && !length.is_multiple_of(64)
+    {
+        *last &= u64::MAX >> (64 - length % 64);
+    }
+    binar::BitVec::from_words(length, &words)
+}
+
 /// Extract a contiguous slice of bits from a BitVector
 pub fn slice(bit_vector: &BitVector, start: usize, length: usize) -> BitVector {
     debug_assert!(start + length <= bit_vector.size as usize);
@@ -183,6 +201,26 @@ mod tests {
         assert!(unpack_bits(&[128u8], 8) == bits("10000000"));
         assert!(unpack_bits(&[128u8, 64u8], 10) == bits("1000000001"));
         assert!(unpack_bits(&[20u8, 192u8], 10) == bits("0001010011"));
+    }
+
+    #[test]
+    fn packed_binar_conversion_preserves_word_boundaries_and_ignores_padding() {
+        for length in 0usize..=513 {
+            let bits: Vec<bool> = (0..length).map(|index| index % 17 < 3 || index % 13 == 4).collect();
+            let mut source = BitVector {
+                size: u64::try_from(length).unwrap(),
+                data: pack_bits(&bits),
+            };
+            if let Some(last) = source.data.last_mut()
+                && !length.is_multiple_of(8)
+            {
+                *last |= u8::MAX >> (length % 8);
+            }
+            assert_eq!(
+                bit_vector_to_binar_bitvec(&source),
+                bits.into_iter().collect::<binar::BitVec>()
+            );
+        }
     }
 
     #[test]
