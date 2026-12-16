@@ -90,22 +90,18 @@ pub fn format_cpus(cpus: &[usize]) -> String {
     let mut sorted = cpus.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    let mut parts = Vec::new();
-    let mut index = 0;
-    while index < sorted.len() {
-        let start = sorted[index];
-        while index + 1 < sorted.len() && sorted[index + 1] == sorted[index] + 1 {
-            index += 1;
-        }
-        let end = sorted[index];
-        parts.push(if start == end {
-            start.to_string()
-        } else {
-            format!("{start}-{end}")
-        });
-        index += 1;
-    }
-    parts.join(",")
+    sorted
+        .chunk_by(|previous, next| *next == previous + 1)
+        .map(|run| {
+            let (start, end) = (run[0], run[run.len() - 1]);
+            if start == end {
+                start.to_string()
+            } else {
+                format!("{start}-{end}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 impl Topology {
