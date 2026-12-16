@@ -130,6 +130,7 @@ use scoring::ForcedGapState;
 
 pub mod trace {
     include!("../proto/deq.coordinator.window_coordinator.rs");
+    include!("../proto/deq.coordinator.window_coordinator.fields.rs");
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

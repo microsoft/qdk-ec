@@ -16,6 +16,7 @@ use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 include!("../proto/deq.controller.jit_controller.rs");
+include!("../proto/deq.controller.jit_controller.fields.rs");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "cli", derive(StructDoc))]
@@ -988,7 +989,7 @@ impl jit_controller_server::JitController for JitControllerService {
 
 /// Build check model modifier that rewrites all remote gadgets with absolute indices.
 /// JIT compiler outputs absolute gid values which must be passed via modifier.
-fn build_check_model_modifier(check_model_type: &bin::CheckModelType) -> Option<check_model::CheckModelModifier> {
+pub(crate) fn build_check_model_modifier(check_model_type: &bin::CheckModelType) -> Option<check_model::CheckModelModifier> {
     if check_model_type.remote_gadgets.is_empty() {
         return None;
     }
@@ -1012,7 +1013,7 @@ fn build_check_model_modifier(check_model_type: &bin::CheckModelType) -> Option<
 
 /// Build error model modifier that rewrites all remote check models with absolute indices
 /// and includes the probability modifier from the error model.
-fn build_error_model_modifier(
+pub(crate) fn build_error_model_modifier(
     error_model_type: &bin::ErrorModelType,
     error_model: &bin::ErrorModel,
 ) -> Option<error_model::ErrorModelModifier> {

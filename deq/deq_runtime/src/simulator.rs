@@ -8,6 +8,7 @@ use serde::Serialize;
 use tokio::sync::oneshot::Sender;
 
 include!("proto/deq.simulator.rs");
+include!("proto/deq.simulator.fields.rs");
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Debug)]
 #[cfg_attr(feature = "cli", derive(ValueEnum))]

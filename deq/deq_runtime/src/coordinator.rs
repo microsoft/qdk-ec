@@ -16,6 +16,7 @@ use tonic::{Request, Status};
 pub(crate) use crate::bin;
 
 include!("proto/deq.coordinator.rs");
+include!("proto/deq.coordinator.fields.rs");
 #[cfg(feature = "cli")]
 use coordinator_server::CoordinatorServer;
 

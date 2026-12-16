@@ -11,6 +11,7 @@ pub mod pauli_frame_tracker;
 #[cfg(feature = "cli")]
 pub(crate) mod poll_trace;
 pub mod pool_executor;
+pub mod program_stream;
 #[cfg(feature = "python")]
 pub mod python;
 pub mod relative_program;

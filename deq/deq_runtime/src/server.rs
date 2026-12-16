@@ -15,6 +15,7 @@ use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
 
 include!("proto/deq.server.rs");
+include!("proto/deq.server.fields.rs");
 
 #[derive(Parser, Clone, Debug)]
 pub struct ServerConfigs {

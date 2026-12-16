@@ -111,6 +111,10 @@ pub mod static_controller_client {
         /// not interpreted here.
         /// `decoder_seed` must remain unchanged across all calls for a shot. It is
         /// forwarded to every decoder request for that shot.
+        /// The first valid call starts the shot and submits empty outcomes for all
+        /// measurement-free gadgets, including those after measured gadgets. An empty
+        /// initial batch can do this before physical measurements arrive. The
+        /// coordinator, not this interface, waits for their decoding dependencies.
         pub async fn decode(
             &mut self,
             request: impl tonic::IntoRequest<super::super::super::coordinator::Outcomes>,
@@ -226,6 +230,10 @@ pub mod static_controller_server {
         /// not interpreted here.
         /// `decoder_seed` must remain unchanged across all calls for a shot. It is
         /// forwarded to every decoder request for that shot.
+        /// The first valid call starts the shot and submits empty outcomes for all
+        /// measurement-free gadgets, including those after measured gadgets. An empty
+        /// initial batch can do this before physical measurements arrive. The
+        /// coordinator, not this interface, waits for their decoding dependencies.
         async fn decode(
             &self,
             request: tonic::Request<super::super::super::coordinator::Outcomes>,
