@@ -110,6 +110,7 @@ class _PendingLossEvent:
     source_boundary: int
     branches: list[_PendingLossBranch]
     source_pauli_insertions: set[PauliInsertion] = field(default_factory=set)
+    companion_pauli_insertions: set[PauliInsertion] = field(default_factory=set)
 
     def finish(self) -> LossEvent:
         return LossEvent(
@@ -121,6 +122,7 @@ class _PendingLossEvent:
             source_boundary=self.source_boundary,
             branches=tuple(branch.finish() for branch in self.branches),
             source_pauli_insertions=tuple(self.source_pauli_insertions),
+            companion_pauli_insertions=tuple(self.companion_pauli_insertions),
         )
 
 
@@ -863,9 +865,16 @@ def analyze_loss_events(
                 boundary=boundary,
             )
             model.handle_loss_source(event_id, state)
-            state.events[event_id].source_pauli_insertions.update(
-                PauliInsertion(boundary, target.index, (target.pauli,)) for target in source.paulis
-            )
+            envelope_generators = {
+                (insertion.boundary, insertion.qubit, generator)
+                for insertion in state.events[event_id].source_pauli_insertions
+                for generator in insertion.generators
+            }
+            for target in source.paulis:
+                insertion = PauliInsertion(boundary, target.index, (target.pauli,))
+                state.events[event_id].source_pauli_insertions.add(insertion)
+                if (boundary, target.index, target.pauli) not in envelope_generators:
+                    state.events[event_id].companion_pauli_insertions.add(insertion)
 
         if not isinstance(statement, Instruction):
             continue

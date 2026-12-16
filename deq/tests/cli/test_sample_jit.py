@@ -379,3 +379,115 @@ def test_fast_dem_simulate_ler_loss_reweight_beats_ignore(tmp_path: Path) -> Non
     )
     assert r_reweight["shots"] == 500 and r_ignore["shots"] == 500
     assert r_reweight["logical_errors"] < r_ignore["logical_errors"]
+
+
+def _compile_inline_loss_program(tmp_path: Path, name: str, source: str, program: str = "Main") -> Path:
+    from deq.cli.jit import transpile
+
+    deq_path = tmp_path / f"{name}.deq"
+    jit_path = tmp_path / f"{name}.deq.jit"
+    deq_path.write_text(source, encoding="utf-8")
+    transpile(
+        str(deq_path),
+        out=str(jit_path),
+        program=program,
+        jobs=1,
+        loss_model="neutral-atom",
+    )
+    return jit_path
+
+
+def _sample_outcomes(jit_path: Path, tmp_path: Path, *, tag: str, shots: int, seed: int) -> tuple[dict[str, int], dict[str, int]]:
+    from collections import Counter
+
+    out_b8 = tmp_path / f"{tag}.b8"
+    loss_b8 = tmp_path / f"{tag}.loss.b8"
+    summary = deq_runtime.sample_jit(jit_path, out_b8, seed=seed, shots=shots, threads=2, loss_output=loss_b8)
+    n = summary["measurements_per_shot"]
+    meas = stim.read_shot_data_file(path=str(out_b8), format="b8", num_measurements=n)
+    mask = stim.read_shot_data_file(path=str(loss_b8), format="b8", num_measurements=n)
+    assert not meas[mask].any(), "heralded lost measurements must emit 0 placeholder bits"
+    counts = Counter(
+        "".join("-" if mask[s, i] else ("1" if meas[s, i] else "0") for i in range(n))
+        for s in range(shots)
+    )
+    return dict(counts), summary
+
+
+def test_fast_dem_correlated_loss_branches_match_marginals(tmp_path: Path) -> None:
+    source = """
+    GADGET G {
+        R 0 1
+        CORRELATED_ERROR(0.1) L0
+        ELSE_CORRELATED_ERROR(0.1111111111111111) L1
+        ELSE_CORRELATED_ERROR(0.125) L0 L1
+        M 0 1
+    }
+    PROGRAM Main {
+        G
+    }
+    """
+    jit_path = _compile_inline_loss_program(tmp_path, "corr_loss", source)
+    shots = 2000
+    counts, _ = _sample_outcomes(jit_path, tmp_path, tag="corr_loss", shots=shots, seed=351)
+    assert set(counts) == {"00", "-0", "0-", "--"}
+    assert counts["00"] / shots == pytest.approx(0.7, abs=0.03)
+    for outcome in ("-0", "0-", "--"):
+        assert counts[outcome] / shots == pytest.approx(0.1, abs=0.025)
+
+
+@pytest.mark.parametrize("use_compose", [False, True])
+def test_fast_dem_mixed_correlated_pauli_and_loss_exact_correlation(tmp_path: Path, use_compose: bool) -> None:
+    source = """
+    GADGET G {
+        R 0 1 2
+        CORRELATED_ERROR(0.2) X1
+        ELSE_CORRELATED_ERROR(0.25) L0
+        ELSE_CORRELATED_ERROR(0.3333333333333333) L0 X1 Y2
+        M 0 1 2
+    }
+    COMPOSE C {
+        G
+    }
+    PROGRAM Main {
+        G
+    }
+    PROGRAM Composed {
+        C
+    }
+    """
+    program = "Composed" if use_compose else "Main"
+    jit_path = _compile_inline_loss_program(tmp_path, f"mixed_{program}", source, program=program)
+    shots = 2000
+    counts, _ = _sample_outcomes(jit_path, tmp_path, tag=f"mixed_{program}", shots=shots, seed=17)
+    # Exact outcomes: no-fault (0.4), pure X1 (0.2), pure L0 (0.2), mixed L0 X1 Y2 (0.2).
+    # Any decorrelated outcome like "-10", "-01", or "011" must never appear.
+    assert set(counts) == {"000", "010", "-00", "-11"}
+    assert counts["000"] / shots == pytest.approx(0.4, abs=0.03)
+    for outcome in ("010", "-00", "-11"):
+        assert counts[outcome] / shots == pytest.approx(0.2, abs=0.03)
+
+
+def test_fast_dem_already_lost_qubit_idempotent_with_correlated_pauli_loss(tmp_path: Path) -> None:
+    source = """
+    GADGET G {
+        R 0 1
+        LOSS_ERROR(1.0) 0
+        CORRELATED_ERROR(0.2) X0
+        ELSE_CORRELATED_ERROR(0.25) L0
+        ELSE_CORRELATED_ERROR(0.3333333333333333) L0 X1
+        M 0 1
+    }
+    PROGRAM Main {
+        G
+    }
+    """
+    jit_path = _compile_inline_loss_program(tmp_path, "already_lost", source)
+    shots = 2000
+    counts, summary = _sample_outcomes(jit_path, tmp_path, tag="already_lost", shots=shots, seed=29)
+    # Qubit 0 is lost once by LOSS_ERROR(1.0) 0 and never freshly lost again by the correlated chain;
+    # the L0 X1 branch still flips qubit 1 with probability 0.2.
+    assert summary["losses"] == shots
+    assert set(counts) == {"-0", "-1"}
+    assert counts["-0"] / shots == pytest.approx(0.8, abs=0.03)
+    assert counts["-1"] / shots == pytest.approx(0.2, abs=0.03)

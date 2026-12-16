@@ -79,6 +79,7 @@ from deq.transpiler.jit_noise_builder import (
     compute_implicit_readout_propagation,
     compute_physical_correction,
     iter_noise_errors_with_origin,
+    link_exclusive_channels,
     resolve_propagations,
 )
 from deq.transpiler.loss.transpiler import transpile_inferred_loss_model
@@ -958,15 +959,15 @@ def _build_jit_gadget_type(
         for body_index, statement in enumerate(flatten_body(list(gadget.body)))
         if isinstance(statement, ErrorStatement)
     ]
-    ordered_errors = [
-        (body_index, False, error_row)
+    ordered_errors: list[tuple[int, bool, jit_pb.JitGadgetType.Error, int | None]] = [
+        (body_index, False, error_row, None)
         for body_index, error_row in zip(
             declared_error_positions, declared_errors, strict=True
         )
     ]
-    ordered_errors.extend(
-        (body_index, True, error_row)
-        for body_index, error_row in iter_noise_errors_with_origin(
+    noise_groups: list[int | None] = []
+    noise_rows = list(
+        iter_noise_errors_with_origin(
             gadget,
             codes,
             output_ports=output_ports,
@@ -976,14 +977,20 @@ def _build_jit_gadget_type(
             ov_start=ov_start,
             readouts=readouts_pb,
             physical_correction=physical_correction_pb,
+            exclusive_groups=noise_groups,
         )
+    )
+    ordered_errors.extend(
+        (body_index, True, error_row, group)
+        for (body_index, error_row), group in zip(noise_rows, noise_groups, strict=True)
     )
     ordered_errors.sort(key=lambda item: item[0])
 
     errors_pb: list[jit_pb.JitGadgetType.Error] = []
     noise_error_origins: list[ErrorOrigin] = []
     declared_error_origins: list[ErrorOrigin] = []
-    for body_index, is_noise_error, error_row in ordered_errors:
+    error_origin_records: list[tuple[int, bool, int | None]] = []
+    for body_index, is_noise_error, error_row, group in ordered_errors:
         if is_noise_error:
             noise_error_origins.append(
                 ErrorOrigin(body_index=body_index, error_index=len(errors_pb))
@@ -992,6 +999,7 @@ def _build_jit_gadget_type(
             declared_error_origins.append(
                 ErrorOrigin(body_index=body_index, error_index=len(errors_pb))
             )
+        error_origin_records.append((body_index, is_noise_error, group))
         errors_pb.append(error_row)
 
     base = pb.GadgetType(
@@ -1018,11 +1026,14 @@ def _build_jit_gadget_type(
         else None
     )
     appended_error_origins: list[ErrorOrigin] = []
+    body_flat = flatten_body(list(gadget.body))
     source_loss_body_boundaries = tuple(
         body_index + 1
-        for body_index, statement in enumerate(flatten_body(list(gadget.body)))
+        for body_index, statement in enumerate(body_flat)
         if isinstance(statement, LossStatement) and not statement.is_input
     )
+    inferred_loss_body_indices: tuple[int, ...] = ()
+    inferred_pauli_only_sources: tuple[tuple[int, ...], ...] = ()
     if loss_model_pb is None and library_has_loss:
         loss_artifacts = transpile_inferred_loss_model(
             gadget,
@@ -1039,7 +1050,7 @@ def _build_jit_gadget_type(
             loss_model=loss_model,
         )
         if loss_artifacts.model is not None:
-            body_end = len(flatten_body(list(gadget.body)))
+            body_end = len(body_flat)
             appended_error_origins.extend(
                 ErrorOrigin(
                     body_index=body_end,
@@ -1050,6 +1061,22 @@ def _build_jit_gadget_type(
             errors_pb.extend(loss_artifacts.added_errors)
             loss_model_pb = loss_artifacts.model
             source_loss_body_boundaries = loss_artifacts.source_body_boundaries
+            inferred_loss_body_indices = tuple(
+                boundary - 1 for boundary in loss_artifacts.source_body_boundaries
+            )
+            inferred_pauli_only_sources = loss_artifacts.pauli_only_source_errors
+    link_exclusive_channels(
+        body_flat=body_flat,
+        errors=errors_pb,
+        error_origins=error_origin_records,
+        losses=(
+            loss_model_pb.losses
+            if loss_model_pb is not None and inferred_loss_body_indices
+            else ()
+        ),
+        loss_body_indices=inferred_loss_body_indices,
+        pauli_only_source_errors=inferred_pauli_only_sources,
+    )
     if loss_model_pb is not None:
         base.loss_model.CopyFrom(loss_model_pb)
     return JitGadgetArtifacts(

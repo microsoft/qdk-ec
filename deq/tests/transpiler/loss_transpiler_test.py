@@ -147,22 +147,23 @@ def test_loss_metadata_follows_its_source_without_splitting_correlated_chains(
     gadget_name = "C" if composition else "G"
     body_start = lines.index(f"GADGET {gadget_name} {{") + 1
     lines = lines[body_start : lines.index("}", body_start)]
-    loss_lines = [line for line in lines if line.startswith("LOSS(")]
+    statements = [line for line in lines if not line.startswith("@METADATA(")]
+    loss_lines = [line for line in statements if line.startswith("LOSS(")]
     chain_loss_count = 2 if first_targets == "X0" else 3
-    chain_end = lines.index("ELSE_CORRELATED_ERROR(0.3) L0 L1")
-    independent_source = lines.index("LOSS_ERROR(0.4) 0 1")
+    chain_end = statements.index("ELSE_CORRELATED_ERROR(0.3) L0 L1")
+    independent_source = statements.index("LOSS_ERROR(0.4) 0 1")
 
     assert len(loss_lines) == chain_loss_count + 2
-    assert lines[chain_end + 1 : chain_end + 1 + chain_loss_count] == loss_lines[
+    assert statements[chain_end + 1 : chain_end + 1 + chain_loss_count] == loss_lines[
         :chain_loss_count
     ]
-    assert lines[independent_source + 1 : independent_source + 3] == loss_lines[
+    assert statements[independent_source + 1 : independent_source + 3] == loss_lines[
         chain_loss_count:
     ]
     assert all(
         line.startswith("LOSS(0.4)") for line in loss_lines[chain_loss_count:]
     )
-    assert not any(line.startswith("LOSS(") for line in lines[:chain_end])
+    assert not any(line.startswith("LOSS(") for line in statements[:chain_end])
     assert all(
         line.endswith(f"# L{index}") for index, line in enumerate(loss_lines)
     )
@@ -187,6 +188,46 @@ def test_mixed_correlated_loss_preserves_the_compiled_pauli_prior():
     assert list(pauli_error.base.readout_flips) == [0, 1]
     losses = gadget.base.loss_model.losses
     assert [loss.probability for loss in losses] == pytest.approx([0.25, 0.15])
+    assert MessageToDict(losses[0].metadata)["co"] == 1
+    mixed_meta = MessageToDict(losses[1].metadata)
+    assert mixed_meta["co_pauli"] == 0
+    assert mixed_meta["co_skip"]
+    original, _ = strip_jit_library(library)
+    annotated, _ = strip_jit_library(build_jit_library(parse(render_annotated(parsed))))
+    assert original == annotated
+
+
+def test_compose_remaps_correlated_loss_and_pauli_metadata():
+    parsed = parse("""GADGET G {
+        R 0 1 2
+        CORRELATED_ERROR(0.2) X1
+        ELSE_CORRELATED_ERROR(0.25) L0
+        ELSE_CORRELATED_ERROR(0.3333333333333333) L0 X1 Y2
+        M 0 1 2
+        READOUT rec[-3]
+        READOUT rec[-2]
+        READOUT rec[-1]
+    }
+    COMPOSE Two {
+        G
+        G
+    }""")
+    library = build_jit_library(parsed)
+    composed = next(gt for gt in library.gadget_types if gt.base.name == "Two")
+    losses = composed.base.loss_model.losses
+    assert len(losses) == 4
+    # First G: E0 -> L0 -> L1 (co_pauli=E1), Second G: E2 -> L2 -> L3 (co_pauli=E3)
+    e0_meta = MessageToDict(composed.errors[0].base.metadata)
+    assert e0_meta["co"] == "L0"
+    assert MessageToDict(losses[0].metadata)["co"] == 1
+    second_err_index = next(
+        index
+        for index, err in enumerate(composed.errors)
+        if index > 0 and MessageToDict(err.base.metadata).get("co") == "L2"
+    )
+    assert second_err_index > 0
+    assert MessageToDict(losses[2].metadata)["co"] == 3
+    assert MessageToDict(losses[3].metadata)["co_pauli"] > MessageToDict(losses[1].metadata)["co_pauli"]
     original, _ = strip_jit_library(library)
     annotated, _ = strip_jit_library(build_jit_library(parse(render_annotated(parsed))))
     assert original == annotated

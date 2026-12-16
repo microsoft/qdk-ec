@@ -716,6 +716,8 @@ def compute_noise_errors(
 
 
 EXCLUSIVE_LINK_KEY = "co"
+EXCLUSIVE_COMPANION_PAULI_KEY = "co_pauli"
+EXCLUSIVE_SKIP_SOURCES_KEY = "co_skip"
 
 
 def link_exclusive_errors(
@@ -738,6 +740,93 @@ def link_exclusive_errors(
     for indices in members.values():
         for current, following in zip(indices, indices[1:]):
             errors[current].base.metadata[EXCLUSIVE_LINK_KEY] = following
+
+
+def link_exclusive_channels(
+    *,
+    body_flat: Sequence[object],
+    errors: Sequence[jit_pb.JitGadgetType.Error],
+    error_origins: Sequence[tuple[int, bool, int | None]],
+    losses: Sequence[pb.GadgetType.LossModel.Loss] = (),
+    loss_body_indices: Sequence[int] = (),
+    pauli_only_source_errors: Sequence[Sequence[int]] = (),
+) -> None:
+    """Link mutually exclusive Pauli and loss channels across a gadget body.
+
+    Pure ``PAULI_CHANNEL_1/2`` groups and pure Pauli correlated chains link
+    ``errors[i].base.metadata["co"] = j`` (integer). Chains containing loss
+    branches link across ``errors`` and ``losses`` via ``metadata["co"]``
+    (integer within the same table, ``"L<k>"`` or ``"E<k>"`` across tables).
+    A correlated branch carrying both loss and Pauli targets fuses its Pauli
+    row into the loss node via ``metadata["co_pauli"] = error_index`` (and
+    records companion-only ``source_errors`` in ``metadata["co_skip"]`` so
+    ``--fast-dem`` applies the correlated Pauli deterministically instead of
+    drawing independent 50/50 envelope flips).
+    """
+    chain_id_by_body: dict[int, int] = {}
+    next_chain = 0
+    current_chain: int | None = None
+    for body_index, stmt in enumerate(body_flat):
+        if isinstance(stmt, Instruction):
+            name = stmt.name.upper()
+            if name in {"E", "CORRELATED_ERROR"}:
+                current_chain = next_chain
+                next_chain += 1
+                chain_id_by_body[body_index] = current_chain
+                continue
+            if name == "ELSE_CORRELATED_ERROR" and current_chain is not None:
+                chain_id_by_body[body_index] = current_chain
+                continue
+        current_chain = None
+
+    noise_error_by_chain_body: dict[int, int] = {}
+    for error_index, (body_index, is_noise, _group) in enumerate(error_origins):
+        if is_noise and body_index in chain_id_by_body:
+            noise_error_by_chain_body[body_index] = error_index
+
+    claimed_errors: set[int] = set()
+    chain_members: dict[int, list[tuple[int, str, int]]] = {}
+    for loss_index, (body_index, skip_sources) in enumerate(
+        zip(loss_body_indices, pauli_only_source_errors, strict=True)
+    ):
+        chain_id = chain_id_by_body.get(body_index)
+        if chain_id is None:
+            continue
+        companion_error = noise_error_by_chain_body.get(body_index)
+        if companion_error is not None:
+            losses[loss_index].metadata[EXCLUSIVE_COMPANION_PAULI_KEY] = companion_error
+            claimed_errors.add(companion_error)
+        if skip_sources:
+            losses[loss_index].metadata[EXCLUSIVE_SKIP_SOURCES_KEY] = list(skip_sources)
+        chain_members.setdefault(chain_id, []).append((body_index, "L", loss_index))
+
+    pauli_channel_groups: dict[int, list[int]] = {}
+    for error_index, (body_index, is_noise, group) in enumerate(error_origins):
+        if not is_noise or error_index in claimed_errors:
+            continue
+        chain_id = chain_id_by_body.get(body_index)
+        if chain_id is not None:
+            chain_members.setdefault(chain_id, []).append((body_index, "E", error_index))
+        elif group is not None:
+            pauli_channel_groups.setdefault(group, []).append(error_index)
+
+    for indices in pauli_channel_groups.values():
+        for current, following in zip(indices, indices[1:]):
+            errors[current].base.metadata[EXCLUSIVE_LINK_KEY] = following
+
+    for members in chain_members.values():
+        members.sort(key=lambda item: item[0])
+        for (_body_a, kind_a, idx_a), (_body_b, kind_b, idx_b) in zip(
+            members, members[1:]
+        ):
+            if kind_a == "E":
+                errors[idx_a].base.metadata[EXCLUSIVE_LINK_KEY] = (
+                    idx_b if kind_b == "E" else f"L{idx_b}"
+                )
+            else:
+                losses[idx_a].metadata[EXCLUSIVE_LINK_KEY] = (
+                    idx_b if kind_b == "L" else f"E{idx_b}"
+                )
 
 
 @dataclass(frozen=True)

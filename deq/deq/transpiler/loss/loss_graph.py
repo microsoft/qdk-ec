@@ -90,6 +90,7 @@ class LossEvent:
     source_boundary: int
     branches: tuple[LossBranch, ...]
     source_pauli_insertions: tuple[PauliInsertion, ...] = ()
+    companion_pauli_insertions: tuple[PauliInsertion, ...] = ()
 
     def __post_init__(self) -> None:
         if self.event_id < 0:
@@ -135,6 +136,11 @@ class LossEvent:
             self,
             "source_pauli_insertions",
             tuple(sorted(set(self.source_pauli_insertions))),
+        )
+        object.__setattr__(
+            self,
+            "companion_pauli_insertions",
+            tuple(sorted(set(self.companion_pauli_insertions))),
         )
 
     @property

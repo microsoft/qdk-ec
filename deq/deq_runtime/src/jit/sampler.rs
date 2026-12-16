@@ -48,8 +48,12 @@ use std::fmt;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
-/// Metadata key linking an error row to the next mutually exclusive row.
+/// Metadata key linking an error or loss row to the next mutually exclusive alternative.
 pub const EXCLUSIVE_LINK_KEY: &str = "co";
+/// Loss metadata key identifying the deterministic companion Pauli error row of a mixed correlated branch.
+pub const EXCLUSIVE_COMPANION_PAULI_KEY: &str = "co_pauli";
+/// Loss metadata key listing companion-only `source_errors` excluded from stochastic Pauli-envelope draws.
+pub const EXCLUSIVE_SKIP_SOURCES_KEY: &str = "co_skip";
 /// Gadget metadata key holding the reduced `ASSERT_EQ` rows completed by the gadget.
 pub const ASSERTIONS_KEY: &str = "assertions";
 
@@ -1397,11 +1401,112 @@ struct InputLossPlan {
     loss_measurements: Vec<u32>,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum LossEventMember {
+    Error(u32),
+    Loss { loss_index: u32, co_pauli: Option<u32> },
+}
+
+/// One loss-bearing fault: an independent loss node, a mixed Pauli+loss branch,
+/// or a mutually exclusive chain spanning loss nodes and/or Pauli error rows.
+#[derive(Clone, Debug)]
+struct LossEvent {
+    members: Vec<LossEventMember>,
+    cumulative: Vec<f64>,
+    total: f64,
+}
+
 struct LossPlan {
     nodes: Vec<LossNodePlan>,
     inputs: Vec<InputLossPlan>,
-    /// `(global probability class, fresh loss node indices)` pairs.
+    events: Vec<LossEvent>,
+    /// Whether any `LossEvent` contains a `LossEventMember::Error` branch.
+    has_pauli_members: bool,
+    /// `(global probability class, loss event indices)` pairs.
     classes: Vec<(usize, Vec<u32>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChainNode {
+    Error(usize),
+    Loss(usize),
+}
+
+fn parse_metadata_index(
+    value: &prost_types::Value,
+    limit: usize,
+    description: &str,
+    context: &impl Fn(String) -> JitSampleError,
+) -> Result<usize> {
+    let Some(prost_types::value::Kind::NumberValue(number)) = value.kind else {
+        return Err(context(format!("{description} must be a non-negative integer")));
+    };
+    if number.fract() != 0.0 || number < 0.0 || number >= limit as f64 {
+        return Err(context(format!("{description} out of range 0..{limit}")));
+    }
+    Ok(number as usize)
+}
+
+fn parse_co_link(
+    metadata: Option<&prost_types::Struct>,
+    source: ChainNode,
+    num_errors: usize,
+    num_losses: usize,
+    context: &impl Fn(String) -> JitSampleError,
+) -> Result<Option<ChainNode>> {
+    let Some(link) = metadata.and_then(|m| m.fields.get(EXCLUSIVE_LINK_KEY)) else {
+        return Ok(None);
+    };
+    let (src_label, src_idx) = match source {
+        ChainNode::Error(index) => (format!("error {index}"), index),
+        ChainNode::Loss(index) => (format!("loss {index}"), index),
+    };
+    let target = match &link.kind {
+        Some(prost_types::value::Kind::NumberValue(number)) => {
+            let limit = match source {
+                ChainNode::Error(_) => num_errors,
+                ChainNode::Loss(_) => num_losses,
+            };
+            if number.fract() != 0.0 || *number <= src_idx as f64 || *number >= limit as f64 {
+                return Err(context(format!("{src_label} must link forward to an existing entry")));
+            }
+            let target = *number as usize;
+            match source {
+                ChainNode::Error(_) => ChainNode::Error(target),
+                ChainNode::Loss(_) => ChainNode::Loss(target),
+            }
+        }
+        Some(prost_types::value::Kind::StringValue(text)) => {
+            let mut chars = text.chars();
+            let prefix = chars.next();
+            let rest = chars.as_str();
+            let parsed = rest
+                .parse::<usize>()
+                .ok()
+                .filter(|_| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+            match (prefix, parsed) {
+                (Some('E'), Some(target)) if target < num_errors => {
+                    if matches!(source, ChainNode::Error(i) if target <= i) {
+                        return Err(context(format!("{src_label} must link forward")));
+                    }
+                    ChainNode::Error(target)
+                }
+                (Some('L'), Some(target)) if target < num_losses => {
+                    if matches!(source, ChainNode::Loss(i) if target <= i) {
+                        return Err(context(format!("{src_label} must link forward")));
+                    }
+                    ChainNode::Loss(target)
+                }
+                _ => {
+                    return Err(context(format!("{src_label} has an invalid \"co\" link {text:?}")));
+                }
+            }
+        }
+        _ => {
+            return Err(context(format!("{src_label} has a non-numeric/non-string \"co\" link")));
+        }
+    };
+    Ok(Some(target))
 }
 
 struct TypePlan {
@@ -1490,14 +1595,12 @@ impl SamplerLibrary {
             if let Some(loss_plan) = plan.loss.as_mut() {
                 has_loss = true;
                 let mut loss_by_class: HashMap<usize, Vec<u32>> = HashMap::new();
-                for (index, node) in loss_plan.nodes.iter().enumerate() {
-                    if node.probability > 0.0 {
-                        let class = *classes.entry(node.probability.to_bits()).or_insert_with(|| {
-                            class_log_complements.push((-node.probability).ln_1p());
-                            class_log_complements.len() - 1
-                        });
-                        loss_by_class.entry(class).or_default().push(index as u32);
-                    }
+                for (index, event) in loss_plan.events.iter().enumerate() {
+                    let class = *classes.entry(event.total.to_bits()).or_insert_with(|| {
+                        class_log_complements.push((-event.total).ln_1p());
+                        class_log_complements.len() - 1
+                    });
+                    loss_by_class.entry(class).or_default().push(index as u32);
                 }
                 loss_plan.classes = loss_by_class.into_iter().collect();
                 loss_plan.classes.sort_unstable_by_key(|(class, _)| *class);
@@ -1621,10 +1724,12 @@ impl TypePlan {
             "physical_correction",
         )?;
 
+        let num_losses = base.loss_model.as_ref().map_or(0, |model| model.losses.len());
         let mut errors = vec![];
         let mut error_probabilities = vec![];
-        let mut next = vec![None; gadget_type.errors.len()];
-        let mut is_linked_target = vec![false; gadget_type.errors.len()];
+        let mut next_error: Vec<Option<ChainNode>> = vec![None; gadget_type.errors.len()];
+        let mut linked_error = vec![false; gadget_type.errors.len()];
+        let mut linked_loss = vec![false; num_losses];
         for (index, error) in gadget_type.errors.iter().enumerate() {
             let error_base = error.base.as_ref();
             let effect = ErrorEffect {
@@ -1655,49 +1760,28 @@ impl TypePlan {
                 return Err(context(format!("error {index} has probability {probability} outside [0, 1]")));
             }
             error_probabilities.push(probability);
-            if let Some(link) = error_base
-                .and_then(|base| base.metadata.as_ref())
-                .and_then(|metadata| metadata.fields.get(EXCLUSIVE_LINK_KEY))
-            {
-                let Some(prost_types::value::Kind::NumberValue(target)) = link.kind else {
-                    return Err(context(format!("error {index} has a non-numeric \"co\" link")));
+            if let Some(target) = parse_co_link(
+                error_base.and_then(|base| base.metadata.as_ref()),
+                ChainNode::Error(index),
+                gadget_type.errors.len(),
+                num_losses,
+                &context,
+            )? {
+                let already = match target {
+                    ChainNode::Error(t) => std::mem::replace(&mut linked_error[t], true),
+                    ChainNode::Loss(t) => std::mem::replace(&mut linked_loss[t], true),
                 };
-                if target.fract() != 0.0 || target <= index as f64 || target >= gadget_type.errors.len() as f64 {
-                    return Err(context(format!("error {index} must link forward to an existing error")));
+                if already {
+                    return Err(context(format!("{target:?} is linked from more than one entry")));
                 }
-                let target = target as usize;
-                if std::mem::replace(&mut is_linked_target[target], true) {
-                    return Err(context(format!("error {target} is linked from more than one error")));
-                }
-                next[index] = Some(target);
+                next_error[index] = Some(target);
             }
         }
-        let mut events = vec![];
-        for head in (0..errors.len()).filter(|&index| !is_linked_target[index]) {
-            let mut members = vec![];
-            let mut cumulative = vec![];
-            let mut total = 0.0;
-            let mut current = Some(head);
-            while let Some(index) = current {
-                total += error_probabilities[index];
-                members.push(index as u32);
-                cumulative.push(total);
-                current = next[index];
-            }
-            if total > 1.0 + 1e-9 {
-                return Err(context(format!(
-                    "exclusive errors starting at {head} have total probability {total}"
-                )));
-            }
-            if total > 0.0 {
-                events.push(Event {
-                    members,
-                    cumulative,
-                    total: total.min(1.0),
-                });
-            }
-        }
-        let loss = if let Some(loss_model) = base.loss_model.as_ref() {
+
+        let mut next_loss: Vec<Option<ChainNode>> = vec![None; num_losses];
+        let mut loss_companion: Vec<Option<u32>> = vec![None; num_losses];
+        let mut claimed_by_loss = vec![false; errors.len()];
+        let mut loss = if let Some(loss_model) = base.loss_model.as_ref() {
             let num_nodes = loss_model.losses.len();
             if loss_model.input_losses.len() > num_input_qubits {
                 return Err(context(format!(
@@ -1730,9 +1814,45 @@ impl TypePlan {
                 if child_losses.iter().any(|&child| (child as usize) <= k) {
                     return Err(context(format!("loss node {k} has non-forward child_loss")));
                 }
+                let metadata = node.metadata.as_ref();
+                if let Some(target) = parse_co_link(metadata, ChainNode::Loss(k), errors.len(), num_nodes, &context)? {
+                    let already = match target {
+                        ChainNode::Error(t) => std::mem::replace(&mut linked_error[t], true),
+                        ChainNode::Loss(t) => std::mem::replace(&mut linked_loss[t], true),
+                    };
+                    if already {
+                        return Err(context(format!("{target:?} is linked from more than one entry")));
+                    }
+                    next_loss[k] = Some(target);
+                }
+                if let Some(pauli_value) = metadata.and_then(|m| m.fields.get(EXCLUSIVE_COMPANION_PAULI_KEY)) {
+                    let pauli_index =
+                        parse_metadata_index(pauli_value, errors.len(), &format!("loss node {k} \"co_pauli\""), &context)?;
+                    if std::mem::replace(&mut claimed_by_loss[pauli_index], true) {
+                        return Err(context(format!(
+                            "error {pauli_index} is claimed as \"co_pauli\" by more than one loss node"
+                        )));
+                    }
+                    loss_companion[k] = Some(pauli_index as u32);
+                }
+                let mut skip_sources = Vec::new();
+                if let Some(skip_value) = metadata.and_then(|m| m.fields.get(EXCLUSIVE_SKIP_SOURCES_KEY)) {
+                    let Some(prost_types::value::Kind::ListValue(list)) = &skip_value.kind else {
+                        return Err(context(format!("loss node {k} \"co_skip\" must be a list")));
+                    };
+                    for item in &list.values {
+                        let skip_index =
+                            parse_metadata_index(item, errors.len(), &format!("loss node {k} \"co_skip\" entry"), &context)?;
+                        skip_sources.push(skip_index as u32);
+                    }
+                }
+                let mut source_errors = checked(&node.source_errors, errors.len(), "source_error")?;
+                if !skip_sources.is_empty() {
+                    source_errors.retain(|index| !skip_sources.contains(index));
+                }
                 nodes.push(LossNodePlan {
                     probability: node.probability,
-                    source_errors: checked(&node.source_errors, errors.len(), "source_error")?,
+                    source_errors,
                     continuation_errors: checked(&node.continuation_errors, errors.len(), "continuation_error")?,
                     child_losses,
                     child_output_qubits: checked(&node.child_output_qubits, num_output_qubits, "child_output_qubit")?,
@@ -1755,11 +1875,112 @@ impl TypePlan {
             Some(LossPlan {
                 nodes,
                 inputs,
+                events: vec![],
+                has_pauli_members: false,
                 classes: vec![],
             })
         } else {
             None
         };
+
+        for (index, &claimed) in claimed_by_loss.iter().enumerate() {
+            if claimed && (linked_error[index] || next_error[index].is_some()) {
+                return Err(context(format!(
+                    "error {index} cannot both be \"co_pauli\" and participate in a \"co\" chain"
+                )));
+            }
+        }
+
+        let mut events = vec![];
+        let mut loss_events = vec![];
+        let mut loss_has_pauli_members = false;
+        let mut visited_error = claimed_by_loss.clone();
+        let mut visited_loss = vec![false; num_losses];
+        let heads = (0..errors.len())
+            .filter(|&index| !claimed_by_loss[index] && !linked_error[index])
+            .map(ChainNode::Error)
+            .chain((0..num_losses).filter(|&index| !linked_loss[index]).map(ChainNode::Loss));
+        for head in heads {
+            let mut chain = vec![];
+            let mut has_loss_node = false;
+            let mut total = 0.0;
+            let mut current = Some(head);
+            while let Some(node) = current {
+                match node {
+                    ChainNode::Error(index) => {
+                        if std::mem::replace(&mut visited_error[index], true) {
+                            return Err(context(format!("exclusive chain containing error {index} has a cycle")));
+                        }
+                        total += error_probabilities[index];
+                        chain.push((node, total));
+                        current = next_error[index];
+                    }
+                    ChainNode::Loss(index) => {
+                        if std::mem::replace(&mut visited_loss[index], true) {
+                            return Err(context(format!("exclusive chain containing loss {index} has a cycle")));
+                        }
+                        has_loss_node = true;
+                        total += loss.as_ref().unwrap().nodes[index].probability;
+                        chain.push((node, total));
+                        current = next_loss[index];
+                    }
+                }
+            }
+            if total > 1.0 + 1e-9 {
+                return Err(context(format!(
+                    "exclusive chain starting at {head:?} has total probability {total}"
+                )));
+            }
+            if total <= 0.0 {
+                continue;
+            }
+            let total = total.min(1.0);
+            if has_loss_node {
+                let mut members = Vec::with_capacity(chain.len());
+                let mut cumulative = Vec::with_capacity(chain.len());
+                for (node, cum) in chain {
+                    match node {
+                        ChainNode::Error(index) => {
+                            loss_has_pauli_members = true;
+                            members.push(LossEventMember::Error(index as u32));
+                        }
+                        ChainNode::Loss(index) => {
+                            members.push(LossEventMember::Loss {
+                                loss_index: index as u32,
+                                co_pauli: loss_companion[index],
+                            });
+                        }
+                    }
+                    cumulative.push(cum);
+                }
+                loss_events.push(LossEvent {
+                    members,
+                    cumulative,
+                    total,
+                });
+            } else {
+                let members = chain
+                    .iter()
+                    .map(|&(node, _)| match node {
+                        ChainNode::Error(index) => index as u32,
+                        ChainNode::Loss(_) => unreachable!(),
+                    })
+                    .collect();
+                let cumulative = chain.into_iter().map(|(_, cum)| cum).collect();
+                events.push(Event {
+                    members,
+                    cumulative,
+                    total,
+                });
+            }
+        }
+        if visited_error.iter().any(|&v| !v) || visited_loss.iter().any(|&v| !v) {
+            return Err(context("exclusive \"co\" links contain a cycle".into()));
+        }
+        if let Some(loss_plan) = loss.as_mut() {
+            loss_plan.events = loss_events;
+            loss_plan.has_pauli_members = loss_has_pauli_members;
+        }
         let finished_constants = finished.iter().map(|check| check.flipped).collect();
         let finished_inputs = finished
             .iter()
@@ -2102,6 +2323,22 @@ struct ShotState<'a> {
     loss_measurements: std::sync::atomic::AtomicU64,
 }
 
+fn modified_error_probabilities(plan: &TypePlan, modifier: &bin::ProbabilityModifier) -> Result<Vec<f64>> {
+    let mut probabilities = plan.error_probabilities.clone();
+    if !modifier.probabilities.is_empty() {
+        if modifier.probabilities.len() != probabilities.len() {
+            return invalid(format!("probability modifier for {} has the wrong length", plan.name));
+        }
+        probabilities.clone_from(&modifier.probabilities);
+    }
+    for (&index, &probability) in modifier.sparse_indices.iter().zip(&modifier.sparse_probabilities) {
+        *probabilities
+            .get_mut(index as usize)
+            .ok_or_else(|| JitSampleError::Invalid("sparse probability index out of range".into()))? = probability;
+    }
+    Ok(probabilities)
+}
+
 impl ShotState<'_> {
     fn sample_errors(
         &self,
@@ -2112,18 +2349,7 @@ impl ShotState<'_> {
     ) -> Result<()> {
         fired.clear();
         if let Some(modifier) = modifier {
-            let mut probabilities = plan.error_probabilities.clone();
-            if !modifier.probabilities.is_empty() {
-                if modifier.probabilities.len() != probabilities.len() {
-                    return invalid(format!("probability modifier for {} has the wrong length", plan.name));
-                }
-                probabilities.clone_from(&modifier.probabilities);
-            }
-            for (&index, &probability) in modifier.sparse_indices.iter().zip(&modifier.sparse_probabilities) {
-                *probabilities
-                    .get_mut(index as usize)
-                    .ok_or_else(|| JitSampleError::Invalid("sparse probability index out of range".into()))? = probability;
-            }
+            let probabilities = modified_error_probabilities(plan, modifier)?;
             for event in &plan.events {
                 let total: f64 = event.members.iter().map(|&member| probabilities[member as usize]).sum();
                 let draw = uniform(rng);
@@ -2158,13 +2384,15 @@ impl ShotState<'_> {
         Ok(())
     }
 
-    /// Propagate incoming physical qubit losses, sample fresh loss originations
-    /// via probability-class geometric skips, and sample activated Pauli-envelope
-    /// generators uniformly over GF(2) into `fired`.
+    /// Propagate incoming physical qubit losses, sample fresh loss and
+    /// correlated Pauli+loss events via probability-class geometric skips, and
+    /// sample activated Pauli-envelope generators uniformly over GF(2) into
+    /// `fired`.
     #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
     fn sample_losses(
         &self,
         plan: &TypePlan,
+        modifier: Option<&bin::ProbabilityModifier>,
         seed: u64,
         input_lost: &[u8],
         output_lost: &mut Vec<u8>,
@@ -2173,11 +2401,11 @@ impl ShotState<'_> {
         loss_mask: &mut Vec<u8>,
         loss_generators: &mut Vec<u32>,
         fired: &mut Vec<u32>,
-    ) -> (u64, u64) {
+    ) -> Result<(u64, u64)> {
         reset(output_lost, plan.num_output_qubits);
         reset(loss_mask, plan.num_measurements);
         let Some(loss_plan) = plan.loss.as_ref() else {
-            return (0, 0);
+            return Ok((0, 0));
         };
         let mut loss_rng = Xoshiro256PlusPlus::seed_from_u64(mix(seed ^ 0x1055_1055_1055_1055));
         reset(loss_source, loss_plan.nodes.len());
@@ -2200,14 +2428,51 @@ impl ShotState<'_> {
             }
         }
 
-        // 2. Fresh loss candidates sampled via probability-class geometric skips.
-        for (class, nodes) in &loss_plan.classes {
-            let log_complement = self.library.class_log_complements[*class];
-            let count = nodes.len() as u64;
-            let mut position = geometric(&mut loss_rng, log_complement);
-            while position < count {
-                loss_source[nodes[position as usize] as usize] = 1;
-                position += 1 + geometric(&mut loss_rng, log_complement);
+        // 2. Fresh loss and correlated Pauli+loss events.
+        let mut activate = |member: LossEventMember| match member {
+            LossEventMember::Error(error_index) => fired.push(error_index),
+            LossEventMember::Loss { loss_index, co_pauli } => {
+                loss_source[loss_index as usize] = 1;
+                if let Some(error_index) = co_pauli {
+                    fired.push(error_index);
+                }
+            }
+        };
+        if let Some(modifier) = modifier.filter(|_| loss_plan.has_pauli_members) {
+            let probabilities = modified_error_probabilities(plan, modifier)?;
+            let member_prob = |member: LossEventMember| match member {
+                LossEventMember::Error(index) => probabilities[index as usize],
+                LossEventMember::Loss { loss_index, .. } => loss_plan.nodes[loss_index as usize].probability,
+            };
+            for event in &loss_plan.events {
+                let total: f64 = event.members.iter().copied().map(member_prob).sum();
+                let draw = uniform(&mut loss_rng);
+                if draw < total {
+                    let mut cumulative = 0.0;
+                    let chosen = event.members.iter().copied().find(|&member| {
+                        cumulative += member_prob(member);
+                        draw < cumulative
+                    });
+                    activate(chosen.unwrap_or(*event.members.last().unwrap()));
+                }
+            }
+        } else {
+            for (class, events) in &loss_plan.classes {
+                let log_complement = self.library.class_log_complements[*class];
+                let count = events.len() as u64;
+                let mut position = geometric(&mut loss_rng, log_complement);
+                while position < count {
+                    let event = &loss_plan.events[events[position as usize] as usize];
+                    let member = if event.members.len() == 1 {
+                        event.members[0]
+                    } else {
+                        let draw = uniform(&mut loss_rng) * event.total;
+                        let chosen = event.cumulative.iter().position(|&cumulative| draw < cumulative);
+                        event.members[chosen.unwrap_or(event.members.len() - 1)]
+                    };
+                    activate(member);
+                    position += 1 + geometric(&mut loss_rng, log_complement);
+                }
             }
         }
 
@@ -2254,7 +2519,7 @@ impl ShotState<'_> {
         }
 
         let heralded = loss_mask.iter().map(|&bit| u64::from(bit)).sum();
-        (originated, heralded)
+        Ok((originated, heralded))
     }
 
     /// Sample one gadget once its input ports and the readouts it reads are available.
@@ -2330,6 +2595,7 @@ impl ShotState<'_> {
         let has_heralded_loss = if library.has_loss {
             let (originated, heralded) = self.sample_losses(
                 plan,
+                instruction.probability_modifier.as_ref(),
                 seed,
                 input_lost,
                 output_lost,
@@ -2338,7 +2604,7 @@ impl ShotState<'_> {
                 loss_mask,
                 loss_generators,
                 fired,
-            );
+            )?;
             if originated > 0 {
                 self.losses.fetch_add(originated, std::sync::atomic::Ordering::Relaxed);
             }

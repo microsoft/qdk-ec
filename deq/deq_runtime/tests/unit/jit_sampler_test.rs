@@ -265,3 +265,294 @@ fn gzip_files_are_rejected_without_the_simulator_feature() {
         assert_eq!(result.unwrap().kind(), std::io::ErrorKind::Unsupported);
     }
 }
+
+fn meta_struct(entries: impl IntoIterator<Item = (&'static str, prost_types::Value)>) -> Option<prost_types::Struct> {
+    Some(prost_types::Struct {
+        fields: entries.into_iter().map(|(k, v)| (k.to_string(), v)).collect(),
+    })
+}
+
+fn meta_num(value: f64) -> prost_types::Value {
+    prost_types::Value {
+        kind: Some(prost_types::value::Kind::NumberValue(value)),
+    }
+}
+
+fn meta_str(value: &str) -> prost_types::Value {
+    prost_types::Value {
+        kind: Some(prost_types::value::Kind::StringValue(value.to_string())),
+    }
+}
+
+fn meta_list(values: impl IntoIterator<Item = f64>) -> prost_types::Value {
+    prost_types::Value {
+        kind: Some(prost_types::value::Kind::ListValue(prost_types::ListValue {
+            values: values.into_iter().map(meta_num).collect(),
+        })),
+    }
+}
+
+fn simple_correlated_loss_gadget(
+    errors: Vec<jit::jit_gadget_type::Error>,
+    losses: Vec<bin::gadget_type::loss_model::Loss>,
+) -> jit::JitGadgetType {
+    let check = |meas: u64| jit::jit_gadget_type::Check {
+        base: Some(bin::check_model_type::Check::default()),
+        measurements: vec![jit::jit_gadget_type::PresentMeasurement {
+            input_port: None,
+            measurement_index: meas,
+        }],
+    };
+    jit::JitGadgetType {
+        base: Some(bin::GadgetType {
+            gtype: 1,
+            name: "Corr".into(),
+            measurements: vec![bin::gadget_type::Measurement::default(); 3],
+            loss_model: Some(bin::gadget_type::LossModel {
+                losses,
+                input_losses: vec![],
+                metadata: None,
+            }),
+            ..Default::default()
+        }),
+        finished_checks: vec![check(0), check(1), check(2)],
+        unfinished_checks: vec![],
+        errors,
+    }
+}
+
+fn make_error(prob: f64, checks: Vec<u64>, metadata: Option<prost_types::Struct>) -> jit::jit_gadget_type::Error {
+    jit::jit_gadget_type::Error {
+        base: Some(bin::error_model_type::Error {
+            probability: prob,
+            metadata,
+            ..Default::default()
+        }),
+        finished_checks: checks,
+        unfinished_checks: vec![],
+    }
+}
+
+#[test]
+fn correlated_pauli_and_loss_chain_sampling_and_modifier() {
+    let gadget = simple_correlated_loss_gadget(
+        vec![
+            make_error(0.2, vec![1], meta_struct([(EXCLUSIVE_LINK_KEY, meta_str("L0"))])),
+            make_error(0.2, vec![1, 2], None),
+            make_error(0.0, vec![1], None),
+            make_error(0.0, vec![2], None),
+        ],
+        vec![
+            bin::gadget_type::loss_model::Loss {
+                probability: 0.2,
+                child_losses: vec![1],
+                loss_measurements: vec![0],
+                metadata: meta_struct([(EXCLUSIVE_LINK_KEY, meta_num(1.0))]),
+                ..Default::default()
+            },
+            bin::gadget_type::loss_model::Loss {
+                probability: 0.2,
+                source_errors: vec![2, 3],
+                loss_measurements: vec![0],
+                metadata: meta_struct([
+                    (EXCLUSIVE_COMPANION_PAULI_KEY, meta_num(1.0)),
+                    (EXCLUSIVE_SKIP_SOURCES_KEY, meta_list([2.0, 3.0])),
+                ]),
+                ..Default::default()
+            },
+        ],
+    );
+    let library = jit::JitLibrary {
+        gadget_types: vec![gadget],
+        program: vec![jit::JitInstruction {
+            gadget: Some(bin::Gadget {
+                gtype: 1,
+                gid: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let jit_path = dir.path().join("corr.deq.jit");
+    let out_path = dir.path().join("out.b8");
+    let loss_path = dir.path().join("loss.b8");
+    std::fs::write(&jit_path, library.encode_to_vec()).unwrap();
+    let summary = sample_jit_file(
+        &jit_path,
+        &out_path,
+        &JitSampleOptions {
+            seed: 42,
+            shots: 800,
+            fixed_gauge: true,
+            threads: 1,
+            loss_output: Some(loss_path.clone()),
+        },
+    )
+    .unwrap();
+    assert_eq!(summary.measurements_per_shot, 3);
+    let meas_bytes = std::fs::read(&out_path).unwrap();
+    let loss_bytes = std::fs::read(&loss_path).unwrap();
+    let mut counts = [0_u32; 4];
+    for (&m, &l) in meas_bytes.iter().zip(&loss_bytes) {
+        let lost0 = l & 1 != 0;
+        let m1 = (m >> 1) & 1 != 0;
+        let m2 = (m >> 2) & 1 != 0;
+        assert_eq!(l & !1, 0, "only m0 may be heralded lost");
+        if lost0 {
+            assert_eq!(m & 1, 0, "lost m0 must emit 0 placeholder");
+        }
+        match (lost0, m1, m2) {
+            (false, false, false) => counts[0] += 1,
+            (false, true, false) => counts[1] += 1,
+            (true, false, false) => counts[2] += 1,
+            (true, true, true) => counts[3] += 1,
+            other => panic!("unexpected joint outcome (lost0, m1, m2) = {other:?}"),
+        }
+    }
+    assert!((f64::from(counts[0]) / 800.0 - 0.4).abs() < 0.06, "{counts:?}");
+    for count in &counts[1..] {
+        assert!((f64::from(*count) / 800.0 - 0.2).abs() < 0.06, "{counts:?}");
+    }
+
+    let mut mod_lib = library;
+    mod_lib.program[0].probability_modifier = Some(bin::ProbabilityModifier {
+        sparse_indices: vec![0],
+        sparse_probabilities: vec![0.6],
+        ..Default::default()
+    });
+    let mod_jit = dir.path().join("mod.deq.jit");
+    let mod_out = dir.path().join("mod.b8");
+    let mod_loss = dir.path().join("mod.loss.b8");
+    std::fs::write(&mod_jit, mod_lib.encode_to_vec()).unwrap();
+    sample_jit_file(
+        &mod_jit,
+        &mod_out,
+        &JitSampleOptions {
+            seed: 99,
+            shots: 400,
+            fixed_gauge: true,
+            threads: 1,
+            loss_output: Some(mod_loss.clone()),
+        },
+    )
+    .unwrap();
+    let mut mod_none = 0_u32;
+    let mut mod_e0 = 0_u32;
+    for (&m, &l) in std::fs::read(&mod_out)
+        .unwrap()
+        .iter()
+        .zip(&std::fs::read(&mod_loss).unwrap())
+    {
+        if l & 1 == 0 && (m >> 1) & 1 == 0 && (m >> 2) & 1 == 0 {
+            mod_none += 1;
+        } else if l & 1 == 0 && (m >> 1) & 1 != 0 {
+            mod_e0 += 1;
+        }
+    }
+    assert_eq!(mod_none, 0, "total probability 1.0 must never produce no-fault");
+    assert!((f64::from(mod_e0) / 400.0 - 0.6).abs() < 0.08, "{mod_e0}");
+}
+
+#[test]
+fn correlated_loss_metadata_validation_rejects_malformed_links() {
+    let cases: Vec<(&str, jit::JitGadgetType, &str)> = vec![
+        (
+            "cycle across tables",
+            simple_correlated_loss_gadget(
+                vec![make_error(0.2, vec![0], meta_struct([(EXCLUSIVE_LINK_KEY, meta_str("L0"))]))],
+                vec![bin::gadget_type::loss_model::Loss {
+                    probability: 0.2,
+                    metadata: meta_struct([(EXCLUSIVE_LINK_KEY, meta_str("E0"))]),
+                    ..Default::default()
+                }],
+            ),
+            "cycle",
+        ),
+        (
+            "total probability exceeds 1",
+            simple_correlated_loss_gadget(
+                vec![make_error(0.7, vec![0], meta_struct([(EXCLUSIVE_LINK_KEY, meta_str("L0"))]))],
+                vec![bin::gadget_type::loss_model::Loss {
+                    probability: 0.6,
+                    ..Default::default()
+                }],
+            ),
+            "total probability",
+        ),
+        (
+            "co_pauli also in co chain",
+            simple_correlated_loss_gadget(
+                vec![make_error(0.2, vec![0], meta_struct([(EXCLUSIVE_LINK_KEY, meta_str("L0"))]))],
+                vec![bin::gadget_type::loss_model::Loss {
+                    probability: 0.2,
+                    metadata: meta_struct([(EXCLUSIVE_COMPANION_PAULI_KEY, meta_num(0.0))]),
+                    ..Default::default()
+                }],
+            ),
+            "co_pauli",
+        ),
+        (
+            "duplicate co_pauli claim",
+            simple_correlated_loss_gadget(
+                vec![make_error(0.2, vec![0], None)],
+                vec![
+                    bin::gadget_type::loss_model::Loss {
+                        probability: 0.2,
+                        metadata: meta_struct([(EXCLUSIVE_COMPANION_PAULI_KEY, meta_num(0.0))]),
+                        ..Default::default()
+                    },
+                    bin::gadget_type::loss_model::Loss {
+                        probability: 0.2,
+                        metadata: meta_struct([(EXCLUSIVE_COMPANION_PAULI_KEY, meta_num(0.0))]),
+                        ..Default::default()
+                    },
+                ],
+            ),
+            "more than one loss node",
+        ),
+        (
+            "non-list co_skip",
+            simple_correlated_loss_gadget(
+                vec![make_error(0.0, vec![0], None)],
+                vec![bin::gadget_type::loss_model::Loss {
+                    probability: 0.2,
+                    metadata: meta_struct([(EXCLUSIVE_SKIP_SOURCES_KEY, meta_num(0.0))]),
+                    ..Default::default()
+                }],
+            ),
+            "must be a list",
+        ),
+        (
+            "bad string co link",
+            simple_correlated_loss_gadget(
+                vec![make_error(0.2, vec![0], meta_struct([(EXCLUSIVE_LINK_KEY, meta_str("X0"))]))],
+                vec![],
+            ),
+            "invalid \"co\" link",
+        ),
+        (
+            "backward loss co link",
+            simple_correlated_loss_gadget(
+                vec![],
+                vec![
+                    bin::gadget_type::loss_model::Loss {
+                        probability: 0.2,
+                        ..Default::default()
+                    },
+                    bin::gadget_type::loss_model::Loss {
+                        probability: 0.2,
+                        metadata: meta_struct([(EXCLUSIVE_LINK_KEY, meta_num(0.0))]),
+                        ..Default::default()
+                    },
+                ],
+            ),
+            "must link forward",
+        ),
+    ];
+    for (label, gadget, expected) in cases {
+        let err = TypePlan::new(&gadget, &HashMap::new()).err().expect(label);
+        assert!(err.to_string().contains(expected), "{label}: {err}");
+    }
+}
