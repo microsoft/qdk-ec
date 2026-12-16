@@ -3,6 +3,7 @@ pub mod bit_vector;
 #[cfg(feature = "cli")]
 pub mod deadline;
 pub mod fastrace;
+pub(crate) mod frame_matrix;
 pub mod index;
 #[cfg(feature = "cli")]
 pub mod parser;
