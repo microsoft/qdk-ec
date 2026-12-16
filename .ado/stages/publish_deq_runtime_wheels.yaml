@@ -19,6 +19,11 @@ stages:
         name: "Azure-Pipelines-DevTools-EO"
         image: "ubuntu-latest"
         os: linux
+      variables:
+        # EsrpRelease@14 declares only a Node 20 handler, and the agents no
+        # longer bundle Node 20. Run end-of-life handlers on Node 24 instead.
+        # Remove once EsrpRelease ships a Node 24 handler.
+        AGENT_RESTRICT_EOL_NODE_VERSIONS: true
       templateContext:
         type: releaseJob
         isProduction: true
@@ -42,7 +47,7 @@ stages:
           platforms=("$(System.DefaultWorkingDirectory)/artifacts"/*)
           [[ "${#platforms[@]}" -gt 0 ]] || { echo "No platform artifacts" >&2; exit 1; }
           for platform in "${platforms[@]}"; do
-            for tag in cp38-abi3 cp314-cp314t cp315-abi3.abi3t; do
+            for tag in cp39-abi3 cp314-cp314t cp315-abi3.abi3t; do
               wheels=("$platform"/deq_runtime-*-"$tag"-*.whl)
               if [[ "${#wheels[@]}" -ne 1 ]]; then
                 echo "Expected one deq-runtime $tag wheel in $platform" >&2
