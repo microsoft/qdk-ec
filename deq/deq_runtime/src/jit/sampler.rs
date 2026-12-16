@@ -103,6 +103,9 @@ pub struct JitSampleOptions {
     /// Sampling and compression threads; 0 uses every available CPU. The
     /// samples do not depend on it.
     pub threads: usize,
+    /// Optional Stim `b8` file (or `.gz`) receiving the heralded `loss_mask`
+    /// bitstream (1 where a measurement was heralded lost, 0 otherwise).
+    pub loss_output: Option<std::path::PathBuf>,
 }
 
 /// Counts reported after sampling.
@@ -112,8 +115,12 @@ pub struct JitSampleSummary {
     pub gadgets_per_shot: u64,
     pub measurements_per_shot: u64,
     pub readouts_per_shot: u64,
-    /// Total sampled error events over all shots.
+    /// Total sampled error events over all shots (including Pauli-envelope loss generators).
     pub errors: u64,
+    /// Total originated physical qubit-loss events over all shots.
+    pub losses: u64,
+    /// Total heralded lost physical measurements over all shots.
+    pub loss_measurements: u64,
     /// Uncompressed sample bytes.
     pub bytes_written: u64,
     /// Bytes in the output file (compressed size for `.gz`; 0 for a FIFO).
@@ -141,6 +148,11 @@ pub fn sample_jit_file(
         options.threads
     };
     let mut writer = BitWriter::new(create_sample_file_with_threads(output.as_ref(), threads)?);
+    let mut loss_writer = options
+        .loss_output
+        .as_deref()
+        .map(|path| create_sample_file_with_threads(path, threads).map(BitWriter::new))
+        .transpose()?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .thread_name(|index| format!("deq-sample-{index}"))
@@ -162,19 +174,30 @@ pub fn sample_jit_file(
             library: library.as_ref().unwrap(),
             shot_seed: mix(options.seed ^ mix(shot)),
             fixed_gauge: options.fixed_gauge,
+            emit_loss_mask: loss_writer.is_some(),
             ports: &ports,
             readouts: &readouts,
             errors: std::sync::atomic::AtomicU64::new(0),
+            losses: std::sync::atomic::AtomicU64::new(0),
+            loss_measurements: std::sync::atomic::AtomicU64::new(0),
         };
-        let counts = sample_shot(&pool, &state, &slots, stream, &mut writer)?;
+        let counts = sample_shot(&pool, &state, &slots, stream, &mut writer, loss_writer.as_mut())?;
         writer.pad_to_byte()?;
+        if let Some(lw) = loss_writer.as_mut() {
+            lw.pad_to_byte()?;
+        }
         summary.gadgets_per_shot = counts.gadgets;
         summary.measurements_per_shot = counts.measurements;
         summary.readouts_per_shot = counts.readouts;
         summary.errors += state.errors.load(std::sync::atomic::Ordering::Relaxed);
+        summary.losses += state.losses.load(std::sync::atomic::Ordering::Relaxed);
+        summary.loss_measurements += state.loss_measurements.load(std::sync::atomic::Ordering::Relaxed);
         summary.shots += 1;
     }
     summary.bytes_written = writer.finish()?;
+    if let Some(lw) = loss_writer {
+        lw.finish()?;
+    }
     summary.stored_bytes = std::fs::metadata(output.as_ref()).map_or(0, |metadata| metadata.len());
     Ok(summary)
 }
@@ -204,6 +227,8 @@ struct SlotState {
     queued: bool,
     /// Packed measurements once done, until written.
     words: Vec<u64>,
+    /// Packed heralded loss mask once done, until written (populated when `emit_loss_mask`).
+    loss_words: Vec<u64>,
     bits: usize,
     ready: bool,
 }
@@ -259,6 +284,10 @@ impl Schedule<'_> {
                     state.job = job;
                     state.words.clear();
                     state.words.extend_from_slice(&scratch.words);
+                    if self.state.emit_loss_mask {
+                        state.loss_words.clear();
+                        state.loss_words.extend_from_slice(&scratch.loss_words);
+                    }
                     state.bits = bits;
                     state.ready = true;
                     state.done = true;
@@ -613,6 +642,7 @@ fn sample_shot<W: Write + Send>(
     slots: &[Slot],
     stream: JitProgramStream<Box<dyn Read + Send>>,
     writer: &mut BitWriter<W>,
+    mut loss_writer: Option<&mut BitWriter<W>>,
 ) -> Result<ShotCounts> {
     let schedule = Schedule {
         state,
@@ -679,7 +709,14 @@ fn sample_shot<W: Write + Send>(
                 let mut slot = schedule.slot(next).state.lock().unwrap();
                 if slot.position == next && slot.ready {
                     slot.ready = false;
-                    Some(writer.write_words(&slot.words, slot.bits).map(|()| slot.bits))
+                    let result = writer.write_words(&slot.words, slot.bits).and_then(|()| {
+                        if let Some(lw) = loss_writer.as_deref_mut() {
+                            lw.write_words(&slot.loss_words, slot.bits)
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    Some(result.map(|()| slot.bits))
                 } else {
                     None
                 }
@@ -1344,6 +1381,29 @@ impl SolvePlan {
     }
 }
 
+struct LossNodePlan {
+    probability: f64,
+    source_errors: Vec<u32>,
+    continuation_errors: Vec<u32>,
+    child_losses: Vec<u32>,
+    child_output_qubits: Vec<u32>,
+    loss_measurements: Vec<u32>,
+}
+
+struct InputLossPlan {
+    continuation_errors: Vec<u32>,
+    child_losses: Vec<u32>,
+    child_output_qubits: Vec<u32>,
+    loss_measurements: Vec<u32>,
+}
+
+struct LossPlan {
+    nodes: Vec<LossNodePlan>,
+    inputs: Vec<InputLossPlan>,
+    /// `(global probability class, fresh loss node indices)` pairs.
+    classes: Vec<(usize, Vec<u32>)>,
+}
+
 struct TypePlan {
     name: String,
     num_measurements: usize,
@@ -1351,9 +1411,12 @@ struct TypePlan {
     input_virtual_offsets: Vec<usize>,
     num_input_virtual: usize,
     num_input_observables: usize,
+    num_input_qubits: usize,
     output_virtual: Vec<usize>,
     output_observables: Vec<usize>,
+    output_qubits: Vec<usize>,
     num_output_observables: usize,
+    num_output_qubits: usize,
     finished: Vec<CheckTerms>,
     /// `naturally_flipped` of each finished check, the base of its right-hand side.
     finished_constants: Vec<u8>,
@@ -1370,17 +1433,22 @@ struct TypePlan {
     events: Vec<Event>,
     /// `(global class, events)` pairs.
     classes: Vec<(usize, Vec<u32>)>,
+    /// Optional compiled Pauli-envelope loss model for approximate loss sampling.
+    loss: Option<LossPlan>,
 }
 
 struct SamplerLibrary {
     types: HashMap<u64, TypePlan>,
     /// `ln(1 - p)` for each probability class.
     class_log_complements: Vec<f64>,
+    /// Whether any gadget type in the library carries a `LossModel`.
+    has_loss: bool,
 }
 
 struct PortShape {
     stabilizers: usize,
     observables: usize,
+    qubits: usize,
 }
 
 impl SamplerLibrary {
@@ -1397,6 +1465,8 @@ impl SamplerLibrary {
                     PortShape {
                         stabilizers: port.stabilizers.len(),
                         observables: base.observables.len(),
+                        qubits: usize::try_from(base.n)
+                            .map_err(|_| JitSampleError::Invalid("port qubit count exceeds usize".into()))?,
                     },
                 ))
             })
@@ -1404,6 +1474,7 @@ impl SamplerLibrary {
         let mut classes: HashMap<u64, usize> = HashMap::new();
         let mut class_log_complements = vec![];
         let mut types = HashMap::new();
+        let mut has_loss = false;
         for gadget_type in gadget_types {
             let mut plan = TypePlan::new(gadget_type, &ports)?;
             let mut by_class: HashMap<usize, Vec<u32>> = HashMap::new();
@@ -1416,6 +1487,21 @@ impl SamplerLibrary {
             }
             plan.classes = by_class.into_iter().collect();
             plan.classes.sort_unstable_by_key(|(class, _)| *class);
+            if let Some(loss_plan) = plan.loss.as_mut() {
+                has_loss = true;
+                let mut loss_by_class: HashMap<usize, Vec<u32>> = HashMap::new();
+                for (index, node) in loss_plan.nodes.iter().enumerate() {
+                    if node.probability > 0.0 {
+                        let class = *classes.entry(node.probability.to_bits()).or_insert_with(|| {
+                            class_log_complements.push((-node.probability).ln_1p());
+                            class_log_complements.len() - 1
+                        });
+                        loss_by_class.entry(class).or_default().push(index as u32);
+                    }
+                }
+                loss_plan.classes = loss_by_class.into_iter().collect();
+                loss_plan.classes.sort_unstable_by_key(|(class, _)| *class);
+            }
             let gtype = gadget_type.base.as_ref().unwrap().gtype;
             if types.insert(gtype, plan).is_some() {
                 return invalid(format!("duplicate gadget type {gtype}"));
@@ -1424,6 +1510,7 @@ impl SamplerLibrary {
         Ok(Self {
             types,
             class_log_complements,
+            has_loss,
         })
     }
 }
@@ -1442,21 +1529,25 @@ impl TypePlan {
                 .ok_or_else(|| context(format!("unknown port type {}", port.ptype)))
         };
         let mut input_virtual_offsets = vec![];
-        let (mut num_input_virtual, mut num_input_observables) = (0, 0);
+        let (mut num_input_virtual, mut num_input_observables, mut num_input_qubits) = (0, 0, 0);
         for port in &base.inputs {
             let port = shape(port)?;
             input_virtual_offsets.push(num_input_virtual);
             num_input_virtual += port.stabilizers;
             num_input_observables += port.observables;
+            num_input_qubits += port.qubits;
         }
         let mut output_virtual = vec![];
         let mut output_observables = vec![];
+        let mut output_qubits = vec![];
         for port in &base.outputs {
             let port = shape(port)?;
             output_virtual.push(port.stabilizers);
             output_observables.push(port.observables);
+            output_qubits.push(port.qubits);
         }
         let num_output_observables: usize = output_observables.iter().sum();
+        let num_output_qubits: usize = output_qubits.iter().sum();
         let num_measurements = base.measurements.len();
         let num_readouts = base.readouts.len();
         let terms = |check: &jit::jit_gadget_type::Check| -> Result<CheckTerms> {
@@ -1606,6 +1697,65 @@ impl TypePlan {
                 });
             }
         }
+        let loss = if let Some(loss_model) = base.loss_model.as_ref() {
+            let num_nodes = loss_model.losses.len();
+            if loss_model.input_losses.len() > num_input_qubits {
+                return Err(context(format!(
+                    "loss model has {} input_losses for {num_input_qubits} input qubits",
+                    loss_model.input_losses.len()
+                )));
+            }
+            let checked = |indices: &[u64], limit: usize, what: &str| -> Result<Vec<u32>> {
+                indices
+                    .iter()
+                    .map(|&value| {
+                        let value = usize::try_from(value)
+                            .map_err(|_| context(format!("{what} index {value} exceeds usize")))?;
+                        if value >= limit {
+                            return Err(context(format!("{what} index {value} out of range 0..{limit}")));
+                        }
+                        Ok(value as u32)
+                    })
+                    .collect()
+            };
+            let mut nodes = Vec::with_capacity(num_nodes);
+            for (k, node) in loss_model.losses.iter().enumerate() {
+                if !(0.0..=1.0).contains(&node.probability) {
+                    return Err(context(format!(
+                        "loss node {k} has probability {} outside [0, 1]",
+                        node.probability
+                    )));
+                }
+                let child_losses = checked(&node.child_losses, num_nodes, "child_loss")?;
+                if child_losses.iter().any(|&child| (child as usize) <= k) {
+                    return Err(context(format!("loss node {k} has non-forward child_loss")));
+                }
+                nodes.push(LossNodePlan {
+                    probability: node.probability,
+                    source_errors: checked(&node.source_errors, errors.len(), "source_error")?,
+                    continuation_errors: checked(&node.continuation_errors, errors.len(), "continuation_error")?,
+                    child_losses,
+                    child_output_qubits: checked(&node.child_output_qubits, num_output_qubits, "child_output_qubit")?,
+                    loss_measurements: checked(&node.loss_measurements, num_measurements, "loss_measurement")?,
+                });
+            }
+            let mut inputs = Vec::with_capacity(loss_model.input_losses.len());
+            for input_loss in &loss_model.input_losses {
+                inputs.push(InputLossPlan {
+                    continuation_errors: checked(&input_loss.continuation_errors, errors.len(), "input continuation_error")?,
+                    child_losses: checked(&input_loss.child_losses, num_nodes, "input child_loss")?,
+                    child_output_qubits: checked(&input_loss.child_output_qubits, num_output_qubits, "input child_output_qubit")?,
+                    loss_measurements: checked(&input_loss.loss_measurements, num_measurements, "input loss_measurement")?,
+                });
+            }
+            Some(LossPlan {
+                nodes,
+                inputs,
+                classes: vec![],
+            })
+        } else {
+            None
+        };
         let finished_constants = finished.iter().map(|check| check.flipped).collect();
         let finished_inputs = finished
             .iter()
@@ -1619,9 +1769,12 @@ impl TypePlan {
             input_virtual_offsets,
             num_input_virtual,
             num_input_observables,
+            num_input_qubits,
             output_virtual,
             output_observables,
+            output_qubits,
             num_output_observables,
+            num_output_qubits,
             finished,
             finished_constants,
             finished_inputs,
@@ -1635,6 +1788,7 @@ impl TypePlan {
             error_probabilities,
             events,
             classes: vec![],
+            loss,
         })
     }
 }
@@ -1654,6 +1808,7 @@ fn toggle_term(terms: &mut Vec<u32>, index: u32) {
 struct PortState {
     virtual_values: PackedBits,
     observables: PackedBits,
+    lost_qubits: PackedBits,
 }
 
 /// 0/1 values packed into bits, inline when short, so that handing a port
@@ -1870,11 +2025,18 @@ struct Scratch {
     residual_flips: Vec<u8>,
     input_virtual: Vec<u8>,
     input_observables: Vec<u8>,
+    input_lost: Vec<u8>,
+    output_lost: Vec<u8>,
+    loss_source: Vec<u8>,
+    loss_cont: Vec<u8>,
+    loss_mask: Vec<u8>,
+    loss_generators: Vec<u32>,
     readout_values_local: Vec<u8>,
     right_hand_side: Vec<u8>,
     measured: Vec<u8>,
     fired: Vec<u32>,
     words: Vec<u64>,
+    loss_words: Vec<u64>,
 }
 
 thread_local! {
@@ -1928,9 +2090,12 @@ struct ShotState<'a> {
     library: &'a SamplerLibrary,
     shot_seed: u64,
     fixed_gauge: bool,
+    emit_loss_mask: bool,
     ports: &'a PortStore,
     readouts: &'a ReadoutStore,
     errors: std::sync::atomic::AtomicU64,
+    losses: std::sync::atomic::AtomicU64,
+    loss_measurements: std::sync::atomic::AtomicU64,
 }
 
 impl ShotState<'_> {
@@ -1989,6 +2154,105 @@ impl ShotState<'_> {
         Ok(())
     }
 
+    /// Propagate incoming physical qubit losses, sample fresh loss originations
+    /// via probability-class geometric skips, and sample activated Pauli-envelope
+    /// generators uniformly over GF(2) into `fired`.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    fn sample_losses(
+        &self,
+        plan: &TypePlan,
+        seed: u64,
+        input_lost: &[u8],
+        output_lost: &mut Vec<u8>,
+        loss_source: &mut Vec<u8>,
+        loss_cont: &mut Vec<u8>,
+        loss_mask: &mut Vec<u8>,
+        loss_generators: &mut Vec<u32>,
+        fired: &mut Vec<u32>,
+    ) -> (u64, u64) {
+        reset(output_lost, plan.num_output_qubits);
+        reset(loss_mask, plan.num_measurements);
+        let Some(loss_plan) = plan.loss.as_ref() else {
+            return (0, 0);
+        };
+        let mut loss_rng = Xoshiro256PlusPlus::seed_from_u64(mix(seed ^ 0x1055_1055_1055_1055));
+        reset(loss_source, loss_plan.nodes.len());
+        reset(loss_cont, loss_plan.nodes.len());
+        loss_generators.clear();
+
+        // 1. Entering losses on input physical qubits.
+        for (slot, inp) in loss_plan.inputs.iter().enumerate() {
+            if slot < input_lost.len() && input_lost[slot] != 0 {
+                loss_generators.extend_from_slice(&inp.continuation_errors);
+                for &m in &inp.loss_measurements {
+                    loss_mask[m as usize] = 1;
+                }
+                for &q in &inp.child_output_qubits {
+                    output_lost[q as usize] = 1;
+                }
+                for &child in &inp.child_losses {
+                    loss_cont[child as usize] = 1;
+                }
+            }
+        }
+
+        // 2. Fresh loss candidates sampled via probability-class geometric skips.
+        for (class, nodes) in &loss_plan.classes {
+            let log_complement = self.library.class_log_complements[*class];
+            let count = nodes.len() as u64;
+            let mut position = geometric(&mut loss_rng, log_complement);
+            while position < count {
+                loss_source[nodes[position as usize] as usize] = 1;
+                position += 1 + geometric(&mut loss_rng, log_complement);
+            }
+        }
+
+        // 3. Topological propagation (proto guarantees child > k).
+        let mut originated = 0_u64;
+        for (k, node) in loss_plan.nodes.iter().enumerate() {
+            let cont = loss_cont[k] != 0;
+            let fresh = !cont && loss_source[k] != 0;
+            if fresh {
+                originated += 1;
+                loss_generators.extend_from_slice(&node.source_errors);
+            }
+            if fresh || cont {
+                loss_generators.extend_from_slice(&node.continuation_errors);
+                for &m in &node.loss_measurements {
+                    loss_mask[m as usize] = 1;
+                }
+                for &q in &node.child_output_qubits {
+                    output_lost[q as usize] = 1;
+                }
+                for &child in &node.child_losses {
+                    loss_cont[child as usize] = 1;
+                }
+            }
+        }
+
+        // 4. Sample uniformly from the GF(2) span of activated Pauli-envelope generators.
+        if !loss_generators.is_empty() {
+            loss_generators.sort_unstable();
+            loss_generators.dedup();
+            let mut coin_word = 0_u64;
+            let mut coin_rem = 0_u32;
+            for &error_index in loss_generators.iter() {
+                if coin_rem == 0 {
+                    coin_word = loss_rng.next_u64();
+                    coin_rem = 64;
+                }
+                if coin_word & 1 != 0 {
+                    fired.push(error_index);
+                }
+                coin_word >>= 1;
+                coin_rem -= 1;
+            }
+        }
+
+        let heralded = loss_mask.iter().map(|&bit| u64::from(bit)).sum();
+        (originated, heralded)
+    }
+
     /// Sample one gadget once its input ports and the readouts it reads are available.
     #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
     /// Returns the number of measurements, packed into `scratch.words`.
@@ -2020,15 +2284,23 @@ impl ShotState<'_> {
             residual_flips,
             input_virtual,
             input_observables,
+            input_lost,
+            output_lost,
+            loss_source,
+            loss_cont,
+            loss_mask,
+            loss_generators,
             readout_values_local,
             right_hand_side,
             measured,
             fired,
             words,
+            loss_words,
         } = scratch;
 
         input_virtual.clear();
         input_observables.clear();
+        input_lost.clear();
         for connector in &gadget.connectors {
             let state = self.ports.take((connector.gid, connector.port)).ok_or_else(|| {
                 fail(format!(
@@ -2038,13 +2310,43 @@ impl ShotState<'_> {
             })?;
             state.virtual_values.unpack_into(input_virtual);
             state.observables.unpack_into(input_observables);
+            if library.has_loss {
+                state.lost_qubits.unpack_into(input_lost);
+            }
         }
-        if input_virtual.len() != plan.num_input_virtual || input_observables.len() != plan.num_input_observables {
+        if input_virtual.len() != plan.num_input_virtual
+            || input_observables.len() != plan.num_input_observables
+            || (library.has_loss && input_lost.len() != plan.num_input_qubits)
+        {
             return Err(fail("connected port types differ from the gadget's input ports".into()));
         }
         input_observables.push(1);
 
         self.sample_errors(plan, instruction.probability_modifier.as_ref(), &mut rng, fired)?;
+        let has_heralded_loss = if library.has_loss {
+            let (originated, heralded) = self.sample_losses(
+                plan,
+                seed,
+                input_lost,
+                output_lost,
+                loss_source,
+                loss_cont,
+                loss_mask,
+                loss_generators,
+                fired,
+            );
+            if originated > 0 {
+                self.losses
+                    .fetch_add(originated, std::sync::atomic::Ordering::Relaxed);
+            }
+            if heralded > 0 {
+                self.loss_measurements
+                    .fetch_add(heralded, std::sync::atomic::Ordering::Relaxed);
+            }
+            heralded > 0
+        } else {
+            false
+        };
         if !fired.is_empty() {
             self.errors
                 .fetch_add(fired.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2168,11 +2470,36 @@ impl ShotState<'_> {
         }
         words.clear();
         words.resize(measured.len().div_ceil(64), 0);
-        for (word, chunk) in words.iter_mut().zip(measured.chunks(64)) {
-            *word = chunk
-                .iter()
-                .enumerate()
-                .fold(0, |word, (bit, &value)| word | (u64::from(value) << bit));
+        if has_heralded_loss {
+            // Emit 0 placeholder bits at heralded-lost measurements (matching QDK's '-'
+            // contract) while keeping `measured` intact for outgoing virtual checks and
+            // physical_correction updates below.
+            for (word_index, (word, chunk)) in words.iter_mut().zip(measured.chunks(64)).enumerate() {
+                let base_idx = word_index * 64;
+                *word = chunk.iter().enumerate().fold(0, |word, (bit, &value)| {
+                    let effective = if loss_mask[base_idx + bit] != 0 { 0 } else { value };
+                    word | (u64::from(effective) << bit)
+                });
+            }
+        } else {
+            for (word, chunk) in words.iter_mut().zip(measured.chunks(64)) {
+                *word = chunk
+                    .iter()
+                    .enumerate()
+                    .fold(0, |word, (bit, &value)| word | (u64::from(value) << bit));
+            }
+        }
+        if self.emit_loss_mask {
+            loss_words.clear();
+            loss_words.resize(measured.len().div_ceil(64), 0);
+            if has_heralded_loss {
+                for (word, chunk) in loss_words.iter_mut().zip(loss_mask.chunks(64)) {
+                    *word = chunk
+                        .iter()
+                        .enumerate()
+                        .fold(0, |word, (bit, &value)| word | (u64::from(value) << bit));
+                }
+            }
         }
 
         let remote_values: Vec<u8> = job.remote_readouts.iter().map(|&index| self.readouts.get(index)).collect();
@@ -2191,7 +2518,13 @@ impl ShotState<'_> {
 
         let mut virtual_start = 0;
         let mut observable_start = 0;
-        for (port, (&stabilizers, &observable_count)) in plan.output_virtual.iter().zip(&plan.output_observables).enumerate()
+        let mut qubit_start = 0;
+        for (port, ((&stabilizers, &observable_count), &qubit_count)) in plan
+            .output_virtual
+            .iter()
+            .zip(&plan.output_observables)
+            .zip(&plan.output_qubits)
+            .enumerate()
         {
             let virtual_values = PackedBits::pack((virtual_start..virtual_start + stabilizers).map(|index| {
                 let check = &plan.unfinished[index];
@@ -2211,15 +2544,22 @@ impl ShotState<'_> {
                         .map_or(0, |matrix| matrix.row_parity(row, &remote_values))
                     ^ residual_flips[row]
             }));
+            let lost_qubits = if library.has_loss {
+                PackedBits::pack(output_lost[qubit_start..qubit_start + qubit_count].iter().copied())
+            } else {
+                PackedBits::Inline { words: [0, 0], len: 0 }
+            };
             self.ports.insert(
                 (gid, port as u64),
                 PortState {
                     virtual_values,
                     observables,
+                    lost_qubits,
                 },
             );
             virtual_start += stabilizers;
             observable_start += observable_count;
+            qubit_start += qubit_count;
         }
         Ok(plan.num_measurements)
     }
@@ -2404,6 +2744,8 @@ impl JitSampleSummary {
             "measurements_per_shot": self.measurements_per_shot,
             "readouts_per_shot": self.readouts_per_shot,
             "errors": self.errors,
+            "losses": self.losses,
+            "loss_measurements": self.loss_measurements,
             "bytes_written": self.bytes_written,
             "stored_bytes": self.stored_bytes,
         })
@@ -2415,7 +2757,8 @@ impl JitSampleSummary {
 /// Returns a dict with the seed and the counts in [`JitSampleSummary`].
 #[cfg(feature = "python_binding")]
 #[pyo3::pyfunction]
-#[pyo3(name = "sample_jit", signature = (jit_path, output_path, *, seed = None, shots = 1, fixed_gauge = false, threads = 0))]
+#[pyo3(name = "sample_jit", signature = (jit_path, output_path, *, seed = None, shots = 1, fixed_gauge = false, threads = 0, loss_output = None))]
+#[allow(clippy::too_many_arguments)]
 pub fn py_sample_jit(
     py: pyo3::Python<'_>,
     jit_path: std::path::PathBuf,
@@ -2424,6 +2767,7 @@ pub fn py_sample_jit(
     shots: u64,
     fixed_gauge: bool,
     threads: usize,
+    loss_output: Option<std::path::PathBuf>,
 ) -> pyo3::PyResult<std::collections::BTreeMap<&'static str, u64>> {
     let seed = seed.unwrap_or_else(|| rand::rng().next_u64());
     let options = JitSampleOptions {
@@ -2431,6 +2775,7 @@ pub fn py_sample_jit(
         shots,
         fixed_gauge,
         threads,
+        loss_output,
     };
     let summary = py
         .detach(|| sample_jit_file(&jit_path, &output_path, &options))
@@ -2442,6 +2787,8 @@ pub fn py_sample_jit(
         ("measurements_per_shot", summary.measurements_per_shot),
         ("readouts_per_shot", summary.readouts_per_shot),
         ("errors", summary.errors),
+        ("losses", summary.losses),
+        ("loss_measurements", summary.loss_measurements),
         ("bytes_written", summary.bytes_written),
         ("stored_bytes", summary.stored_bytes),
     ]

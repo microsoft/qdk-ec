@@ -220,13 +220,19 @@ def sample_jit(
     shots: int = 1,
     fixed_gauge: bool = False,
     threads: int = 0,
+    loss_output: Optional[str | os.PathLike[str]] = None,
 ) -> dict[str, int]:
     """Stream physical measurement samples of a ``.deq.jit`` program to a file.
 
     The program is read and the samples are written incrementally, so memory
     does not grow with the program. ``jit_path`` may be gzip-compressed. Errors are drawn from the gadgets' JIT
     error rows (rows linked by ``metadata["co"]`` are mutually exclusive), and
-    measurement values are solved from the sampled check flips. Logical
+    measurement values are solved from the sampled check flips. When gadgets
+    carry a ``loss_model``, physical qubit losses are propagated across ports
+    and their Pauli-envelope error generators are sampled uniformly over GF(2),
+    emitting placeholder ``0`` measurements at heralded lost positions and
+    optionally writing the heralded loss mask to ``loss_output`` in ``b8``
+    format. Logical
     readouts take the values fixed by the program's ``ASSERT_EQ`` statements
     and are uniform random otherwise, so an incorrect assertion produces
     unphysical samples. The output uses Stim's ``b8`` format: measurements in
@@ -234,7 +240,8 @@ def sample_jit(
 
     With ``fixed_gauge``, measurements and readouts left free by the checks
     and assertions are 0 instead of random; the sampled errors of a seed are
-    unchanged. An ``output_path`` ending in ``.gz`` is gzip-compressed.
+    unchanged. An ``output_path`` (or ``loss_output``) ending in ``.gz`` is
+    gzip-compressed.
 
     Gadgets are sampled on ``threads`` threads (0 uses every available CPU)
     as soon as their inputs are ready; each gadget draws from its own random
@@ -242,7 +249,9 @@ def sample_jit(
 
     Returns ``seed``, ``shots``, ``gadgets_per_shot``,
     ``measurements_per_shot``, ``readouts_per_shot``, ``errors`` (sampled
-    error events over all shots), ``bytes_written`` (uncompressed), and
+    error events over all shots), ``losses`` (originated physical qubit-loss
+    events), ``loss_measurements`` (heralded lost measurements),
+    ``bytes_written`` (uncompressed), and
     ``stored_bytes`` (the output file's size).
     """
     ...

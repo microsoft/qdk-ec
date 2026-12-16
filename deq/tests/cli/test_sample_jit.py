@@ -188,6 +188,8 @@ def test_b8_output_of_stim_input_matches_printed_samples(tmp_path: Path) -> None
         (("circuit.deq.jit",), {"fast_dem": True, "program": "Main"}, "embeds its program"),
         (("circuit.deq",), {"fast_dem": True}, "--program is required"),
         (("circuit.stim",), {"interpret": True, "b8": "out.b8"}, "--interpret cannot"),
+        (("circuit.deq.jit",), {"fast_dem": True, "loss_b8": "loss.b8"}, "--loss-b8 requires"),
+        (("circuit.stim",), {"b8": "out.b8", "loss_b8": "loss.b8"}, "--loss-b8 requires"),
     ],
 )
 def test_sample_rejects_inapplicable_options(files: tuple[str, ...], options: dict, message: str) -> None:
@@ -230,3 +232,150 @@ def test_simulate_timing_decodes_every_shot_in_the_file(tmp_path: Path, capsys) 
 def test_simulate_timing_rejects_inapplicable_options(options: dict, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         simulate__timing("circuit.deq.jit", **{"samples": "s.b8", **options})
+
+
+def _compile_loss_midswap(tmp_path: Path, p_loss: float, *, d: int = 3, rounds: int = 3, p: float = 0.001) -> Path:
+    from deq.cli.jit import transpile
+
+    template = Path(__file__).resolve().parents[1] / "circuit" / "surface_code" / "mid_swap_surface_code.deq"
+    raw = template.read_text(encoding="utf-8")
+    untimed = (
+        "PROGRAM MidSwapMemory {\n"
+        "    PrepareZ 0\n"
+        "    REPEAT ${rounds - 1} {\n"
+        "        MidSwapSyndrome 0\n"
+        "    }\n"
+        "    MeasureZ 0\n"
+        "    ASSERT_EQ rec[-1] 0\n"
+        "}"
+    )
+    timed = (
+        "PROGRAM MidSwapMemory {\n"
+        "    @START(at=0.0, duration=0.001)\n"
+        "    PrepareZ 0\n"
+        "% for r in range(rounds - 1):\n"
+        '    @START(at=${f"{(r + 1) * 0.001:.6f}"}, duration=0.001)\n'
+        "    MidSwapSyndrome 0\n"
+        "% endfor\n"
+        '    @START(at=${f"{rounds * 0.001:.6f}"}, duration=0.001)\n'
+        "    MeasureZ 0\n"
+        "    ASSERT_EQ rec[-1] 0\n"
+        "}"
+    )
+    assert untimed in raw
+    deq_path = tmp_path / "midswap.deq"
+    deq_path.write_text(raw.replace(untimed, timed), encoding="utf-8")
+    jit_path = tmp_path / "midswap.deq.jit"
+    transpile(
+        str(deq_path),
+        out=str(jit_path),
+        program="MidSwapMemory",
+        jobs=1,
+        mako=[f"d={d}", f"rounds={rounds}", f"p={p}", f"p_loss={p_loss}", "layout=windowed"],
+        skip_mako_warning=True,
+        loss_model="neutral-atom",
+    )
+    return jit_path
+
+
+def test_fast_dem_loss_propagation_placeholder_and_thread_determinism(tmp_path: Path) -> None:
+    from deq.cli.jit import transpile
+
+    # With p_loss=1.0 on a persistent-loss repetition code (replenish=0), every
+    # data and ancilla qubit is lost and carries across ports into MeasureZ.
+    template = (
+        Path(__file__).resolve().parents[2]
+        / "documents" / "tutorial" / "examples" / "loss-simulation" / "repetition_code.deq"
+    )
+    jit_path = tmp_path / "rep_loss.deq.jit"
+    transpile(
+        str(template),
+        out=str(jit_path),
+        program="Memory",
+        jobs=1,
+        mako=["d=3", "p=0.0", "p_loss=1.0", "rounds=2", "replenish=0"],
+        skip_mako_warning=True,
+        loss_model="neutral-atom",
+    )
+    s1, l1 = tmp_path / "s1.b8", tmp_path / "l1.b8"
+    s4, l4 = tmp_path / "s4.b8.gz", tmp_path / "l4.b8.gz"
+    summ1 = deq_runtime.sample_jit(jit_path, s1, seed=7, shots=8, threads=1, loss_output=l1)
+    summ4 = deq_runtime.sample_jit(jit_path, s4, seed=7, shots=8, threads=4, loss_output=l4)
+
+    assert summ1["losses"] > 0
+    # 2 Syndrome rounds * 2 ancillas + 3 final MeasureZ data measurements = 7 measurements/shot, all lost.
+    assert summ1["measurements_per_shot"] == 7
+    assert summ1["loss_measurements"] == 7 * 8
+    assert summ4["losses"] == summ1["losses"]
+    assert summ4["loss_measurements"] == summ1["loss_measurements"]
+    assert gzip.decompress(s4.read_bytes()) == s1.read_bytes()
+    assert gzip.decompress(l4.read_bytes()) == l1.read_bytes()
+
+    meas = stim.read_shot_data_file(path=str(s1), format="b8", num_measurements=7)
+    mask = stim.read_shot_data_file(path=str(l1), format="b8", num_measurements=7)
+    assert mask.all()
+    assert not meas[mask].any(), "heralded lost measurements must emit 0 placeholder bits"
+
+
+def test_fast_dem_loss_fixed_gauge_and_cli_loss_b8(tmp_path: Path) -> None:
+    jit_path = _compile_loss_midswap(tmp_path, p_loss=0.05)
+    s_free, l_free = tmp_path / "free.b8", tmp_path / "free.loss.b8"
+    s_fix, l_fix = tmp_path / "fix.b8", tmp_path / "fix.loss.b8"
+    summ_free = json.loads(
+        run_sample_cli(jit_path, "--fast-dem", "--b8", s_free, "--loss-b8", l_free, "--seed", 11, "--shots", 64, "--jobs", 2)
+    )
+    summ_fix = json.loads(
+        run_sample_cli(
+            jit_path, "--fast-dem", "--fixed-gauge", "--b8", s_fix, "--loss-b8", l_fix, "--seed", 11, "--shots", 64, "--jobs", 2
+        )
+    )
+    assert summ_free["losses"] > 0
+    assert summ_free["loss_measurements"] > 0
+    assert summ_fix["losses"] == summ_free["losses"]
+    assert summ_fix["loss_measurements"] == summ_free["loss_measurements"]
+    assert l_fix.read_bytes() == l_free.read_bytes()
+
+    meas = stim.read_shot_data_file(path=str(s_free), format="b8", num_measurements=summ_free["measurements_per_shot"])
+    mask = stim.read_shot_data_file(path=str(l_free), format="b8", num_measurements=summ_free["measurements_per_shot"])
+    assert not meas[mask].any()
+
+
+def test_fast_dem_simulate_ler_loss_reweight_beats_ignore(tmp_path: Path) -> None:
+    from deq.cli.simulate import simulate__ler
+
+    jit_path = _compile_loss_midswap(tmp_path, p_loss=0.05)
+    deq_path = tmp_path / "midswap.deq"
+    mako = ["d=3", "rounds=3", "p=0.001", "p_loss=0.05", "layout=windowed"]
+    # Run via _run_batch directly through simulate__ler's fast-dem path with save dir to verify end-to-end.
+    from deq.cli.jit import compile_program_for_jit
+    from deq.compiler.jit_compiler import static_jit_compiler
+    from deq.cli.simulate import _run_batch, _rhai_assertion_script
+    from deq.circuit.mako_support import parse_mako_vars
+    from deq.circuit.parser import render_and_parse_files
+    from deqagram import CodeDefinition, ProgramDefinition
+    import deq.proto.deq_jit_pb2 as jit_pb
+
+    lib = jit_pb.JitLibrary.FromString(jit_path.read_bytes())
+    bin_path = tmp_path / "midswap.deq.bin"
+    bin_path.write_bytes(static_jit_compiler(lib).SerializeToString())
+    merged = render_and_parse_files([str(deq_path)], mako_defs=parse_mako_vars(mako), skip_mako_warning=True)
+    programs = {x.name: x for x in merged.definitions if isinstance(x, ProgramDefinition)}
+    codes = {x.name: x for x in merged.definitions if isinstance(x, CodeDefinition)}
+    _, assertions = compile_program_for_jit(lib, programs["MidSwapMemory"], programs, codes=codes)
+    assert_path = tmp_path / "midswap.rhai"
+    assert_path.write_text(_rhai_assertion_script(assertions, programs["MidSwapMemory"]), encoding="utf-8")
+
+    r_reweight = _run_batch(
+        bin_path=str(bin_path), stim_path="", jit_path=str(jit_path), batch_size=500, max_errors=500,
+        decoder="mwpm", decoder_config=None, coordinator="monolithic",
+        coordinator_config=json.dumps({"loss_strategy": "reweight", "loss_random_imputation_seed": 19}),
+        seed=19, debug_dir=None, simulator="static", fast_dem_assertions=str(assert_path),
+    )
+    r_ignore = _run_batch(
+        bin_path=str(bin_path), stim_path="", jit_path=str(jit_path), batch_size=500, max_errors=500,
+        decoder="mwpm", decoder_config=None, coordinator="monolithic",
+        coordinator_config=json.dumps({"loss_strategy": "ignore", "loss_random_imputation_seed": 19}),
+        seed=19, debug_dir=None, simulator="static", fast_dem_assertions=str(assert_path),
+    )
+    assert r_reweight["shots"] == 500 and r_ignore["shots"] == 500
+    assert r_reweight["logical_errors"] < r_ignore["logical_errors"]

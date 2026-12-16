@@ -366,6 +366,9 @@ def sample(
     #: write the samples to this file in Stim's b8 format instead of printing
     #: hex strings; a .gz name gzip-compresses it
     b8: str | None = None,
+    #: with --fast-dem and --b8, also write the heralded loss mask to this file
+    #: in Stim's b8 format (a .gz name gzip-compresses it)
+    loss_b8: str | None = None,
     #: with --fast-dem, set measurements and readouts left free by the checks
     #: and assertions to 0 instead of random bits
     fixed_gauge: bool = False,
@@ -432,6 +435,8 @@ def sample(
         raise ValueError("--interpret cannot be combined with --b8")
     if fixed_gauge and not fast_dem:
         raise ValueError("--fixed-gauge requires --fast-dem")
+    if loss_b8 is not None and (not fast_dem or b8 is None):
+        raise ValueError("--loss-b8 requires --fast-dem and --b8")
 
     if fast_dem:
         return _sample_fast_dem(
@@ -450,6 +455,7 @@ def sample(
             skip_mako_warning=skip_mako_warning,
             loss_model=loss_model,
             b8=b8,
+            loss_b8=loss_b8,
             fixed_gauge=fixed_gauge,
         )
 
@@ -534,6 +540,7 @@ def _sample_fast_dem(
     skip_mako_warning: bool,
     loss_model: str | None,
     b8: str | None,
+    loss_b8: str | None,
     fixed_gauge: bool,
 ) -> list[str] | list[tuple[str, str]]:
     if noiseless:
@@ -561,6 +568,7 @@ def _sample_fast_dem(
             interpret=interpret,
             verbose=verbose,
             b8=b8,
+            loss_b8=loss_b8,
             fixed_gauge=fixed_gauge,
             jobs=jobs,
         )
@@ -587,6 +595,7 @@ def _sample_fast_dem(
             interpret=interpret,
             verbose=verbose,
             b8=b8,
+            loss_b8=loss_b8,
             fixed_gauge=fixed_gauge,
             jobs=jobs,
         )
@@ -600,6 +609,7 @@ def _sample_jit_library(
     interpret: bool,
     verbose: bool,
     b8: str | None,
+    loss_b8: str | None,
     fixed_gauge: bool,
     jobs: int,
 ) -> list[str] | list[tuple[str, str]]:
@@ -607,7 +617,13 @@ def _sample_jit_library(
 
     if b8 is not None:
         summary = deq_runtime.sample_jit(
-            jit_path, b8, seed=seed, shots=shots, fixed_gauge=fixed_gauge, threads=jobs
+            jit_path,
+            b8,
+            seed=seed,
+            shots=shots,
+            fixed_gauge=fixed_gauge,
+            threads=jobs,
+            loss_output=loss_b8,
         )
         print(json.dumps(summary))
         return []

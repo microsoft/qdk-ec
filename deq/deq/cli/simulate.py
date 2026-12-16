@@ -787,6 +787,7 @@ def _run_batch(
     if simulator_trace_output is not None:
         simulator_config["simulator_trace_output"] = simulator_trace_output
     fast_dem_samples = None
+    fast_dem_loss = None
     if fast_dem_assertions is not None:
         import tempfile
 
@@ -794,9 +795,20 @@ def _run_batch(
 
         descriptor, fast_dem_samples = tempfile.mkstemp(suffix=".b8", dir=os.path.dirname(jit_path))
         os.close(descriptor)
-        deq_runtime.sample_jit(jit_path, fast_dem_samples, seed=seed, shots=batch_size)
+        loss_fd, fast_dem_loss = tempfile.mkstemp(suffix=".loss.b8", dir=os.path.dirname(jit_path))
+        os.close(loss_fd)
+        summary = deq_runtime.sample_jit(
+            jit_path,
+            fast_dem_samples,
+            seed=seed,
+            shots=batch_size,
+            loss_output=fast_dem_loss,
+        )
         del simulator_config["filepath"]
-        simulator_config["python_sampler"] = {"sampler": "@b8_sampler", "py_config": {"path": fast_dem_samples}}
+        py_config: dict[str, object] = {"path": fast_dem_samples}
+        if summary.get("loss_measurements", 0) > 0:
+            py_config["loss_path"] = fast_dem_loss
+        simulator_config["python_sampler"] = {"sampler": "@b8_sampler", "py_config": py_config}
         simulator_config["logical_assert_filepath"] = fast_dem_assertions
         if simulator == "static":
             simulator_config["program_filepath"] = bin_path
@@ -866,8 +878,10 @@ def _run_batch(
             env=runtime_env,
         )
     finally:
-        if fast_dem_samples is not None:
+        if fast_dem_samples is not None and os.path.exists(fast_dem_samples):
             os.remove(fast_dem_samples)
+        if fast_dem_loss is not None and os.path.exists(fast_dem_loss):
+            os.remove(fast_dem_loss)
     combined = proc.stdout + proc.stderr
 
     if debug_dir is not None:
