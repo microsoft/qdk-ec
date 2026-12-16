@@ -19,6 +19,11 @@ stages:
         name: "Azure-Pipelines-DevTools-EO"
         image: "ubuntu-latest"
         os: linux
+      variables:
+        # EsrpRelease@14 declares only a Node 20 handler, and the agents no
+        # longer bundle Node 20. Run end-of-life handlers on Node 24 instead.
+        # Remove once EsrpRelease ships a Node 24 handler.
+        AGENT_RESTRICT_EOL_NODE_VERSIONS: true
       templateContext:
         type: releaseJob
         isProduction: true
