@@ -32,7 +32,7 @@ Constraints honoured by the optimizer:
   another unfinished row (that would inject a second OV bit).
 """
 
-from typing import Callable, Sequence
+from typing import Callable, Iterable, Sequence
 
 from binar import BitMatrix
 
@@ -40,7 +40,7 @@ from deq.transpiler.jit_transpiler import Check
 
 
 def checks_to_bitmatrix(
-    checks: Sequence[Check],
+    checks: Sequence[tuple[Iterable[int], bool]],
     width: int,
     *,
     col_of: Callable[[int], int | None] = lambda idx: idx,
@@ -131,8 +131,8 @@ def optimize_checks(
     )
 
     # Phase C: per-target RREF reduction against finished donors.
-    # For each unfinished row with more than one input-virtual or
-    # physical member, build the finished donor space as int bitmasks
+    # For each unfinished row with any input-virtual or physical
+    # member, build the finished donor space as int bitmasks
     # and RREF-reduce the target with input-virtual columns, then its
     # own physical columns, prioritized as pivots.
     rref_reduce_check_targets(
@@ -306,8 +306,8 @@ def rref_reduce_check_targets(
 ) -> None:
     """Per-target RREF reduction using int bitmasks for speed.
 
-    For each target with more than one input-virtual or physical
-    member, builds the donor space as bitmasks (restricted to non-OV
+    For each target with any input-virtual or physical member, builds
+    the donor space as bitmasks (restricted to non-OV
     columns), then RREF-reduces the target row.  Input-virtual columns
     are prioritized as pivots so reducing physical members never trades
     them for extra input-virtual members; the target's own physical
@@ -344,7 +344,7 @@ def rref_reduce_check_targets(
 
     for t_idx, (t_members, t_parity) in enumerate(targets):
         t_w = _weight(t_members, input_virtual_count, ov_start)
-        if t_w[0] <= 1 and t_w[1] <= 1:
+        if t_w == (0, 0):
             continue
 
         t_ov = {idx for idx in t_members if idx >= ov_start}
@@ -406,80 +406,69 @@ def reduce_physical_cosets(
 
     Targets without input-virtual or output-virtual members are skipped:
     they are physical-only rows, which in the finished basis are the
-    donors themselves.
+    donors themselves.  Donors must be finished checks, which have no
+    output-virtual members.
 
     Public API: deterministic — ties among weight-1 representatives
     resolve to the lowest measurement index.
     """
-    physical_count = ov_start - input_virtual_count
-    physical_donor_rows = [
-        [idx - input_virtual_count for idx in members]
-        + ([physical_count] if parity else [])
+    reducible: list[tuple[int, list[int]]] = []
+    for t_idx, (t_members, _t_parity) in enumerate(targets):
+        physical = [
+            idx for idx in t_members if input_virtual_count <= idx < ov_start
+        ]
+        if physical and len(physical) < len(t_members):
+            reducible.append((t_idx, physical))
+    physical_donors = [
+        (members, parity)
         for members, parity in donors
-        if members
-        and all(input_virtual_count <= idx < ov_start for idx in members)
+        if members and min(members) >= input_virtual_count
     ]
-    if not physical_donor_rows:
+    if not reducible or not physical_donors:  # pytestmut: skip[bool.and_or] -- early exit only; without targets or donors the loop below changes nothing
         return
 
-    matrix = BitMatrix.from_sparse_rows(
-        physical_donor_rows, len(physical_donor_rows), physical_count + 1
-    )
+    matrix = checks_to_bitmatrix(physical_donors, ov_start + 1)
     matrix.echelonize()
 
+    # Rows are fully reduced, so a unit vector at a non-pivot column is
+    # its own residue, and one at a pivot column has the residue of its
+    # pivot row without the pivot bit.  A pivot always precedes the
+    # columns of its residue, so a pivot entry wins lowest-index ties.
     pivot_rows: dict[int, tuple[int, bool]] = {}
+    pivot_by_residue: dict[int, tuple[int, bool]] = {}
     for row in matrix.sparse_rows():
-        if not row or row[0] == physical_count:
+        if not row or row[0] == ov_start:
             break
         mask = 0
         for col in row:
-            if col < physical_count:
+            if col < ov_start:
                 mask |= 1 << col
-        pivot_rows[row[0]] = (mask, row[-1] == physical_count)
+        parity = row[-1] == ov_start
+        pivot_rows[row[0]] = (mask, parity)
+        pivot_by_residue.setdefault(mask ^ (1 << row[0]), (row[0], parity))
 
-    def _reduce(columns: Sequence[int]) -> tuple[int, bool]:
+    for t_idx, physical in reducible:
+        t_members, t_parity = targets[t_idx]
         residue = 0
         parity = False
-        for col in columns:
-            residue ^= 1 << col
-        for col in columns:
-            pivot = pivot_rows.get(col)
+        for idx in physical:
+            residue ^= 1 << idx
+            pivot = pivot_rows.get(idx)
             if pivot is not None:
                 residue ^= pivot[0]
                 parity ^= pivot[1]
-        return residue, parity
-
-    single_by_residue: dict[int, tuple[int, bool]] = {}
-    for col in range(physical_count):
-        residue, parity = _reduce([col])
-        single_by_residue.setdefault(residue, (col, parity))
-
-    for t_idx, (t_members, t_parity) in enumerate(targets):
-        physical = [
-            idx - input_virtual_count
-            for idx in t_members
-            if input_virtual_count <= idx < ov_start
-        ]
-        if len(physical) == len(t_members):
-            continue
-        if not physical:
-            continue
-        residue, parity = _reduce(physical)
-        kept = {
-            idx
-            for idx in t_members
-            if idx < input_virtual_count or idx >= ov_start
-        }
+        kept = t_members.difference(physical)
         if residue == 0:
             targets[t_idx] = (kept, t_parity ^ parity)
             continue
         if len(physical) == 1:
             continue
-        single = single_by_residue.get(residue)
+        single = pivot_by_residue.get(residue)
+        if single is None and residue & (residue - 1) == 0:
+            single = (residue.bit_length() - 1, False)
         if single is not None:
-            col, single_parity = single
-            kept.add(input_virtual_count + col)
-            targets[t_idx] = (kept, t_parity ^ parity ^ single_parity)
+            idx, single_parity = single
+            targets[t_idx] = (kept | {idx}, t_parity ^ parity ^ single_parity)
 
 
 def _weight(

@@ -7,6 +7,7 @@ from deq.transpiler.check_optimizer import (
     checks_to_bitmatrix,
     filter_input_virtual_only,
     optimize_checks,
+    reduce_physical_cosets,
     rref_reduce_check_targets,
     rref_reduce_with_priority,
 )
@@ -194,6 +195,98 @@ def test_unfinished_row_drops_metachecks_needing_several_donors() -> None:
     )
 
     assert unfinished_out == [C(1, 8, parity=True)]
+
+
+def test_unfinished_row_takes_single_representative_missed_by_rref() -> None:
+    # RREF pivots on the target's own columns 1 and 3 and stops at
+    # weight 2; only the coset lookup reaches {2}.
+    _, unfinished_out = optimize_checks(
+        [C(2, 3, 4), C(1, 4)],
+        [C(1, 3, 5)],
+        input_virtual_count=1,
+        ov_start=5,
+    )
+
+    assert unfinished_out == [C(2, 5)]
+
+
+def test_rref_reduces_a_row_with_two_input_virtual_members() -> None:
+    _, unfinished_out = optimize_checks(
+        [C(0, 1), C(1, 2)],
+        [C(0, 2, 3)],
+        input_virtual_count=3,
+        ov_start=3,
+    )
+
+    assert unfinished_out == [C(3)]
+
+
+def test_rref_reduces_a_row_with_two_physical_members() -> None:
+    # The physical pair {3, 4} is a combination of all three finished
+    # rows, none of which is physical-only.
+    _, unfinished_out = optimize_checks(
+        [C(0, 1, 3), C(1, 2, 4), C(0, 2)],
+        [C(3, 4, 5)],
+        input_virtual_count=3,
+        ov_start=5,
+    )
+
+    assert unfinished_out == [C(5)]
+
+
+def test_rref_reduces_a_weight_two_row_to_a_single_member() -> None:
+    _, unfinished_out = optimize_checks(
+        [C(0, 2, 3), C(1, 2)],
+        [C(1, 3, 4)],
+        input_virtual_count=3,
+        ov_start=4,
+    )
+
+    assert unfinished_out == [C(0, 4)]
+
+
+@pytest.mark.parametrize("input_virtual_count", [3, 4])
+def test_rref_removes_a_single_member_spanned_by_several_rows(
+    input_virtual_count: int,
+) -> None:
+    # Member 3, physical or input-virtual, is the sum of all three
+    # finished rows.
+    _, unfinished_out = optimize_checks(
+        [C(0, 1, 3), C(1, 2), C(0, 2)],
+        [C(3, 4)],
+        input_virtual_count=input_virtual_count,
+        ov_start=4,
+    )
+
+    assert unfinished_out == [C(4)]
+
+
+def test_physical_coset_reduction_tracks_parity_through_dependent_donors() -> None:
+    targets = [({0, 1, 2}, False)]
+
+    reduce_physical_cosets(
+        targets,
+        donors=[({1, 2}, True), ({1, 2}, True)],
+        input_virtual_count=1,
+        ov_start=3,
+    )
+
+    assert targets == [({0}, True)]
+
+
+def test_physical_coset_reduction_picks_the_lowest_single_measurement() -> None:
+    # The first two targets' cosets hold only {0} and {3}; the third's
+    # holds {1} and {2}.
+    targets = [({0, 1, 2, 6}, False), ({1, 2, 3, 6}, False), ({1, 4, 5, 6}, False)]
+
+    reduce_physical_cosets(
+        targets,
+        donors=[({1, 2}, False), ({4, 5}, False)],
+        input_virtual_count=0,
+        ov_start=6,
+    )
+
+    assert targets == [({0, 6}, False), ({3, 6}, False), ({1, 6}, False)]
 
 
 def test_time_like_row_drops_metachecks_needing_several_donors() -> None:

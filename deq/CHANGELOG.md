@@ -25,7 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Gadgets that measure more checks than the code's independent stabilizers,
   such as high-rate bivariate bicycle codes, could leave checks with dozens of
   measurements, inflating logical error rates and slowing decoding. The
-  per-check RREF reduction now runs on the checks it was meant to cover.
+  per-check RREF reduction now runs on every check with input-virtual or
+  physical members.
 
 ## [0.8.0] - 2026-11-18
 
