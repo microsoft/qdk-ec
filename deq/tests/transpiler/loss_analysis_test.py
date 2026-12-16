@@ -749,19 +749,34 @@ def test_propagating_swap_rerandomizes_the_lost_operand() -> None:
     assert lost.continuation_pauli_insertions == (PauliInsertion(2, 0),)
 
 
-def test_skip_rejects_untracked_single_qubit_gate() -> None:
-    class SqrtYModel(NeutralAtomLossModel):
-        native_gates = NeutralAtomLossModel.native_gates | {"SQRT_Y"}
+@pytest.mark.parametrize(("gate", "rerandomizes"), [("SQRT_Y", False), ("SQRT_Y_DAG", True)])
+def test_any_native_single_qubit_clifford_rotates_the_tracked_axis(
+    gate: str, rerandomizes: bool
+) -> None:
+    class NativeSqrtYModel(NeutralAtomLossModel):
+        native_gates = NeutralAtomLossModel.native_gates | {"SQRT_Y", "SQRT_Y_DAG"}
 
-    with pytest.raises(UnsupportedLossModelError, match="single-qubit gate SQRT_Y"):
+    (event,) = analyze_loss_events(
+        _gadget(f"GADGET G {{ LOSS_ERROR(0.1) 0 CZ 0 1 {gate} 0 CX 2 0 }}"),
+        NativeSqrtYModel(),
+    ).graph.events
+
+    assert len(event.continuation_pauli_insertions) == int(rerandomizes)
+
+
+def test_skip_rejects_non_unitary_single_qubit_gate() -> None:
+    class NativeResetModel(NeutralAtomLossModel):
+        native_gates = NeutralAtomLossModel.native_gates | {"RX"}
+
+    with pytest.raises(UnsupportedLossModelError, match="single-qubit gate RX"):
         analyze_loss_events(
-            _gadget("GADGET G { LOSS_ERROR(0.1) 0 SQRT_Y 0 }"), SqrtYModel()
+            _gadget("GADGET G { LOSS_ERROR(0.1) 0 RX 0 }"), NativeResetModel()
         )
 
 
 def test_skip_axis_must_be_a_pauli() -> None:
     class BadAxisModel(NeutralAtomLossModel):
-        def handle_gate(self, gate, state):
+        def handle_gate(self, gate: LossGate, state: LossAnalysisState) -> None:
             state.apply_skip_entangling_axis(gate.qubits[0], "W", gate.boundary_before)
 
     with pytest.raises(ValueError, match="unsupported SKIP axis 'W'"):

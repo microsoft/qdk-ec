@@ -204,9 +204,8 @@ class LossAnalysisState(Protocol):
 
         A lost qubit's single-qubit gates cannot reach a survivor, so they add
         no Paulis; they only map the signed Pauli stabilizing the lost qubit,
-        along which later skipped couplings act trivially. Supports ``I``,
-        ``X``, ``Y``, ``Z``, ``H``, ``S``, ``S_DAG``, ``SQRT_X``, and
-        ``SQRT_X_DAG``.
+        along which later skipped couplings act trivially. ``gate_name`` is a
+        canonical Stim name; every unitary single-qubit Stim gate is supported.
         """
 
         ...
