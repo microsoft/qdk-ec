@@ -26,7 +26,7 @@ const MAX_GRAPH_SIZE: usize = 10_000_000;
 #[cfg_attr(feature = "cli", derive(StructDoc))]
 #[serde(deny_unknown_fields)]
 pub struct RelayBPDecoderConfig {
-    /// Rayon worker count (`parallel`).
+    /// where its solvers run (`parallel` or `pools`)
     #[serde(flatten)]
     pub executor: ExecutorConfig,
     /// BP decoder parameters

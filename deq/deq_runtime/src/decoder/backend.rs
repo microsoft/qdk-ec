@@ -20,9 +20,12 @@ use tonic::Status;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "cli", derive(StructDoc))]
 pub struct ExecutorConfig {
-    /// Threads of a Rayon pool; 0 uses one per logical core.
+    /// Threads of a Rayon pool; 0 uses one per logical core. Exclusive with `pools`.
     #[serde(default)]
     pub parallel: usize,
+    /// CPU-pinned, NUMA-local worker pools instead of a Rayon pool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pools: Vec<super::executor::DecoderPoolConfig>,
 }
 
 pub struct DecodeRequest<'a> {

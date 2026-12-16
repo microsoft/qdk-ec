@@ -387,3 +387,7 @@ impl BlackBoxDecoder for Decoder {
 #[cfg(test)]
 #[path = "../../tests/unit/decoder_rayon_test.rs"]
 mod rayon_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/decoder_pinned_pools_test.rs"]
+mod pinned_pools_tests;
