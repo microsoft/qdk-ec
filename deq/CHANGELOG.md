@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Custom loss models can call `LossAnalysisState.conjugate_skip_axis` and
+  `apply_skip_entangling_axis` to track lost qubits like the built-in SKIP
+  envelope.
+
 ### Changed
 - Monolithic decoding reuses error-model hashes across shots. In a 100-round
   distance-5 surface-code benchmark, MWPM decoded 1,000 shots ~6× faster.
@@ -27,6 +32,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   measurements, inflating logical error rates and slowing decoding. The
   per-check RREF reduction now runs on every check with input-virtual or
   physical members.
+- Loss decoding no longer re-randomizes a lost qubit after every `H`,
+  `SQRT_X`, or skipped `CX`/`CY` target. The SKIP envelope now tracks the
+  signed Pauli along which the lost qubit's skipped couplings act trivially,
+  and adds a continuation generator only before a coupling that disagrees with
+  it. Equivalent compilations such as `CX d a` and `H a; CZ d a; H a` now give
+  the same envelope, and a check whose ancilla is lost no longer carries
+  spurious hook errors on its later data qubits. Measured lost qubits, `SWAP`,
+  the trapped-ion residual model, and `PROPAGATE` gates keep the envelope sound
+  under this tracking.
 
 ## [0.8.0] - 2026-11-18
 
