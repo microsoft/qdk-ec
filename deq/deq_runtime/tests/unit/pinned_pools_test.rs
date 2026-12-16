@@ -432,3 +432,13 @@ fn reservations_rank_pools_by_their_busy_fraction() {
     assert_eq!(scaled_load(0, 3, 5), 0);
     assert!(scaled_load(1, 3, 5) < scaled_load(1, 2, 5));
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn workers_may_run_only_on_their_cpu() {
+    let (pools, cpu) = one_worker();
+    let lease = pools.reserve(CacheKey { decoder: 1, graph: 1 }).await;
+    let (done, mask) = oneshot::channel();
+    lease.submit(move |_, _lease| done.send(allowed_cpus()).unwrap()).unwrap();
+    assert_eq!(mask.await.unwrap(), vec![cpu]);
+}
