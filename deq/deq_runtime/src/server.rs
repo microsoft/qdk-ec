@@ -200,7 +200,7 @@ impl ServerConfigs {
         let simulator_result = simulator_task.await;
         #[cfg(feature = "cli")]
         crate::misc::fastrace::flush();
-        simulator_result.expect("simulator task failed");
+        simulator_result.expect("simulator task failed").expect("simulation failed");
     }
 
     fn create_decoders(&self) -> (decoder::DynDecoder, Option<decoder::DynDecoder>) {
@@ -397,12 +397,33 @@ impl LocalServer {
     /// `decode` calls waiting on an open frontier) return promptly, then
     /// stop the gRPC serve loop (if bound) and await it.
     ///
+    /// The coordinator side is unblocked by issuing a `Reset`: every
+    /// `coordinator_server::Coordinator` implementation (built-in or
+    /// third-party) is already required to cancel pending `decode()` calls as
+    /// part of handling `Reset`, so there is no need for a separate
+    /// cancellation RPC. The extra state-clearing `Reset` does beyond that is
+    /// harmless here since the server is being torn down right after. The
+    /// block coordinator only stops its shot, because its `Reset` starts the
+    /// next shot's pinned threads.
+    ///
     /// After this returns, in-process Python callers awaiting any service
     /// method receive `Status::cancelled` rather than hanging forever, so the
     /// Python event loop can finalize cleanly without leaked pending tasks.
     pub async fn shutdown(&self) -> Result<(), String> {
         self.controller.cancel_pending().await;
-        self.coordinator.cancel_pending().await;
+        match &self.coordinator {
+            coordinator::DynCoordinator::None => {}
+            coordinator::DynCoordinator::Block(block) => block.cancel_pending().await,
+            coordinator => {
+                if let Err(error) = coordinator
+                    .inner()
+                    .reset(Request::new(coordinator::ResetRequest::default()))
+                    .await
+                {
+                    eprintln!("coordinator reset (during shutdown) failed: {error}");
+                }
+            }
+        }
         self.shutdown_grpc().await;
         self.serve_handle().await
     }
@@ -466,6 +487,32 @@ impl server_server::Server for ServerState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_resets_the_custom_coordinator() {
+        let mut server = ServerConfigs::parse_from(["server"]).build_local().await;
+        let custom = coordinator::MockCoordinator::new();
+        Arc::get_mut(&mut server).unwrap().coordinator = coordinator::DynCoordinator::Custom(custom.clone());
+        let client = server.coordinator_client();
+        client
+            .load_library(crate::bin::Library {
+                gadget_types: vec![crate::bin::GadgetType::default()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        client
+            .execute(crate::bin::Instruction {
+                create: Some(crate::bin::instruction::Create::Gadget(crate::bin::Gadget::default())),
+            })
+            .await
+            .unwrap();
+        assert_eq!(custom.state.read().await.gadgets.len(), 1);
+        server.shutdown().await.unwrap();
+        let state = custom.state.read().await;
+        assert!(state.gadgets.is_empty());
+        assert_eq!(state.gadget_types.len(), 1);
+    }
 
     #[cfg(feature = "relay-bp")]
     #[test]

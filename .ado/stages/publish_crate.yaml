@@ -42,9 +42,10 @@ stages:
           set -euo pipefail
 
           mkdir -p target/crates
-          cargo update --dry-run
           workspace_root="${SYSTEM_DEFAULTWORKINGDIRECTORY:-$(git rev-parse --show-toplevel)}"
           cd ${{ coalesce(parameters.cratePath, parameters.crateName) }}
+          export CARGO_TARGET_DIR="$workspace_root/target"
+          cargo update --dry-run
           cargo package --allow-dirty --no-verify \
             --config "patch.crates-io.binar.path=\"$workspace_root/binar\"" \
             --config "patch.crates-io.paulimer.path=\"$workspace_root/paulimer\""

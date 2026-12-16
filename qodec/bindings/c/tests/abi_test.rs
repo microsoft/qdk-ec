@@ -112,6 +112,17 @@ fn arguments(run: &QodecArguments) -> &[QodecArgument] {
     unsafe { std::slice::from_raw_parts(run.items, run.count) }
 }
 
+fn group_labels(operand: &QodecArgument) -> &[QodecBlockLabel] {
+    let QodecArgumentValue::Group { labels } = &operand.value else {
+        panic!("expected a mapped operand group");
+    };
+    if labels.count == 0 {
+        assert!(labels.items.is_null());
+        return &[];
+    }
+    unsafe { std::slice::from_raw_parts(labels.items, labels.count) }
+}
+
 fn indices(run: &QodecIndices) -> &[u64] {
     if run.count == 0 {
         return &[];
@@ -122,13 +133,14 @@ fn indices(run: &QodecIndices) -> &[u64] {
 /// One `select` pattern: an AND-conjunction of `(flag, expected bit)`.
 type Pattern = Vec<(String, u8)>;
 
-/// Expand an `select` CSR into its patterns, each a list of `(flag, bit)`.
-fn select_patterns(view: QodecSelect) -> Vec<Pattern> {
-    if view.count == 0 {
+/// Expand one `select` choice's CSR into its patterns, each a list of `(flag, bit)`.
+fn choice_patterns(choice: &QodecSelectChoice) -> Vec<Pattern> {
+    if choice.count == 0 {
+        assert!(choice.offsets.is_null() && choice.constraints.is_null());
         return Vec::new();
     }
-    let offsets = unsafe { std::slice::from_raw_parts(view.offsets, view.count + 1) };
-    let constraints = unsafe { std::slice::from_raw_parts(view.constraints, view.total) };
+    let offsets = unsafe { std::slice::from_raw_parts(choice.offsets, choice.count + 1) };
+    let constraints = unsafe { std::slice::from_raw_parts(choice.constraints, choice.total) };
     offsets
         .windows(2)
         .map(|window| {
@@ -136,6 +148,28 @@ fn select_patterns(view: QodecSelect) -> Vec<Pattern> {
                 .iter()
                 .map(|constraint| (string_at(constraint.flag).expect("a flag is named"), constraint.bit))
                 .collect()
+        })
+        .collect()
+}
+
+fn select_choices(view: QodecSelect) -> Vec<(bool, Vec<Pattern>)> {
+    if view.count == 0 {
+        assert!(view.items.is_null());
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(view.items, view.count) }
+        .iter()
+        .map(|choice| (choice.per_stripe, choice_patterns(choice)))
+        .collect()
+}
+
+/// The patterns of an unmapped call's `select`, one per choice.
+fn select_patterns(view: QodecSelect) -> Vec<Pattern> {
+    select_choices(view)
+        .into_iter()
+        .map(|(per_stripe, mut patterns)| {
+            assert!(!per_stripe && patterns.len() == 1, "expected one unmapped pattern");
+            patterns.remove(0)
         })
         .collect()
 }
@@ -194,9 +228,9 @@ fn find<'view>(layer: &'view QodecLayer, mnemonic: &str) -> &'view QodecGadget {
 #[test]
 fn abi_version_is_reported() {
     // Comparing the accessor with the constant it returns proves nothing; the
-    // literal is what a consumer compiled against ABI 1 actually depends on.
-    assert_eq!(QODEC_ABI_VERSION, 1);
-    assert_eq!(qodec_abi_version(), 1);
+    // literal is what a consumer compiled against ABI 2 actually depends on.
+    assert_eq!(QODEC_ABI_VERSION, 2);
+    assert_eq!(qodec_abi_version(), 2);
 }
 
 fn projection_documents() -> [serde_json::Value; 4] {
@@ -218,6 +252,49 @@ fn write_projection_bundle(documents: [serde_json::Value; 4]) -> (tempfile::Temp
     let path = directory.path().join("entry");
     std::fs::write(&path, documents.map(|document| document.to_string()).join("\n---\n")).unwrap();
     (directory, path)
+}
+
+#[test]
+fn mapped_groups_borrow_their_labels_from_the_loaded_root() {
+    const FIXTURE: &str = "tests/fixtures/mapped.qodec.yaml";
+    with_view(FIXTURE, |root| {
+        assert!(instruction(&layers(root)[1], "pair").map);
+        let circuit = &find(&layers(root)[0], "walk").circuit;
+        assert!(circuit.error.is_null(), "{:?}", string_at(circuit.error));
+        let [pair, empty] = calls(&circuit.calls) else {
+            panic!("expected two calls");
+        };
+        let [left, right] = arguments(&pair.operands) else {
+            panic!("expected two operand groups");
+        };
+        let (left, right) = (group_labels(left), group_labels(right));
+        let empty_groups = arguments(&empty.operands);
+        assert_eq!(empty_groups.len(), 2);
+        assert!(empty_groups.iter().all(|group| group_labels(group).is_empty()));
+
+        // Loading and unloading a second root must not invalidate either group.
+        drop(LoadedView::load(FIXTURE));
+        let ([seven, name], [x, zero]) = (left, right) else {
+            panic!("expected two stripes");
+        };
+        assert!(seven.name.is_null() && zero.name.is_null());
+        assert_eq!((seven.index, zero.index), (7, 0));
+        assert_eq!(string_at(name.name).as_deref(), Some("seven"));
+        assert_eq!(string_at(x.name).as_deref(), Some("x"));
+    });
+}
+
+#[test]
+fn a_mapped_call_projects_one_select_pattern_per_stripe() {
+    with_view("tests/fixtures/mapped.qodec.yaml", |root| {
+        let circuit = &find(&layers(root)[0], "walk").circuit;
+        let [pair, empty] = calls(&circuit.calls) else {
+            panic!("expected two calls");
+        };
+        let reject = vec![("reject".to_owned(), 0)];
+        assert_eq!(select_choices(pair.select), [(true, vec![reject, vec![]])]);
+        assert_eq!(select_choices(empty.select), [(true, vec![])]);
+    });
 }
 
 fn assert_projection_rejected(path: &std::path::Path, value: &str) {
@@ -569,7 +646,7 @@ fn assert_gadget_storage_readable(gadget: &QodecGadget) {
         for argument in arguments(&call.operands).iter().chain(arguments(&call.arguments)) {
             read_argument_storage(argument);
         }
-        let _ = select_patterns(call.select);
+        let _ = select_choices(call.select);
     }
     for encoding in encodings(&gadget.inputs).iter().chain(encodings(&gadget.outputs)) {
         assert!(string_at(encoding.code.name).is_some_and(|name| !name.is_empty()));
@@ -589,6 +666,11 @@ fn read_argument_storage(argument: &QodecArgument) {
         }
         QodecArgumentValue::QubitList { qubits } => {
             let _ = indices(&qubits);
+        }
+        QodecArgumentValue::Group { .. } => {
+            for label in group_labels(argument) {
+                let _ = string_at(label.name);
+            }
         }
         QodecArgumentValue::Qubit { .. }
         | QodecArgumentValue::Integer { .. }

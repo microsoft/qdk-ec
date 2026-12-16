@@ -88,12 +88,13 @@ impl DecoderExecutor {
         }
     }
 
-    /// Start dropping all of a decoder's solvers without waiting.
-    pub(super) fn release(&self, decoder: u64) {
+    /// Start dropping a decoder's idle solvers for `graphs`, or for every graph, without waiting.
+    pub(super) fn release(&self, decoder: u64, graphs: Option<&HashSet<u64>>) {
         match self {
-            Self::Rayon(executor) => executor.evict(decoder, None),
+            Self::Rayon(executor) => executor.evict(decoder, graphs),
             Self::PinnedPools(pools) => {
-                if let Err(error) = pools.enqueue_eviction(decoder, None) {
+                let graphs = graphs.map(|graphs| Arc::new(graphs.clone()));
+                if let Err(error) = pools.enqueue_eviction(decoder, graphs.as_ref()) {
                     eprintln!("decoder cache cleanup failed: {error}");
                 }
             }

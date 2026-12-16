@@ -318,6 +318,44 @@ async fn zero_syndrome_still_requires_a_loaded_hypergraph() {
 }
 
 #[tokio::test]
+async fn configured_mock_delay_applies_to_zero_syndromes() {
+    use deq_runtime::decoder::mock_decoder::MockDecoderInstance;
+    use std::time::{Duration, Instant};
+
+    let decoder = Decoder::with_instance::<MockDecoderInstance>(serde_json::json!({"parallel": 1, "decode_delay_ms": 100}));
+    let graph = single_edge_hypergraph();
+    let hid = decoder
+        .load_hypergraph(Request::new(graph.clone()))
+        .await
+        .unwrap()
+        .into_inner()
+        .hid;
+    for loaded in [false, true] {
+        let syndrome = Some(BitVector { size: 1, data: vec![0] });
+        let started = Instant::now();
+        let result = if loaded {
+            decoder
+                .decode_loaded(Request::new(blackbox_decoder::LoadedDecodingProblem {
+                    hid,
+                    syndrome,
+                    ..Default::default()
+                }))
+                .await
+        } else {
+            decoder
+                .decode(Request::new(blackbox_decoder::DecodingProblem {
+                    hypergraph: Some(graph.clone()),
+                    syndrome,
+                    ..Default::default()
+                }))
+                .await
+        };
+        assert!(result.unwrap().into_inner().subgraph.is_empty());
+        assert!(started.elapsed() >= Duration::from_millis(100), "mock delay was bypassed");
+    }
+}
+
+#[tokio::test]
 async fn padding_bits_do_not_make_a_syndrome_nonzero() {
     let decoder = Decoder::with_instance::<CombinedDecoderInstance>(serde_json::json!({}));
     let hid = BlackBoxDecoder::load_hypergraph(&decoder, Request::new(single_edge_hypergraph()))

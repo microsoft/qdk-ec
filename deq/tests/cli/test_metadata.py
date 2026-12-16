@@ -101,6 +101,15 @@ def test_metadata_survives_nested_calls_repeats_and_composition(compact):
     check_outputs(artifacts.library, static_jit_compiler(artifacts.library, compact=compact))
 
 
+def test_override_decorator_is_supported_on_all_metadata_targets():
+    from deq.transpiler.jit_annotate import annotate
+
+    source = parse(SOURCE.replace("@METADATA(", "@METADATA_OVERRIDE("))
+    for parsed in (source, parse(annotate(source, loss_model=NoLossModel()))):
+        artifacts = transpile_program(parsed, "Main")
+        check_outputs(artifacts.library, static_jit_compiler(artifacts.library))
+
+
 def test_annotation_roundtrip_retains_custom_metadata():
     from deq.transpiler.jit_annotate import annotate
 
@@ -121,6 +130,132 @@ def test_metadata_reaches_cli_output_files(tmp_path: Path):
     library = jit_pb.JitLibrary.FromString((tmp_path / "output/Main.deq.jit").read_bytes())
     compiled = pb.Library.FromString((tmp_path / "output/Main.deq.bin").read_bytes())
     check_outputs(library, compiled)
+
+
+@pytest.mark.parametrize("program", ["B", "Empty"])
+@pytest.mark.parametrize("entry_point", ["compile", "simulate"])
+def test_program_reuse_replaces_custom_root_metadata_and_instructions(
+    tmp_path: Path, program: str, entry_point: str
+):
+    from deq.cli.jit import jit_compile_program_to_file
+
+    text = '''
+@METADATA(tool_code="reusable")
+CODE C [[1,1]] { LOGICAL X0 Z0 }
+@METADATA(tool_type="reusable")
+GADGET Prepare {
+    R 0
+    @METADATA(tool_port="reusable")
+    OUTPUT C 0
+}
+GADGET Read { INPUT C 0 M 0 }
+@METADATA(tool_owner="A")
+PROGRAM A { Prepare 0 Read 0 Prepare 1 Read 1 }
+@METADATA(tool_owner="B", tool_null=null)
+PROGRAM B { Prepare 0 Read 0 }
+PROGRAM Empty {}
+'''
+    source = parse(text)
+    template = build_jit_library(source, jobs=1, loss_model=NoLossModel())
+    template.metadata["private_gadgets"] = ["Hidden"]
+    library = jit_pb.JitLibrary.FromString(template.SerializeToString())
+    cached = tmp_path / "A.deq.jit"
+    jit_compile_program_to_file(library, source, str(cached), program="A")
+    library.metadata["caller_tag"] = "not inherited"
+    cached.write_bytes(library.SerializeToString())
+
+    if entry_point == "compile":
+        library = jit_pb.JitLibrary.FromString(cached.read_bytes())
+        output = tmp_path / "reused.deq.jit"
+        jit_compile_program_to_file(library, source, str(output), program=program)
+    else:
+        source_path = tmp_path / "source.deq"
+        source_path.write_text(text)
+        directory = tmp_path / "reused"
+        simulate__ler(
+            str(source_path), program=program, jit=str(cached), save=str(directory),
+            shots=0, jobs=1, simulator="jit-static",
+        )
+        output = directory / f"{program}.deq.jit"
+
+    actual = jit_pb.JitLibrary.FromString(output.read_bytes())
+    fresh_path = tmp_path / "fresh.deq.jit"
+    jit_compile_program_to_file(template, source, str(fresh_path), program=program)
+    assert actual.metadata == template.metadata
+    assert actual.program == template.program
+    assert actual.gadget_types == template.gadget_types
+    assert actual.port_types == template.port_types
+    assert annotations(actual.gadget_types[0].base) == {"tool_type": "reusable"}
+    assert annotations(actual.gadget_types[0].base.outputs[0]) == {"tool_port": "reusable"}
+    assert annotations(actual.port_types[0].base) == {"tool_code": "reusable"}
+    assert annotations(actual)["private_gadgets"] == ["Hidden"]
+    assert annotations(actual)["loss_strategy"] == {}
+    if program == "B":
+        assert annotations(actual)["tool_owner"] == "B"
+        assert annotations(actual)["tool_null"] is None
+    else:
+        assert "tool_owner" not in actual.metadata
+
+
+def test_program_replacement_keeps_explicit_compiler_overrides_without_restoring_history():
+    from deq.cli.jit import compile_program_for_jit
+    from deqagram import ProgramDefinition
+
+    source = parse('''
+@METADATA(tool_owner="A")
+@METADATA_OVERRIDE(loss_strategy="custom", private_gadgets=[])
+PROGRAM A {}
+PROGRAM B {}
+@METADATA_OVERRIDE(loss_strategy={"replacement": true})
+PROGRAM C {}
+''')
+    programs = {item.name: item for item in source.definitions if isinstance(item, ProgramDefinition)}
+    library = build_jit_library(source, jobs=1, loss_model=NoLossModel())
+    for name in ("A", "B", "C"):
+        compile_program_for_jit(library, programs[name], programs)
+        expected = "custom" if name != "C" else {"replacement": True}
+        assert annotations(library)["loss_strategy"] == expected
+        assert annotations(library)["private_gadgets"] == []
+        assert ("tool_owner" in library.metadata) == (name == "A")
+
+
+def test_failed_program_compilation_preserves_existing_metadata_and_instructions(tmp_path: Path):
+    from deq.cli.jit import jit_compile_program_to_file
+
+    source = parse('''
+GADGET G { R 0 M 0 }
+@METADATA(tool_owner="A")
+PROGRAM A { G() }
+@METADATA(tool_owner="invalid")
+PROGRAM Invalid { Unknown() }
+''')
+    library = build_jit_library(source, jobs=1, loss_model=NoLossModel())
+    output = tmp_path / "library.deq.jit"
+    jit_compile_program_to_file(library, source, str(output), program="A")
+    original = jit_pb.JitLibrary.FromString(library.SerializeToString())
+    with pytest.raises(ValueError, match="Unknown"):
+        jit_compile_program_to_file(library, source, str(output), program="Invalid")
+    assert library == original
+    assert jit_pb.JitLibrary.FromString(output.read_bytes()) == original
+
+
+@pytest.mark.parametrize("precompiled", [False, True])
+def test_simulation_validates_loss_configuration_after_the_selected_program_override(tmp_path: Path, precompiled: bool):
+    text = '''
+GADGET G { R 0 M 0 }
+@METADATA_OVERRIDE(loss_strategy="custom")
+PROGRAM Main { G() }
+'''
+    source = tmp_path / "source.deq"
+    source.write_text(text)
+    cached = tmp_path / "library.deq.jit"
+    if precompiled:
+        cached.write_bytes(build_jit_library(parse(text), jobs=1, loss_model=NoLossModel()).SerializeToString())
+    with pytest.raises(ValueError, match="loss-strategy metadata must be an object"):
+        simulate__ler(
+            str(source), program="Main", jit=str(cached) if precompiled else None,
+            shots=0, jobs=1, simulator="jit-static",
+        )
 
 
 def test_stabilizer_annotations_survive_in_jit_and_static_observables():
@@ -179,6 +314,44 @@ COMPOSE Wrapped {
     assert annotations(wrapped.loss_model.input_losses[0]) == {"tools_loss": {"site": "input"}}
 
 
+@pytest.mark.parametrize("outer_annotations", [False, True])
+def test_annotated_compose_ports_keep_effective_inner_and_outer_metadata(outer_annotations):
+    from deq.transpiler.jit_annotate import annotate
+
+    input_metadata = '@METADATA(tool="outer-in", outer=true)' if outer_annotations else ""
+    output_metadata = '@METADATA(tool="outer-out", outer=true)' if outer_annotations else ""
+    source = parse('''
+CODE C [[1,1]] { LOGICAL X0 Z0 }
+GADGET Pass {
+    @METADATA(tool="inner-in", inner=true)
+    @METADATA_OVERRIDE(loss_strategy="custom-input")
+    INPUT C 0
+    @METADATA(tool="inner-out", inner=true)
+    @METADATA_OVERRIDE(loss_strategy="custom-output")
+    OUTPUT C 0
+}
+COMPOSE Wrapped {
+    ''' + input_metadata + '''
+    INPUT C 0
+    Pass 0
+    ''' + output_metadata + '''
+    OUTPUT C 0
+}
+COMPOSE Nested { INPUT C 0 Wrapped 0 OUTPUT C 0 }
+''')
+    expected_input = {"tool": "inner-in", "inner": True, "loss_strategy": "custom-input"}
+    expected_output = {"tool": "inner-out", "inner": True, "loss_strategy": "custom-output"}
+    if outer_annotations:
+        expected_input.update(tool="outer-in", outer=True)
+        expected_output.update(tool="outer-out", outer=True)
+    for parsed in (source, parse(annotate(source, loss_model=NoLossModel()))):
+        library = build_jit_library(parsed, jobs=1, loss_model=NoLossModel())
+        for gadget in library.gadget_types:
+            if gadget.base.name in ("Wrapped", "Nested"):
+                assert annotations(gadget.base.inputs[0]) == expected_input
+                assert annotations(gadget.base.outputs[0]) == expected_output
+
+
 def test_inner_program_defaults_override_outer_loop_metadata():
     source = SOURCE.replace('@METADATA(tools_scope="call")', "")
     artifacts = transpile_program(parse(source), "Main")
@@ -221,6 +394,7 @@ PROGRAM Main { REPEAT 2 { A() B() } }
     '@METADATA(key=9007199254740993)',
     '@METADATA(key={"nested": 9007199254740993})',
     '@METADATA(key=9007199254740993.0)',
+    '@METADATA(key=9007199254740993.5)',
     '@METADATA(key={"nested": 1e999})',
     '@METADATA(key={"nested": 1e-999})',
     '@METADATA(key=1) @METADATA(key=2)',
@@ -231,13 +405,138 @@ def test_invalid_metadata_is_not_silently_discarded(annotation):
         parse(f"{annotation} GADGET G {{ R 0 M 0 }}")
 
 
-def test_tool_metadata_keys_are_not_reserved():
+def test_accepted_metadata_numbers_survive_inheritance():
+    from deq.circuit.metadata import inherited_decorators, metadata_from
+
+    gadget = parse("@METADATA(edge=9007199254740992.5, small=0.1) GADGET G { R 0 M 0 }").definitions[0]
+    values = metadata_from(gadget.decorators)
+    assert values == {"edge": 2.0**53, "small": 0.1}
+    assert metadata_from(inherited_decorators([], values)) == values
+
+
+def test_inlined_compose_outputs_keep_metadata():
+    from deq.circuit.metadata import metadata_from
+    from deq.transpiler.compose_builder import expand_compose_circuit
+
+    definitions = {item.name: item for item in parse('''
+CODE C [[1,1]] { LOGICAL X0 Z0 }
+GADGET Pass { INPUT C 0 OUTPUT C 0 }
+COMPOSE Wrapped {
+    INPUT C 0
+    Pass 0
+    @METADATA(tool="outer-out")
+    OUTPUT C 0
+}
+''').definitions}
+    _, _, outputs = expand_compose_circuit(
+        definitions["Wrapped"], {"Pass": definitions["Pass"]}, {}, {"Pass"}, {"C": definitions["C"]}
+    )
+    assert metadata_from(outputs[0].decorators) == {"tool": "outer-out"}
+
+
+@pytest.mark.parametrize("key", ["loss_strategy", "private_gadgets"])
+@pytest.mark.parametrize("target", [
+    "PROGRAM Main {}",
+    "GADGET G { R 0 M 0 }",
+    "CODE C [[1,1]] { LOGICAL X0 Z0 }",
+])
+def test_compiler_metadata_requires_explicit_override(key, target):
+    with pytest.raises((ValueError, SyntaxError), match=f"{key}.*METADATA_OVERRIDE"):
+        parse(f'@METADATA({key}="custom") {target}')
+
+
+def test_constructed_ast_cannot_bypass_compiler_metadata_protection():
+    import deqagram
+
+    source = deqagram.parse('''
+GADGET G { R 0 M 0 }
+@METADATA(loss_strategy="custom")
+PROGRAM Main { G() }
+''')
+    with pytest.raises(ValueError, match="loss_strategy.*METADATA_OVERRIDE"):
+        transpile_program(source, "Main")
+
+
+def test_explicit_metadata_override_reaches_native_formats_without_runtime_opt_in():
+    from deq.cli.simulate import _resolve_jit_loss_config
+    from deq.transpiler.jit_annotate import annotate
+
+    source = parse('''
+@METADATA(timing={})
+@METADATA_OVERRIDE(loss_strategy="custom", private_gadgets=[])
+GADGET G { R 0 M 0 }
+@METADATA_OVERRIDE(loss_strategy="custom")
+PROGRAM Main { G() }
+''')
+    for parsed in (source, parse(annotate(source, loss_model=NoLossModel()))):
+        artifacts = transpile_program(parsed, "Main")
+        compiled = static_jit_compiler(artifacts.library)
+        expected = {"timing": {}, "loss_strategy": "custom", "private_gadgets": []}
+        assert annotations(artifacts.library.gadget_types[0].base) == expected
+        assert annotations(compiled.gadget_types[0]) == expected
+        assert annotations(artifacts.library)["loss_strategy"] == "custom"
+        assert annotations(compiled)["loss_strategy"] == "custom"
+        with pytest.raises(ValueError, match="loss-strategy metadata must be an object"):
+            _resolve_jit_loss_config(artifacts.library, None)
+
+
+def test_metadata_override_survives_repeat_and_subprogram_inheritance():
+    from deq.transpiler.jit_annotate import annotate
+
+    source = parse('''
+GADGET G { R 0 M 0 }
+@METADATA_OVERRIDE(loss_strategy="definition")
+PROGRAM Sub { G() }
+PROGRAM Main {
+    @METADATA_OVERRIDE(loss_strategy="loop", private_gadgets=["custom"])
+    REPEAT 2 {
+        @METADATA_OVERRIDE(loss_strategy="call")
+        Sub()
+        G()
+    }
+}
+''')
+    for parsed in (source, parse(annotate(source, loss_model=NoLossModel()))):
+        library = transpile_program(parsed, "Main").library
+        expected = [
+            {"loss_strategy": value, "private_gadgets": ["custom"]}
+            for value in ("call", "loop", "call", "loop")
+        ]
+        assert [annotations(item.gadget) for item in library.program] == expected
+        assert [annotations(item.gadget) for item in static_jit_compiler(library).program
+                if item.WhichOneof("create") == "gadget"] == expected
+
+
+@pytest.mark.parametrize("annotation", [
+    '@METADATA_OVERRIDE',
+    '@METADATA_OVERRIDE(key=1) @METADATA(key=2)',
+    '@METADATA_OVERRIDE(loss_strategy="a", loss_strategy="b")',
+    '@METADATA_OVERRIDE(key=1e999)',
+])
+def test_invalid_metadata_override_is_not_ignored(annotation):
+    with pytest.raises((ValueError, SyntaxError), match="METADATA"):
+        parse(f"{annotation} GADGET G {{ R 0 M 0 }}")
+
+
+def test_override_on_logical_observables_roundtrips():
+    from deq.transpiler.jit_annotate import annotate
+
+    source = parse('''
+CODE C [[1,1]] { @METADATA_OVERRIDE(loss_strategy="custom") LOGICAL X0 Z0 }
+''')
+    for parsed in (source, parse(annotate(source, loss_model=NoLossModel()))):
+        library = build_jit_library(parsed, jobs=1, loss_model=NoLossModel())
+        assert all(annotations(item) == {"loss_strategy": "custom"}
+                   for item in library.port_types[0].base.observables)
+
+
+def test_unrelated_tool_metadata_remains_flat():
     artifacts = transpile_program(parse('''
-@METADATA(timing={}, loss_strategy="custom", private_gadgets=[])
+@METADATA(timing={}, custom="value")
 GADGET G { R 0 M 0 }
 PROGRAM Main { G() }
 '''), "Main")
-    expected = {"timing": {}, "loss_strategy": "custom", "private_gadgets": []}
+    expected = {"timing": {}, "custom": "value"}
     compiled = static_jit_compiler(artifacts.library)
     assert annotations(artifacts.library.gadget_types[0].base) == expected
     assert annotations(compiled.gadget_types[0]) == expected

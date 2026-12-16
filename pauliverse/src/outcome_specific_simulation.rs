@@ -1,5 +1,6 @@
 use crate::outcome_free_simulation::{
-    RandomOutcomeBuffers, assign_clifford_preimage, max_pair_support, max_support, update_encoder_for_random_outcome,
+    PivotHistory, RandomOutcomeBuffers, assign_clifford_preimage, max_pair_support, max_support,
+    update_encoder_for_random_outcome,
 };
 use crate::{OutcomeId, Simulation};
 use binar::Bitwise;
@@ -74,11 +75,13 @@ pub struct OutcomeSpecificSimulation {
     /// Preimage of the observable being measured, reused across measurements. It has the size of `clifford`.
     preimage: DensePauli,
     random_outcome_buffers: RandomOutcomeBuffers,
+    pivot_history: PivotHistory,
 }
 
 impl std::fmt::Debug for OutcomeSpecificSimulation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OutcomeSpecificSimulation")
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OutcomeSpecificSimulation")
             .field("state_encoder", &self.clifford.clone().resize(self.qubit_count))
             .field("outcome_vector", &self.outcome_vector)
             .field("bit_source", &"<bit source iterator>")
@@ -129,10 +132,10 @@ impl OutcomeSpecificSimulation {
     }
 
     fn ensure_qubit_capacity(&mut self, max_qubit_id: Option<usize>) {
-        if let Some(max_qubit_id) = max_qubit_id {
-            self.qubit_count = std::cmp::max(self.qubit_count, max_qubit_id + 1);
-            if max_qubit_id >= self.qubit_capacity() {
-                let new_capacity = (max_qubit_id + 1).next_power_of_two();
+        if let Some(target_qubit_id) = max_qubit_id {
+            self.qubit_count = std::cmp::max(self.qubit_count, target_qubit_id + 1);
+            if target_qubit_id >= self.qubit_capacity() {
+                let new_capacity = (target_qubit_id + 1).next_power_of_two();
                 self.reserve_qubits(new_capacity);
             }
         }
@@ -155,6 +158,7 @@ impl OutcomeSpecificSimulation {
             qubit_count: num_qubits,
             preimage: DensePauli::neutral_element_of_size(num_qubits),
             random_outcome_buffers: RandomOutcomeBuffers::default(),
+            pivot_history: PivotHistory::default(),
         }
     }
 
@@ -173,6 +177,7 @@ impl OutcomeSpecificSimulation {
             qubit_count: num_qubits,
             preimage: DensePauli::neutral_element_of_size(num_qubits),
             random_outcome_buffers: RandomOutcomeBuffers::default(),
+            pivot_history: PivotHistory::default(),
         }
     }
 
@@ -323,7 +328,7 @@ impl Simulation for OutcomeSpecificSimulation {
     fn measure(&mut self, observable: &crate::Pauli) -> OutcomeId {
         self.ensure_qubit_capacity(observable.max_support());
         assign_clifford_preimage(&mut self.preimage, &self.clifford, observable);
-        let non_zero_pos = self.preimage.x_bits().support().next();
+        let non_zero_pos = self.pivot_history.choose(self.preimage.x_bits().as_words());
         match non_zero_pos {
             Some(pos) => {
                 self.allocate_random_bit();
@@ -383,13 +388,11 @@ impl Simulation for OutcomeSpecificSimulation {
     }
 
     fn reserve_outcomes(&mut self, new_outcome_capacity: usize, new_branch_bit_capacity: usize) {
-        let new_capacity = new_outcome_capacity.max(new_branch_bit_capacity);
-        if new_capacity > self.outcome_capacity() {
-            self.outcome_vector
-                .reserve(new_outcome_capacity - self.outcome_capacity());
-            self.outcome_introduces_branch_bit
-                .reserve(new_outcome_capacity - self.outcome_capacity());
-        }
+        let target_capacity = new_outcome_capacity.max(new_branch_bit_capacity);
+        self.outcome_vector
+            .reserve(target_capacity.saturating_sub(self.outcome_vector.len()));
+        self.outcome_introduces_branch_bit
+            .reserve(target_capacity.saturating_sub(self.outcome_introduces_branch_bit.len()));
     }
 }
 
@@ -407,6 +410,14 @@ fn init_test() {
     let outcome_specific_simulation = OutcomeSpecificSimulation::new(2);
     // Verify it initializes correctly with just qubit count
     assert_eq!(outcome_specific_simulation.outcome_vector().len(), 0);
+}
+
+#[test]
+fn reserve_outcomes_does_not_underflow_when_branch_bit_capacity_exceeds_outcome_capacity() {
+    let mut sim = OutcomeSpecificSimulation::with_zero_samples_and_capacity(1, 64);
+    sim.reserve_outcomes(8, 128);
+    assert!(sim.outcome_capacity() >= 128);
+    assert!(sim.outcome_vector.capacity() >= 128);
 }
 
 pub struct RandomBitIterator {

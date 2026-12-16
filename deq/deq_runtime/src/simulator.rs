@@ -147,11 +147,16 @@ pub enum DynSimulator {
 impl DynSimulator {
     /// Run the simulation through `controller`, then signal `shutdown_signal`.
     #[cfg(feature = "cli")]
-    pub async fn start(self, controller: crate::controller::ControllerClient, shutdown_signal: Sender<()>) {
+    pub async fn start(
+        self,
+        controller: crate::controller::ControllerClient,
+        shutdown_signal: Sender<()>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         match self {
             DynSimulator::None => {
                 let _ = std::mem::ManuallyDrop::new(shutdown_signal);
                 let _ = controller;
+                Ok(())
             }
             #[cfg(feature = "simulator")]
             DynSimulator::Static(simulator) => simulator.start(controller, shutdown_signal).await,

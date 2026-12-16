@@ -204,3 +204,139 @@ impl JitClient {
         .map(tonic::Response::into_inner)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{bin, jit};
+    use clap::Parser;
+    use prost::Message;
+
+    #[tokio::test]
+    async fn local_and_remote_clients_preserve_static_and_jit_service_results() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = jit::JitLibrary {
+            gadget_types: vec![jit::JitGadgetType {
+                base: Some(bin::GadgetType {
+                    gtype: 1,
+                    measurements: vec![bin::gadget_type::Measurement::default()],
+                    correction_propagation: Some(crate::misc::bit_matrix::zeros(0, 1)),
+                    readout_propagation: Some(crate::misc::bit_matrix::zeros(0, 1)),
+                    logical_correction: Some(crate::misc::bit_matrix::zeros(0, 0)),
+                    physical_correction: Some(crate::misc::bit_matrix::zeros(0, 1)),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let instruction = jit::JitInstruction {
+            gadget: Some(bin::Gadget {
+                gtype: 1,
+                gid: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for kind in ["static", "jit"] {
+            let path = directory.path().join(kind);
+            let data = if kind == "static" {
+                let mut compiled = source.clone();
+                compiled.program.push(instruction.clone());
+                jit::static_jit_compile(compiled).await.encode_to_vec()
+            } else {
+                source.encode_to_vec()
+            };
+            std::fs::write(&path, data).unwrap();
+            let config = serde_json::json!({"filepath": path}).to_string();
+            let server = crate::server::ServerConfigs::try_parse_from([
+                "server",
+                "--controller",
+                kind,
+                "--controller-config",
+                &config,
+                "--coordinator",
+                "naive",
+                "--coordinator-config",
+                "{\"disable_random_readouts\":true}",
+            ])
+            .unwrap()
+            .build_local()
+            .await;
+            let url = server.bind_grpc("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let local = ControllerClient::Local(server.controller().clone());
+            if kind == "static" {
+                assert!(local.jit_controller().await.is_err());
+            } else {
+                assert!(local.static_controller().await.is_err());
+            }
+            let mut results = Vec::new();
+            for controller in [local, ControllerClient::remote(Endpoint::from_shared(url).unwrap())] {
+                let measurements = Some(crate::util::BitVector { size: 1, data: vec![0] });
+                if kind == "static" {
+                    let mut client = controller.static_controller().await.unwrap();
+                    client.reset().await.unwrap();
+                    let mut readouts = client
+                        .decode_gadgets(Outcomes {
+                            outcomes: measurements.clone(),
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(readouts.iter().map(|readout| readout.gid).collect::<Vec<_>>(), [1]);
+                    client.reset().await.unwrap();
+                    let gathered = client
+                        .decode(Outcomes {
+                            outcomes: measurements,
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap();
+                    assert_ne!(gathered, Readouts::default());
+                    readouts.push(gathered);
+                    results.push(readouts);
+                } else {
+                    let mut client = controller.jit_controller().await.unwrap();
+                    client.reset(ResetRequest::default()).await.unwrap();
+                    let first = client.execute(instruction.clone()).await.unwrap().id;
+                    let mut second_instruction = instruction.clone();
+                    second_instruction.gadget.as_mut().unwrap().gid = 2;
+                    let second = client.execute(second_instruction).await.unwrap().id;
+                    let stats = client.get_memory_stats().await.unwrap();
+                    assert_eq!((stats.gadget_types, stats.jit_gadgets), (1, 2));
+                    let mut decoding = client.duplicate().await.unwrap();
+                    let mut readouts = vec![
+                        decoding
+                            .decode(Outcomes {
+                                gid: first,
+                                outcomes: measurements.clone(),
+                                ..Default::default()
+                            })
+                            .await
+                            .unwrap(),
+                    ];
+                    readouts.extend(
+                        decoding
+                            .batch_decode(BatchOutcomes {
+                                outcomes: vec![Outcomes {
+                                    gid: second,
+                                    outcomes: measurements,
+                                    ..Default::default()
+                                }],
+                            })
+                            .await
+                            .unwrap()
+                            .readouts,
+                    );
+                    assert_eq!(
+                        readouts.iter().map(|readout| readout.gid).collect::<Vec<_>>(),
+                        [first, second]
+                    );
+                    results.push(readouts);
+                }
+            }
+            assert_eq!(results[0], results[1], "{kind} transport changed the reply");
+            server.shutdown().await.unwrap();
+        }
+    }
+}

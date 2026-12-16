@@ -75,7 +75,7 @@ impl DecodedReadouts {
     }
 
     fn with_chunk_words(chunk_words: usize, cpus: Option<Vec<usize>>) -> std::io::Result<Self> {
-        use std::os::unix::fs::FileExt as _;
+        use self::positional_io::FileExt as _;
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "deq-readouts-{}-{}",
@@ -200,7 +200,7 @@ pub(super) struct FinishedReadouts {
 
 impl FinishedReadouts {
     pub(super) fn get(&self, index: usize) -> Result<bool, String> {
-        use std::os::unix::fs::FileExt as _;
+        use self::positional_io::FileExt as _;
         let chunk = index / self.chunk_bits;
         let local = index % self.chunk_bits;
         let resident = chunk
@@ -874,3 +874,41 @@ fn replay(
 #[cfg(all(test, feature = "mwpm"))]
 #[path = "../../../tests/unit/static_replay_test.rs"]
 mod tests;
+
+#[cfg(unix)]
+mod positional_io {
+    pub(super) use std::os::unix::fs::FileExt;
+}
+
+#[cfg(windows)]
+mod positional_io {
+    pub(super) trait FileExt {
+        fn write_all_at(&self, buffer: &[u8], offset: u64) -> std::io::Result<()>;
+        fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> std::io::Result<()>;
+    }
+
+    impl FileExt for std::fs::File {
+        fn write_all_at(&self, mut buffer: &[u8], mut offset: u64) -> std::io::Result<()> {
+            use std::os::windows::fs::FileExt as _;
+            while !buffer.is_empty() {
+                let written = self.seek_write(buffer, offset)?;
+                buffer = &buffer[written..];
+                offset += written as u64;
+            }
+            Ok(())
+        }
+
+        fn read_exact_at(&self, mut buffer: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+            use std::os::windows::fs::FileExt as _;
+            while !buffer.is_empty() {
+                let read = self.seek_read(buffer, offset)?;
+                if read == 0 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                buffer = &mut buffer[read..];
+                offset += read as u64;
+            }
+            Ok(())
+        }
+    }
+}

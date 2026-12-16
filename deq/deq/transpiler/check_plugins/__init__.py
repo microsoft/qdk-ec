@@ -25,6 +25,7 @@ from deqagram import (
     DecoratorArgValue,
     KeywordArg,
 )
+from deq.circuit.metadata import METADATA_DECORATORS
 
 # Re-export layout/frame helpers from jit_transpiler for backward compat.
 from deq.transpiler.jit_transpiler import (
@@ -155,9 +156,9 @@ def _load_builtin(name: str) -> None:
 # ---------------------------------------------------------------------------
 
 # Known decorator names per definition type.
-_KNOWN_GADGET_DECORATORS = frozenset({"GTYPE", "CHECKS", "PRIVATE", "METADATA"})
-_KNOWN_CODE_DECORATORS = frozenset({"PTYPE", "METADATA"})
-_KNOWN_COMPOSE_DECORATORS = frozenset({"GTYPE", "REPROPAGATE", "PRIVATE", "METADATA"})
+_KNOWN_GADGET_DECORATORS = frozenset({"GTYPE", "CHECKS", "PRIVATE"}) | METADATA_DECORATORS
+_KNOWN_CODE_DECORATORS = frozenset({"PTYPE"}) | METADATA_DECORATORS
+_KNOWN_COMPOSE_DECORATORS = frozenset({"GTYPE", "REPROPAGATE", "PRIVATE"}) | METADATA_DECORATORS
 
 
 def warn_unrecognized_decorators(

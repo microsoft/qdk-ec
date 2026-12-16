@@ -57,9 +57,38 @@ static void print_argument(const QodecArgument *a) {
         print_strings(&a->value.string_list.strings);
         printf("]");
         break;
+    case QodecArgumentValue_Group:
+        printf("[");
+        for (size_t i = 0; i < a->value.group.labels.count; ++i) {
+            const QodecBlockLabel *label = &a->value.group.labels.items[i];
+            if (i) printf(" ");
+            if (label->name) {
+                printf("%s", label->name);
+            } else {
+                printf("q%llu", (unsigned long long)label->index);
+            }
+        }
+        printf("]");
+        break;
     default:
         printf("<unknown argument tag %u>", (unsigned)a->value.tag);
         break;
+    }
+}
+
+/* An unmapped choice prints as select{flag=bit}; a mapped one as select[{stripe 0} {stripe 1} ...]. */
+static void print_select_choice(const QodecSelectChoice *choice) {
+    printf(" select%s", choice->per_stripe ? "[" : "");
+    for (size_t p = 0; p < choice->count; ++p) {
+        printf("%s{", p ? " " : "");
+        for (size_t c = choice->offsets[p]; c < choice->offsets[p + 1]; ++c) {
+            printf("%s%s=%u", c == choice->offsets[p] ? "" : " ", choice->constraints[c].flag,
+                   (unsigned)choice->constraints[c].bit);
+        }
+        printf("}");
+    }
+    if (choice->per_stripe) {
+        printf("]");
     }
 }
 
@@ -79,13 +108,8 @@ static void print_program(const QodecCircuit *circuit) {
         for (size_t o = 0; o < call->arguments.count; ++o) {
             print_argument(&call->arguments.items[o]);
         }
-        for (size_t p = 0; p < call->select.count; ++p) {
-            printf(" select{");
-            for (size_t c = call->select.offsets[p]; c < call->select.offsets[p + 1]; ++c) {
-                printf("%s%s=%u", c == call->select.offsets[p] ? "" : " ", call->select.constraints[c].flag,
-                       (unsigned)call->select.constraints[c].bit);
-            }
-            printf("}");
+        for (size_t k = 0; k < call->select.count; ++k) {
+            print_select_choice(&call->select.items[k]);
         }
         printf("\n");
     }

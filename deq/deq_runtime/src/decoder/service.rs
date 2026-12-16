@@ -105,7 +105,24 @@ impl Drop for Decoder {
         for graph in self.loaded.get_mut().values() {
             graph.retired.store(true, Ordering::Release);
         }
-        self.executor.release(self.identity);
+        self.executor.release(self.identity, None);
+    }
+}
+
+/// Retire an unpublished load if its caller leaves after the solver was cached.
+struct PendingLoad<'a> {
+    decoder: &'a Decoder,
+    graph: Option<GraphRef>,
+}
+
+impl Drop for PendingLoad<'_> {
+    fn drop(&mut self) {
+        if let Some(graph) = &self.graph {
+            graph.retired.store(true, Ordering::Release);
+            self.decoder
+                .executor
+                .release(self.decoder.identity, Some(&HashSet::from([graph.source.identity()])));
+        }
     }
 }
 
@@ -190,7 +207,8 @@ impl Decoder {
         // Observable metadata and optional request fields can affect a zero-syndrome correction.
         Ok(bit_vector::is_zero(request.syndrome)
             && request.required_features().is_empty()
-            && !self.features.contains(DecoderFeatures::OBSERVABLES))
+            && !self.features.contains(DecoderFeatures::OBSERVABLES)
+            && self.backend.can_skip_zero_syndrome())
     }
 
     async fn solve(
@@ -309,11 +327,16 @@ impl BlackBoxDecoder for Decoder {
             retired: Arc::new(AtomicBool::new(false)),
             loaded: true,
         };
+        let mut pending = PendingLoad {
+            decoder: self,
+            graph: Some(graph.clone()),
+        };
         // Build the first solver now, so construction errors surface at load.
         let job = self.job(graph.clone(), "decoder_load_job", false);
         self.executor.run(job, |_, _| Ok(())).await?;
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         self.loaded.write().await.insert(handle, graph);
+        pending.graph = None;
         Ok(Response::new(blackbox_decoder::LoadHypergraphResponse { hid: handle }))
     }
 

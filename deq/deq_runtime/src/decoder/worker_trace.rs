@@ -188,7 +188,14 @@ impl WorkerTrace {
         result
     }
 
+    /// Collect thread resources only for explicitly enabled system diagnostics.
     pub(crate) fn resources(&mut self, stage: &'static str) {
+        #[cfg(feature = "cli")]
+        if !crate::misc::fastrace::system_diagnostics_enabled() {
+            return;
+        }
+        #[cfg(all(test, feature = "cli"))]
+        tests::RESOURCE_SAMPLES.with(|samples| samples.set(samples.get() + 1));
         #[cfg(all(feature = "cli", target_os = "linux"))]
         if let Some(active) = &mut self.active {
             // getrusage writes a plain C record and samples only this worker thread.
@@ -199,8 +206,8 @@ impl WorkerTrace {
                     .push((format!("{stage}_resource_error"), std::io::Error::last_os_error().to_string()));
                 return;
             }
-            let user = i128::from(usage.ru_utime.tv_sec) * 1_000_000 + i128::from(usage.ru_utime.tv_usec);
-            let system = i128::from(usage.ru_stime.tv_sec) * 1_000_000 + i128::from(usage.ru_stime.tv_usec);
+            let user = microseconds(usage.ru_utime);
+            let system = microseconds(usage.ru_stime);
             active.properties.extend([
                 (format!("{stage}_thread"), format!("{:?}", std::thread::current().id())),
                 (format!("{stage}_user_us"), user.to_string()),
@@ -214,10 +221,11 @@ impl WorkerTrace {
         #[cfg(not(all(feature = "cli", target_os = "linux")))]
         let _ = stage;
     }
+}
 
-    pub(super) fn finish(self) {
-        drop(self);
-    }
+#[cfg(all(feature = "cli", target_os = "linux"))]
+fn microseconds(time: libc::timeval) -> i128 {
+    i128::from(time.tv_sec) * 1_000_000 + i128::from(time.tv_usec)
 }
 
 impl Drop for WorkerTrace {

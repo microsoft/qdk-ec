@@ -239,6 +239,7 @@ async fn static_simulator_uses_only_standard_rpc_and_stim_measurement_deadlines(
             simulator.start(ControllerClient::remote(endpoint), shutdown),
         )
         .await
+        .unwrap()
         .unwrap();
         receiver.await.unwrap();
         if measured {
@@ -341,7 +342,8 @@ async fn native_static_simulator_derives_timing_from_the_binary_program() {
         let origin = Instant::now();
         simulator
             .start(ControllerClient::Local(DynController::Static(controller)), shutdown)
-            .await;
+            .await
+            .unwrap();
         receiver.await.unwrap();
         assert!(origin.elapsed() >= Duration::from_millis(40));
     }
