@@ -814,3 +814,72 @@ async fn libraries_in_memory_and_programs_streamed_from_files_decode_alike() {
     readouts.sort_by_key(|readout| readout.gid);
     assert_eq!(readouts, expected);
 }
+
+/// A block coordinator with few slots.
+#[cfg(feature = "mwpm")]
+fn block() -> CoordinatorClient {
+    CoordinatorClient::Local(DynCoordinator::Block(Arc::new(
+        crate::coordinator::block_coordinator::BlockCoordinator::new(
+            crate::coordinator::block_coordinator::tests::small_config(0),
+            crate::decoder::DecoderType::BlackBoxMwpm.create(serde_json::json!({"parallel": 2})),
+        ),
+    )))
+}
+
+#[cfg(feature = "mwpm")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_coordinators_decode_libraries_in_memory_and_programs_streamed_from_files() {
+    use crate::coordinator::block_coordinator::tests::chain;
+    const COUNT: u64 = 300;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("chain.deq.bin");
+    std::fs::write(&path, chain(COUNT).encode_to_vec()).unwrap();
+    let indices: Vec<u64> = (0..COUNT).filter(|index| index % 5 == 1).collect();
+    let outcomes = crate::misc::bit_vector::from_sparse_indices(COUNT, &indices);
+    let deliver = |controller: Arc<StaticController>| {
+        let outcomes = outcomes.clone();
+        async move {
+            let mut readouts = Vec::new();
+            for start in (0..COUNT).step_by(7) {
+                let length = (COUNT - start).min(7);
+                readouts = controller
+                    .decode_gadgets(Request::new(coordinator::Outcomes {
+                        outcomes: Some(crate::misc::bit_vector::slice(
+                            &outcomes,
+                            usize::try_from(start).unwrap(),
+                            usize::try_from(length).unwrap(),
+                        )),
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .readouts;
+            }
+            readouts
+        }
+    };
+
+    let in_memory = Arc::new(StaticController::new(serde_json::json!({"filepath": path})));
+    in_memory.start(block()).await;
+    let expected = deliver(Arc::clone(&in_memory)).await;
+    assert_eq!(expected.len(), usize::try_from(COUNT).unwrap());
+    assert!(expected.iter().any(|readout| readout.correction_count > 0));
+
+    let streamed = Arc::new(StaticController::new(
+        serde_json::json!({"filepath": path, "stream_program": true}),
+    ));
+    assert!(streamed.library.program.is_empty());
+    streamed.start(block()).await;
+    assert_eq!(deliver(Arc::clone(&streamed)).await, expected);
+    streamed.reset(Request::new(())).await.unwrap();
+    let subscribed = streamed.subscribe_readouts().await.unwrap();
+    assert!(streamed.subscribe_readouts().await.is_err());
+    assert!(deliver(Arc::clone(&streamed)).await.is_empty());
+    let streams: Vec<_> = subscribed.into_iter().collect();
+    let mut readouts: Vec<_> = futures_util::TryStreamExt::try_collect(futures_util::stream::select_all(streams))
+        .await
+        .unwrap();
+    readouts.sort_by_key(|readout| readout.gid);
+    assert_eq!(readouts, expected);
+}
