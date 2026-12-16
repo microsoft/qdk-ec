@@ -406,7 +406,9 @@ def simulate__ler(
 
         bin_path = os.path.join(out, f"{program}.deq.bin")
         if simulator != "jit-static":
-            deq_bin = static_jit_compiler(jit_library)
+            # The block coordinator prepares one decoder per gadget type, so it
+            # needs the compact library's deduplicated types.
+            deq_bin = static_jit_compiler(jit_library, compact=coordinator == "block")
             with open(bin_path, "wb") as f:
                 f.write(deq_bin.SerializeToString())
             print(f"  Static binary: {bin_path}")
