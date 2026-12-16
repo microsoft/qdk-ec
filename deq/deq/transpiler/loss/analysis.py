@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import stim
+from paulimer import CliffordUnitary, DensePauli
 
 from deqagram import (
     CombinerTarget,
@@ -55,40 +56,38 @@ class LossAnalysisResult:
     input_event_id_by_qubit: dict[int, int]
 
 
-# Image of each stabilizing Pauli under single-qubit Clifford conjugation.
-# Signs matter: a skipped controlled-Pauli gate is trivial only when the lost
-# qubit is the +1 eigenstate of its local Pauli.
-_SINGLE_QUBIT_AXIS_CONJUGATION: dict[str, dict[str, str]] = {
-    "I": {"X": "+X", "Y": "+Y", "Z": "+Z"},
-    "X": {"X": "+X", "Y": "-Y", "Z": "-Z"},
-    "Y": {"X": "-X", "Y": "+Y", "Z": "-Z"},
-    "Z": {"X": "-X", "Y": "-Y", "Z": "+Z"},
-    "H": {"X": "+Z", "Y": "-Y", "Z": "+X"},
-    "S": {"X": "+Y", "Y": "-X", "Z": "+Z"},
-    "S_DAG": {"X": "-Y", "Y": "+X", "Z": "+Z"},
-    "SQRT_X": {"X": "+X", "Y": "+Z", "Z": "-Y"},
-    "SQRT_X_DAG": {"X": "+X", "Y": "-Z", "Z": "+Y"},
+# Single-qubit Cliffords that a SKIP-lost qubit can absorb, keyed by Stim name.
+# Conjugating the lost qubit's stabilizing Pauli by them keeps its sign, which
+# matters: a skipped controlled-Pauli gate is trivial only when the lost qubit
+# is the +1 eigenstate of its local Pauli.
+_SINGLE_QUBIT_CLIFFORDS: dict[str, CliffordUnitary] = {
+    stim_name: CliffordUnitary.from_name(paulimer_name, [0], 1)  # pytestmut: skip[num.shift] -- image_of keeps the one-qubit size of its argument, so extra idle qubits change nothing
+    for stim_name, paulimer_name in {
+        "I": "I",
+        "X": "X",
+        "Y": "Y",
+        "Z": "Z",
+        "H": "Hadamard",
+        "S": "SqrtZ",
+        "S_DAG": "SqrtZInv",
+        "SQRT_X": "SqrtX",
+        "SQRT_X_DAG": "SqrtXInv",
+    }.items()
 }
-
-
-def _conjugate_signed_axis(signed_axis: str, image: dict[str, str]) -> str:
-    signed_image = image[signed_axis[1]]
-    sign = "+" if signed_axis[0] == signed_image[0] else "-"
-    return sign + signed_image[1]
 
 
 @dataclass(frozen=True)
 class _SkipAxisState:
     """SKIP envelope state of one lost qubit since its last re-randomization.
 
-    ``axis`` is the signed Pauli whose +1 eigenstate the lost qubit is taken to
-    be, or ``None`` while it is fully random. ``predecessors`` holds the axes
-    of earlier linked losses that do not share this branch's source Paulis,
-    until the next coupling settles them.
+    ``axis`` is the one-qubit Pauli, with sign, whose +1 eigenstate the lost
+    qubit is taken to be, or ``None`` while it is fully random.
+    ``predecessors`` holds the axes of earlier linked losses that do not share
+    this branch's source Paulis, until the next coupling settles them.
     """
 
-    axis: str | None = None
-    predecessors: tuple[tuple[_PendingLossBranch, str], ...] = ()
+    axis: DensePauli | None = None
+    predecessors: tuple[tuple[_PendingLossBranch, DensePauli], ...] = ()
 
 
 @dataclass
@@ -152,7 +151,7 @@ class _MutableLossAnalysisState(LossAnalysisState):
         probability: float,
         boundary: int,
     ) -> None:
-        predecessors: tuple[tuple[_PendingLossBranch, str], ...] = ()
+        predecessors: tuple[tuple[_PendingLossBranch, DensePauli], ...] = ()
         if len(source_qubits) == 1:
             (qubit,) = source_qubits
             predecessors = self._link_prior_losses_to_new_source(qubit, event_id)
@@ -179,7 +178,7 @@ class _MutableLossAnalysisState(LossAnalysisState):
 
     def _link_prior_losses_to_new_source(
         self, qubit: int, successor_event_id: int
-    ) -> tuple[tuple[_PendingLossBranch, str], ...]:
+    ) -> tuple[tuple[_PendingLossBranch, DensePauli], ...]:
         """Share suffixes only between single-source events on this branch.
 
         Successor links include the whole event, so linking joint sources can
@@ -190,7 +189,7 @@ class _MutableLossAnalysisState(LossAnalysisState):
         """
 
         retained: list[tuple[_PendingLossEvent, _PendingLossBranch]] = []
-        predecessors: list[tuple[_PendingLossBranch, str]] = []
+        predecessors: list[tuple[_PendingLossBranch, DensePauli]] = []
         for event, branch in self.pending.get(qubit, ()):
             if branch.active and len(event.source_qubits) == 1:
                 branch.active = False
@@ -374,17 +373,17 @@ class _MutableLossAnalysisState(LossAnalysisState):
         )
 
     def conjugate_skip_axis(self, qubit: int, gate_name: str) -> None:
-        table = _SINGLE_QUBIT_AXIS_CONJUGATION.get(gate_name)
-        if table is None:
+        clifford = _SINGLE_QUBIT_CLIFFORDS.get(gate_name)
+        if clifford is None:
             raise UnsupportedLossModelError(
                 f"exact SKIP envelope for single-qubit gate {gate_name} is not implemented"
             )
         for _, branch in self.pending.get(qubit, ()):
             axis = branch.skip.axis
             branch.skip = _SkipAxisState(
-                axis=None if axis is None else _conjugate_signed_axis(axis, table),
+                axis=None if axis is None else clifford.image_of(axis),
                 predecessors=tuple(
-                    (predecessor, _conjugate_signed_axis(predecessor_axis, table))
+                    (predecessor, clifford.image_of(predecessor_axis))
                     for predecessor, predecessor_axis in branch.skip.predecessors
                 ),
             )
@@ -394,15 +393,16 @@ class _MutableLossAnalysisState(LossAnalysisState):
     ) -> None:
         if axis not in {"X", "Y", "Z"}:
             raise ValueError(f"unsupported SKIP axis {axis!r}")
-        signed_axis = "+" + axis
+        coupling_axis = DensePauli(axis)
         insertion = PauliInsertion(boundary=boundary, qubit=qubit)
         for _, branch in self.pending.get(qubit, ()):
-            if branch.skip.axis not in (None, signed_axis):
+            tracked_axis = branch.skip.axis
+            if tracked_axis is not None and tracked_axis != coupling_axis:
                 branch.continuation_pauli_insertions.add(insertion)
             for predecessor, predecessor_axis in branch.skip.predecessors:
-                if predecessor_axis != signed_axis:
+                if predecessor_axis != coupling_axis:
                     predecessor.continuation_pauli_insertions.add(insertion)
-            branch.skip = _SkipAxisState(axis=signed_axis)
+            branch.skip = _SkipAxisState(axis=coupling_axis)
 
     def finish(self, measurement_count: int) -> LossEventGraph:
         return build_loss_event_graph(
