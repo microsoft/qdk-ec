@@ -539,7 +539,7 @@ impl Shot {
     /// executed gadget they complete, up to `limit` gadgets, after each
     /// executed measurement-free gadget. Each request is sliced as it is
     /// taken, so the first go out before the last are sliced.
-    fn ready_gadgets(&mut self, limit: Option<usize>) -> ReadyGadgets {
+    fn ready_gadgets(&mut self, limit: Option<usize>) -> impl Iterator<Item = coordinator::Outcomes> + Send + use<> {
         let mut ready = Vec::new();
         let mut offset = 0;
         let available = usize::try_from(self.outcomes.size).unwrap();
@@ -570,12 +570,16 @@ impl Shot {
             let rest = window(bits, offset, available - offset);
             std::mem::replace(bits, rest)
         };
-        ReadyGadgets {
-            ready: ready.into_iter(),
-            outcomes: split(&mut self.outcomes),
-            loss_mask: self.loss_mask.as_mut().map(split),
-            seed: self.decoder_seed.flatten(),
-        }
+        let outcomes = split(&mut self.outcomes);
+        let loss_mask = self.loss_mask.as_mut().map(split);
+        let seed = self.decoder_seed.flatten();
+        ready.into_iter().map(move |(index, start, length)| coordinator::Outcomes {
+            gid: u64::try_from(index + 1).unwrap(),
+            outcomes: Some(window(&outcomes, start, length)),
+            modifiers: vec![],
+            loss_mask: loss_mask.as_ref().map(|mask| window(mask, start, length)),
+            decoder_seed: seed,
+        })
     }
 }
 
@@ -586,32 +590,6 @@ fn window(source: &BitVector, start: usize, length: usize) -> BitVector {
         BitVector::default()
     } else {
         bit_vector::slice(source, start, length)
-    }
-}
-
-/// The decode requests of gadgets whose measurements were received, each
-/// `(index, start, length)` in the measurements received.
-#[cfg(feature = "cli")]
-struct ReadyGadgets {
-    ready: std::vec::IntoIter<(usize, usize, usize)>,
-    outcomes: BitVector,
-    loss_mask: Option<BitVector>,
-    seed: Option<u64>,
-}
-
-#[cfg(feature = "cli")]
-impl Iterator for ReadyGadgets {
-    type Item = coordinator::Outcomes;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let (index, start, length) = self.ready.next()?;
-        Some(coordinator::Outcomes {
-            gid: u64::try_from(index + 1).unwrap(),
-            outcomes: Some(window(&self.outcomes, start, length)),
-            modifiers: vec![],
-            loss_mask: self.loss_mask.as_ref().map(|mask| window(mask, start, length)),
-            decoder_seed: self.seed,
-        })
     }
 }
 
@@ -647,7 +625,7 @@ impl StaticController {
         &self,
         coordinator: &CoordinatorClient,
         shot: &mut Shot,
-        requests: ReadyGadgets,
+        requests: impl Iterator<Item = coordinator::Outcomes> + Send,
     ) -> Result<(), Status> {
         use futures_util::StreamExt as _;
         let batch_size = self.config.decode_task_batch_size;
