@@ -37,7 +37,7 @@ pub struct BatchDecodeError {
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BatchReadouts {
-    /// readouts in the same order as the input outcomes (default Readouts on failure)
+    /// Successful readouts in input order. On failure, failed entries are omitted.
     #[prost(message, repeated, tag = "1")]
     pub readouts: ::prost::alloc::vec::Vec<super::super::coordinator::Readouts>,
     /// per-item decode failures indexed into the input outcomes
@@ -291,7 +291,9 @@ pub mod jit_controller_client {
         /// decode multiple gadgets concurrently. All decode operations run in
         /// parallel, which is critical for window decoding where earlier decodes may
         /// depend on later ones. Returns readouts in the same order as the input
-        /// outcomes.
+        /// outcomes. If a decode fails, the RPC returns a non-OK status. Its details
+        /// contain a serialized BatchReadouts, with errors identifying failed entries.
+        /// Cancellation or an inactive controller can return a status without details.
         pub async fn batch_decode(
             &mut self,
             request: impl tonic::IntoRequest<super::BatchOutcomes>,
@@ -441,7 +443,9 @@ pub mod jit_controller_server {
         /// decode multiple gadgets concurrently. All decode operations run in
         /// parallel, which is critical for window decoding where earlier decodes may
         /// depend on later ones. Returns readouts in the same order as the input
-        /// outcomes.
+        /// outcomes. If a decode fails, the RPC returns a non-OK status. Its details
+        /// contain a serialized BatchReadouts, with errors identifying failed entries.
+        /// Cancellation or an inactive controller can return a status without details.
         async fn batch_decode(
             &self,
             request: tonic::Request<super::BatchOutcomes>,
