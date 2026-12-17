@@ -568,6 +568,13 @@ def test_typed_builders_reject_booleans_and_lists_in_selectors(bad_selector: Any
         _ = inputs[0].x[bad_selector]
 
 
+def test_typed_builder_rejects_zero_slice_step_before_parsing() -> None:
+    from qodec.gadgets import circuit
+
+    with pytest.raises(ValueError, match="slice step must be positive, got 0"):
+        _ = circuit.readouts[0:2:0]
+
+
 @pytest.mark.parametrize("bad_value", [
     -1,
     slice(None, 2),
