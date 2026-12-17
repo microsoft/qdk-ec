@@ -55,6 +55,22 @@ fn solve_plan_reports_dependent_constraints() {
     assert_eq!(dependency, vec![0, 1, 2]);
 }
 
+#[test]
+fn solve_plan_pivots_on_the_sparsest_constraint() {
+    let plan = SolvePlan::new(2, &[vec![0, 1], vec![1]]);
+    assert!(
+        matches!(plan.steps[..], [SolveStep::General, SolveStep::Constraint(1)]),
+        "{:?}",
+        plan.steps
+    );
+}
+
+#[test]
+fn sparse_row_parities_add_their_columns_modulo_two() {
+    let rows = SparseRows::new(Some(&matrix(2, 3, &[(0, 0), (0, 2), (1, 1), (1, 2)])), 2, 3, "rows").unwrap();
+    assert_eq!([rows.row_parity(0, &[1, 0, 1]), rows.row_parity(1, &[1, 0, 1])], [0, 1]);
+}
+
 fn assertion_metadata(rows: Vec<(Vec<f64>, bool)>) -> Vec<u8> {
     assertion_struct(rows).encode_to_vec()
 }
@@ -101,10 +117,32 @@ fn assertions_are_parsed_by_pivot() {
         (vec![(vec![], true)], "contradict"),
         (vec![(vec![4.0], true)], "not produced by this gadget"),
         (vec![(vec![0.0], true), (vec![0.0], false)], "more than one assertion"),
+        (vec![(vec![0.0, 0.0], true)], "distinct"),
     ] {
         let error = parse_assertions(&assertion_metadata(rows), 0, 1).unwrap_err();
         assert!(error.contains(message), "{error}");
     }
+    let repeated_other = parse_assertions(&assertion_metadata(vec![(vec![1.0, 1.0, 5.0], true)]), 5, 1).unwrap_err();
+    assert!(repeated_other.contains("distinct"), "{repeated_other}");
+}
+
+#[test]
+fn assertion_readouts_must_be_nonnegative_integers() {
+    assert_eq!(
+        assertion_rows(&assertion_struct(vec![(vec![3.0], true)])).unwrap(),
+        vec![(vec![3], true)]
+    );
+    for readout in [-1.0, 0.5] {
+        let error = assertion_rows(&assertion_struct(vec![(vec![readout], true)])).unwrap_err();
+        assert_eq!(error, "assertion readouts must be nonnegative integers");
+    }
+}
+
+#[test]
+fn metadata_without_assertions_is_not_decoded() {
+    let not_a_struct = [0x08, 0x01].repeat(ASSERTIONS_KEY.len());
+    assert!(prost_types::Struct::decode(not_a_struct.as_slice()).is_err());
+    assert!(parse_assertions(&not_a_struct, 0, 1).unwrap().is_empty());
 }
 
 fn library_with_program(gids: impl IntoIterator<Item = u64>) -> jit::JitLibrary {
@@ -193,6 +231,19 @@ fn word_writes_match_bitwise_writes_at_every_alignment() {
     let written: Vec<u8> = (0..expected.len()).map(|bit| buffer[bit / 8] >> (bit % 8) & 1).collect();
     assert_eq!(written, expected);
     assert_eq!(buffer.len(), expected.len().div_ceil(8));
+}
+
+#[test]
+fn bit_writer_writes_through_in_mebibyte_blocks() {
+    const BUFFER: usize = BitWriter::<Vec<u8>>::BUFFER;
+    let mut buffer = vec![];
+    let mut writer = BitWriter::new(&mut buffer);
+    writer.write_words(&[u64::MAX], 64).unwrap();
+    assert!(writer.writer.is_empty());
+    writer.write_words(&vec![u64::MAX; BUFFER / 8], BUFFER * 8).unwrap();
+    assert_eq!(writer.writer.len(), BUFFER);
+    assert_eq!(writer.finish().unwrap(), (BUFFER + 8) as u64);
+    assert_eq!(buffer, vec![0xff; BUFFER + 8]);
 }
 
 #[test]
@@ -1111,6 +1162,294 @@ fn samples_of_independent_shots_differ() {
     let (_, shots) = sample(&library, &options(0, 3, 1));
     assert_ne!(shots[0], shots[1]);
     assert_ne!(shots[1], shots[2]);
+}
+
+/// One gadget sampled by [`ShotState::process`].
+#[derive(Debug, PartialEq, Eq)]
+struct Processed {
+    measured: Vec<u8>,
+    /// `(virtual values, observables)` of each output port.
+    outputs: Vec<(Vec<u8>, Vec<u8>)>,
+    readouts: Vec<u8>,
+}
+
+/// Sample one gadget of `gadget_type` with a fixed gauge. Input `i` is the
+/// port `(virtual values, observables)` of gid `100 + i`, and its readouts
+/// start at `first_readout`.
+fn process_gadget(
+    gadget_type: &jit::JitGadgetType,
+    metadata: Option<prost_types::Struct>,
+    inputs: &[(&[u8], &[u8])],
+    first_readout: u64,
+) -> Result<Processed> {
+    let library = SamplerLibrary::new(std::slice::from_ref(gadget_type), &sampler_library().port_types)?;
+    let base = gadget_type.base.as_ref().unwrap();
+    let ports = PortStore::new();
+    for (source, &(virtual_values, observables)) in (100..).zip(inputs) {
+        let state = PortState {
+            virtual_values: PackedBits::pack(virtual_values.iter().copied()),
+            observables: PackedBits::pack(observables.iter().copied()),
+        };
+        ports.insert((source, 0), state);
+    }
+    let readouts = ReadoutStore::new();
+    let readout_count = base.readouts.len() as u64;
+    readouts.reserve(first_readout + readout_count)?;
+    let state = ShotState {
+        library: &library,
+        shot_seed: 0,
+        fixed_gauge: true,
+        ports: &ports,
+        readouts: &readouts,
+        errors: std::sync::atomic::AtomicU64::new(0),
+    };
+    let mut instruction = gadget(base.gtype, 1, &(100..100 + inputs.len() as u64).collect::<Vec<_>>());
+    instruction.gadget.as_mut().unwrap().metadata = metadata;
+    let job = GadgetJob {
+        bytes: instruction.encode_to_vec(),
+        position: 0,
+        gid: 1,
+        first_readout,
+        remote_readouts: vec![],
+    };
+    let mut scratch = Scratch::default();
+    let bits = state.process(&job, &mut scratch)?;
+    let unpack = |bits: &PackedBits| {
+        let mut values = vec![];
+        bits.unpack_into(&mut values);
+        values
+    };
+    Ok(Processed {
+        measured: (0..bits)
+            .map(|bit| (scratch.words[bit / 64] >> (bit % 64) & 1) as u8)
+            .collect(),
+        outputs: (0..base.outputs.len() as u64)
+            .map(|port| {
+                let state = ports.take((1, port)).unwrap();
+                (unpack(&state.virtual_values), unpack(&state.observables))
+            })
+            .collect(),
+        readouts: (0..readout_count)
+            .map(|readout| readouts.get(first_readout + readout))
+            .collect(),
+    })
+}
+
+fn process_type(name: &str, measurements: usize, readouts: &[u64], inputs: usize, outputs: usize) -> jit::JitGadgetType {
+    jit::JitGadgetType {
+        base: Some(bin::GadgetType {
+            gtype: 20,
+            name: name.into(),
+            measurements: vec![gadget_type::Measurement::default(); measurements],
+            readouts: readouts
+                .iter()
+                .map(|&measurement| gadget_type::Readout {
+                    measurement_indices: vec![measurement],
+                    ..Default::default()
+                })
+                .collect(),
+            inputs: vec![port(1); inputs],
+            outputs: vec![port(1); outputs],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn certain_error(
+    finished_checks: Vec<u64>,
+    unfinished_checks: Vec<u64>,
+    readout_flips: Vec<u64>,
+    residual: Vec<u64>,
+) -> jit_gadget_type::Error {
+    jit_gadget_type::Error {
+        base: Some(error_model_type::Error {
+            probability: 1.0,
+            readout_flips,
+            residual,
+            ..Default::default()
+        }),
+        finished_checks,
+        unfinished_checks,
+    }
+}
+
+#[test]
+fn finished_checks_add_input_stabilizers_and_errors_modulo_two() {
+    let parity = jit::JitGadgetType {
+        finished_checks: vec![
+            check(vec![incoming(0, 0), incoming(0, 1), local(0)]),
+            flipped(check(vec![local(1)]), true),
+        ],
+        errors: vec![certain_error(vec![1], vec![], vec![], vec![])],
+        ..process_type("parity", 2, &[], 1, 0)
+    };
+    let processed = process_gadget(&parity, None, &[(&[1, 1], &[0, 0])], 0).unwrap();
+    assert_eq!(processed.measured, [0, 0]);
+}
+
+#[test]
+fn errors_flip_unfinished_checks_readouts_and_residuals_modulo_two() {
+    let flips = jit::JitGadgetType {
+        unfinished_checks: vec![check(vec![]), check(vec![])],
+        errors: vec![
+            certain_error(vec![], vec![0], vec![0], vec![0]),
+            certain_error(vec![], vec![0], vec![0], vec![0]),
+            certain_error(vec![], vec![1], vec![1], vec![1]),
+        ],
+        ..process_type("flips", 2, &[0, 1], 0, 1)
+    };
+    assert_eq!(
+        process_gadget(&flips, None, &[], 0).unwrap(),
+        Processed {
+            measured: vec![0, 1],
+            outputs: vec![(vec![0, 1], vec![0, 1])],
+            readouts: vec![0, 0],
+        }
+    );
+}
+
+#[test]
+fn readout_constraints_add_values_flips_and_propagated_observables() {
+    let mut readouts = jit::JitGadgetType {
+        errors: vec![certain_error(vec![], vec![], vec![0], vec![])],
+        ..process_type("readouts", 2, &[0, 1], 1, 0)
+    };
+    readouts.base.as_mut().unwrap().readout_propagation = Some(matrix(2, 3, &[(1, 2)]));
+    let asserted = assertion_struct(vec![(vec![5.0], true), (vec![6.0], true)]);
+    assert_eq!(
+        process_gadget(&readouts, Some(asserted), &[(&[0, 0], &[0, 0])], 5).unwrap(),
+        Processed {
+            measured: vec![0, 0],
+            outputs: vec![],
+            readouts: vec![1, 1],
+        }
+    );
+}
+
+#[test]
+fn each_output_port_gets_its_own_checks_and_observables() {
+    let mut fan_out = jit::JitGadgetType {
+        finished_checks: vec![flipped(check(vec![local(0)]), true), flipped(check(vec![local(1)]), true)],
+        unfinished_checks: vec![
+            check(vec![local(0), local(1)]),
+            check(vec![incoming(0, 0), incoming(0, 1)]),
+            flipped(check(vec![]), true),
+            flipped(check(vec![]), true),
+        ],
+        errors: vec![certain_error(vec![], vec![], vec![], vec![2])],
+        ..process_type("fan_out", 2, &[], 1, 2)
+    };
+    fan_out.base.as_mut().unwrap().correction_propagation = Some(matrix(4, 3, &[(2, 2), (3, 2)]));
+    assert_eq!(
+        process_gadget(&fan_out, None, &[(&[1, 1], &[0, 0])], 0).unwrap(),
+        Processed {
+            measured: vec![1, 1],
+            outputs: vec![(vec![0, 0], vec![0, 0]), (vec![1, 1], vec![0, 1])],
+            readouts: vec![],
+        }
+    );
+}
+
+#[test]
+fn solved_measurements_add_constraints_modulo_two() {
+    let eliminated = jit::JitGadgetType {
+        finished_checks: vec![
+            flipped(check(vec![local(0), local(1)]), true),
+            flipped(check(vec![local(1)]), true),
+        ],
+        ..process_type("eliminated", 2, &[], 0, 0)
+    };
+    assert_eq!(process_gadget(&eliminated, None, &[], 0).unwrap().measured, [0, 1]);
+    let redundant = jit::JitGadgetType {
+        finished_checks: vec![flipped(check(vec![local(0)]), true), flipped(check(vec![local(0)]), true)],
+        ..process_type("redundant", 1, &[], 0, 0)
+    };
+    assert_eq!(process_gadget(&redundant, None, &[], 0).unwrap().measured, [1]);
+}
+
+#[test]
+fn inputs_with_too_few_observables_are_rejected() {
+    let idle = gadget_type_mut(&mut sampler_library(), IDLE).clone();
+    let error = process_gadget(&idle, None, &[(&[0, 0], &[0])], 0).err().unwrap().to_string();
+    assert!(error.contains("connected port types differ"), "{error}");
+}
+
+fn dispatcher(position: u64, outputs: &[((u64, u64), u64)]) -> Dispatcher {
+    Dispatcher {
+        outputs: outputs.iter().copied().collect(),
+        retained: HashMap::new(),
+        position,
+        readouts: 0,
+        prerequisites: vec![],
+        remote_readouts: vec![],
+        ready: vec![],
+    }
+}
+
+/// Dispatch `instruction` once gadgets before `written` are written, and
+/// return whether it was dispatched and the gadgets waiting for gadget `written`.
+fn dispatch_after(
+    dispatcher: &mut Dispatcher,
+    instruction: &jit::JitInstruction,
+    written: u64,
+    failed: bool,
+) -> (bool, Vec<u64>) {
+    let library = sampler_library();
+    let library = SamplerLibrary::new(&library.gadget_types, &library.port_types).unwrap();
+    let ports = PortStore::new();
+    let readouts = ReadoutStore::new();
+    let state = ShotState {
+        library: &library,
+        shot_seed: 0,
+        fixed_gauge: false,
+        ports: &ports,
+        readouts: &readouts,
+        errors: std::sync::atomic::AtomicU64::new(0),
+    };
+    let slots: Vec<Slot> = (0..WINDOW).map(|_| Slot::default()).collect();
+    let schedule = Schedule {
+        state: &state,
+        slots: &slots,
+        written: std::sync::atomic::AtomicU64::new(written),
+        failed: std::sync::atomic::AtomicBool::new(failed),
+        error: std::sync::Mutex::new(None),
+    };
+    let data = instruction.encode_to_vec();
+    let mut batch = Batch {
+        ends: vec![data.len()],
+        data: vec![],
+        headers: vec![],
+        connectors: vec![],
+        remote_readouts: vec![],
+    };
+    batch
+        .headers
+        .push(scan_header(&data, &mut batch.connectors, &mut batch.remote_readouts).unwrap());
+    batch.data = data;
+    let dispatched = rayon::in_place_scope_fifo(|scope| dispatcher.dispatch(&schedule, scope, &batch, 0)).unwrap();
+    let dependents = std::mem::take(&mut schedule.slot(written).state.lock().unwrap().dependents);
+    (dispatched, dependents)
+}
+
+#[test]
+fn dispatch_waits_until_the_slot_it_reuses_is_written() {
+    let window = WINDOW as u64;
+    let prepare = gadget(PREPARE, 1, &[]);
+    assert!(dispatch_after(&mut dispatcher(window - 1, &[]), &prepare, 0, true).0);
+    assert!(!dispatch_after(&mut dispatcher(window, &[]), &prepare, 0, true).0);
+    assert!(dispatch_after(&mut dispatcher(window, &[]), &prepare, 1, true).0);
+}
+
+#[test]
+fn dispatched_gadgets_wait_only_for_unwritten_producers() {
+    let idle = gadget(IDLE, 6, &[50]);
+    let mut waiting = dispatcher(5, &[((50, 0), 3)]);
+    assert_eq!(dispatch_after(&mut waiting, &idle, 3, false), (true, vec![5]));
+    assert!(waiting.ready.is_empty());
+    let mut ready = dispatcher(5, &[((50, 0), 2)]);
+    assert_eq!(dispatch_after(&mut ready, &idle, 3, false), (true, vec![]));
+    assert_eq!(ready.ready, [5]);
 }
 
 #[test]
