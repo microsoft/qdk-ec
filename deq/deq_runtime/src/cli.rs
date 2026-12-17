@@ -176,5 +176,8 @@ mod tests {
         assert!(!document["frontend_cpus"].as_str().unwrap().is_empty());
         assert_eq!(document["environment"]["TOKIO_WORKER_THREADS"], "2");
         assert!(!document["decoder_config"]["pools"].as_array().unwrap().is_empty());
+        let coordinator = &document["coordinator_config"];
+        assert_eq!(coordinator["cpus"], document["frontend_cpus"]);
+        assert!(coordinator["worker_threads"].as_u64().unwrap() > 0);
     }
 }

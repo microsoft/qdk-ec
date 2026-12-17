@@ -5,7 +5,7 @@
 //! A window that needs the decoder returns a [`PendingDecode`] rather than
 //! waiting for it, so CPU workers never block on a solver.
 
-use super::constants::WINDOW;
+use super::constants::{WINDOW, task};
 use super::frame::FrameType;
 use super::slots::{ResolvedWindow, Slots};
 use super::types::CompiledCheckType;
@@ -77,7 +77,7 @@ pub(super) struct PendingDecode {
 impl PendingDecode {
     /// The window task this decode completes.
     pub(super) fn task(&self) -> usize {
-        3 * self.slot + WINDOW
+        task(self.slot, WINDOW)
     }
 
     pub(super) fn problem(&self) -> blackbox_decoder::LoadedDecodingProblem {
@@ -218,11 +218,11 @@ fn single_syndrome(kind: &CompiledCheckType, bases: &[usize], raw_byte: &impl Fn
     for (row, (&end, &flipped)) in kind.row_ends.iter().zip(&kind.bias).enumerate() {
         let end = end as usize;
         let value = kind.terms[start..end].iter().fold(u8::from(flipped), |value, &term| {
-            value ^ (local[term as usize / 8] >> (7 - term % 8))
+            value ^ (local[term as usize / 8] >> (7 - (term & 7)))
         });
         start = end;
         if value & 1 != 0 {
-            syndrome.bits[row / 8] |= 0x80 >> (row % 8);
+            syndrome.bits[row / 8] |= 0x80 >> (row & 7);
             syndrome.count += 1;
         }
     }
@@ -274,7 +274,7 @@ fn lane_syndromes<L: Lane>(kind: &CompiledCheckType, bases: &[&[usize]], raw_byt
         let mut value = (value & used).into_u64();
         while value != 0 {
             let syndrome = &mut syndromes[value.trailing_zeros() as usize];
-            syndrome.bits[row / 8] |= 0x80 >> (row % 8);
+            syndrome.bits[row / 8] |= 0x80 >> (row & 7);
             syndrome.count += 1;
             value &= value - 1;
         }
@@ -342,7 +342,7 @@ pub(super) fn window(slots: &Slots, slot: usize, seed: Option<u64>) -> Result<Op
         let check = slots.gadget(check_slot)?;
         if let Some(source) = check.syndrome.get() {
             for bit in 0..check.check_plan.kind.row_ends.len() {
-                if source.bits[bit / 8] & (0x80 >> (bit % 8)) != 0 {
+                if source.bits[bit / 8] & (0x80 >> (bit & 7)) != 0 {
                     bit_vector::flip_bit(&mut syndrome, u64::try_from(template.starts[local] + bit).unwrap());
                 }
             }

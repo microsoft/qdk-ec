@@ -74,6 +74,7 @@ pub(super) struct ShotConfig {
 }
 
 /// State shared by one shot's threads.
+#[derive(Default)]
 pub(super) struct ShotState {
     pub cancelled: AtomicBool,
     error: Mutex<Option<String>>,
@@ -225,13 +226,7 @@ impl Shot {
         slots: Arc<Slots>,
     ) -> Result<Self, String> {
         let runtime = tokio::runtime::Handle::current();
-        let state = Arc::new(ShotState {
-            cancelled: AtomicBool::new(false),
-            error: Mutex::new(None),
-            executed: AtomicUsize::new(0),
-            finished: AtomicBool::new(false),
-            owner: OnceLock::new(),
-        });
+        let state = Arc::new(ShotState::default());
         let (entry_sender, entries) = mpsc::channel();
         let (program_sender, program) = mpsc::channel();
         let (input_sender, inputs) = mpsc::channel();

@@ -84,7 +84,7 @@ impl Executor {
         let mut jobs = self.queue.jobs.lock().unwrap();
         jobs.jobs.push_back(Box::new(job));
         self.queue.queued.fetch_add(1, Ordering::Release);
-        if jobs.sleeping > 0 {
+        if jobs.sleeping != 0 {
             self.queue.available.notify_one();
         }
     }
@@ -128,5 +128,45 @@ impl Drop for Executor {
                 let _ = worker.join();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sleeping(queue: &Queue) -> usize {
+        queue.jobs.lock().unwrap().sleeping
+    }
+
+    fn wait_until(condition: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn sleeping_workers_are_counted_while_they_wait_and_dropping_joins_them() {
+        let executor = Executor::new(1, Placement::Inherit, Duration::ZERO).unwrap();
+        let queue = Arc::clone(&executor.queue);
+        wait_until(|| sleeping(&queue) == 1);
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let (started, running) = std::sync::mpsc::channel();
+        executor.spawn({
+            let queue = Arc::clone(&queue);
+            move || {
+                started.send(sleeping(&queue)).unwrap();
+                blocked.recv().unwrap();
+            }
+        });
+        assert_eq!(running.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+        let dropping = std::thread::spawn(move || drop(executor));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!dropping.is_finished(), "dropping waits for the running job");
+        release.send(()).unwrap();
+        dropping.join().unwrap();
+        assert_eq!(Arc::strong_count(&queue), 1, "dropping joins every worker");
     }
 }

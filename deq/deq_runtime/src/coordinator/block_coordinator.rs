@@ -335,7 +335,6 @@ impl Coordinator for BlockCoordinator {
             .as_ref()
             .map_or(0, |shot| u64::try_from(shot.executed()).unwrap());
         Ok(Response::new(coordinator::MemoryStats {
-            automatic_collection: false,
             persistent_decoder: true,
             gadgets: count,
             check_models: count,

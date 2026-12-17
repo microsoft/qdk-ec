@@ -286,6 +286,74 @@ async fn run_paced(
     Ok(readouts)
 }
 
+/// `chain(count)` with a leading measurement in each gadget that no check or
+/// readout reads. Later gadgets' checks reach both their measurements through
+/// remote gadgets, with a measurement bias: the previous gadget through the
+/// input port, and the gadget itself back through that gadget's output.
+fn padded_chain(count: u64) -> bin::Library {
+    use bin::check_model_type::{RemoteGadget, RemoteMeasurement, remote_gadget::Port};
+    let mut input = chain(count);
+    for kind in &mut input.gadget_types {
+        kind.measurements.insert(0, bin::gadget_type::Measurement::default());
+        kind.physical_correction = Some(zeros(1, 2));
+        for readout in &mut kind.readouts {
+            for index in &mut readout.measurement_indices {
+                *index += 1;
+            }
+        }
+    }
+    for kind in &mut input.check_model_types {
+        if kind.remote_gadgets.is_empty() {
+            kind.checks[0].measurements[0].measurement_index += 1;
+            continue;
+        }
+        kind.remote_gadgets = vec![
+            RemoteGadget {
+                port: Some(Port::Input(0)),
+                measurement_bias: 1,
+                ..Default::default()
+            },
+            RemoteGadget {
+                previous_remote_gadget: Some(0),
+                port: Some(Port::Output(0)),
+                measurement_bias: 1,
+                ..Default::default()
+            },
+        ];
+        kind.checks[0].measurements = [1, 0]
+            .map(|remote| RemoteMeasurement {
+                remote_gadget: Some(remote),
+                measurement_index: 0,
+            })
+            .to_vec();
+    }
+    input
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checks_and_readouts_read_measurements_past_the_start_of_their_gadgets() {
+    const COUNT: u64 = 20;
+    let faults = [3, 4, 11];
+    let plain = chain(COUNT);
+    let padded = padded_chain(COUNT);
+    let reference = coordinator();
+    reference.load_library(Request::new(types(&plain))).await.unwrap();
+    let expected = run_shot(&reference, &plain, &from_sparse_indices(COUNT, &faults))
+        .await
+        .unwrap();
+    reference.cancel_pending().await;
+    let shifted = coordinator();
+    shifted.load_library(Request::new(types(&padded))).await.unwrap();
+    let pads = (0..COUNT).map(|gadget| 2 * gadget);
+    let mut indices: Vec<u64> = pads.chain(faults.iter().map(|&fault| 2 * fault + 1)).collect();
+    indices.sort_unstable();
+    let actual = run_shot(&shifted, &padded, &from_sparse_indices(2 * COUNT, &indices))
+        .await
+        .unwrap();
+    assert_eq!(actual, expected);
+    shifted.cancel_pending().await;
+}
+
 /// A chain of `count` gadgets whose errors also flip the next gadget's check.
 fn forward_chain(count: u64) -> bin::Library {
     let mut input = chain(count);
@@ -450,6 +518,53 @@ async fn reset_cancels_a_running_shot_and_isolates_its_queued_work() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resets_keep_the_library_and_reuse_only_cleared_slots() {
+    let coordinator = coordinator();
+    let input = library();
+    coordinator.load_library(Request::new(types(&input))).await.unwrap();
+    for flags in [
+        coordinator::ResetRequest {
+            reset_library: true,
+            ..Default::default()
+        },
+        coordinator::ResetRequest {
+            reset_decoder_service: true,
+            ..Default::default()
+        },
+    ] {
+        let error = coordinator.reset(Request::new(flags)).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    }
+    let slots = || Arc::clone(coordinator.slots.lock().unwrap().as_ref().unwrap());
+    let stats = || async { coordinator.get_memory_stats(Request::new(())).await.unwrap().into_inner() };
+    assert_eq!(stats().await.gadgets, 0);
+    let outcomes = from_sparse_indices(3, &[1]);
+    let expected = run_shot(&coordinator, &input, &outcomes).await.unwrap();
+    let executed = stats().await;
+    assert!(executed.persistent_decoder && !executed.automatic_collection);
+    let counts = [
+        executed.gadgets,
+        executed.check_models,
+        executed.error_models,
+        executed.frame_gadgets,
+    ];
+    assert_eq!(counts, [3; 4]);
+    let unloaded = coordinator
+        .unload(Request::new(coordinator::UnloadLibrary::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(unloaded.code(), tonic::Code::Unimplemented);
+    let first = slots();
+    assert_eq!(run_shot(&coordinator, &input, &outcomes).await.unwrap(), expected);
+    assert!(Arc::ptr_eq(&first, &slots()), "a reset reuses the cleared slots");
+    coordinator.cancel_pending().await;
+    assert!(first.claim(), "a stopped shot leaves its slots clean");
+    assert_eq!(run_shot(&coordinator, &input, &outcomes).await.unwrap(), expected);
+    assert!(!Arc::ptr_eq(&first, &slots()), "slots claimed elsewhere are not shared");
+    coordinator.cancel_pending().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn immutable_frames_correct_each_single_fault_and_reset_without_recompilation() {
     let coordinator = coordinator();
     let input = library();
@@ -529,6 +644,40 @@ async fn a_blocked_decode_leaves_cpu_workers_free_for_other_windows() {
     blocker.release();
     let readouts = shot.await.unwrap().unwrap();
     assert_eq!(readouts.iter().map(|value| value.correction_count).sum::<u64>(), 2);
+    coordinator.cancel_pending().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decodes_carry_the_shot_decoder_seed() {
+    let input = library();
+    let mock = Arc::new(crate::decoder::mock_decoder::MockDecoder::new());
+    let coordinator = BlockCoordinator::new(small_config(0), crate::decoder::DynDecoder::Mock(Arc::clone(&mock)));
+    coordinator.load_library(Request::new(types(&input))).await.unwrap();
+    execute_all(&coordinator, &input).await.unwrap();
+    let outcomes = gadget_outcomes(&input, &from_sparse_indices(3, &[1, 2]))
+        .into_iter()
+        .map(|request| coordinator::Outcomes {
+            decoder_seed: Some(7),
+            ..request
+        })
+        .collect();
+    let stream = coordinator
+        .decode_batch(Request::new(coordinator::OutcomesBatch { outcomes }))
+        .await
+        .unwrap()
+        .into_inner();
+    // The mock's empty corrections fail the shot; only the decoder calls matter here.
+    let _ = collect(stream).await;
+    let seeds: Vec<_> = mock
+        .state
+        .read()
+        .await
+        .decode_loaded_calls
+        .iter()
+        .map(|call| call.decoder_seed)
+        .collect();
+    assert!(!seeds.is_empty());
+    assert!(seeds.iter().all(|&seed| seed == Some(7)), "{seeds:?}");
     coordinator.cancel_pending().await;
 }
 
@@ -651,6 +800,16 @@ fn repeated_error_effects_do_not_expand_instance_binding_storage() {
     for (length, capacity) in super::planner::error_supports(input).unwrap() {
         assert_eq!(length, 1);
         assert!(capacity <= 4);
+    }
+}
+
+#[test]
+fn readout_histories_cover_the_lookback_and_every_live_readout() {
+    for (slots, readouts) in [(1, 0), (3, 5), (1 << 10, 1 << 10)] {
+        let required = super::constants::READOUT_LOOKBACK + slots * readouts;
+        let history = super::readout_history(slots, readouts);
+        assert!(history.is_power_of_two(), "{slots} slots of {readouts}");
+        assert!((required..2 * required).contains(&history), "{slots} slots of {readouts}");
     }
 }
 

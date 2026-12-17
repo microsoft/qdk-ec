@@ -79,6 +79,11 @@ pub(super) const SYNDROME: usize = 0;
 pub(super) const WINDOW: usize = 1;
 pub(super) const FRAME: usize = 2;
 
+/// Task `kind` of the gadget in slot (or with ID) `gadget`.
+pub(super) const fn task(gadget: usize, kind: usize) -> usize {
+    3 * gadget + kind
+}
+
 /// The measurement address of a check source without a gadget, which no check
 /// reads; never a real address.
 pub(super) const NO_SOURCE: usize = usize::MAX;
