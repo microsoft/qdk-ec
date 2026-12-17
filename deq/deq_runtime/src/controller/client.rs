@@ -104,6 +104,16 @@ impl StaticClient {
         }
         .map(tonic::Response::into_inner)
     }
+
+    /// The controller in this process, for what only it offers: timed delivery
+    /// through a gadget boundary, its library, and streamed readouts.
+    #[must_use]
+    pub fn local(&self) -> Option<&Arc<StaticController>> {
+        match self {
+            Self::Local(controller) => Some(controller),
+            Self::Remote(_) => None,
+        }
+    }
 }
 
 /// A client of the JIT controller's service.

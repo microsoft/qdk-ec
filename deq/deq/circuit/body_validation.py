@@ -345,6 +345,8 @@ def validate_definitions(definitions: Sequence[Definition]) -> None:
     """
     for definition in definitions:
         metadata_from(definition.decorators)
+        if any(item.name in ("START", "DELAY") for item in getattr(definition, "decorators", ())):
+            raise SyntaxError("START and DELAY belong on PROGRAM calls, not definitions")
         if isinstance(definition, CodeDefinition):
             records: list[LogicalOperator | PauliProduct] = [*definition.logicals, *definition.stabilizers]
             for record in records:
@@ -360,6 +362,14 @@ def validate_definitions(definitions: Sequence[Definition]) -> None:
                 else "COMPOSE"
             ),
         )
+        if not isinstance(definition, ProgramDefinition):
+            def reject_timing(body: list[Any]) -> None:
+                for item in body:
+                    if any(decorator.name in ("START", "DELAY") for decorator in getattr(item, "decorators", ())):
+                        raise SyntaxError("START and DELAY are only supported inside PROGRAM blocks")
+                    if isinstance(item, RepeatBlock):
+                        reject_timing(item.body)
+            reject_timing(definition.body)
         _validate_repeat_bodies(definition.body)
         if isinstance(definition, GadgetDefinition):
             validate_gadget_body(definition.body, definition.name, decorators=definition.decorators)

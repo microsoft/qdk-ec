@@ -125,6 +125,35 @@ def test_failed_shots_are_reported_separately_from_logical_errors() -> None:
     assert _LerResult(shots=10, failed_shots=10).error_rate == 0
 
 
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"timeout": 0}, "timeout must be positive"),
+        ({"timeout": math.nan}, "timeout must be positive"),
+        ({"strict_timing": True, "simulator": "preselect"}, "timed simulation currently supports"),
+        ({"trace": "trace.pb", "jobs": 2, "batch_size": 1, "shots": 1}, "--trace requires"),
+        ({"trace": "trace.pb", "jobs": 1, "batch_size": 1, "shots": 2}, "--trace requires"),
+        ({"registration_lead_seconds": 0.1}, "registration lead requires"),
+    ],
+)
+def test_simulate_rejects_invalid_timing_options_before_compilation(tmp_path, options, message):
+    with pytest.raises(ValueError, match=message):
+        simulate__ler(str(tmp_path / "missing.deq"), program="Main", **options)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"timeout": 0.5},
+        {"strict_timing": True, "simulator": "jit-static", "registration_lead_seconds": 0.1},
+        {"trace": "trace.pb", "jobs": 1, "batch_size": 2, "shots": 2},
+    ],
+)
+def test_simulate_accepts_valid_timing_options(tmp_path, options):
+    with pytest.raises(FileNotFoundError):
+        simulate__ler(str(tmp_path / "missing.deq"), program="Main", **options)
+
+
 _TEST_PROGRAM_DEQ = """\
 CODE TrivialCode [[1,1]] {
     LOGICAL X0 Z0

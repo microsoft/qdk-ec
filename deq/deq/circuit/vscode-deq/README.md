@@ -14,7 +14,7 @@ Syntax highlighting for `.deq` quantum error correction files.
   - Non-Clifford gates, including Pauli-product rotations and `U`/`U3`, with `rad` angle suffixes such as `R_X(0.5rad)` and `U3(-0.5rad,0.25,1e-3rad)`
   - Distinct colors for check (`C0`), Pauli (`X0`/`Y0`/`Z0`), readout (`R0`), and logical Pauli shortcut (`LX0`/`LY0`/`LZ0`) targets
   - `ASSERT_EQ` assertions
-  - Decorators including `@METADATA`, with multiline arguments,
+  - Decorators including `@METADATA`, `@START`, and `@DELAY`, with multiline arguments,
     nested objects/arrays, quoted property names, strings, booleans, `null`, and scientific notation
   - Keyword metadata such as `@METADATA(label="data", mytool_options={"enabled": true})`,
     with identifier keyword names and multiple consecutive annotation lines
