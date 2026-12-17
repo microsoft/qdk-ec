@@ -275,10 +275,10 @@ Statements without a record to carry metadata, such as corrections and
 assertions, reject it. Keys must be identifiers; prefix yours with your tool's
 name to avoid collisions with other tools.
 
-The compiler-owned keys `loss_strategy` and `private_gadgets` are protected:
-regular `@METADATA` rejects them on every target, including programmatically
-constructed definitions. Other keys stay flat in the destination metadata;
-they are not moved into a namespace.
+The compiler-owned keys `loss_strategy` and `private_gadgets`, and `co`, which
+links mutually exclusive error rows, are protected: regular `@METADATA` rejects
+them on every target, including programmatically constructed definitions. Other
+keys stay flat in the destination metadata; they are not moved into a namespace.
 
 The gadget-instance key `timing` holds the schedule written from `@START` and
 `@DELAY`. It is reserved for them: a PROGRAM call rejects `timing` from
