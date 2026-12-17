@@ -53,7 +53,7 @@ simulator = [
     "dep:stim",
     "dep:rhai",
     "dep:flate2",
-] # enable simulation (Stim sampling + Rhai scripting) and gzip program files
+] # enable simulation (Stim sampling + Rhai scripting) and gzip program/sample files
 python_all = [
     "python_binding",
     "simulator",

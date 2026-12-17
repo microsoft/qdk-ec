@@ -454,6 +454,42 @@ PROGRAM Main { G() }
         transpile_program(source, "Main")
 
 
+EXCLUSIVE_LINK_SOURCE = '''
+@CHECKS("manual", verify=0)
+GADGET G {{
+    R 0
+    M 0
+    CHECK M0
+    {decorator}(co=1)
+    ERROR(0.1) C0
+    ERROR(0.2) C0
+}}
+'''
+
+
+def test_exclusive_error_links_require_explicit_override():
+    with pytest.raises((ValueError, SyntaxError), match="'co'.*METADATA_OVERRIDE"):
+        build_jit_library(parse(EXCLUSIVE_LINK_SOURCE.format(decorator="@METADATA")), jobs=1)
+    errors = build_jit_library(
+        parse(EXCLUSIVE_LINK_SOURCE.format(decorator="@METADATA_OVERRIDE")), jobs=1
+    ).gadget_types[0].errors
+    assert [MessageToDict(error.base.metadata) for error in errors] == [{"co": 1}, {}]
+
+
+@pytest.mark.parametrize("decorator", ["@METADATA", "@METADATA_OVERRIDE"])
+def test_assertion_metadata_is_reserved_for_assert_eq(decorator):
+    source = parse(f'''
+GADGET G {{ R 0 M 0 READOUT M0 }}
+PROGRAM Main {{
+    {decorator}(assertions=[])
+    G()
+    ASSERT_EQ rec[-1] 0
+}}
+''')
+    with pytest.raises(ValueError, match="'assertions' is reserved for ASSERT_EQ"):
+        transpile_program(source, "Main")
+
+
 def test_explicit_metadata_override_reaches_native_formats_without_runtime_opt_in():
     from deq.cli.simulate import _resolve_jit_loss_config
     from deq.transpiler.jit_annotate import annotate
