@@ -609,13 +609,15 @@ impl Planner {
             }
         }
         let has_errors = !pending.kind.errors.is_empty();
-        let waits: Vec<Wait> = remotes
-            .iter()
-            .filter_map(|remote| match remote {
-                RemoteCheck::Waiting(wait) => Some(*wait),
-                _ => None,
-            })
-            .collect();
+        // Remote checks waiting for the same event register this model once, so that it resolves once.
+        let mut waits: Vec<Wait> = Vec::new();
+        for remote in &remotes {
+            if let RemoteCheck::Waiting(wait) = *remote
+                && !waits.contains(&wait)
+            {
+                waits.push(wait);
+            }
+        }
         let added: Vec<usize> = touched
             .into_iter()
             .filter(|target| !pending.support.contains(target))
@@ -911,14 +913,16 @@ impl Planner {
     }
 
     /// Gadgets kept for later instructions and unplanned windows.
-    #[cfg(all(test, feature = "mwpm"))]
+    #[cfg(test)]
+    #[cfg(feature = "mwpm")]
     pub fn kept(&self) -> usize {
         self.records.len()
     }
 }
 
 /// The length and capacity of each planned gadget's error support.
-#[cfg(all(test, feature = "mwpm"))]
+#[cfg(test)]
+#[cfg(feature = "mwpm")]
 pub(super) fn error_supports(library: bin::Library) -> Result<Vec<(usize, usize)>, String> {
     let types = Arc::new(LibraryTypes::new(&bin::Library {
         program: Vec::new(),

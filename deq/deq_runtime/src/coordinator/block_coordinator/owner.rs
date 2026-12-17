@@ -437,10 +437,9 @@ impl Owner<'_> {
                 self.decodes_in_flight.clear();
                 return self.state.error().map_or(Ok(()), Err);
             }
-            let mut progressed = false;
             let mut phase = self.dataflow.profile.as_ref().map(|_| std::time::Instant::now());
             let pass_started = phase;
-            progressed |= self.service_decodes();
+            let mut progressed = self.service_decodes();
             if let (Some(profile), Some(started)) = (&self.dataflow.profile, phase.as_mut()) {
                 profile.lock().unwrap().phase(0, started);
             }
@@ -506,10 +505,15 @@ impl Owner<'_> {
             }
             if progressed {
                 idle_since = None;
-            } else if idle_since.get_or_insert_with(std::time::Instant::now).elapsed() < self.config.idle_spin {
-                std::hint::spin_loop();
-            } else {
+            } else if self
+                .config
+                .idle_spin
+                .saturating_sub(idle_since.get_or_insert_with(std::time::Instant::now).elapsed())
+                .is_zero()
+            {
                 std::thread::park_timeout(std::time::Duration::from_millis(1));
+            } else {
+                std::hint::spin_loop();
             }
         }
     }
@@ -575,4 +579,77 @@ pub(super) fn run_owner(
         eprintln!("{}", profile.lock().unwrap().report(most_live));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::executor::Placement;
+    use super::super::types::LibraryTypes;
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn serviced_decodes_report_progress_when_they_start_or_finish() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let config = ShotConfig {
+            types: Arc::new(LibraryTypes::new(&crate::bin::Library::default()).unwrap()),
+            slots: 1,
+            stride: 1,
+            readout_history: 64,
+            worker_threads: 1,
+            max_templates: 1,
+            owner_cpus: None,
+            planner_cpus: None,
+            idle_spin: Duration::ZERO,
+        };
+        let state = Arc::new(ShotState::default());
+        let slots = Arc::new(Slots::new(1, 1, 64));
+        let executor = Arc::new(Executor::new(1, Placement::Inherit, Duration::ZERO).unwrap());
+        let decoder = DynDecoder::Mock(Arc::new(crate::decoder::mock_decoder::MockDecoder::new()));
+        let (decode_sender, decode_requests) = mpsc::channel();
+        let dataflow = Dataflow::new(
+            Arc::clone(&slots),
+            Arc::clone(&state),
+            executor,
+            1,
+            decode_sender.clone(),
+            None,
+        );
+        let mut owner = Owner {
+            config: &config,
+            state: &state,
+            slots,
+            decoder: &decoder,
+            runtime: runtime.handle(),
+            dataflow: Arc::new(dataflow),
+            decode_requests,
+            slot_of_gid: HashMap::new(),
+            free_slots: vec![0],
+            input_dependents: vec![Vec::new()],
+            decodes_in_flight: futures_util::stream::FuturesUnordered::new(),
+            decode_wake: Arc::new(DecodeWake {
+                woken: AtomicBool::new(false),
+                owner: std::thread::current(),
+            }),
+            registered: 0,
+            published: 0,
+            received: 0,
+            pending_batches: VecDeque::new(),
+            awaiting_measurements: VecDeque::new(),
+            peak_live: 0,
+        };
+        let finish_one = |owner: &mut Owner<'_>| {
+            owner.decodes_in_flight.push(Box::pin(async {
+                (task(0, WINDOW), Err(Status::internal("no solution")), Duration::ZERO)
+            }));
+            owner.decode_wake.woken.store(true, Ordering::Release);
+        };
+        assert!(!owner.service_decodes(), "no decode started or finished");
+        finish_one(&mut owner);
+        assert!(owner.service_decodes(), "a decode finished");
+        assert_eq!(state.error().unwrap(), "task 1 of slot 0 failed: no solution");
+        finish_one(&mut owner);
+        decode_sender.send(tasks::PendingDecode::for_slot(0)).unwrap();
+        assert!(owner.service_decodes(), "a decode started and another finished");
+    }
 }
