@@ -277,3 +277,31 @@ async fn local_and_grpc_batch_errors_are_terminal() {
     }
     server.shutdown().await.unwrap();
 }
+
+#[test]
+fn every_listed_coordinator_name_parses_to_a_distinct_type() {
+    use crate::controller::ParseByName;
+    let names = CoordinatorType::variant_names();
+    assert_eq!(names, ["naive", "monolithic", "window", "block"]);
+    let parsed: Vec<_> = names.iter().map(|name| CoordinatorType::from_name(name)).collect();
+    assert_eq!(
+        parsed,
+        [
+            Some(CoordinatorType::Naive),
+            Some(CoordinatorType::Monolithic),
+            Some(CoordinatorType::Window),
+            Some(CoordinatorType::Block),
+        ]
+    );
+    assert_eq!(CoordinatorType::from_name("blocks"), None);
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn configuration_help_describes_every_coordinator() {
+    let help = CoordinatorType::config_help();
+    for name in ["Naive", "Monolithic", "Window", "Block"] {
+        assert!(help.contains(&format!("{name}CoordinatorConfig:")), "missing {name}");
+    }
+    assert!(help.contains("slots"));
+}

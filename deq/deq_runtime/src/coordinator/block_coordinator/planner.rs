@@ -20,7 +20,7 @@
 //! one patch. Feed-forward reads earlier readouts from a history of the last
 //! [`READOUT_LOOKBACK`] readouts instead.
 
-use super::constants::{FRAME, READOUT_LOOKBACK, SYNDROME, WINDOW};
+use super::constants::{FRAME, READOUT_LOOKBACK, SYNDROME, WINDOW, task};
 use super::frame::FrameType;
 use super::plans::{
     CheckPlan, ErrorPattern, ErrorPlan, FrameInput, GadgetPlan, RemoteReadout, Template, TemplateCache, WindowKey,
@@ -769,20 +769,20 @@ impl Planner {
                         .row_ends
                         .is_empty()
                     {
-                        prerequisites.push(Prerequisite::Task(cid * 3 + SYNDROME));
+                        prerequisites.push(Prerequisite::Task(task(cid, SYNDROME)));
                     }
                 }
                 for &owner in &plan.predecessors {
                     let owner_error = self.record(owner)?.error.as_ref().ok_or("owner error model missing")?;
                     if !owner_error.kind.errors.is_empty() {
-                        prerequisites.push(Prerequisite::Task(owner * 3 + WINDOW));
+                        prerequisites.push(Prerequisite::Task(task(owner, WINDOW)));
                     }
                 }
                 Some(prerequisites)
             }
         };
         let mut frame_prerequisites = vec![Prerequisite::Input(gid)];
-        frame_prerequisites.extend(gadget.inputs.iter().map(|input| Prerequisite::Task(input.gid * 3 + FRAME)));
+        frame_prerequisites.extend(gadget.inputs.iter().map(|input| Prerequisite::Task(task(input.gid, FRAME))));
         frame_prerequisites.extend(
             gadget
                 .remote_readouts
@@ -790,7 +790,7 @@ impl Planner {
                 .map(|readout| Prerequisite::Readouts(readout.gid)),
         );
         if window.is_some() {
-            frame_prerequisites.push(Prerequisite::Task(gid * 3 + WINDOW));
+            frame_prerequisites.push(Prerequisite::Task(task(gid, WINDOW)));
         }
         Ok(WindowEntry {
             gid,

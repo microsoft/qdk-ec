@@ -173,7 +173,7 @@ impl Slots {
     /// Decoded readout `index` of the shot.
     pub fn readout(&self, index: usize) -> bool {
         let index = index & self.readout_mask;
-        self.readouts[index / 64].load(Ordering::Relaxed) & (1 << (index % 64)) != 0
+        self.readouts[index / 64].load(Ordering::Relaxed) & (1 << (index & 63)) != 0
     }
 
     /// The latest input the readouts from `start` on depended on.
@@ -185,7 +185,7 @@ impl Slots {
     pub fn record_readouts(&self, start: usize, readouts: &BitVec, required_input: usize) {
         for bit in 0..readouts.len() {
             let index = (start + bit) & self.readout_mask;
-            let mask = 1 << (index % 64);
+            let mask = 1 << (index & 63);
             let word = &self.readouts[index / 64];
             if readouts.index(bit) {
                 word.fetch_or(mask, Ordering::Relaxed);

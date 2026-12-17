@@ -113,7 +113,7 @@ impl FrameMatrix {
                     .enumerate()
                 {
                     let mask = if index + 1 == word_count && !length.is_multiple_of(64) {
-                        u64::MAX >> (64 - length % 64)
+                        u64::MAX >> (64 - (length & 63))
                     } else {
                         u64::MAX
                     };
@@ -293,6 +293,10 @@ mod tests {
                 .is_zero()
         );
         assert!(FrameMatrix::compile(Some(&source), None, 3, 3).is_err());
+        assert!(FrameMatrix::compile(Some(&source), None, 2, 4).is_err());
+        let mut ragged = source.clone();
+        ragged.j.push(0);
+        assert!(FrameMatrix::compile(Some(&ragged), None, 2, 3).is_err());
         let mut outside = zeros(2, 3);
         append_bit(&mut outside, 2, 0);
         assert!(FrameMatrix::compile(Some(&outside), None, 2, 3).is_err());
@@ -337,5 +341,6 @@ mod tests {
         assert!(cache.prepare(replacement.as_ref(), None).multiply(&input).is_zero());
         cache.clear();
         assert_eq!(first.multiply(&input), expected);
+        assert!(!Arc::ptr_eq(&first, &cache.prepare(source.as_ref(), None)));
     }
 }

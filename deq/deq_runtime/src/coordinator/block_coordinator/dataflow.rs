@@ -13,7 +13,7 @@
 //! in its own cache. The owner keeps registration, measurement input, decoder
 //! calls, and slot reuse.
 
-use super::constants::{FRAME, SYNDROME, SYNDROME_BATCH, WINDOW};
+use super::constants::{FRAME, SYNDROME, SYNDROME_BATCH, WINDOW, task};
 use super::executor::Executor;
 use super::profile::{Cause, Profile};
 use super::shot::ShotState;
@@ -251,14 +251,23 @@ impl Dataflow {
         loop {
             while self.run_ready_work() {}
             self.jobs.fetch_sub(1, Ordering::SeqCst);
-            if !self.has_ready() {
-                return;
-            }
-            if self.jobs.fetch_add(1, Ordering::SeqCst) >= self.workers {
-                self.jobs.fetch_sub(1, Ordering::SeqCst);
+            if !self.resume() {
                 return;
             }
         }
+    }
+
+    /// Whether a job that just stopped resumes: work is ready, and taking the
+    /// job back keeps the job count within the worker count.
+    fn resume(&self) -> bool {
+        if !self.has_ready() {
+            return false;
+        }
+        if self.jobs.fetch_add(1, Ordering::SeqCst) >= self.workers {
+            self.jobs.fetch_sub(1, Ordering::SeqCst);
+            return false;
+        }
+        true
     }
 
     fn has_ready(&self) -> bool {
@@ -282,7 +291,7 @@ impl Dataflow {
     fn complete_into(self: &Arc<Self>, task: usize, mut next: Option<&mut Option<usize>>) -> Result<(), String> {
         let slot = task / 3;
         if let Some(profile) = &self.profile {
-            profile.lock().unwrap().complete(slot, task % 3);
+            profile.lock().unwrap().complete(task);
         }
         if task % 3 == FRAME {
             let (readouts, count, required_input) = self.slots.readouts_message(slot)?;
@@ -292,10 +301,8 @@ impl Dataflow {
                 .take()
                 .ok_or("a frame finished without a decode request")?;
             reply.send(Ok(readouts));
-            if count > 0
-                && let Some(profile) = &self.profile
-            {
-                profile.lock().unwrap().readout(slot, required_input);
+            if let Some(profile) = &self.profile {
+                profile.lock().unwrap().readout(slot, required_input, count);
             }
         }
         let node = self.node(task);
@@ -310,8 +317,7 @@ impl Dataflow {
             }
             if let Some(next) = next.as_deref_mut()
                 && next.is_none()
-                && dependent % 3 != SYNDROME
-                && (self.node(dependent).urgent.load(Ordering::Relaxed) || !self.urgent_queued())
+                && self.keeps(dependent)
             {
                 *next = Some(dependent);
             } else {
@@ -321,6 +327,12 @@ impl Dataflow {
         }
         // Last: once nothing keeps the slot, the owner may reuse it.
         self.slots.release_task(task)
+    }
+
+    /// Whether a worker that readied `dependent` keeps it to run next: a window
+    /// or frame task, unless more urgent work is queued.
+    fn keeps(&self, dependent: usize) -> bool {
+        dependent % 3 != SYNDROME && (self.node(dependent).urgent.load(Ordering::Relaxed) || !self.urgent_queued())
     }
 
     fn pop(&self, urgency: usize, kind: usize) -> Option<usize> {
@@ -338,46 +350,55 @@ impl Dataflow {
             .fail(format!("{} failed: {message}", self.slots.describe_task(task)));
     }
 
-    /// Run the most urgent ready work; false when there was none.
-    fn run_ready_work(self: &Arc<Self>) -> bool {
-        if self.state.cancelled.load(Ordering::Acquire) {
-            return false;
-        }
-        if let Some(task) = self.pop(0, FRAME).or_else(|| self.pop(0, WINDOW)).or_else(|| {
+    /// Take the most urgent ready frame or window task: urgent frames, then
+    /// urgent windows, then, unless urgent syndromes wait, the other frames and windows.
+    fn next_ready(&self) -> Option<usize> {
+        self.pop(0, FRAME).or_else(|| self.pop(0, WINDOW)).or_else(|| {
             if self.urgent_syndrome_length.load(Ordering::SeqCst) > 0 {
                 None
             } else {
                 self.pop(1, FRAME).or_else(|| self.pop(1, WINDOW))
             }
-        }) {
+        })
+    }
+
+    /// Take up to [`SYNDROME_BATCH`] ready syndrome tasks of one check type,
+    /// urgent ones first and otherwise the longest queue's, as their slots.
+    fn next_syndromes(&self) -> Option<Vec<usize>> {
+        if self.syndrome_length.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        let mut syndromes = self.syndromes.lock().unwrap();
+        let queue = syndromes
+            .iter_mut()
+            .filter(|queue| !queue.tasks.is_empty())
+            .max_by_key(|queue| (queue.urgent, queue.tasks.len()))?;
+        let count = queue.tasks.len().min(SYNDROME_BATCH);
+        self.syndrome_length.fetch_sub(count, Ordering::SeqCst);
+        if queue.urgent {
+            self.urgent_syndrome_length.fetch_sub(count, Ordering::SeqCst);
+        }
+        Some(queue.tasks.drain(..count).map(|task| task / 3).collect())
+    }
+
+    /// Run the most urgent ready work; false when there was none.
+    fn run_ready_work(self: &Arc<Self>) -> bool {
+        if self.state.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Some(task) = self.next_ready() {
             self.run_tasks(task);
             return true;
         }
-        if self.syndrome_length.load(Ordering::SeqCst) == 0 {
+        let Some(batch) = self.next_syndromes() else {
             return false;
-        }
-        let batch: Vec<usize> = {
-            let mut syndromes = self.syndromes.lock().unwrap();
-            let Some(queue) = syndromes
-                .iter_mut()
-                .filter(|queue| !queue.tasks.is_empty())
-                .max_by_key(|queue| (queue.urgent, queue.tasks.len()))
-            else {
-                return false;
-            };
-            let count = queue.tasks.len().min(SYNDROME_BATCH);
-            self.syndrome_length.fetch_sub(count, Ordering::SeqCst);
-            if queue.urgent {
-                self.urgent_syndrome_length.fetch_sub(count, Ordering::SeqCst);
-            }
-            queue.tasks.drain(..count).map(|task| task / 3).collect()
         };
-        let first = 3 * batch[0] + SYNDROME;
+        let first = task(batch[0], SYNDROME);
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tasks::syndromes(&self.slots, &batch))) {
             Ok(Ok(())) => {
                 let mut next = None;
                 for slot in batch {
-                    if let Err(error) = self.complete_into(3 * slot + SYNDROME, Some(&mut next)) {
+                    if let Err(error) = self.complete_into(task(slot, SYNDROME), Some(&mut next)) {
                         self.state.fail(error);
                     }
                 }
@@ -421,5 +442,103 @@ impl Dataflow {
                 Err(_) => self.fail(task, "block worker panicked"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::constants::task;
+    use super::super::executor::Placement;
+    use super::*;
+
+    fn dataflow(slots: usize) -> Arc<Dataflow> {
+        let (decodes, _) = mpsc::channel();
+        let executor = Executor::new(1, Placement::Inherit, std::time::Duration::ZERO).unwrap();
+        Arc::new(Dataflow::new(
+            Arc::new(Slots::new(slots, 1, 64)),
+            Arc::default(),
+            Arc::new(executor),
+            2,
+            decodes,
+            None,
+        ))
+    }
+
+    fn queue(dataflow: &Dataflow, task: usize, urgent: bool) {
+        dataflow.start_registration(task);
+        if urgent {
+            dataflow.mark_urgent(task);
+        }
+        dataflow.enqueue(task);
+    }
+
+    #[test]
+    fn urgent_frames_and_windows_run_first_and_urgent_syndromes_hold_back_the_rest() {
+        let dataflow = dataflow(4);
+        assert!(!dataflow.has_ready() && !dataflow.urgent_queued());
+        queue(&dataflow, task(0, WINDOW), false);
+        assert!(dataflow.has_ready() && !dataflow.urgent_queued());
+        queue(&dataflow, task(1, FRAME), false);
+        queue(&dataflow, task(2, WINDOW), true);
+        assert!(dataflow.urgent_queued());
+        queue(&dataflow, task(3, FRAME), true);
+        assert_eq!(dataflow.next_ready(), Some(task(3, FRAME)));
+        assert_eq!(dataflow.next_ready(), Some(task(2, WINDOW)));
+        assert!(!dataflow.urgent_queued());
+        queue(&dataflow, task(0, SYNDROME), true);
+        assert!(dataflow.urgent_queued());
+        assert_eq!(dataflow.next_ready(), None, "urgent syndromes run before other work");
+        assert_eq!(dataflow.next_syndromes(), Some(vec![0]));
+        assert!(!dataflow.urgent_queued());
+        assert_eq!(dataflow.next_ready(), Some(task(1, FRAME)));
+        assert_eq!(dataflow.next_ready(), Some(task(0, WINDOW)));
+        assert_eq!(dataflow.next_ready(), None);
+        assert!(!dataflow.has_ready());
+        queue(&dataflow, task(1, SYNDROME), false);
+        assert!(dataflow.has_ready() && !dataflow.urgent_queued());
+        dataflow.state.cancelled.store(true, Ordering::Release);
+        assert!(!dataflow.has_ready());
+    }
+
+    #[test]
+    fn syndromes_are_taken_in_batches_urgent_ones_first() {
+        let dataflow = dataflow(32);
+        for slot in 0..=SYNDROME_BATCH {
+            queue(&dataflow, task(slot, SYNDROME), false);
+        }
+        queue(&dataflow, task(20, SYNDROME), true);
+        assert_eq!(dataflow.next_syndromes(), Some(vec![20]));
+        assert!(!dataflow.urgent_queued());
+        let batch: Vec<_> = (0..SYNDROME_BATCH).collect();
+        assert_eq!(dataflow.next_syndromes(), Some(batch));
+        assert_eq!(dataflow.next_syndromes(), Some(vec![SYNDROME_BATCH]));
+        assert_eq!(dataflow.next_syndromes(), None);
+        assert!(!dataflow.has_ready());
+    }
+
+    #[test]
+    fn workers_keep_readied_windows_and_frames_unless_more_urgent_work_waits() {
+        let dataflow = dataflow(4);
+        assert!(dataflow.keeps(task(0, WINDOW)) && dataflow.keeps(task(0, FRAME)));
+        assert!(!dataflow.keeps(task(0, SYNDROME)));
+        queue(&dataflow, task(1, FRAME), true);
+        assert!(!dataflow.keeps(task(0, WINDOW)));
+        dataflow.start_registration(task(2, WINDOW));
+        dataflow.mark_urgent(task(2, WINDOW));
+        assert!(dataflow.keeps(task(2, WINDOW)));
+    }
+
+    #[test]
+    fn stopping_jobs_resume_only_for_ready_work_within_the_worker_count() {
+        let dataflow = dataflow(4);
+        assert!(dataflow.idle());
+        assert!(!dataflow.resume());
+        assert!(dataflow.idle());
+        queue(&dataflow, task(0, WINDOW), false);
+        assert!(dataflow.resume());
+        assert!(!dataflow.idle());
+        assert!(dataflow.resume());
+        assert!(!dataflow.resume(), "both workers already run a job");
+        assert_eq!(dataflow.jobs.load(Ordering::SeqCst), 2);
     }
 }
