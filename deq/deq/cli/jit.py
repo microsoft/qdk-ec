@@ -10,6 +10,9 @@ import deq.proto.deq_jit_pb2 as jit_pb
 import deq.proto.deq_bin_pb2 as pb
 from deq.compiler.jit_compiler import static_jit_compiler
 from deq.spec.common import bitmatrix_from_sparse
+from deq.transpiler.program_timing import (
+    TIMING_METADATA_KEY, Clock, Schedule, gadget_timing, has_timing, order_program,
+)
 from deq.circuit.metadata import COMPILER_METADATA_KEYS, MetadataValue, has_metadata, inherited_decorators, metadata_from
 
 if TYPE_CHECKING:
@@ -492,6 +495,8 @@ def _program_ports(
     for statement in program.body:
         if not isinstance(statement, (InputPort, OutputPort)):
             continue
+        if any(decorator.name in ("START", "DELAY") for decorator in statement.decorators):
+            raise ValueError("PROGRAM port declarations cannot carry timing annotations")
         direction = "INPUT" if isinstance(statement, InputPort) else "OUTPUT"
         ports = inputs if isinstance(statement, InputPort) else outputs
         if len(statement.qubit_indices) != 1:
@@ -727,8 +732,9 @@ def _expand_program_calls(
     *,
     gadget_types: dict[str, pb.GadgetType],
     port_types: dict[str, int],
+    call_types: dict[str, pb.GadgetType],
+    clock: Clock,
     private_gadgets: set[str] | None = None,
-    call_types: dict[str, pb.GadgetType] | None = None,
     metadata_defaults: dict[str, MetadataValue] | None = None,
 ) -> list[object]:
     """Expand sub-program references in *body*, returning a flat statement list.
@@ -739,6 +745,7 @@ def _expand_program_calls(
     *expanding* tracks the call stack for cycle detection.
     *gadget_types* supplies port counts for positional calls inside sub-programs.
     *call_types* shares declared sub-program interfaces throughout the expansion.
+    *clock* resolves ``START``/``DELAY`` and records each statement's timing.
     """
     from deqagram import (
         ConditionalCorrection,
@@ -750,9 +757,6 @@ def _expand_program_calls(
         RepeatBlock,
         VirtualCorrection,
     )
-
-    if call_types is None:
-        call_types = _program_call_types(program_defs, port_types) | gadget_types
     from deq.circuit.body_validation import validate_metadata
 
     result: list[object] = []
@@ -763,6 +767,7 @@ def _expand_program_calls(
             from copy import copy
             stmt = copy(stmt)
             stmt.decorators = inherited_decorators(stmt.decorators, inherited)
+        timing = clock.resolve(stmt)
         called_name = (
             stmt.gadget_name if isinstance(stmt, GadgetApplication)
             else stmt.name if isinstance(stmt, Instruction) else None
@@ -772,16 +777,26 @@ def _expand_program_calls(
                 f"@PRIVATE gadget {called_name!r} may only be called from COMPOSE definitions"
             )
         if isinstance(stmt, RepeatBlock):
-            expanded_inner = _expand_program_calls(
-                stmt.body, program_defs, gtype_names, wire_counter, expanding,
-                gadget_types=gadget_types,
-                port_types=port_types,
-                private_gadgets=private_gadgets,
-                call_types=call_types,
-                metadata_defaults=metadata_from(stmt.decorators),
-            )
-            for _ in range(stmt.count):
-                result.extend(expanded_inner)
+            def expand_iteration() -> list[object]:
+                return _expand_program_calls(
+                    stmt.body, program_defs, gtype_names, wire_counter, expanding,
+                    gadget_types=gadget_types, port_types=port_types,
+                    call_types=call_types,
+                    private_gadgets=private_gadgets, clock=clock,
+                    metadata_defaults=metadata_from(stmt.decorators),
+                )
+
+            if has_timing(stmt.body):
+                # START and DELAY move the shared clock, so each iteration has its own
+                # times, and the schedule records them per statement object.
+                for _ in range(stmt.count):
+                    result.extend(expand_iteration())
+            else:
+                iteration = expand_iteration()
+                for _ in range(stmt.count):
+                    result.extend(iteration)
+            if timing.declared_duration:
+                raise ValueError("REPEAT has no duration; annotate its gadget calls instead")
             continue
 
         name: str | None = None
@@ -807,6 +822,9 @@ def _expand_program_calls(
             caller_indices = [t.index for t in stmt.targets if isinstance(t, QubitTarget)]
 
         if name is None:
+            from copy import copy
+            stmt = copy(stmt)
+            clock.schedule.statements[id(stmt)] = timing
             result.append(stmt)
             continue
 
@@ -822,8 +840,6 @@ def _expand_program_calls(
             item for item in sub_prog.body if not isinstance(item, (InputPort, OutputPort))
         ]
         declared_body = _flatten_repeats(sub_body)
-        if not has_metadata(sub_body):
-            sub_body = declared_body
         sub_body = _expand_program_calls(
             sub_body,
             program_defs,
@@ -832,16 +848,25 @@ def _expand_program_calls(
             expanding | {name},
             gadget_types=gadget_types,
             port_types=port_types,
-            private_gadgets=private_gadgets,
             call_types=call_types,
+            private_gadgets=private_gadgets,
             metadata_defaults=inherited | metadata_from(sub_prog.decorators) | own_metadata,
+            # Resolving the call checked that its declared end is within any enclosing deadline.
+            clock=Clock(
+                clock.schedule, timing.start,
+                deadline=timing.end if timing.declared_duration else clock.deadline,
+            ),
         )
         _validate_program_ports(sub_prog, declared_body, call_types, port_types)
-        sub_body = [
-            _positional_gadget_application(item, gadget_types[item.name], name)
-            if isinstance(item, Instruction) and item.name in gadget_types else item
-            for item in sub_body
-        ]
+        normalized = []
+        for item in sub_body:
+            application = (
+                _positional_gadget_application(item, gadget_types[item.name], name)
+                if isinstance(item, Instruction) and item.name in gadget_types else item
+            )
+            clock.schedule.statements[id(application)] = clock.schedule.statements[id(item)]
+            normalized.append(application)
+        sub_body = normalized
         sub_in, sub_out = list(sub_inputs), list(sub_outputs)
         if caller_indices is not None:
             if len(caller_indices) != max(len(sub_in), len(sub_out)):
@@ -891,7 +916,12 @@ def _expand_program_calls(
                 wire_counter[0] += 1
 
         for s in sub_body:
-            result.append(_remap_stmt(s, wire_map))
+            remapped = _remap_stmt(s, wire_map)
+            child_timing = clock.schedule.statements[id(s)]
+            if timing.declared_duration and child_timing.end > timing.end:
+                raise ValueError(f"PROGRAM {name!r} exceeds its invocation duration")
+            clock.schedule.statements[id(remapped)] = child_timing
+            result.append(remapped)
 
     return result
 
@@ -1003,11 +1033,11 @@ def compile_program_for_jit(
 
     # Pre-expand sub-program calls and REPEAT blocks.
     body: list[object] = list(program_def.body)
-    if program_defs or has_metadata(body):
+    schedule = Schedule()
+    if program_defs is not None or has_timing(body) or has_metadata(body):
         program_defs = program_defs or {}
         port_types = {pt.base.name: pt.base.ptype for pt in jit_library.port_types}
         gadget_types = {gt.base.name: gt.base for gt in jit_library.gadget_types}
-        call_types = _program_call_types(program_defs, port_types) | gadget_types
         declared_body = _flatten_repeats(body)
         gtype_names = set(gtype_of_name) | private_gadgets
         all_wires: set[int] = set()
@@ -1022,12 +1052,14 @@ def compile_program_for_jit(
             elif isinstance(s, (VirtualCorrection, ConditionalCorrection)):
                 all_wires.add(s.wire)
         wire_counter = [max(all_wires, default=-1) + 1]
+        call_types = _program_call_types(program_defs, port_types) | gadget_types
         body = _expand_program_calls(
             body, program_defs, gtype_names, wire_counter,
             gadget_types=gadget_types,
             port_types=port_types,
-            private_gadgets=private_gadgets,
             call_types=call_types,
+            private_gadgets=private_gadgets,
+            clock=Clock(schedule),
         )
         _validate_program_ports(
             program_def, declared_body, call_types, port_types,
@@ -1081,9 +1113,12 @@ def compile_program_for_jit(
         # inputs (like ``PrepareZ``) get an empty in_indices, gadgets with
         # no outputs (like ``MeasureZ``) get an empty out_indices.
         if isinstance(stmt, Instruction) and stmt.name in gtype_of_name:
-            stmt = _positional_gadget_application(
+            application = _positional_gadget_application(
                 stmt, gadget_types_by_gtype[gtype_of_name[stmt.name]].base, program_def.name,
             )
+            if id(stmt) in schedule.statements:
+                schedule.statements[id(application)] = schedule.statements[id(stmt)]
+            stmt = application
 
         # VIRTUAL Pauli correction pseudo-instructions: ``VIRTUAL X0*Y1 wire``.
         if isinstance(stmt, VirtualCorrection):
@@ -1186,6 +1221,8 @@ def compile_program_for_jit(
                 in_indices=[wire],
                 out_indices=[wire],
             )
+            if id(stmt) in schedule.statements:
+                schedule.statements[id(synthetic_app)] = schedule.statements[id(stmt)]
             instructions.append((instruction, synthetic_app))
             gid_to_index[gid] = len(instructions) - 1
             gid_to_gadget_type[gid] = identity_jit_gt
@@ -1252,6 +1289,12 @@ def compile_program_for_jit(
                 )
             connectors.append(pb.Gadget.Connector(gid=producer.gid, port=producer.port))
 
+        gadget_metadata = metadata_from(stmt.decorators)
+        if TIMING_METADATA_KEY in gadget_metadata:
+            raise ValueError(
+                f"PROGRAM {program_def.name!r}: gadget metadata key "
+                f"{TIMING_METADATA_KEY!r} is reserved for START and DELAY"
+            )
         gid = next_gid
         next_gid += 1
         instructions.append(
@@ -1259,7 +1302,7 @@ def compile_program_for_jit(
                 jit_pb.JitInstruction(
                     gadget=pb.Gadget(
                         gtype=gtype, gid=gid, connectors=connectors,
-                        metadata=metadata_from(stmt.decorators) or None,
+                        metadata=gadget_metadata or None,
                     )
                 ),
                 stmt,
@@ -1334,6 +1377,12 @@ def compile_program_for_jit(
             consumers[source_gid] = consumers.get(source_gid, 0) + 1
     for instruction, _ in instructions:
         instruction.gadget.expected_remote_references = consumers.get(instruction.gadget.gid, 0)
+    if schedule.used:
+        instructions, assertions = order_program(
+            [(instruction, application, len(gid_to_gadget_type[instruction.gadget.gid].base.readouts))
+             for instruction, application in instructions],
+            assertions, schedule,
+        )
     for key in list(jit_library.metadata):
         if key not in COMPILER_METADATA_KEYS:
             del jit_library.metadata[key]
@@ -1422,6 +1471,7 @@ def iter_program_stim(
     if assertions:
         yield _render_rhai_assertion_block(assertions, program_def) + "\n"
     separator = ""
+    delivered_ns = 0
     next_physical = 0
     free_physicals: list[int] = []
 
@@ -1448,6 +1498,16 @@ def iter_program_stim(
     for jit_instr, application, source_line in zip(
         jit_library.program, program_applications, source_lines
     ):
+        timing = gadget_timing(jit_instr.gadget)
+        if timing is not None:
+            end_ns = timing.end
+            if end_ns < delivered_ns:
+                raise ValueError("timed program is not ordered by completion time")
+            if end_ns > delivered_ns:
+                delta = end_ns - delivered_ns
+                yield separator + f"#!delay {delta // 1_000_000_000}.{delta % 1_000_000_000:09d}"
+                separator = "\n\n"
+                delivered_ns = end_ns
         gid = jit_instr.gadget.gid
         gtype = jit_instr.gadget.gtype
         name = gtype_to_name.get(gtype, f"<gtype={gtype}>")
@@ -1482,7 +1542,7 @@ def iter_program_stim(
             output_physicals[(gid, 0)] = producer_phys
             yield (
                 separator + f"# G{gid}: {name} "
-                f"(synthesised identity — CONDITIONAL passthrough)"
+                f"(synthesised identity: CONDITIONAL passthrough)"
                 f"{_format_source_line(source_line, program_def)}"
             )
             separator = "\n\n"
