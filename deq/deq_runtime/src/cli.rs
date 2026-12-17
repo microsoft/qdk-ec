@@ -42,6 +42,28 @@ enum Commands {
         #[clap(subcommand)]
         command: BenchmarkCommands,
     },
+    /// Stream physical measurement samples of a .deq.jit program to a Stim b8 file
+    SampleJit {
+        /// the .deq.jit library with an embedded program
+        input: std::path::PathBuf,
+        /// the output file; each shot is padded to a whole byte; a `.gz` name
+        /// gzip-compresses it
+        output: std::path::PathBuf,
+        /// random seed; drawn from the OS when omitted
+        #[clap(long)]
+        seed: Option<u64>,
+        /// number of shots
+        #[clap(long, default_value_t = 1)]
+        shots: u64,
+        /// set measurements and readouts left free by the checks and assertions
+        /// to 0 instead of random bits, which makes samples efficiently compressible
+        #[clap(long)]
+        fixed_gauge: bool,
+        /// sampling and compression threads; 0 uses every available CPU (the
+        /// samples do not depend on it)
+        #[clap(long, default_value_t = 0)]
+        threads: usize,
+    },
     /// Print the detected CPU topology and the default thread placement as JSON
     ///
     /// The `decoder_config` object can be edited and passed to
@@ -78,6 +100,30 @@ impl Cli {
             }
             Commands::Benchmark { command } => {
                 command.run().await;
+            }
+            Commands::SampleJit {
+                input,
+                output,
+                seed,
+                shots,
+                fixed_gauge,
+                threads,
+            } => {
+                use rand::Rng;
+                let seed = seed.unwrap_or_else(|| rand::rng().next_u64());
+                let options = crate::jit::sampler::JitSampleOptions {
+                    seed,
+                    shots,
+                    fixed_gauge,
+                    threads,
+                };
+                match crate::jit::sampler::sample_jit_file(&input, &output, &options) {
+                    Ok(summary) => println!("{}", summary.to_json(seed)),
+                    Err(error) => {
+                        eprintln!("sample-jit failed: {error}");
+                        std::process::exit(1);
+                    }
+                }
             }
             Commands::ThreadPlan => match thread_plan_json() {
                 Ok(text) => println!("{text}"),
