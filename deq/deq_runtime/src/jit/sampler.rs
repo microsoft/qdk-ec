@@ -273,9 +273,11 @@ impl Schedule<'_> {
         }
     }
 
-    /// Block until gadgets before `position` are written, or the shot fails.
-    fn wait_written(&self, position: u64) -> bool {
+    /// Block until gadgets before `position` are written, or the shot fails,
+    /// calling `before_waiting` whenever they are not written yet.
+    fn wait_written(&self, position: u64, mut before_waiting: impl FnMut()) -> bool {
         while self.written.load(std::sync::atomic::Ordering::Acquire) < position {
+            before_waiting();
             if self.failed() {
                 return false;
             }
@@ -495,11 +497,8 @@ impl Dispatcher {
         } else {
             (position + 1).saturating_sub(WINDOW as u64)
         };
-        if schedule.written.load(std::sync::atomic::Ordering::Acquire) < wait_for {
-            self.flush(schedule, scope);
-            if !schedule.wait_written(wait_for) {
-                return Ok(false);
-            }
+        if !schedule.wait_written(wait_for, || self.flush(schedule, scope)) {
+            return Ok(false);
         }
         let slot = schedule.slot(position);
         {
@@ -1158,11 +1157,11 @@ impl BitRow {
     fn new(bits: usize) -> Self {
         Self(vec![0; bits.div_ceil(64)])
     }
-    fn flip(&mut self, index: usize) {
-        self.0[index / 64] ^= 1 << (index % 64);
+    fn set(&mut self, index: usize) {
+        self.0[index / 64] |= 1 << (index & 63);
     }
     fn get(&self, index: usize) -> bool {
-        self.0[index / 64] >> (index % 64) & 1 != 0
+        self.0[index / 64] >> (index & 63) & 1 != 0
     }
     fn xor(&mut self, other: &Self) {
         for (word, other) in self.0.iter_mut().zip(&other.0) {
@@ -1189,10 +1188,10 @@ impl SolvePlan {
             .map(|(index, local)| {
                 let mut variables = BitRow::new(measurements);
                 for &column in local {
-                    variables.flip(column as usize);
+                    variables.set(column as usize);
                 }
                 let mut combination = BitRow::new(constraints.len());
-                combination.flip(index);
+                combination.set(index);
                 (variables, combination)
             })
             .collect();
@@ -1580,13 +1579,13 @@ impl PackedBits {
         if len <= 128 {
             let mut words = [0_u64; 2];
             for (index, value) in values.enumerate() {
-                words[index / 64] |= u64::from(value) << (index % 64);
+                words[index / 64] |= u64::from(value) << (index & 63);
             }
             Self::Inline { words, len }
         } else {
             let mut words = vec![0_u64; len.div_ceil(64)];
             for (index, value) in values.enumerate() {
-                words[index / 64] |= u64::from(value) << (index % 64);
+                words[index / 64] |= u64::from(value) << (index & 63);
             }
             Self::Heap { words, len }
         }
@@ -1597,7 +1596,7 @@ impl PackedBits {
             Self::Inline { words, len } => (&words[..], *len),
             Self::Heap { words, len } => (&words[..], *len),
         };
-        values.extend((0..len).map(|index| (words[index / 64] >> (index % 64) & 1) as u8));
+        values.extend((0..len).map(|index| (words[index / 64] >> (index & 63) & 1) as u8));
     }
 }
 
@@ -1718,12 +1717,12 @@ impl ReadoutStore {
     }
 
     fn get(&self, index: u64) -> u8 {
-        (self.word(index).load(std::sync::atomic::Ordering::Relaxed) >> (index % 64) & 1) as u8
+        (self.word(index).load(std::sync::atomic::Ordering::Relaxed) >> (index & 63) & 1) as u8
     }
 
     fn set(&self, index: u64) {
         self.word(index)
-            .fetch_or(1 << (index % 64), std::sync::atomic::Ordering::Relaxed);
+            .fetch_or(1 << (index & 63), std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1863,14 +1862,21 @@ impl ShotState<'_> {
             for event in &plan.events {
                 let total: f64 = event.members.iter().map(|&member| probabilities[member as usize]).sum();
                 let draw = uniform(rng);
-                if draw < total {
-                    let mut cumulative = 0.0;
-                    let chosen = event.members.iter().copied().find(|&member| {
-                        cumulative += probabilities[member as usize];
-                        draw < cumulative
-                    });
-                    fired.push(chosen.unwrap_or(*event.members.last().unwrap()));
+                // A NaN total, from an invalid modifier, never fires.
+                if total <= draw || total.is_nan() {
+                    continue;
                 }
+                let mut cumulative = 0.0;
+                let mut chosen = *event.members.last().unwrap();
+                for &member in &event.members {
+                    cumulative += probabilities[member as usize];
+                    if cumulative <= draw {
+                        continue;
+                    }
+                    chosen = member;
+                    break;
+                }
+                fired.push(chosen);
             }
             return Ok(());
         }
@@ -1884,8 +1890,8 @@ impl ShotState<'_> {
                     event.members[0]
                 } else {
                     let draw = uniform(rng) * event.total;
-                    let chosen = event.cumulative.iter().position(|&cumulative| draw < cumulative);
-                    chosen.map_or(*event.members.last().unwrap(), |chosen| event.members[chosen])
+                    let chosen = event.cumulative.partition_point(|&cumulative| cumulative <= draw);
+                    event.members.get(chosen).copied().unwrap_or(*event.members.last().unwrap())
                 };
                 fired.push(member);
                 skip = geometric(rng, log_complement);
@@ -2074,10 +2080,9 @@ impl ShotState<'_> {
         words.clear();
         words.resize(measured.len().div_ceil(64), 0);
         for (word, chunk) in words.iter_mut().zip(measured.chunks(64)) {
-            *word = chunk
-                .iter()
-                .enumerate()
-                .fold(0, |word, (bit, &value)| word | (u64::from(value) << bit));
+            for (bit, &value) in chunk.iter().enumerate() {
+                *word |= u64::from(value) << bit;
+            }
         }
 
         let remote_values: Vec<u8> = job.remote_readouts.iter().map(|&index| self.readouts.get(index)).collect();
@@ -2251,8 +2256,8 @@ impl<W: Write> BitWriter<W> {
             if self.bits == 0 {
                 self.emit(&word.to_le_bytes())?;
             } else {
-                let out = self.accumulator | word << self.bits;
-                self.emit(&out.to_le_bytes())?;
+                self.accumulator |= word << self.bits;
+                self.emit(&self.accumulator.to_le_bytes())?;
                 self.accumulator = word >> (64 - self.bits);
             }
             self.bytes += 8;
