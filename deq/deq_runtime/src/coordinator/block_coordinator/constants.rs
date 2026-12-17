@@ -37,6 +37,11 @@ pub use crate::misc::topology::DEDICATED_IDLE_SPIN_US;
 /// the last N readouts". Larger: more memory, one bit and one index per readout.
 pub(super) const READOUT_LOOKBACK: usize = 1 << 20;
 
+/// Most readouts a history may hold: 32 GiB of input indices. Larger
+/// configurations (`slots` times the largest gadget's readouts) are rejected
+/// when the library loads instead of being allocated.
+pub(super) const MAX_READOUT_HISTORY: u64 = 1 << 32;
+
 // Tuning: speed only.
 
 /// Planner entries the owner registers before it checks again for
