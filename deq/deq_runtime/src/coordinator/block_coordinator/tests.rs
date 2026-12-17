@@ -819,10 +819,15 @@ fn repeated_error_effects_do_not_expand_instance_binding_storage() {
 fn readout_histories_cover_the_lookback_and_every_live_readout() {
     for (slots, readouts) in [(1, 0), (3, 5), (1 << 10, 1 << 10)] {
         let required = super::constants::READOUT_LOOKBACK + slots * readouts;
-        let history = super::readout_history(slots, readouts);
+        let history = super::readout_history(slots, readouts).unwrap();
         assert!(history.is_power_of_two(), "{slots} slots of {readouts}");
         assert!((required..2 * required).contains(&history), "{slots} slots of {readouts}");
     }
+    let limit = usize::try_from(super::constants::MAX_READOUT_HISTORY).unwrap();
+    let largest = (limit - super::constants::READOUT_LOOKBACK) >> 16;
+    assert_eq!(super::readout_history(1 << 16, largest), Some(limit));
+    assert_eq!(super::readout_history(1 << 16, largest + 1), None);
+    assert_eq!(super::readout_history(usize::MAX, usize::MAX), None);
 }
 
 #[test]
@@ -2149,4 +2154,15 @@ async fn readout_traces_name_their_gadgets_and_latest_inputs() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
+}
+
+#[tokio::test]
+async fn libraries_whose_readout_history_exceeds_the_limit_are_rejected() {
+    let coordinator = BlockCoordinator::new(
+        serde_json::json!({"worker_threads": 1, "cpus": "inherit", "slots": usize::MAX}),
+        DecoderType::BlackBoxMwpm.create(serde_json::json!({"parallel": 1})),
+    );
+    let error = coordinator.load_library(Request::new(types(&chain(1)))).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(error.message().contains("readout history limit"), "{}", error.message());
 }
