@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "Gadget",
-  "description": "A gadget using the property-path DSL. A gadget *is* the realization of the ISA-level instruction it delivers (supplied by the layer that lists it, or stated explicitly via the optional `implements`): the document pairs the program `circuit` with the typed boundary encodings `in`/`out` and the decoding surface (`checks`, `readouts`). A manifest's `gadgets` entries always reference YAML gadget documents, never raw circuit sources; `circuit: ./idle.stim` is a complete circuit-only gadget document. The referencing field determines each artifact's type, not its filename. External component paths resolve relative to this gadget document, preserving leading `..` components. Only referenced components are read, from files or bundled entries. Parity equations (in `checks` and `readouts`) are flat arrays of property-path strings (e.g. `circuit.readouts[0]`, `in[0].stabilizers[0]`, `out[1].z[0]`) addressing atoms relative to the gadget (not the document root).",
+  "description": "A gadget using the property-path DSL. A gadget *is* the realization of the ISA-level instruction it delivers (supplied by the layer that lists it, or stated explicitly via the optional `implements`): the document pairs the program `circuit` (including its ordered `in`/`out` boundary wires) with the decoding surface (`checks`, `readouts`, `frames`). A manifest's `gadgets` entries always reference YAML gadget documents, never raw circuit sources; `circuit: ./idle.stim` is a complete circuit-only gadget document. The referencing field determines each artifact's type, not its filename. External component paths resolve relative to this gadget document, preserving leading `..` components. Only referenced components are read, from files or bundled entries. Parity equations (in `checks` and `readouts`) are flat arrays of property-path strings (e.g. `circuit.readouts[0]`, `in[0].stabilizers[0]`, `out[1].z[0]`) addressing atoms relative to the gadget (not the document root).",
   "type": "object",
   "properties": {
     "implements": {
@@ -40,28 +40,18 @@
               "description": "Tags a string source as verbatim inline content, including yaml, stim, openqasm, or a language without a qodec parser. Loading and saving preserve the text without interpreting calls. When absent, a string source is a path relative to the gadget; a sequence is inline YAML."
             },
             "in": {
-              "type": "object",
-              "description": "Input block labels mapped to block-type names in `circuit.instruction_set`. When the ISA declares exactly one block type, the map may be omitted and that type is inferred for each operand. Otherwise, types must be declared for the referenced operands.",
-              "additionalProperties": { "type": "string" }
+              "$ref": "#/$defs/WireList",
+              "description": "Ordered input wires mapping circuit operand labels to block-type names in `circuit.instruction_set` (e.g. `[\"0\": qubit, \"1\": rebit]`, or `[0, 1]` when `circuit.instruction_set` declares one block type). When omitted on a single-block-type ISA whose block width divides each operand's code width, sequential wires `0 .. N - 1` are inferred."
             },
             "out": {
-              "type": "object",
-              "description": "Optional typed output operands: map from in-circuit operand name to a block-type name in `circuit.instruction_set`. Elidable under the same single-block-type rule as `in`.",
-              "additionalProperties": { "type": "string" }
+              "$ref": "#/$defs/WireList",
+              "description": "Ordered output wires mapping circuit operand labels to block-type names in `circuit.instruction_set`. Symmetric to `in`."
             }
           },
           "required": ["source"],
           "additionalProperties": false
         }
       ]
-    },
-    "in": {
-      "$ref": "#/$defs/CodeList",
-      "description": "Input encodings as an ordered, positional list (aligned with the implements ISA's `in:` declaration). Each entry is a single-key map `{<block-type>: [<support…>]}` whose key names the block type the instruction declares at this position (checked on load) and whose value `support` is an ordered list of circuit-operand ids; the code it encodes into is bound once on the gadget's source layer (`codes`), keyed by that same block type. The block type for each support id is looked up in `circuit.in` (input side) or `circuit.out` (output side). May be omitted entirely at the canonical sequential layout (operand 0 on `[0, k0)`, operand 1 on `[k0, k0+k1)`, … where `k_i` is the qubit count of operand i's layer-bound code): the loader then infers each encoding's support, so `in`/`out` are written only to place a block by hand. Addressed in parity equations as `in[<entry>].stabilizers[<i>]`, `in[<entry>].x[<i>]`, `in[<entry>].z[<i>]`."
-    },
-    "out": {
-      "$ref": "#/$defs/CodeList",
-      "description": "Output encodings as an ordered, positional list (aligned with the implements ISA's `out:` declaration). Symmetric to `in`: may be omitted at the canonical sequential layout (the loader infers the support from the layer-bound codes), and is addressed as `out[<entry>].(stabilizers|x|z)[<i>]`."
     },
     "checks": {
       "description": "Deterministic syndrome bits, either an inline list or a path relative to the gadget to a file or bundle entry containing that list. Each entry is a parity equation whose XOR is zero on noiseless +1-codeword execution. Omitting checks declares no check equations; downstream tools may derive them from the circuit and code.",
@@ -137,22 +127,24 @@
       "pattern": "^(?:readouts|circuit\\.readouts|(?:in|out)\\[\\+?[0-9]+\\]\\.(?:stabilizers|x|z))\\[(?:\\+?[0-9]+|[\\u0009-\\u000d \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*\\+?[0-9]+[\\u0009-\\u000d \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*:[\\u0009-\\u000d \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*\\+?[0-9]+[\\u0009-\\u000d \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?::[\\u0009-\\u000d \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*\\+?[0-9]+[\\u0009-\\u000d \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*)?|[\\u0009-\\u000d \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*\\+?[0-9]+[\\u0009-\\u000d \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?:,[\\u0009-\\u000d \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*\\+?[0-9]+[\\u0009-\\u000d \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*)+)\\]$",
       "description": "One property-path expression relative to the gadget root. Forms: `readouts[<sel>]` selects declared gadget readouts, `circuit.readouts[<sel>]` selects circuit measurement-record bits, and `(in|out)[<entry>].(stabilizers|x|z)[<sel>]` selects encoding signs. The encoding entry is a required single index. The final selector is an index `N`, a stop-exclusive slice `N:M[:K]`, or an ordered union `N,M,P` allowing duplicates. Numbers allow leading zeros and a leading `+`. Whitespace is allowed around slice and union components, but not around a single index or encoding entry. The schema checks spelling only, not integer bounds or slice arithmetic. The Rust parser requires machine-sized unsigned integers and rejects empty or reversed slices, zero strides, and slices selecting more than 1048576 positions. Neither the schema nor the parser checks whether selected positions exist in the gadget; audit checks those bounds. Loading and saving preserve the original spelling. Expansion is requested by the consumer, not performed during parsing."
     },
-    "CodeList": {
+    "WireList": {
       "type": "array",
+      "description": "Ordered list of circuit wires. Each item is either a bare wire label (integer >= 0 or non-empty string, inferring the sole block type of `circuit.instruction_set`) or a single-key map `{<label>: <block-type>}`.",
       "items": {
-        "type": "object",
-        "description": "A single-key map `{<block-type>: [<support…>]}`. The key names the block type the implements instruction declares at this position (checked on load against the positionally-aligned operand; two same-type operands appear as two entries with the same key, distinguished by order). The value is the ordered list of circuit-operand ids the code's internal blocks land on: `support[i]` names the circuit operand occupied by the code's i-th internal block. The side is input or output, determined by the enclosing `in` / `out` key; the block type for each support id is looked up in `circuit.in` / `circuit.out`.",
-        "minProperties": 1,
-        "maxProperties": 1,
-        "additionalProperties": {
-          "type": "array",
-          "items": {
-            "oneOf": [
-              { "type": "integer", "minimum": 0 },
-              { "type": "string", "minLength": 1 }
-            ]
+        "oneOf": [
+          { "type": "integer", "minimum": 0 },
+          { "type": "string", "minLength": 1 },
+          {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 1,
+            "propertyNames": { "minLength": 1 },
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1
+            }
           }
-        }
+        ]
       }
     }
   }

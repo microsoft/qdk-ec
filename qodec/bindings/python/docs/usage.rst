@@ -138,11 +138,11 @@ Leave the option out to write separate artifact files.
 Saving keeps the manifest filename and reuses compatible loaded artifact paths.
 Referenced codes unused by gadgets remain while their layer and block declaration
 remain. Edits use current objects, and YAML formatting may change.
-``layer.codes`` is a dictionary of shared code definitions keyed by the layer's
-block type, not the code name. Editing one of these code objects also updates
-encodings that share it. Replacing a code object requires updating the layer
-binding and its encodings together. A slice keeps the retained layers' code
-bindings even when it removes their gadgets.
+``layer.codes`` is a mapping of shared code definitions keyed by the layer's
+block type, not the code name. Editing one of these code objects updates every
+gadget in the layer that shares it, and replacing an entry in ``layer.codes``
+updates the operand codes of gadgets in that layer automatically. A slice keeps
+the retained layers' code bindings even when it removes their gadgets.
 A bundle has its own internal manifest filename: this example was
 loaded from ``repetition3.qodec.yaml``, but its manifest is named ``qodec.yaml``.
 The returned path is ``Path(destination) / repetition3.manifest_filename``.
@@ -168,7 +168,7 @@ manifest's path inside the bundle. Later entries are found by their referenced
 paths. Paths are relative to the document containing them, including its path
 inside a bundle; leading ``..`` components are preserved. Circuit sources can
 be bundled or stored separately, and external circuit, check, and readout paths
-are relative to their gadget. An explicit ``schema_version`` must be 1; other
+are relative to their gadget. An explicit ``schema_version`` must be 2; other
 versions are rejected.
 
 Inspecting objects
@@ -183,6 +183,7 @@ with that object shows the same text. ``repr(artifact)`` remains compact.
     >>> print(measure_z.circuit)
     source: M 0 1 2
     format: stim
+    in: [0, 1, 2]
     <BLANKLINE>
     >>> repr(measure_z)
     'Gadget("measure_z")'
@@ -192,9 +193,8 @@ bundles. They omit the implemented-instruction and instruction-set file
 references; the containing layer supplies those and the code bindings.
 They do not expand code definitions or instruction sets. Use
 ``print(gadget.implements)`` to inspect the declared instruction separately.
-Explicit physical block types are included in the circuit boundary maps.
-An unmatched gadget encoding in an unfinished draft uses its code name as
-the block label.
+Circuit boundary wires are included when non-empty, using single-type label
+shorthand when ``circuit.instruction_set`` declares one block type.
 
 Display preserves source text with an explicit effective format, even for
 malformed or unknown languages. It does not parse calls, validate the model,
@@ -207,7 +207,7 @@ Blocks, block operands, parameters, conditions, and actions display their
 YAML fragments, including action guards. ``Qodec`` and ``Layer``
 display summaries rather than expanding every artifact. References, readouts,
 and Pauli expressions display their text forms, including in notebooks.
-Encodings and instruction calls have compact representations:
+Instruction calls have compact representations:
 their standalone objects lack the surrounding context for an on-disk fragment.
 
 No IPython dependency is required for display.
@@ -222,7 +222,7 @@ used to build them, import from the module that owns the concept:
 .. code-block:: python
 
    from qodec.actions import Observe, Stabilize
-   from qodec.gadgets import Circuit, Encoding
+   from qodec.gadgets import Circuit
    from qodec.instructions import Block, BlockOperand, Parameter
 
 The :doc:`API reference <autoapi/qodec/index>` lists these modules and their
@@ -319,7 +319,7 @@ describe that qubit; they do not yet say which physical circuit to use.
    import qodec
    from qodec.actions import Observe, Stabilize
    from qodec.codes import Code
-   from qodec.gadgets import Circuit, Encoding
+   from qodec.gadgets import Circuit
    from qodec.instructions import Block, BlockOperand, Instruction
 
    logical_isa = qodec.InstructionSet(
@@ -365,16 +365,13 @@ qubit in the Z-basis zero state, and ``M`` measures it in the Z basis.
       ],
    )
 
-3. Define the code and encoding
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+3. Define the code
+~~~~~~~~~~~~~~~~~~
 
 The code stores one logical qubit in three physical qubits. Its stabilizers
 compare neighboring qubits: ``Z_0 Z_1`` and ``Z_1 Z_2`` both have sign +1 in
 the code space. The logical X acts on all three qubits; the logical Z can be
 read from qubit 0.
-
-An encoding places this code in a circuit. Here ``support=["0", "1", "2"]``
-puts code qubits 0, 1, and 2 on circuit qubits with those same labels.
 
 .. testcode:: build-qodec
 
@@ -384,7 +381,6 @@ puts code qubits 0, 1, and 2 on circuit qubits with those same labels.
       x=["X_0 X_1 X_2"],
       z=["Z_0"],
    )
-   encoding = Encoding(code=code, support=["0", "1", "2"])
 
 4. Define the gadgets
 ~~~~~~~~~~~~~~~~~~~~~
@@ -395,7 +391,7 @@ them and connects those three results to the code's stabilizers and logical Z.
 Each equation below is a list of bit references to XOR together. The first
 check compares measurement bits 0 and 1 with the input's first stabilizer sign;
 the second does the same for bits 1 and 2. ``in[0]`` means the gadget's first
-input encoding. The logical readout relates measurement bit 0 to that input's
+input operand code. The logical readout relates measurement bit 0 to that input's
 logical Z sign.
 
 ``readouts`` lists the instruction's ``Observe`` outcomes first, then any flags.
@@ -406,12 +402,10 @@ This instruction has one outcome and no flags.
    prepare = qodec.Gadget(
       implements=logical_isa.instructions["prepare_z"],
       circuit=Circuit(instruction_set=physical_isa, source="R 0 1 2", format="stim"),
-      outputs=[encoding],
    )
    measure = qodec.Gadget(
       implements=logical_isa.instructions["measure_z"],
       circuit=Circuit(instruction_set=physical_isa, source="M 0 1 2", format="stim"),
-      inputs=[encoding],
       checks=[
          ["circuit.readouts[0:2]", "in[0].stabilizers[0]"],
          ["circuit.readouts[1:3]", "in[0].stabilizers[1]"],
@@ -422,18 +416,21 @@ This instruction has one outcome and no flags.
 5. Assemble the layers
 ~~~~~~~~~~~~~~~~~~~~~~
 
-Put the logical layer first, with its two gadgets. The physical layer comes
-last and has no gadgets: there is no lower layer to implement its operations.
+Put the logical layer first, binding its ``repetition3`` block type to ``code``
+so the layer populates ``Gadget.inputs``, ``Gadget.outputs``, and sequential
+default circuit wires automatically. The physical layer comes last and has no
+gadgets: there is no lower layer to implement its operations.
 
 .. testcode:: build-qodec
 
    codec = qodec.Qodec(
       layers=[
-         qodec.Layer(logical_isa, gadgets=[prepare, measure]),
+         qodec.Layer(logical_isa, gadgets=[prepare, measure], codes={"repetition3": code}),
          qodec.Layer(physical_isa),
       ],
       name="repetition3",
    )
+   assert measure.inputs == (code,)
    assert len(measure.circuit.readouts) == 3
    assert len(measure.readouts) == 1
    assert qodec.Qodec.loads(codec.dumps()).name == "repetition3"
@@ -442,17 +439,26 @@ The protocol is ready to inspect or save. As in the loaded example, the
 measurement circuit produces three bits, while the gadget exposes one logical
 result.
 
-Readouts can be reused directly, without extracting equations or losing names:
+For a standalone gadget, supply ``inputs`` and ``outputs`` in instruction
+operand order. Repeat the code for each occurrence of a block type.
+Adding a gadget to a layer replaces both sequences using only ``layer.codes``.
+If one input binding is missing, ``gadget.inputs`` is ``()`` until all input
+bindings are present. Outputs work independently. You can build the layer
+in stages, but validation and saving require all operand bindings.
+
+For example, this measurement has one input and no outputs. It reuses
+the readouts directly, without extracting equations or losing names:
 
 .. testcode:: build-qodec
 
    draft = qodec.Gadget(
       measure.implements,
       measure.circuit,
-      inputs=measure.inputs,
+      inputs=[code],
       checks=[],
       readouts=measure.readouts,
    )
+   assert draft.inputs[0] is code
    assert draft.readouts == measure.readouts
    assert str(draft.readouts[0]) == '["circuit.readouts[0]", "in[0].z[0]"]'
 
@@ -481,7 +487,7 @@ bits 0 and 1, just like a Python slice:
    True
    >>> Reference("in[0].stabilizers[1]") == "in[0].stabilizers[1]"
    False
-   >>> Reference("out[00].code.z[01]").expand()[0].path
+   >>> Reference("out[00].z[01]").expand()[0].path
    'out[0].z[1]'
 
 ``path`` keeps the original spelling, while equality and hashing compare
@@ -559,19 +565,25 @@ Metadata is live too, including its nested dictionaries and lists:
    >>> repetition3.metadata["note"]
    'Ready for review'
 
-An encoding's support is a live sequence. The encoding itself is shared:
-changing it takes effect on every gadget referencing it.
+A circuit's ``inputs`` and ``outputs`` are live sequences of
+:class:`qodec.gadgets.Wire` named tuples. Each wire has a label and a block
+type, even when you supply only the label. Labels must be unique on each side.
+Use ``dict(circuit.inputs)`` for a snapshot indexed by label.
 
 .. testcode:: build-qodec
 
-   boundary = measure.inputs[0]
-   original_support = list(boundary.support)
-   boundary.support = ["3", "4", "5"]
-   assert measure.inputs[0].support == ["3", "4", "5"]
-   assert prepare.outputs[0].support == ["3", "4", "5"]
-   boundary.support = original_support
+   from qodec.gadgets import Wire
 
-Layers, gadgets, instructions, encodings, and codes retain object identity.
+   original_wires = list(measure.circuit.inputs)
+   measure.circuit.inputs = ["3", "4", "5"]
+   measure.circuit.inputs.reverse()
+   first = measure.circuit.inputs[0]
+   assert first.label == "5" and first.block == "qubit"
+   measure.circuit.inputs[0] = Wire(label="aux", block="qubit")
+   assert dict(measure.circuit.inputs)["aux"] == "qubit"
+   measure.circuit.inputs = original_wires
+
+Layers, gadgets, instructions, circuits, and codes retain object identity.
 Instructions are mutable except for their mnemonic. A loaded gadget's
 ``implements`` is the same instruction object as its layer's declaration.
 Editing that instruction changes both views; replacing a mapping entry changes
@@ -593,7 +605,7 @@ snapshot of the entries, so traversal projects the mapping once, not once per
 item. A new iteration sees later edits. Nested metadata containers returned
 during iteration remain live.
 
-A change to a shared ``Circuit.instruction_set``, ``Layer.instruction_set``, or ``Encoding.code`` is
+A change to a shared ``Circuit.instruction_set``, ``Layer.instruction_set``, or ``Code`` is
 visible wherever that object is used.
 
 :meth:`qodec.Qodec.slice` also shares its retained layers, except for the new

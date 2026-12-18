@@ -170,6 +170,8 @@ pub(crate) mod test_support {
                         instruction_set: Arc::new(instruction_set),
                         source: "authored source".to_owned(),
                         format: Some(format),
+                        inputs: Vec::new(),
+                        outputs: Vec::new(),
                     }
                     .calls()
                 })

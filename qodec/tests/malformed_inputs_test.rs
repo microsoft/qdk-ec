@@ -227,10 +227,7 @@ fn unrepresentable_default_support_returns_a_located_load_error() {
         panic!("expected a located gadget error, got {error}");
     };
     assert_eq!(gadget, Path::new("g.gadget.yaml"));
-    assert!(
-        error.starts_with("`out` encoding entry 0: cannot allocate default support"),
-        "{error}"
-    );
+    assert!(error.starts_with("circuit `out` wires: cannot allocate"), "{error}");
 }
 
 #[test]

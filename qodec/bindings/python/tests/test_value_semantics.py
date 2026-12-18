@@ -21,7 +21,7 @@ import qodec
 from qodec.actions import Clifford, Condition, Observe, Pauli, Rotate, Stabilize
 from qodec.codes import Code
 from qodec import Reference
-from qodec.gadgets import Circuit, Encoding
+from qodec.gadgets import Circuit, Wire
 from qodec.instructions import Block, BlockOperand, Instruction, InstructionCall, InstructionSet, Parameter
 
 # (label, build an instance, build a structurally different instance)
@@ -227,50 +227,65 @@ def test_call_equality_propagates_comparison_errors() -> None:
 
 
 def test_container_types_compare_structurally() -> None:
-    code = Code(name="c", stabilizers=["Z_0 Z_1"], x=["X_0 X_1"], z=["Z_0"])
-    assert Encoding(code=code, support=["0", "1"]) == Encoding(code=code, support=["0", "1"])
-    assert Encoding(code=code, support=["0", "1"]) != Encoding(code=code, support=["0", "2"])
     assert _isa() == _isa()
     assert Circuit(instruction_set=_isa(), source="R 0") == Circuit(instruction_set=_isa(), source="R 0")
     assert Circuit(instruction_set=_isa(), source="R 0") != Circuit(instruction_set=_isa(), source="R 1")
 
 
 @pytest.mark.parametrize(
-    ("block_types", "different_block_types"),
-    [([], ["q", "q"]), (["q", "q"], ["q", "r"]), (["q", "r"], ["r", "q"])],
+    ("wires", "different_wires"),
+    [
+        ([], [("0", "q"), ("1", "q")]),
+        ([("0", "q"), ("1", "q")], [("0", "q"), ("1", "r")]),
+        ([("0", "q"), ("1", "r")], [("1", "r"), ("0", "q")]),
+    ],
 )
-def test_encoding_block_types_affect_equality(
-    block_types: list[str], different_block_types: list[str]
+def test_circuit_wires_and_order_affect_equality(
+    wires: list[tuple[str, str]], different_wires: list[tuple[str, str]]
 ) -> None:
-    code = Code(name="c", stabilizers=["Z_0 Z_1"], x=["X_0 X_1"], z=["Z_0"])
-    first = Encoding(code=code, support=["0", "1"], block_types=block_types)
-    second = Encoding(code=code, support=["0", "1"], block_types=block_types)
+    first = Circuit(instruction_set=_isa(), source="R 0", inputs=wires)
+    second = Circuit(instruction_set=_isa(), source="R 0", inputs=wires)
     assert first is not second
     assert first == second
     assert not (first != second)
+    assert first.inputs == wires
 
-    second.block_types = different_block_types
+    second.inputs = different_wires
     assert not (first == second)
     assert first != second
+    assert first.inputs != second.inputs
 
-    first.block_types = different_block_types
+    first.inputs = different_wires
     assert first == second
     assert not (first != second)
 
 
-def _container_equality_case(container: str) -> tuple[Encoding, qodec.Gadget, qodec.Gadget, object, object]:
+def test_circuit_wire_edits_preserve_order_and_reject_duplicate_labels_atomically() -> None:
+    circuit = Circuit(_isa(), "", inputs=[("2", "q"), ("0", "r")])
+    wires = circuit.inputs
+    assert isinstance(wires, MutableSequence)
+    wires.reverse()
+    circuit.outputs = wires
+    wires.insert(1, Wire("1", "q"))
+    assert circuit.inputs == [("0", "r"), ("1", "q"), ("2", "q")]
+    assert circuit.outputs == [("0", "r"), ("2", "q")]
+    with pytest.raises(ValueError, match="duplicate circuit wire label"):
+        wires[1] = Wire("0", "q")
+    assert circuit.inputs == [("0", "r"), ("1", "q"), ("2", "q")]
+
+
+def _container_equality_case(container: str) -> tuple[Code, qodec.Gadget, qodec.Gadget, object, object]:
     code = Code(name="c", stabilizers=["Z_0 Z_1"], x=["X_0 X_1"], z=["Z_0"])
     instruction = Instruction("idle", inputs=[BlockOperand("q")], outputs=[BlockOperand("q")])
     instruction_set = InstructionSet(name="logical", blocks=[Block("q", encodes=1)], instructions=[instruction])
-    encoding = Encoding(code=code, support=["0", "1"], block_types=["q", "q"])
     first_gadget = qodec.Gadget(
-        instruction, Circuit(instruction_set=_isa(), source=""), inputs=[encoding], outputs=[encoding]
+        instruction, Circuit(instruction_set=_isa(), source=""), inputs=[code], outputs=[code]
     )
     second_gadget = qodec.Gadget(
-        instruction, Circuit(instruction_set=_isa(), source=""), inputs=[encoding], outputs=[encoding]
+        instruction, Circuit(instruction_set=_isa(), source=""), inputs=[code], outputs=[code]
     )
-    first_layer = qodec.Layer(instruction_set, gadgets=[first_gadget])
-    second_layer = qodec.Layer(instruction_set, gadgets=[second_gadget])
+    first_layer = qodec.Layer(instruction_set, gadgets=[first_gadget], codes={"q": code})
+    second_layer = qodec.Layer(instruction_set, gadgets=[second_gadget], codes={"q": code})
     first, second = {
         "Gadget": (first_gadget, second_gadget),
         "Layer": (first_layer, second_layer),
@@ -279,42 +294,39 @@ def _container_equality_case(container: str) -> tuple[Encoding, qodec.Gadget, qo
             qodec.Qodec([second_layer, qodec.Layer(_isa())]),
         ),
     }[container]
-    return encoding, first_gadget, second_gadget, first, second
+    return code, first_gadget, second_gadget, first, second
 
 
 @pytest.mark.parametrize("boundary", ["inputs", "outputs"])
 @pytest.mark.parametrize("container", ["Gadget", "Layer", "Qodec"])
-def test_encoding_block_types_affect_container_equality(boundary: str, container: str) -> None:
-    encoding, first_gadget, second_gadget, first, second = _container_equality_case(container)
+def test_circuit_wires_affect_container_equality(boundary: str, container: str) -> None:
+    _, first_gadget, second_gadget, first, second = _container_equality_case(container)
     assert first is not second
     assert first == second
     assert not (first != second)
 
-    differing = Encoding(code=encoding.code, support=encoding.support, block_types=["q", "r"])
-    setattr(second_gadget, boundary, [differing])
+    differing = {"0": "q", "1": "r"}
+    setattr(second_gadget.circuit, boundary, differing)
     assert not (first == second)
     assert first != second
 
-    setattr(first_gadget, boundary, [differing])
+    setattr(first_gadget.circuit, boundary, differing)
     assert first == second
     assert not (first != second)
 
 
-def test_encodings_are_shared_like_every_other_gadget_component() -> None:
-    encoding, first_gadget, _, _, _ = _container_equality_case("Gadget")
-    assert first_gadget.inputs[0] is first_gadget.inputs[0]
-    assert first_gadget.inputs[0] is encoding
-
-    first_gadget.inputs[0].support = ["2", "3"]
-    assert first_gadget.inputs[0].support == ["2", "3"]
-    assert encoding.support == ["2", "3"]
+def test_operand_codes_are_shared_and_read_only_on_gadget() -> None:
+    code, first_gadget, _, _, _ = _container_equality_case("Gadget")
+    assert first_gadget.inputs[0] is first_gadget.outputs[0] is code
+    with pytest.raises(AttributeError):
+        setattr(first_gadget, "inputs", ())
 
 
 def test_gadget_mapping_writes_through_and_survives_bulk_replacement() -> None:
     instruction = Instruction("R", outputs=[BlockOperand("q")])
     gadget = qodec.Gadget(
         instruction, Circuit(_isa(), "R 0"),
-        outputs=[Encoding(Code("q", [], ["X_0"], ["Z_0"]), support=["0"])],
+        outputs=[Code("q", [], ["X_0"], ["Z_0"])],
     )
     layer = qodec.Layer(_isa())
     view = layer.gadgets
@@ -349,16 +361,16 @@ def test_operator_sequences_write_through_and_survive_bulk_replacement(field: st
 
 
 def test_sequence_snapshots_do_not_write_through() -> None:
-    encoding = Encoding(Code("q", [], ["X_0"], ["Z_0"]), support=["0", "1"])
-    support = encoding.support
-    for snapshot in (support[:], copy(support)):
-        snapshot[0] = "changed"
-    assert list(encoding.support) == ["0", "1"]
+    code = Code("q", [], ["X_0", "X_1"], ["Z_0", "Z_1"])
+    operators = code.x
+    for snapshot in (operators[:], copy(operators)):
+        snapshot[0] = "Y_0"
+    assert list(code.x) == ["X_0", "X_1"]
     with pytest.raises(IndexError):
-        support[10] = "3"
+        operators[10] = "Z_0"
     with pytest.raises(ValueError):
-        support[::2] = []
-    assert list(encoding.support) == ["0", "1"]
+        operators[::2] = []
+    assert list(code.x) == ["X_0", "X_1"]
 
 
 def test_nested_metadata_views_follow_the_owner() -> None:
@@ -388,7 +400,7 @@ def test_instruction_replacement_changes_only_the_mapping_slot() -> None:
     instruction_set = InstructionSet("physical", blocks=[Block("q", 1)], instructions=[instruction])
     gadget = qodec.Gadget(
         instruction, Circuit(_isa(), "R 0"),
-        outputs=[Encoding(Code("q", [], ["X_0"], ["Z_0"]), support=["0"])],
+        outputs=[Code("q", [], ["X_0"], ["Z_0"])],
     )
     replacement = Instruction("R", outputs=instruction.outputs, flags=["reject"])
     instruction_set.instructions["R"] = replacement
@@ -555,22 +567,22 @@ def test_missing_copy_policy_fails_before_copying(monkeypatch: pytest.MonkeyPatc
 
 
 def test_model_copy_protocols_preserve_ownership() -> None:
-    encoding, gadget, _, _, _ = _container_equality_case("Gadget")
+    code, gadget, _, _, _ = _container_equality_case("Gadget")
     shallow = copy(gadget)
     assert shallow is not gadget and shallow == gadget
     assert shallow.circuit is gadget.circuit
-    assert shallow.inputs[0] is encoding
+    assert shallow.inputs[0] is code
     assert shallow.implements is gadget.implements
-    detached, same_encoding = deepcopy((gadget, encoding))
+    detached, same_code = deepcopy((gadget, code))
     assert detached == gadget
     assert detached.circuit is not gadget.circuit
     assert detached.circuit.instruction_set is not gadget.circuit.instruction_set
-    assert detached.inputs[0] is detached.outputs[0] is same_encoding
-    assert same_encoding.code is not encoding.code
+    assert detached.inputs[0] is detached.outputs[0] is same_code
+    assert same_code is not code
     detached.implements.flags.append("reject")
-    detached.inputs[0].support[0] = "7"
+    detached.circuit.inputs[0] = Wire("0", "r")
     assert not gadget.implements.flags
-    assert encoding.support == ["0", "1"]
+    assert gadget.circuit.inputs[0] == ("0", "q")
 
 
 @pytest.mark.parametrize("build", [
@@ -682,19 +694,22 @@ def test_reference_replacement_preserves_authored_spelling() -> None:
 
 
 def test_gadget_replacement_shares_children_but_copies_equations() -> None:
-    encoding, gadget, _, _, _ = _container_equality_case("Gadget")
+    code, gadget, _, _, _ = _container_equality_case("Gadget")
     gadget.checks = [["circuit.readouts[0]"]]
     replacement = gadget.__replace__(checks=[])
     assert replacement is not gadget
     assert replacement.implements is gadget.implements
     assert replacement.circuit is gadget.circuit
-    assert replacement.inputs[0] is replacement.outputs[0] is encoding
+    assert replacement.inputs[0] is replacement.outputs[0] is code
     assert not replacement.checks and len(gadget.checks) == 1
     replacement.checks.append((1,))
     assert gadget.checks[0] == (qodec.Reference("circuit.readouts[0]"),)
-    with pytest.raises(ValueError):
-        gadget.__replace__(outputs=[])
-    assert gadget.outputs[0] is encoding
+    other = Code("other", [], ["X_0"], ["Z_0"])
+    changed = gadget.__replace__(outputs=[other])
+    assert changed.inputs[0] is code and changed.outputs[0] is other
+    with pytest.raises(TypeError, match="no replaceable field"):
+        gadget.__replace__(codes={"q": code})
+    assert gadget.outputs[0] is code
 
 
 def test_model_replacement_does_not_install_or_rebind_children() -> None:
@@ -707,10 +722,30 @@ def test_model_replacement_does_not_install_or_rebind_children() -> None:
     assert changed_set.instructions["R"] is instruction_set.instructions["R"]
     assert layer.instruction_set is instruction_set
     assert instruction_set.description == "d"
-    encoding = Encoding(replacement.codes["q"], support=["0"])
-    changed_encoding = encoding.__replace__(support=["7"])
-    assert changed_encoding.code is encoding.code
-    assert list(encoding.support) == ["0"]
+    circuit = Circuit(instruction_set, "R 0", inputs={"0": "q"})
+    changed_circuit = circuit.__replace__(inputs={"7": "q"})
+    assert changed_circuit.instruction_set is circuit.instruction_set
+    assert dict(circuit.inputs) == {"0": "q"}
+
+    code = Code("q", [], ["X_0"], ["Z_0"])
+    logical = InstructionSet(
+        "logical",
+        blocks=[Block("q", 1)],
+        instructions=[Instruction("idle", inputs=[BlockOperand("q")], outputs=[BlockOperand("q")])],
+    )
+    defaulted = Circuit(instruction_set, "I 0")
+    source_replaced = defaulted.__replace__(source="I 1")
+    explicit_in = defaulted.__replace__(inputs={})
+    explicit_out = defaulted.__replace__(outputs={})
+    for candidate, expected_in, expected_out in [
+        (source_replaced, {"0": "q"}, {"0": "q"}),
+        (explicit_in, {}, {"0": "q"}),
+        (explicit_out, {"0": "q"}, {}),
+    ]:
+        gadget = qodec.Gadget(logical.instructions["idle"], candidate)
+        qodec.Layer(logical, gadgets=[gadget], codes={"q": code})
+        assert dict(candidate.inputs) == expected_in
+        assert dict(candidate.outputs) == expected_out
 
 
 def test_qodec_replacement_preserves_loaded_history(tmp_path: Path) -> None:
@@ -732,14 +767,13 @@ def test_qodec_replacement_preserves_loaded_history(tmp_path: Path) -> None:
 
 def test_copying_drafts_neither_validates_nor_parses() -> None:
     code = Code("draft", [], ["X_0"], [])
-    instruction = Instruction("draft")
-    gadget = qodec.Gadget(instruction, Circuit(_isa(), "not valid source", format="unknown"))
-    gadget.outputs.append(Encoding(code, support=["0"]))
+    instruction = Instruction("draft", outputs=[BlockOperand("q")])
+    gadget = qodec.Gadget(instruction, Circuit(_isa(), "not valid source", format="unknown"), outputs=[code])
     for cloned in (copy(gadget), deepcopy(gadget)):
         assert cloned == gadget
         assert cloned.circuit.source == "not valid source"
-        assert cloned.outputs[0].code.x == ["X_0"]
-        assert not cloned.outputs[0].code.z
+        assert cloned.outputs[0].x == ["X_0"]
+        assert not cloned.outputs[0].z
 
 
 def test_replacement_does_not_inspect_the_replaced_action(tmp_path: Path) -> None:

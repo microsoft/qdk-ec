@@ -10,7 +10,7 @@ import pytest
 import qodec as qc
 from qodec.actions import Condition, Pauli, Rotate
 from qodec import Reference
-from qodec.gadgets import Circuit, Encoding, Readout
+from qodec.gadgets import Circuit, Readout
 from qodec.instructions import Block, BlockOperand, Parameter
 
 
@@ -19,9 +19,9 @@ def model() -> qc.Qodec:
     instruction = qc.Instruction("idle", inputs=[BlockOperand("qubit")], outputs=[BlockOperand("qubit")],
         parameters=[Parameter("enabled", "bit")], action=[Pauli("X_0", condition=Condition(["enabled"])), Rotate("Z_0", 0.5)])
     instruction_set = qc.InstructionSet("test", blocks=[Block("qubit", encodes=1)], instructions=[instruction])
-    gadget = qc.Gadget(instruction, Circuit(instruction_set, "unparseable source"), inputs=[Encoding(code)], outputs=[Encoding(code)],
+    gadget = qc.Gadget(instruction, Circuit(instruction_set, "unparseable source"),
         checks=[["in[0].z[0]"]], metadata={"values": [True, 1, 1.5, None, "text"]})
-    return qc.Qodec([qc.Layer(instruction_set, gadgets=[gadget]), qc.Layer(instruction_set)])
+    return qc.Qodec([qc.Layer(instruction_set, gadgets=[gadget], codes={"qubit": code}), qc.Layer(instruction_set)])
 
 
 def test_reference_lookup_uses_the_same_addresses_at_every_root(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -49,13 +49,13 @@ def test_reference_lookup_uses_the_same_addresses_at_every_root(monkeypatch: pyt
             gadget.resolve(path)
 
 
-def test_direct_encoding_operators_retain_loaded_source_locations() -> None:
+def test_direct_operand_operators_retain_loaded_source_locations() -> None:
     protocol = qc.Qodec.load(Path(__file__).parents[3] / "examples/repetition3/repetition3.qodec.yaml")
     gadget = protocol.resolve('layers[0].gadgets["measure_z"]')
     direct = gadget.resolve(Reference("in[0].stabilizers[0]")).source_location
-    through_code = gadget.resolve("in[0].code.stabilizers[0]").source_location
-    assert direct is not None and through_code is not None
-    assert (direct.path, direct.line) == (through_code.path, through_code.line)
+    through_layer = protocol.resolve('layers[0].codes["repetition3"].stabilizers[0]').source_location
+    assert direct is not None and through_layer is not None
+    assert (direct.path, direct.line) == (through_layer.path, through_layer.line)
 
 
 def test_standalone_nodes_follow_mutation_and_distinguish_owners() -> None:
@@ -66,9 +66,9 @@ def test_standalone_nodes_follow_mutation_and_distinguish_owners() -> None:
     original_hash = hash(node)
     assert node == gadget.resolve(Reference("in[0].z[00]"))
     assert node != copy(gadget).resolve("in[0].z[0]")
-    gadget.inputs[0].code.z = ["Z_1"]
+    gadget.inputs[0].z = ["Z_1"]
     assert node.value(str) == "Z_1" and hash(node) == original_hash
-    gadget.inputs.clear()
+    gadget.implements.inputs.clear()
     with pytest.raises(LookupError):
         node.value(str)
 
@@ -140,7 +140,7 @@ def test_node_types_and_relative_navigation() -> None:
     gadget = layer.resolve('gadgets["idle"]')
     assert gadget.value(qc.Gadget) is protocol.layers[0].gadgets["idle"]
     assert gadget.resolve("circuit").value(Circuit) is gadget.value(qc.Gadget).circuit
-    assert gadget.resolve("in[0]").value(Encoding).code is gadget.resolve("in[0].code").value(qc.Code)
+    assert gadget.resolve("in[0]").value(qc.Code) is protocol.layers[0].gadgets["idle"].inputs[0]
     assert gadget.resolve("implements").value(qc.Instruction) == protocol.layers[0].instruction_set.instructions["idle"]
     assert layer.resolve("instruction_set").value(qc.InstructionSet) is protocol.layers[0].instruction_set
     assert layer.resolve("instruction_set.blocks[0]").value(Block).name == "qubit"
@@ -171,7 +171,7 @@ def test_collection_values_preserve_getter_ownership() -> None:
     nested = gadget.resolve('metadata["values"][5]["nested"]').value(MutableSequence)
     nested.append(7)
     assert gadget.metadata["values"][5]["nested"] == [7]
-    assert gadget.resolve("in[0].z").value(Sequence) == gadget.inputs[0].code.z
+    assert gadget.resolve("in[0].z").value(Sequence) == gadget.inputs[0].z
 
 
 def test_selection_values_preserve_order_and_shared_objects() -> None:
@@ -223,7 +223,7 @@ def test_instruction_set_values_match_ordinary_getters(field: str) -> None:
     assert value == expected
 
 
-@pytest.mark.parametrize("path", ["", "layers[0].instruction_set", 'layers[0].gadgets["idle"].implements', 'layers[0].gadgets["idle"].in[0].code'])
+@pytest.mark.parametrize("path", ["", "layers[0].instruction_set", 'layers[0].gadgets["idle"].implements', 'layers[0].gadgets["idle"].in[0]'])
 def test_nested_metadata_values_preserve_their_model_owner(path: str) -> None:
     owner_node = model().resolve(path)
     owner = owner_node.value()
@@ -250,13 +250,13 @@ def test_value_view_stays_with_its_owner_while_node_follows_replacement() -> Non
     assert not saved
 
 
-def test_code_alias_values_keep_the_shared_code_owner() -> None:
+def test_operand_code_values_keep_the_shared_code_owner() -> None:
     gadget = model().layers[0].gadgets["idle"]
     signs = gadget.resolve("out[0].z").value(MutableSequence)
     signs[0] = "Z_1"
-    assert gadget.outputs[0].code.z[0] == "Z_1"
-    assert gadget.inputs[0].code.z[0] == "Z_1"
-    assert gadget.resolve("out[0].code.z").value() == signs
+    assert gadget.outputs[0].z[0] == "Z_1"
+    assert gadget.inputs[0].z[0] == "Z_1"
+    assert gadget.resolve("in[0].z").value() == signs
 
 
 @runtime_checkable
@@ -489,7 +489,8 @@ def test_collection_values_match_normal_getter_types() -> None:
     gadget = protocol.resolve('layers[0].gadgets["idle"]')
     sequences = [protocol.resolve("layers"), protocol.resolve("layers[0:1]"),
         gadget.resolve("checks"), gadget.resolve("checks[0]"), gadget.resolve("in"),
-        gadget.resolve("metadata[\"values\"]"), gadget.resolve("implements.action")]
+        gadget.resolve("metadata[\"values\"]"), gadget.resolve("implements.action"),
+        gadget.resolve("circuit.in")]
     mappings = [protocol.resolve("instruction_sets"), protocol.resolve("layers[0].gadgets"),
         gadget.resolve("metadata"), gadget.resolve("frames"), gadget.resolve("parameter_bindings")]
     for node in sequences:
@@ -497,7 +498,11 @@ def test_collection_values_match_normal_getter_types() -> None:
         assert not isinstance(node.value(), list)
     for node in mappings:
         assert isinstance(node.value(Mapping), Mapping)
-    assert gadget.resolve("in[0]").value(Encoding) is protocol.layers[0].gadgets["idle"].inputs[0]
+    assert gadget.resolve("in[0]").value(qc.Code) is protocol.layers[0].gadgets["idle"].inputs[0]
+    wires = gadget.resolve("circuit.in")
+    wires.value(MutableSequence).insert(0, ("aux", "qubit"))
+    assert wires.mapping_nodes()["0"].value(str) == "qubit"
+    assert gadget.resolve('circuit.in["0"]').value(str) == "qubit"
     predicates = gadget.resolve("implements.action[0].condition.predicates").sequence_nodes()
     assert tuple(node.value(str) for node in predicates) == ("enabled",)
 
@@ -585,5 +590,5 @@ def test_external_equations_retain_their_own_file(tmp_path: Path) -> None:
     assert location is not None and location.path == readouts_file
     assert location.line == 3
     assert node.value(Reference).path in readouts_file.read_text().splitlines()[location.line - 1]
-    encoding = protocol.resolve('layers[0].gadgets["measure_z"].in[0].code')
-    assert encoding.source_location is not None
+    code = protocol.resolve('layers[0].gadgets["measure_z"].in[0]')
+    assert code.source_location is not None

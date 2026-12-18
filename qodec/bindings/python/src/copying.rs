@@ -36,7 +36,7 @@ macro_rules! replace_protocol {
 
 copy_protocol!(mutable;
     crate::PyQodec, crate::PyLayer, crate::PyCode, crate::PyInstructionSet,
-    crate::PyInstruction, crate::PyGadget, crate::PyCircuit, crate::PyEncoding,
+    crate::PyInstruction, crate::PyGadget, crate::PyCircuit,
     crate::PyInstructionCall,
 );
 
@@ -55,7 +55,6 @@ replace_protocol!(
     crate::PyInstruction,
     crate::PyGadget,
     crate::PyCircuit,
-    crate::PyEncoding,
     crate::PyBlock,
     crate::PyBlockOperand,
     crate::PyParameter,

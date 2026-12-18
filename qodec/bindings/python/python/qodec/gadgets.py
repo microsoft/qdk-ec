@@ -1,20 +1,27 @@
-"""Circuits, encodings, and parity equations for :class:`qodec.Gadget`.
+"""Circuits and parity equations for :class:`qodec.Gadget`.
 
-Use :class:`qodec.Reference` for path syntax, :class:`Circuit` for parsed calls
-and their output bits, and :class:`Readout` for gadget output equations.
+Use :class:`qodec.Reference` for path syntax, :class:`Circuit` for parsed calls,
+input and output wires, and output bits, and :class:`Readout` for gadget output equations.
 """
 from collections.abc import Mapping, Sequence
-from typing import Literal, Union
+from typing import Literal, NamedTuple, Union
 from . import Reference as _Reference, ReferenceLike as _ReferenceLike
 
 from ._native import (
     Circuit,
-    Encoding,
     Flag,
     Gadget,
     Outcome,
     Readout,
 )
+
+
+class Wire(NamedTuple):
+    """An input or output wire with its circuit label and resolved block type."""
+
+    label: str
+    block: str
+
 
 #: Runtime alias for an immutable parity equation returned by :attr:`qodec.Gadget.checks`.
 Check = tuple[Union[_Reference, Literal[0, 1]], ...]
@@ -27,10 +34,10 @@ ReadoutLike = Union[Readout, Sequence[Union[_ReferenceLike, Literal[0, 1]]], Map
 __all__ = [
     "Check",
     "Circuit",
-    "Encoding",
     "Flag",
     "Gadget",
     "Outcome",
     "Readout",
     "ReadoutLike",
+    "Wire",
 ]

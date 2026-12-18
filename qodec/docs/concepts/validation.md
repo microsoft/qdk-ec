@@ -17,23 +17,22 @@ and ambiguous definitions still fail: there is no unresolved-document model.
 `ValueError`. Neither reads files, changes objects, nor caches a result.
 
 Named definitions must be unambiguous. Gadget instructions and targets must
-agree with their layers, because saving reconstructs these links. Encodings
-must align with operands and bind each layer block type to one code. Readout
+agree with their layers, because saving reconstructs these links. Operand code
+lists must align with operands and bind each layer block type to one code. Readout
 positions and roles must agree with their list positions because they are
 derived on reload. The bottom layer cannot have gadgets without a target layer.
 
 Rust `Code::validate()` checks Pauli token syntax needed for dimensions and
-default support, not equal X/Z counts. `InstructionSet::validate()` checks
+default wire counts, not equal X/Z counts. `InstructionSet::validate()` checks
 unique names used in maps, not action uses. These are preservation checks,
 not general-purpose diagnostic APIs.
 
-Support-type checks are shared with serialization. All occurrences of a circuit
-label on one input or output boundary must agree on its block type. The same
-label may have different types on opposite boundaries. Explicit type lists
-must match the support length and name declared circuit block types. An empty
-list infers the type when the circuit instruction set has exactly one block
-type. Otherwise validation leaves the unspecified types unresolved, but
-serialization requires explicit types.
+Circuit wire checks are shared with serialization. Wire labels within one
+`circuit.in` or `circuit.out` boundary are unique and ordered; the same label
+may have different types on opposite boundaries. Every wire's block type must
+be declared in `circuit.instruction_set`. On disk and in Python shorthand, bare
+wire labels infer the sole block type when `circuit.instruction_set` declares
+exactly one block type.
 
 Loading resolves file references, then uses the same consistency checks as
 `Qodec::validate()`. Errors identify the failing component, so loading can add
@@ -145,21 +144,19 @@ The artifacts fit together:
   gadget's circuit target). It is supplied by the layer that lists it, or stated
   explicitly via `implements` and then checked to agree with the layer.
 - Every gadget's circuit targets an ISA in the layer below, and its `in`/`out`
-  entries align with the implemented instruction's `in`/`out` positions.
+  code lists align with the implemented instruction's `in`/`out` positions.
 - **Logical capacity (audit).** A layer-bound code's `x` and `z` lists have equal lengths,
   matching the logical-qubit count its block type declares.
-- **Code-qubit index bounds (audit).** Code Pauli indices are non-negative and must fit
-  the encoding's support. For a circuit ISA with a single block type of size
-  `stride`, each support entry contributes `stride` code qubits, and indices are
-  checked against `len(support) * stride`. Position `k` selects qubit `k % stride`
-  within circuit operand `support[k // stride]`.
+- **Boundary wire capacity and index bounds (audit).** Code Pauli indices are
+  non-negative, and `circuit.in` / `circuit.out` must supply the exact total
+  capacity required by the operand codes without splitting a multi-qubit lower
+  block across two operands.
 - **Codes are bound once, on the layer.** Each layer's manifest binds every source
-  block type to a single code, in its `codes:` map. A gadget's `in`/`out` entries
-  carry only support, never a code, so two gadgets can't disagree about how a block
-  type is encoded in a loaded layer. In-memory authoring can create conflicting
-  bindings, which validation rejects. Matching block types let gadgets share an
-  encoding, but a consumer still has to connect their supports and transport
-  their frames. Code switching uses different block types bound to different codes.
+  block type to a single code, in its `codes:` map. Gadget YAML documents never
+  name a code, so two gadgets in a loaded layer cannot disagree about how a
+  block type is encoded. In-memory authoring can create conflicting bindings,
+  which validation rejects. Code switching uses different block types bound to
+  different codes.
 
 ### Circuit sources
 

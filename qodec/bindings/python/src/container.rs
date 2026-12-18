@@ -576,12 +576,8 @@ impl PyQodec {
 
         let mut code_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for layer in &self.layers {
-            let layer_ref = layer.borrow(py);
-            for gadget in layer_ref.gadgets.values() {
-                let gadget_ref = gadget.borrow(py);
-                for encoding in gadget_ref.inputs.iter().chain(gadget_ref.outputs.iter()) {
-                    code_names.insert(encoding.borrow(py).code.borrow(py).inner.name.clone());
-                }
+            for code in layer.borrow(py).code_bindings(py).into_values() {
+                code_names.insert(code.borrow(py).inner.name.clone());
             }
         }
         if !code_names.is_empty() {
@@ -607,27 +603,33 @@ pub struct PyLayer {
 impl PyLayer {
     fn code_bindings(&self, py: Python<'_>) -> BTreeMap<String, Py<PyCode>> {
         let instruction_set = self.instruction_set.borrow(py);
-        let mut codes: BTreeMap<_, _> = self
-            .codes
+        self.codes
             .iter()
             .filter(|(block, _)| instruction_set.blocks.iter().any(|declared| &declared.name == *block))
             .map(|(block, code)| (block.clone(), code.clone_ref(py)))
-            .collect();
-        for gadget in self.gadgets.values() {
-            let gadget = gadget.borrow(py);
-            let instruction = gadget.implements.borrow(py);
-            for (encoding, operand) in gadget
-                .inputs
+            .collect()
+    }
+
+    /// Bind each side as a whole so a missing code never shifts operand positions.
+    fn sync_gadgets(&self, py: Python<'_>) {
+        let bindings = self.code_bindings(py);
+        let bind = |operands: &[qodec::BlockOperand]| {
+            operands
                 .iter()
-                .chain(&gadget.outputs)
-                .zip(instruction.inner.inputs.iter().chain(&instruction.inner.outputs))
-            {
-                codes
-                    .entry(operand.block.clone())
-                    .or_insert_with(|| encoding.borrow(py).code.clone_ref(py));
-            }
+                .map(|operand| bindings.get(&operand.block).map(|code| code.clone_ref(py)))
+                .collect::<Option<Vec<_>>>()
+                .unwrap_or_default()
+        };
+        for gadget in self.gadgets.values() {
+            let mut gadget = gadget.borrow_mut(py);
+            let instruction = gadget.implements.borrow(py);
+            let inputs = bind(&instruction.inner.inputs);
+            let outputs = bind(&instruction.inner.outputs);
+            drop(instruction);
+            gadget.inputs = inputs;
+            gadget.outputs = outputs;
+            gadget.sync_default_wires(py);
         }
-        codes
     }
 
     /// Materialize a `qodec::Layer` snapshot.
@@ -687,7 +689,7 @@ impl PyLayer {
             None => BTreeMap::new(),
             Some(value) => extract_gadgets(py, &value)?,
         };
-        Ok(Self {
+        let layer = Self {
             instruction_set,
             codes: codes
                 .as_ref()
@@ -695,7 +697,9 @@ impl PyLayer {
                 .transpose()?
                 .unwrap_or_default(),
             gadgets: map,
-        })
+        };
+        layer.sync_gadgets(py);
+        Ok(layer)
     }
 
     #[getter]
@@ -725,6 +729,7 @@ impl PyLayer {
     fn set_codes(slf: &Bound<'_, Self>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let codes = crate::collections::mapping(value)?.extract()?;
         slf.borrow_mut().codes = codes;
+        slf.borrow().sync_gadgets(slf.py());
         Ok(())
     }
 
@@ -745,6 +750,7 @@ impl PyLayer {
     fn set_gadgets(slf: &Bound<'_, Self>, value: Bound<'_, PyAny>) -> PyResult<()> {
         let gadgets = extract_gadgets(slf.py(), &value)?;
         slf.borrow_mut().gadgets = gadgets;
+        slf.borrow().sync_gadgets(slf.py());
         Ok(())
     }
 

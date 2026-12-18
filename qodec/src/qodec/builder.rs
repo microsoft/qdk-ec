@@ -17,7 +17,7 @@ use crate::error::SynthesisError;
 use crate::instruction_set::InstructionSetSpec;
 use crate::manifest::ManifestSpec;
 use crate::resolved;
-use crate::{EncodingSpec, GadgetSpec, Implements};
+use crate::{GadgetSpec, Implements, WireSpec};
 use crate::{ParityEquation, ReadoutsList};
 
 #[cfg(test)]
@@ -594,11 +594,8 @@ impl<'model> ArtifactBuilder<'model> {
             && let Some(mut original) = file.gadget()
         {
             let mut current = document.clone();
-            elide_inferred_types(
-                &mut original.circuit.inputs,
-                &mut original.circuit.outputs,
-                &gadget.circuit.instruction_set,
-            );
+            normalize_wire_types(&mut original.circuit.inputs, &gadget.circuit.instruction_set);
+            normalize_wire_types(&mut original.circuit.outputs, &gadget.circuit.instruction_set);
             rebase_gadget(&mut original, &file.path, Path::new(""));
             rebase_gadget(&mut current, &destination.join(&path), Path::new(""));
             if same_document(&current, &original) {
@@ -645,14 +642,8 @@ impl<'model> ArtifactBuilder<'model> {
         path: &Path,
         original: Option<(&Path, &GadgetSpec)>,
     ) -> Result<GadgetSpec, SynthesisError> {
-        let (mut inputs, mut outputs, circuit_in, circuit_out) = build_raw_realization(gadget, &self.code_paths)?;
         let original_spec = original.map(|(_, spec)| spec);
-        if original_spec.is_some_and(|spec| spec.inputs.is_empty()) && default_support(&gadget.inputs) {
-            inputs.clear();
-        }
-        if original_spec.is_some_and(|spec| spec.outputs.is_empty()) && default_support(&gadget.outputs) {
-            outputs.clear();
-        }
+        let (circuit_in, circuit_out) = build_raw_wires(gadget, &self.code_paths, original_spec)?;
         let (source, format) = prepare_source(
             &gadget.circuit,
             path,
@@ -696,8 +687,6 @@ impl<'model> ArtifactBuilder<'model> {
                 inputs: circuit_in,
                 outputs: circuit_out,
             },
-            inputs,
-            outputs,
             checks,
             readouts,
             frames: gadget.frames.clone(),
@@ -810,25 +799,32 @@ fn rebase_instruction_set(document: &mut InstructionSetSpec, owner: &Path) {
     }
 }
 
-fn default_support(encodings: &[resolved::Encoding]) -> bool {
-    let mut next = 0;
-    encodings.iter().all(|encoding| {
-        let width = encoding.code.physical_qubit_count();
-        let matches = encoding.support.len() == width
-            && encoding
-                .support
-                .iter()
-                .enumerate()
-                .all(|(offset, label)| *label == (next + offset).to_string());
-        if !matches {
+fn are_default_wires(wires: &[resolved::Wire], codes: &[Arc<Code>], target: &InstructionSet) -> bool {
+    if codes.is_empty() {
+        return wires.is_empty();
+    }
+    let [sole] = target.blocks.as_slice() else {
+        return false;
+    };
+    if sole.encodes == 0 {
+        return false;
+    }
+    let mut total_blocks = 0usize;
+    for code in codes {
+        let width = code.physical_qubit_count();
+        if !width.is_multiple_of(sole.encodes) {
             return false;
         }
-        let Some(end) = next.checked_add(width) else {
+        let Some(next) = total_blocks.checked_add(width / sole.encodes) else {
             return false;
         };
-        next = end;
-        true
-    })
+        total_blocks = next;
+    }
+    wires.len() == total_blocks
+        && wires
+            .iter()
+            .enumerate()
+            .all(|(index, wire)| wire.block == sole.name && wire.label == index.to_string())
 }
 
 fn preserve_section<T: Clone + serde::Serialize + serde::de::DeserializeOwned + PartialEq>(
@@ -1064,89 +1060,50 @@ pub(super) fn bundle_string(qodec: &Qodec) -> std::io::Result<String> {
     build_single_file_bundle(&artifacts, &inlined_gadgets, &manifest, &qodec.manifest_filename)
 }
 
-/// Boundary encoding declarations and circuit operand-type maps.
-type RealizationFields = (
-    Vec<EncodingSpec>,
-    Vec<EncodingSpec>,
-    BTreeMap<String, String>,
-    BTreeMap<String, String>,
-);
+type RawWires = (Option<Vec<WireSpec>>, Option<Vec<WireSpec>>);
 
-fn elide_inferred_types(
-    inputs: &mut BTreeMap<String, String>,
-    outputs: &mut BTreeMap<String, String>,
-    target: &InstructionSet,
-) {
-    if let [block] = target.blocks.as_slice()
-        && inputs.values().chain(outputs.values()).all(|kind| kind == &block.name)
+fn normalize_wire_types(wires: &mut Option<Vec<WireSpec>>, target: &InstructionSet) {
+    if let ([sole], Some(entries)) = (target.blocks.as_slice(), wires.as_mut())
+        && entries
+            .iter()
+            .all(|entry| entry.block.as_deref().is_none_or(|kind| kind == sole.name))
     {
-        inputs.clear();
-        outputs.clear();
+        for entry in entries {
+            entry.block = None;
+        }
     }
 }
 
-fn build_raw_realization(
+fn build_raw_wires(
     resolved_gadget: &resolved::Gadget,
     code_paths: &BTreeMap<String, PathBuf>,
-) -> Result<RealizationFields, SynthesisError> {
-    let mut circuit_in: BTreeMap<String, String> = BTreeMap::new();
-    let mut circuit_out: BTreeMap<String, String> = BTreeMap::new();
-    let inputs = build_encoding_specs(
-        &resolved_gadget.inputs,
-        &resolved_gadget.implements.inputs,
-        code_paths,
-        &resolved_gadget.circuit.instruction_set,
-        &mut circuit_in,
-    )?;
-    let outputs = build_encoding_specs(
-        &resolved_gadget.outputs,
-        &resolved_gadget.implements.outputs,
-        code_paths,
-        &resolved_gadget.circuit.instruction_set,
-        &mut circuit_out,
-    )?;
-    elide_inferred_types(
-        &mut circuit_in,
-        &mut circuit_out,
-        &resolved_gadget.circuit.instruction_set,
-    );
-    Ok((inputs, outputs, circuit_in, circuit_out))
-}
-
-fn build_encoding_specs(
-    encodings: &[resolved::Encoding],
-    operands: &[crate::BlockOperand],
-    code_paths: &BTreeMap<String, PathBuf>,
-    source_instruction_set: &Arc<InstructionSet>,
-    circuit_side_map: &mut BTreeMap<String, String>,
-) -> Result<Vec<EncodingSpec>, SynthesisError> {
-    encodings
-        .iter()
-        .enumerate()
-        .map(|(entry, enc)| {
-            // The caller needs this code to emit the layer's binding.
-            if !code_paths.contains_key(&enc.code.name) {
-                return Err(SynthesisError::CodeMissing {
-                    name: enc.code.name.clone(),
-                });
-            }
-            enc.record_block_types(source_instruction_set, circuit_side_map)
-                .map_err(|error| SynthesisError::InvalidEncoding { entry, error })?;
-            let circuit_support = enc.support.iter().cloned().map(crate::BlockName::new).collect();
-            // The entry is keyed on disk by the block type the instruction
-            // declares at this position. Fall back to the realization instruction set's
-            // sole block type only when the operand is untyped.
-            let block_type = match operands.get(entry) {
-                Some(operand) if !operand.block.is_empty() => operand.block.clone(),
-                _ => match source_instruction_set.blocks.as_slice() {
-                    [single] => single.name.clone(),
-                    _ => String::new(),
-                },
-            };
-            Ok(EncodingSpec {
-                block_type,
-                support: circuit_support,
-            })
-        })
-        .collect()
+    original: Option<&GadgetSpec>,
+) -> Result<RawWires, SynthesisError> {
+    for code in resolved_gadget.inputs.iter().chain(&resolved_gadget.outputs) {
+        if !code_paths.contains_key(&code.name) {
+            return Err(SynthesisError::CodeMissing {
+                name: code.name.clone(),
+            });
+        }
+    }
+    resolved_gadget
+        .circuit
+        .validate_wires()
+        .map_err(|error| SynthesisError::InvalidCircuitWires { error })?;
+    let target = &resolved_gadget.circuit.instruction_set;
+    let circuit_in = if original.is_none_or(|spec| spec.circuit.inputs.is_none())
+        && are_default_wires(&resolved_gadget.circuit.inputs, &resolved_gadget.inputs, target)
+    {
+        None
+    } else {
+        Some(WireSpec::from_resolved(&resolved_gadget.circuit.inputs, target))
+    };
+    let circuit_out = if original.is_none_or(|spec| spec.circuit.outputs.is_none())
+        && are_default_wires(&resolved_gadget.circuit.outputs, &resolved_gadget.outputs, target)
+    {
+        None
+    } else {
+        Some(WireSpec::from_resolved(&resolved_gadget.circuit.outputs, target))
+    };
+    Ok((circuit_in, circuit_out))
 }

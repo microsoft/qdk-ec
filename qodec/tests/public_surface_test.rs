@@ -27,11 +27,11 @@ const SURFACE: &[&str] = &[
     "Scalar",
     // resolved model
     "Circuit",
-    "Encoding",
     "Gadget",
     "Layer",
     "Node",
     "SourceLocation",
+    "Wire",
     // decoding surface
     "ParityEquation",
     "ParityTerm",

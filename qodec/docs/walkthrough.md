@@ -131,10 +131,10 @@ layers:
   - instruction_set: stim+rz.isa.yaml         # the ISA the circuits are written in
 ```
 
-The `codes` entry binds the logical block to its encoding. This gadget omits
-an explicit circuit input map, so qodec uses the code's default support:
-physical qubits 0, 1, and 2. Gadgets that place blocks elsewhere can specify
-their boundary support explicitly.
+The `codes` entry binds the logical block to its code. This gadget omits an
+explicit `circuit.in` wire list, so qodec infers sequential wires `0`, `1`,
+and `2`. Gadgets that permute wires or skip ancillas list their wires in
+`circuit.in` or `circuit.out`.
 
 `format: stim` identifies the source language and makes `source` inline text.
 Without a format tag, a string source is a file path. A YAML list of calls is
@@ -240,7 +240,7 @@ decoded = qodec.Gadget(
   circuit=Circuit(
     physical.instruction_set, "CX 0 1 0 2\nM 0 1 2", format="stim"
   ),
-  inputs=direct.inputs,
+  codes=logical.codes,
   checks=[
     ["circuit.readouts[1]", "in[0].stabilizers[0]"],
     ["circuit.readouts[1]", "circuit.readouts[2]", "in[0].stabilizers[1]"],

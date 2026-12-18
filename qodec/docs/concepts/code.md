@@ -95,9 +95,10 @@ Analysis routines must enforce the mathematical preconditions they rely on:
 Audit also checks these declaration requirements:
 - **Qubit indices.** Non-negative indices name positions within the encoded
   block, not circuit labels. For a uniform target block size `stride`, position
-  `k` selects offset `k % stride` within `support[k // stride]`. Audit checks
-  that nonidentity operators fit the encoding's support; mixed block types
-  contribute their respective sizes. See [Gadget](gadget.md).
+  `k` selects offset `k % stride` within the `k // stride`-th wire of that
+  operand's slice of `circuit.in` or `circuit.out`. Audit checks that
+  nonidentity operators fit the boundary capacity; mixed block types contribute
+  their respective sizes. See [Gadget](gadget.md).
 - **Consistency with the block type.** The code's `len(x)` and `len(z)` must
   equal the logical-qubit count declared for its block type in the instruction
   set's `blocks` map (`Block.encodes` in the API).
@@ -151,12 +152,12 @@ z:
 
 Two stabilizer generators, two logical qubits, four physical qubits. If a layer
 binds a block type to this code, logical `X_0` on that block is represented by
-`X_0 X_1` on its code qubits, and logical `Z_1` by `Z_0 Z_1`. The gadget's support
-determines where those code qubits sit in the circuit.
+`X_0 X_1` on its code qubits, and logical `Z_1` by `Z_0 Z_1`. The circuit's
+ordered `in` and `out` wires determine where those code qubits sit in the circuit.
 
 ## Pauli String Format
 
-Code operators use the sparse terms defined in the ISA's [Appendix C](instruction-set.md#pauli-operator-sparse-format), without its optional sign. In a code definition, qubit indices refer to physical-qubit *positions* of an encoding that uses the code. They have no absolute meaning until interpreted against an encoding's `support` array.
+Code operators use the sparse terms defined in the ISA's [Appendix C](instruction-set.md#pauli-operator-sparse-format), without its optional sign. In a code definition, qubit indices refer to code-qubit *positions* within one encoded block. They are placed onto circuit labels by slicing `circuit.in` or `circuit.out` across the instruction's operands.
 
 ## Scope
 

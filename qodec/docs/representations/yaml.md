@@ -1,6 +1,6 @@
 # The YAML representation
 
-Current manifests use `schema_version: 1`. An explicit version must match the
+Current manifests use `schema_version: 2`. An explicit version must match the
 loader; omission means the loader's current version. See the
 [compatibility contract](../../CHANGELOG.md#compatibility-contract).
 

@@ -404,6 +404,8 @@ fn yaml_circuit(source: &str) -> crate::Circuit {
         instruction_set: std::sync::Arc::new(serde_yaml::from_str("name: test\nblocks: {}\ninstructions: []").unwrap()),
         source: source.to_owned(),
         format: Some("yaml".to_owned()),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
     }
 }
 
@@ -969,4 +971,13 @@ fn gadget_schema_accepts_named_readouts_and_single_term_parities() {
         !validator.is_valid(&value),
         "a single term still needs its parity array"
     );
+    assert!(validator.is_valid(&serde_json::json!({
+        "circuit": {"source": "./idle.stim", "in": [0, "q1", {"2": "rebit"}], "out": [{"0": "qubit"}]}
+    })));
+    for invalid in [
+        serde_json::json!({"circuit": {"source": "./idle.stim", "in": {"0": "qubit"}}}),
+        serde_json::json!({"circuit": {"source": "./idle.stim"}, "in": [{"block": [0]}]}),
+    ] {
+        assert!(!validator.is_valid(&invalid), "accepted {invalid}");
+    }
 }

@@ -427,36 +427,7 @@ impl std::error::Error for ReferenceParseError {}
 
 impl Reference {
     fn identity_segments(&self) -> impl Iterator<Item = &Segment> {
-        let segments = &self.parsed.0;
-        let local = match segments.as_slice() {
-            [
-                Segment::Field(layers),
-                Segment::Index(_),
-                Segment::Field(gadgets),
-                Segment::Key(_),
-                ..,
-            ] if layers == "layers" && gadgets == "gadgets" => 4,
-            _ => 0,
-        };
-        let code = match &segments[local..] {
-            [
-                Segment::Field(side),
-                Segment::Index(_),
-                Segment::Field(code),
-                Segment::Field(field),
-                ..,
-            ] if matches!(side.as_str(), "in" | "out")
-                && code == "code"
-                && matches!(field.as_str(), "x" | "z" | "stabilizers") =>
-            {
-                Some(local + 2)
-            }
-            _ => None,
-        };
-        segments
-            .iter()
-            .enumerate()
-            .filter_map(move |(index, segment)| (Some(index) != code).then_some(segment))
+        self.parsed.0.iter()
     }
 
     /// Parse one model address, retaining its spelling.
@@ -554,8 +525,8 @@ impl Reference {
 
     /// Expand the final index selector into canonical references without parsing.
     /// Expansion preserves order and duplicates, and returns the canonical spelling
-    /// of the whole path: indices, selector spacing, and JSON key escapes are normalized.
-    /// Known encoding-operator aliases are shortened; the original reference is unchanged.
+    /// of the whole path: indices, selector spacing, and JSON key escapes are normalized;
+    /// the original reference is unchanged.
     pub fn expand(&self) -> impl Iterator<Item = Self> + '_ {
         let prefix_len = self.identity_segments().count().saturating_sub(1);
         self.indices()
@@ -731,11 +702,6 @@ mod tests {
             ("checks[01, 03,01]", "checks[1,3,1]"),
             ("checks[01:04:01]", "checks[1:4]"),
             (r#"metadata["\u0061"]"#, r#"metadata["a"]"#),
-            ("out[00].code.z[01]", "out[0].z[1]"),
-            (
-                r#"layers[0].gadgets["M"].in[0].code.stabilizers[1]"#,
-                r#"layers[0].gadgets["M"].in[0].stabilizers[1]"#,
-            ),
         ] {
             let left = Reference::parse(authored).unwrap();
             let right = Reference::parse(normalized).unwrap();
@@ -753,6 +719,7 @@ mod tests {
             ("checks[1,3]", "checks[3,1]"),
             ("checks[1,1]", "checks[1]"),
             ("out[0].x[0]", "out[1].x[0]"),
+            ("out[0].code.z[1]", "out[0].z[1]"),
             ("metadata.name", r#"metadata["name"]"#),
             ("metadata.out[0].code.x[0]", "metadata.out[0].x[0]"),
         ] {
@@ -761,14 +728,14 @@ mod tests {
     }
 
     #[test]
-    fn reference_expansion_normalizes_encoding_aliases_without_losing_text() {
-        let reference = Reference::parse("out[00].code.z[01:02]").unwrap();
+    fn reference_expansion_normalizes_spelling_without_losing_text() {
+        let reference = Reference::parse("out[00].z[01:02]").unwrap();
         assert_eq!(
             reference.expand().map(|item| item.to_string()).collect::<Vec<_>>(),
             ["out[0].z[1]"]
         );
-        assert_eq!(reference.path(), "out[00].code.z[01:02]");
-        assert!(reference.require_parity().is_err());
+        assert_eq!(reference.path(), "out[00].z[01:02]");
+        assert!(reference.require_parity().is_ok());
     }
 
     #[test]

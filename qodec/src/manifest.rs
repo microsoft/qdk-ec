@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 /// Bumped on every breaking change. Loaders reject manifests whose
 /// declared `schema_version` differs from this value. See `CHANGELOG.md`
 /// for the compatibility contract.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// One layer of the lowering chain: its instruction set, the codes its blocks encode
 /// into, plus the gadgets that lower it to the layer below.

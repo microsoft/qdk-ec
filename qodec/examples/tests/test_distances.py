@@ -36,7 +36,7 @@ def _boundary_distance(
     code_distances: dict[str, int],
     identity: str,
 ) -> int:
-    codes = [encoding.code for encoding in (*gadget.inputs, *gadget.outputs)]
+    codes = [*gadget.inputs, *gadget.outputs]
     assert codes, f"{identity}: no boundary code to compare"
     return min(code_distances[code.name] for code in codes)
 

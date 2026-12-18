@@ -25,9 +25,8 @@ pub struct Layer {
     /// The instructions available at this layer, shared with every gadget that
     /// implements one of them.
     pub instruction_set: Arc<InstructionSet>,
-    /// Explicit code bindings, keyed by this layer's block type, not code name.
-    /// Sparse: gadget encodings supply omitted bindings. Retained independently
-    /// of gadgets while the block remains declared by the instruction set.
+    /// Code bindings keyed by this layer's block type, not code name.
+    /// Every gadget operand needs a binding. Unused block types may omit one.
     pub codes: BTreeMap<String, Arc<Code>>,
     /// The gadgets lowering this layer's instructions, keyed by the mnemonic
     /// each one implements. Empty on the bottom layer.
@@ -36,8 +35,7 @@ pub struct Layer {
 
 impl Layer {
     pub(crate) fn code_bindings(&self) -> BTreeMap<String, Arc<Code>> {
-        let mut codes: BTreeMap<_, _> = self
-            .codes
+        self.codes
             .iter()
             .filter(|(block, _)| {
                 self.instruction_set
@@ -45,21 +43,8 @@ impl Layer {
                     .iter()
                     .any(|declared| &declared.name == *block)
             })
-            .map(|(block, code)| (block.clone(), code.clone()))
-            .collect();
-        for gadget in self.gadgets.values() {
-            for (encoding, operand) in gadget
-                .inputs
-                .iter()
-                .chain(&gadget.outputs)
-                .zip(gadget.implements.inputs.iter().chain(&gadget.implements.outputs))
-            {
-                codes
-                    .entry(operand.block.clone())
-                    .or_insert_with(|| encoding.code.clone());
-            }
-        }
-        codes
+            .map(|(block, code)| (block.clone(), Arc::clone(code)))
+            .collect()
     }
 }
 
@@ -71,14 +56,23 @@ impl PartialEq for Layer {
     }
 }
 
-/// Circuit source and the instruction set it calls into.
+/// An input or output wire of a circuit.
 ///
-/// The on-disk operand-type maps are used to resolve [`Encoding::block_types`]
-/// and are not retained in this value.
+/// A wire can carry a multi-qubit block. Its block type is explicit even when
+/// the declaration omits it and the circuit's instruction set supplies it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wire {
+    /// Circuit operand label, unique among inputs or among outputs.
+    pub label: String,
+    /// Name of the block type in the circuit's instruction set.
+    pub block: String,
+}
+
+/// Circuit source, the instruction set it calls into, and its ordered input and output wires.
 ///
-/// [`std::fmt::Display`] emits a layer-relative YAML snippet with verbatim source
-/// and an explicit effective format. It does not parse or validate the circuit
-/// and omits the parent-owned instruction-set reference.
+/// [`std::fmt::Display`] emits a layer-relative YAML snippet with verbatim source,
+/// an explicit effective format, and any declared `in`/`out` wires. It does not
+/// parse or validate the circuit and omits the parent-owned instruction-set reference.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Circuit {
     /// The target instruction set the circuit source calls into.
@@ -88,6 +82,10 @@ pub struct Circuit {
     /// Source format, such as `stim` or `openqasm`. If absent, methods infer it
     /// from the source text.
     pub format: Option<String>,
+    /// Input wires in the order consumed by the input operand codes.
+    pub inputs: Vec<Wire>,
+    /// Output wires in the order consumed by the output operand codes.
+    pub outputs: Vec<Wire>,
 }
 
 impl Circuit {
@@ -129,8 +127,7 @@ impl Circuit {
 
     /// Distinct block labels the calls name, in first-appearance order.
     ///
-    /// The label space an [`Encoding`]'s support is written in, not a
-    /// physical layout. Multi-qubit blocks are not expanded into individual qubits.
+    /// Multi-qubit blocks are not expanded into individual qubits.
     ///
     /// # Errors
     ///
@@ -182,19 +179,18 @@ impl Circuit {
 /// or imply that stabilizer signs pass through the circuit unchanged.
 ///
 /// [`std::fmt::Display`] emits a layer-relative YAML snippet, not a bundle.
-/// It includes the circuit, boundary mappings, and declared equations without
-/// validation. The parent supplies instruction-set references and code bindings.
-/// An unmatched draft encoding uses its code name as its block label.
+/// It includes the circuit and declared equations without validation. The parent
+/// supplies instruction-set references and code bindings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Gadget {
     /// The instruction this gadget realizes, resolved from the layer above.
     pub implements: Instruction,
-    /// Circuit source, target instruction set, and format.
+    /// Circuit source, target instruction set, format, and ordered wire bindings.
     pub circuit: Circuit,
-    /// Input boundary encodings, aligned positionally with `implements.inputs`.
-    pub inputs: Vec<Encoding>,
-    /// Output boundary encodings, aligned positionally with `implements.outputs`.
-    pub outputs: Vec<Encoding>,
+    /// Input operand codes, aligned positionally with `implements.inputs`.
+    pub inputs: Vec<Arc<Code>>,
+    /// Output operand codes, aligned positionally with `implements.outputs`.
+    pub outputs: Vec<Arc<Code>>,
     /// Bindings from implemented-instruction parameter names to the source
     /// parameters they forward into (plain source parameter names, with the
     /// on-disk `circuit.source.` prefix stripped).
@@ -216,71 +212,12 @@ pub struct Gadget {
     pub metadata: crate::Metadata,
 }
 
-/// An encoding with its code definition resolved.
-///
-/// `support` lists circuit-operand labels in code-qubit order. One operand may
-/// supply several code qubits, according to its block type's `encodes` count.
-/// `block_types[i]` names the type of `support[i]` in the circuit instruction set. An empty
-/// `block_types` list leaves the types unspecified. Occurrences of a circuit
-/// label on the same gadget boundary must agree on its block type.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Encoding {
-    /// The code this boundary block carries, shared with the layer that binds it.
-    pub code: Arc<Code>,
-    /// Circuit labels in code-qubit order.
-    pub support: Vec<String>,
-    /// Circuit block-type names parallel to `support`, or empty when unspecified.
-    pub block_types: Vec<String>,
-}
-
-impl Encoding {
-    /// Add this encoding's support types to one circuit boundary's map.
-    /// Missing types are inferred only for a single-block instruction set.
-    pub(crate) fn record_block_types(
-        &self,
-        instruction_set: &InstructionSet,
-        boundary_types: &mut BTreeMap<String, String>,
-    ) -> Result<(), String> {
-        if !self.block_types.is_empty() && self.block_types.len() != self.support.len() {
-            return Err("different support and block-type lengths".to_owned());
-        }
-        for (index, label) in self.support.iter().enumerate() {
-            let block_type = match self.block_types.get(index) {
-                Some(block_type) => block_type,
-                None => match instruction_set.blocks.as_slice() {
-                    [single] => &single.name,
-                    _ => {
-                        return Err(format!(
-                            "instruction set '{}' declares {} block types; cannot infer support type without explicit block_types",
-                            instruction_set.name,
-                            instruction_set.blocks.len()
-                        ));
-                    }
-                },
-            };
-            if !instruction_set.blocks.iter().any(|block| &block.name == block_type) {
-                return Err(format!("uses undeclared circuit block type '{block_type}'"));
-            }
-            if let Some(previous) = boundary_types.get(label) {
-                if previous != block_type {
-                    return Err(format!(
-                        "circuit operand '{label}' has conflicting block types '{previous}' and '{block_type}' on the same side"
-                    ));
-                }
-            } else {
-                boundary_types.insert(label.clone(), block_type.clone());
-            }
-        }
-        Ok(())
-    }
-}
-
 impl InstructionSet {
     /// Look up the [`Instruction`] a mnemonic names, such as a gadget's
     /// `implements`.
     ///
     /// Returns a copy of the declaration, not a model-path node. A gadget's
-    /// circuit and encodings are assembled by the caller.
+    /// circuit and codes are assembled by the caller.
     ///
     /// # Errors
     ///
@@ -330,32 +267,30 @@ mod tests {
     }
 
     #[test]
-    fn support_type_inference_requires_one_block_type() {
-        let encoding = super::Encoding {
-            code: std::sync::Arc::new(
-                serde_yaml::from_str::<crate::Code>("name: qubit\nstabilizers: []\nx: [X_0]\nz: [Z_0]\n").unwrap(),
-            ),
-            support: vec!["0".to_owned()],
-            block_types: vec![],
-        };
-        let mut instruction_set = instruction_set();
-        let mut types = std::collections::BTreeMap::new();
-        let error = encoding.record_block_types(&instruction_set, &mut types).unwrap_err();
-        assert!(error.contains("declares 0 block types"), "{error}");
-        instruction_set.blocks.push(crate::Block {
+    fn circuit_equality_is_order_sensitive_on_wires() {
+        let mut isa = instruction_set();
+        isa.blocks.push(crate::Block {
             name: "qubit".to_owned(),
             encodes: 1,
         });
-        encoding
-            .record_block_types(&instruction_set, &mut types)
-            .expect("infer the sole type");
-        assert_eq!(types.get("0").map(String::as_str), Some("qubit"));
-        instruction_set.blocks.push(crate::Block {
-            name: "other".to_owned(),
-            encodes: 1,
-        });
-        let error = encoding.record_block_types(&instruction_set, &mut types).unwrap_err();
-        assert!(error.contains("declares 2 block types"), "{error}");
+        let isa = std::sync::Arc::new(isa);
+        let first = super::Circuit {
+            instruction_set: isa.clone(),
+            source: String::new(),
+            format: Some("stim".to_owned()),
+            inputs: ["0", "1"]
+                .into_iter()
+                .map(|label| super::Wire {
+                    label: label.to_owned(),
+                    block: "qubit".to_owned(),
+                })
+                .collect(),
+            outputs: Vec::new(),
+        };
+        let mut reordered = first.clone();
+        reordered.inputs.reverse();
+        assert_ne!(first, reordered);
+        first.validate_wires().expect("declared block type");
     }
 
     #[test]

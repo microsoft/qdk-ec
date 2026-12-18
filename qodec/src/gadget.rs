@@ -1,7 +1,7 @@
 //! The gadget format.
 //!
 //! A [`GadgetSpec`] describes the instruction it implements, its circuit,
-//! boundary encodings, parameter bindings, and parity equations.
+//! parameter bindings, and parity equations.
 //! References such as `in[0].stabilizers[0]` and `circuit.readouts[0]`
 //! are paths relative to the gadget.
 
@@ -56,81 +56,134 @@ impl<'de> Deserialize<'de> for Implements {
     }
 }
 
-/// One side (input or output) of a gadget's encoding map: the circuit
-/// support — a list of typed block ids drawn from the realization's operand
-/// space — that forms the codeword.
+/// An input or output wire declaration before block-type inference.
 ///
-/// Stored on the gadget as an ordered, positional list aligned with the
-/// implemented instruction's `in:` / `out:` operand lists (`in: [EncodingSpec, ...]`,
-/// likewise for `out`). On disk each entry is a **single-key map**
-/// `{<block-type>: [<support…>]}` — e.g. `c4c6_block: [0, 1, 2]`. The key
-/// names the block type the instruction declares at this position; because
-/// position already binds an entry to its operand, the key is a readable,
-/// checkable label (the loader verifies it agrees with the operand) rather
-/// than load-bearing data. Two same-type operands therefore become two
-/// positional entries with the same key, distinguished by order.
-///
-/// The code an entry encodes into is *not* stated here: it is bound once on
-/// the gadget's source layer (`LayerSpec::codes`), keyed by that same block
-/// type. The property-path DSL resolves a reference
-/// `in[<entry>].stabilizers[<i>]` by indexing `inputs` at `<entry>`, taking
-/// the layer-bound [`crate::Code`] for the instruction's block type at
-/// that position, and indexing into the code's `stabilizers` (or `x`/`z`)
-/// at position `<i>`.
+/// On disk, each entry in `circuit.in` or `circuit.out` is either a bare
+/// [`BlockName`] (`0`, `"q0"`) when the circuit's instruction set declares a
+/// single block type, or a single-key map `{<label>: <block-type>}` (written in
+/// YAML flow style as `"0": qubit`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EncodingSpec {
-    /// The block type the positionally-aligned instruction operand declares.
-    /// On disk this is the entry's single map key; the loader checks it
-    /// agrees with the operand at this position.
-    pub block_type: String,
-    /// Ordered list of circuit-operand ids the code's internal blocks land
-    /// on. `support[i]` names the circuit operand occupied by the
-    /// code's i-th internal block on the side this encoding lives on (input or
-    /// output, determined by the enclosing `in` / `out` key). The
-    /// block-type for each id is looked up in [`CircuitSpec::inputs`]
-    /// or [`CircuitSpec::outputs`] at resolution time.
-    pub support: Vec<BlockName>,
+pub(crate) struct WireSpec {
+    /// In-circuit operand label.
+    pub label: BlockName,
+    /// Block-type name in [`CircuitSpec::instruction_set`], or `None` when
+    /// inferred from a single-block-type instruction set.
+    pub block: Option<String>,
 }
 
-impl Serialize for EncodingSpec {
-    /// Emit the entry as a single-key map `{block_type: [support…]}`.
+impl WireSpec {
+    pub(crate) fn from_resolved(wires: &[crate::Wire], target: &crate::InstructionSet) -> Vec<Self> {
+        let omit_type = matches!(target.blocks.as_slice(), [sole] if wires.iter().all(|wire| wire.block == sole.name));
+        wires
+            .iter()
+            .map(|wire| Self {
+                label: BlockName::new(wire.label.clone()),
+                block: (!omit_type).then(|| wire.block.clone()),
+            })
+            .collect()
+    }
+}
+
+impl Serialize for WireSpec {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: serde::Serializer,
     {
         use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(1))?;
-        map.serialize_entry(&self.block_type, &self.support)?;
-        map.end()
+        match &self.block {
+            None => self.label.serialize(serializer),
+            Some(block) => {
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry(&self.label.0, block)?;
+                map.end()
+            }
+        }
     }
 }
 
-impl<'de> Deserialize<'de> for EncodingSpec {
-    /// Read the entry from a single-key map `{block_type: [support…]}`.
+impl<'de> Deserialize<'de> for WireSpec {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         use serde::de::Error as _;
-        let map: BTreeMap<String, Vec<BlockName>> = BTreeMap::deserialize(deserializer)?;
-        let mut entries = map.into_iter();
-        let (block_type, support) = entries.next().ok_or_else(|| {
-            D::Error::custom(
-                "an `in`/`out` encoding entry must be a single-key map `{block_type: [support…]}`, got an empty map",
-            )
-        })?;
-        if entries.next().is_some() {
-            return Err(D::Error::custom(
-                "an `in`/`out` encoding entry must be a single-key map `{block_type: [support…]}`; \
-                 list one entry per operand instead of several keys in one map",
-            ));
+        let value = serde_yaml::Value::deserialize(deserializer)?;
+        match value {
+            serde_yaml::Value::Number(_) | serde_yaml::Value::String(_) => {
+                let label: BlockName = serde_yaml::from_value(value).map_err(D::Error::custom)?;
+                if label.0.is_empty() {
+                    return Err(D::Error::custom("circuit wire label must be non-empty"));
+                }
+                Ok(Self { label, block: None })
+            }
+            serde_yaml::Value::Mapping(map) => {
+                let mut entries = map.into_iter();
+                let (raw_label, raw_type) = entries.next().ok_or_else(|| {
+                    D::Error::custom(
+                        "a circuit wire entry must be a label or a single-key `{label: block}` map, got an empty map",
+                    )
+                })?;
+                if entries.next().is_some() {
+                    return Err(D::Error::custom(
+                        "a circuit wire entry must be a single-key `{label: block}` map; \
+                         list one entry per wire instead of several keys in one map",
+                    ));
+                }
+                if !matches!(raw_label, serde_yaml::Value::Number(_) | serde_yaml::Value::String(_)) {
+                    return Err(D::Error::custom("circuit wire label must be an integer or string"));
+                }
+                let label: BlockName = serde_yaml::from_value(raw_label).map_err(D::Error::custom)?;
+                if label.0.is_empty() {
+                    return Err(D::Error::custom("circuit wire label must be non-empty"));
+                }
+                let serde_yaml::Value::String(block) = raw_type else {
+                    return Err(D::Error::custom("circuit wire block type must be a string"));
+                };
+                if block.is_empty() {
+                    return Err(D::Error::custom("circuit wire block type must be non-empty"));
+                }
+                Ok(Self {
+                    label,
+                    block: Some(block),
+                })
+            }
+            _ => Err(D::Error::custom(
+                "a circuit wire entry must be a label or a single-key `{label: block}` map",
+            )),
         }
-        Ok(Self { block_type, support })
     }
 }
 
+fn deserialize_wires<'de, D>(deserializer: D) -> Result<Option<Vec<WireSpec>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let Some(value) = Option::<serde_yaml::Value>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let serde_yaml::Value::Sequence(items) = value else {
+        return Err(D::Error::custom(
+            "circuit `in`/`out` must be an ordered list of wires (e.g. `[0, 1]` or `[\"0\": qubit, \"1\": qubit]`)",
+        ));
+    };
+    let mut wires = Vec::with_capacity(items.len());
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    for item in items {
+        let wire: WireSpec = serde_yaml::from_value(item).map_err(D::Error::custom)?;
+        if !seen.insert(wire.label.0.clone()) {
+            return Err(D::Error::custom(format!(
+                "duplicate circuit wire label '{}'",
+                wire.label.0
+            )));
+        }
+        wires.push(wire);
+    }
+    Ok(Some(wires))
+}
+
 /// The realization circuit: a circuit source plus optional metadata
-/// describing the operands it expects.
+/// describing the ordered wires it expects.
 ///
 /// On-disk shapes accepted by [`CircuitSpec`]'s [`Deserialize`]:
 /// - `circuit: ./foo.stim` is shorthand for `circuit: {source: ./foo.stim}`.
@@ -156,12 +209,11 @@ pub struct CircuitSpec {
     /// string `source` is a sibling-file path (the format is inferred
     /// from the file extension) and a sequence `source` is inline-YAML.
     pub format: Option<String>,
-    /// Optional typed input operands: a map from operand name (as used
-    /// inside the circuit, e.g. a stim qubit-id label or a QASM register
-    /// name) to the block-type name in [`CircuitSpec::instruction_set`].
-    pub inputs: BTreeMap<String, String>,
-    /// Optional typed output operands. Symmetric to `inputs`.
-    pub outputs: BTreeMap<String, String>,
+    /// Optional ordered input wires (`None` when omitted so default sequential
+    /// wires can be inferred).
+    pub inputs: Option<Vec<WireSpec>>,
+    /// Optional ordered output wires. Symmetric to `inputs`.
+    pub outputs: Option<Vec<WireSpec>>,
 }
 
 impl Default for CircuitSpec {
@@ -170,20 +222,18 @@ impl Default for CircuitSpec {
             instruction_set: None,
             source: Sourced::inline(String::new()),
             format: None,
-            inputs: BTreeMap::new(),
-            outputs: BTreeMap::new(),
+            inputs: None,
+            outputs: None,
         }
     }
 }
 
 impl CircuitSpec {
     /// Returns `true` iff only `source` is populated (no `instruction_set`, `format`,
-    /// or typed operands), so the circuit can serialize in the bare-string /
-    /// inline-sequence shorthand form. With the circuit `instruction_set` now optional
-    /// (the layer can supply it), this also holds for on-disk gadgets whose
-    /// circuit is nothing but its source.
+    /// or explicit wires), so the circuit can serialize in the bare-string /
+    /// inline-sequence shorthand form.
     fn is_shorthand_compatible(&self) -> bool {
-        self.instruction_set.is_none() && self.format.is_none() && self.inputs.is_empty() && self.outputs.is_empty()
+        self.instruction_set.is_none() && self.format.is_none() && self.inputs.is_none() && self.outputs.is_none()
     }
 }
 
@@ -232,11 +282,11 @@ impl Serialize for CircuitSpec {
         if let Some(format) = &self.format {
             map.serialize_entry("format", format)?;
         }
-        if !self.inputs.is_empty() {
-            map.serialize_entry("in", &self.inputs)?;
+        if let Some(inputs) = &self.inputs {
+            map.serialize_entry("in", inputs)?;
         }
-        if !self.outputs.is_empty() {
-            map.serialize_entry("out", &self.outputs)?;
+        if let Some(outputs) = &self.outputs {
+            map.serialize_entry("out", outputs)?;
         }
         map.end()
     }
@@ -274,10 +324,10 @@ impl<'de> Deserialize<'de> for CircuitSpec {
             source: serde_yaml::Value,
             #[serde(default)]
             format: Option<String>,
-            #[serde(rename = "in", default)]
-            inputs: BTreeMap<String, String>,
-            #[serde(rename = "out", default)]
-            outputs: BTreeMap<String, String>,
+            #[serde(rename = "in", default, deserialize_with = "deserialize_wires")]
+            inputs: Option<Vec<WireSpec>>,
+            #[serde(rename = "out", default, deserialize_with = "deserialize_wires")]
+            outputs: Option<Vec<WireSpec>>,
         }
 
         let value = serde_yaml::Value::deserialize(deserializer)?;
@@ -307,8 +357,8 @@ impl<'de> Deserialize<'de> for CircuitSpec {
     }
 }
 
-/// A gadget document: the implemented instruction, its circuit, boundary
-/// encodings, parameter bindings, and check/readout equations.
+/// A gadget document: the implemented instruction, its circuit, parameter
+/// bindings, and check/readout equations.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct GadgetSpec {
@@ -320,24 +370,8 @@ pub struct GadgetSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub implements: Option<Implements>,
 
-    /// The realization circuit: source text plus typed operand declarations.
-    /// The circuit's
-    /// `instruction_set:` field names the instruction set the source calls into; encoding-map
-    /// `support:` entries reference that instruction set's block types via
-    /// `circuit.in.<id>` / `circuit.out.<id>`.
+    /// The realization circuit: source text plus ordered wire declarations.
     pub circuit: CircuitSpec,
-
-    /// Input encodings, positionally aligned with the implemented
-    /// instruction's `in:` operand list. Empty for pure-preparation gadgets
-    /// that have no input boundary.
-    #[serde(rename = "in", default, skip_serializing_if = "Vec::is_empty")]
-    pub inputs: Vec<EncodingSpec>,
-
-    /// Output encodings, positionally aligned with the implemented
-    /// instruction's `out:` operand list. Empty for pure-measurement gadgets
-    /// that destroy their input.
-    #[serde(rename = "out", default, skip_serializing_if = "Vec::is_empty")]
-    pub outputs: Vec<EncodingSpec>,
 
     /// Deterministic syndrome bits. Each entry is a property-path parity
     /// equation that XORs to zero on noiseless +1-codeword execution.
@@ -554,19 +588,15 @@ mod tests {
     }
 
     #[test]
-    fn minimal_v3_5_gadget() {
+    fn minimal_v2_gadget() {
         round_trip(
             r#"
 implements: ./test.isa.yaml#idle
 circuit:
   instruction_set: ./stim.isa.yaml
   source: ./idle.stim
-  in: {"0": qubit, "1": qubit, "2": qubit, "3": qubit}
-  out: {"0": qubit, "1": qubit, "2": qubit, "3": qubit}
-in:
-- block: [0, 1, 2, 3]
-out:
-- block: [0, 1, 2, 3]
+  in: ["0": qubit, "1": qubit, "2": qubit, "3": qubit]
+  out: [0, 2, 1, 3]
 checks:
 - ["circuit.readouts[0]", "in[0].stabilizers[0]"]
 - ["circuit.readouts[1]", "out[0].stabilizers[0]"]
@@ -582,9 +612,7 @@ implements: ./test.isa.yaml#measure_z
 circuit:
   instruction_set: ./stim.isa.yaml
   source: ./measure_z.stim
-  in: {"0": qubit, "1": qubit, "2": qubit, "3": qubit}
-in:
-- block: [0, 1, 2, 3]
+  in: [0, 1, 2, 3]
 readouts:
 - ["in[0].z[0]", "circuit.readouts[0]", "circuit.readouts[1]"]
 "#,
@@ -592,7 +620,7 @@ readouts:
     }
 
     #[test]
-    fn gadget_with_typed_block_support() {
+    fn gadget_with_typed_block_wires() {
         round_trip(
             "\
 implements: ./test.isa.yaml#controlled_x_all
@@ -602,16 +630,25 @@ circuit:
   - controlled_x_all: [0, 3]
   - controlled_x_all: [1, 4]
   - controlled_x_all: [2, 5]
-  in: {\"0\": block, \"1\": block, \"2\": block, \"3\": block, \"4\": block, \"5\": block}
-  out: {\"0\": block, \"1\": block, \"2\": block, \"3\": block, \"4\": block, \"5\": block}
-in:
-- block: [0, 1, 2]
-- block: [3, 4, 5]
-out:
-- block: [0, 1, 2]
-- block: [3, 4, 5]
+  in: [\"0\": block, \"1\": block, \"2\": block, \"3\": block, \"4\": block, \"5\": block]
+  out: [\"0\": block, \"1\": block, \"2\": block, \"3\": block, \"4\": block, \"5\": block]
 ",
         );
+    }
+
+    #[test]
+    fn circuit_wires_reject_unordered_maps_and_duplicates() {
+        for invalid in [
+            "circuit:\n  source: ./idle.stim\n  in: {'0': qubit}\n",
+            "circuit:\n  source: ./idle.stim\n  in: [0, 0]\n",
+            "circuit:\n  source: ./idle.stim\n  in: ['0': qubit, 0: qubit]\n",
+            "circuit:\n  source: ./idle.stim\nin:\n- block: [0]\n",
+        ] {
+            assert!(
+                serde_yaml::from_str::<GadgetSpec>(invalid).is_err(),
+                "accepted {invalid}"
+            );
+        }
     }
 
     #[test]
@@ -622,12 +659,8 @@ circuit:
   instruction_set: ./stim+rz.isa.yaml
   source:
   - rotate_z: [0, theta: theta]
-  in: {"0": qubit}
-  out: {"0": qubit}
-in:
-- block: [0, 1, 2]
-out:
-- block: [0, 1, 2]
+  in: ["0": qubit]
+  out: ["0": qubit]
 parameter_bindings:
   theta: circuit.source.theta
 "#;
@@ -655,8 +688,7 @@ circuit:
     R 3 4
     CX 0 3 1 3
     M 3 4
-in:
-- block: [0, 1, 2]
+  in: [0, 1, 2]
 ";
         let parsed: GadgetSpec = serde_yaml::from_str(yaml).expect("gadget should parse");
         let circuit = &parsed.circuit;
@@ -679,8 +711,7 @@ implements: ./test.isa.yaml#idle
 circuit:
   instruction_set: ./stim.isa.yaml
   source: ./idle.stim
-in:
-- block: [0, 1, 2]
+  in: [0, 1, 2]
 ";
         let parsed: GadgetSpec = serde_yaml::from_str(yaml).expect("gadget should parse");
         match &parsed.circuit.source {
@@ -698,8 +729,7 @@ circuit:
   format: bogus
   source: |
     R 0
-in:
-- block: [0, 1, 2]
+  in: [0, 1, 2]
 ";
         let gadget = serde_yaml::from_str::<GadgetSpec>(yaml).unwrap();
         let saved = serde_yaml::to_string(&gadget).unwrap();
