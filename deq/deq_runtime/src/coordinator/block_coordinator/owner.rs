@@ -469,8 +469,7 @@ impl Owner<'_> {
             self.reuse_freed_slots();
             // Register in bounded steps, so that inputs and decodes are not held
             // back, unless received measurements wait for their gadgets' blocks.
-            let waiting = self.pending_batches.iter().any(|batch| !batch.gadgets.is_empty());
-            let limit = if waiting { ENTRY_GROUP } else { ENTRIES_PER_PASS };
+            let limit = registration_limit(&self.pending_batches);
             let mut blocks = false;
             for _ in 0..limit {
                 if received.is_empty()
@@ -581,12 +580,36 @@ pub(super) fn run_owner(
     Ok(())
 }
 
+/// Entries registered per pass: whole groups while received measurements wait
+/// for their gadgets' blocks, otherwise a few, so inputs and decodes go first.
+#[inline]
+fn registration_limit(pending: &VecDeque<PendingBatch>) -> usize {
+    if pending.iter().any(|batch| !batch.gadgets.is_empty()) {
+        ENTRY_GROUP
+    } else {
+        ENTRIES_PER_PASS
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::executor::Placement;
     use super::super::types::LibraryTypes;
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn passes_register_whole_groups_only_while_measurements_wait() {
+        let batch = |waiting: bool| PendingBatch {
+            gadgets: waiting
+                .then(|| (BitVector::default(), Reply::One(tokio::sync::oneshot::channel().0)))
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(registration_limit(&VecDeque::new()), ENTRIES_PER_PASS);
+        assert_eq!(registration_limit(&VecDeque::from([batch(false)])), ENTRIES_PER_PASS);
+        assert_eq!(registration_limit(&VecDeque::from([batch(false), batch(true)])), ENTRY_GROUP);
+    }
 
     #[test]
     fn serviced_decodes_report_progress_when_they_start_or_finish() {

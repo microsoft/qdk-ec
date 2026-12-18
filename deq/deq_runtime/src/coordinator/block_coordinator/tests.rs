@@ -1741,6 +1741,8 @@ fn windows_without_active_checks_or_inherited_flips_are_quiet() {
 fn slots_keep_a_readout_history_and_hand_back_their_gadgets() {
     use super::constants::{FRAME, WINDOW, task};
     use binar::BitwiseMut as _;
+    let wide = super::slots::Slots::new(4, 3, 64);
+    assert_eq!(wide.measurement_start(2), 48, "two slots of three bytes");
     let slots = super::slots::Slots::new(4, 1, 128);
     let readouts = |bits: &[bool]| {
         let mut readouts = binar::BitVec::zeros(bits.len());
@@ -1850,6 +1852,44 @@ async fn frames_read_every_bit_of_wide_ports_and_every_measurement_of_a_readout(
     assert_eq!(bits, [vec![], vec![false, true]]);
     let latest: Vec<u64> = readouts.iter().map(|readout| readout.latest_input_gid).collect();
     assert_eq!(latest, [1, 2]);
+    coordinator.cancel_pending().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frames_place_each_input_connection_after_the_previous_ones() {
+    let mut input = wide_ports();
+    // A consumer of both ports, whose readout is its third input bit: the second
+    // bit of the second port, which follows the first port's one bit.
+    let mut third_input_bit = zeros(1, 4);
+    append_bit(&mut third_input_bit, 0, 2);
+    input.gadget_types.push(bin::GadgetType {
+        gtype: 3,
+        inputs: input.gadget_types[0].outputs.clone(),
+        readouts: vec![bin::gadget_type::Readout::default()],
+        readout_propagation: Some(third_input_bit),
+        ..Default::default()
+    });
+    input.program.truncate(3);
+    let consumer = bin::Gadget {
+        connectors: vec![
+            bin::gadget::Connector { gid: 1, port: 0 },
+            bin::gadget::Connector { gid: 1, port: 1 },
+        ],
+        ..gadget(2, 3)
+    };
+    input.program.extend(modeled(consumer, 1, 1));
+    let coordinator = coordinator();
+    coordinator.load_library(Request::new(types(&input))).await.unwrap();
+    // The first gadget's second measurement sets its second port's second bit.
+    let readouts = run_shot(&coordinator, &input, &from_sparse_indices(2, &[1])).await.unwrap();
+    let bits: Vec<Vec<bool>> = readouts
+        .iter()
+        .map(|readout| {
+            let bits = readout.readouts.as_ref().unwrap();
+            (0..bits.size).map(|index| get_bit(bits, index)).collect()
+        })
+        .collect();
+    assert_eq!(bits, [vec![], vec![true]]);
     coordinator.cancel_pending().await;
 }
 
