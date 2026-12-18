@@ -1594,6 +1594,8 @@ fn unported(touched: &[&[u64]]) -> bin::Library {
 fn errors_reach_later_gadgets_by_absolute_id_but_not_earlier_ones() {
     let supports = planned_supports(&unported(&[&[2], &[]])).unwrap();
     assert_eq!(supports, [(0, vec![0, 1]), (1, vec![1])]);
+    let own = planned_supports(&unported(&[&[1], &[]])).unwrap();
+    assert_eq!(own, [(0, vec![0]), (1, vec![1])], "an error may name its own check model");
     let error = planned_supports(&unported(&[&[], &[1]])).unwrap_err();
     assert!(
         error.contains("an error of gadget 2 touches a check of earlier gadget 1"),
