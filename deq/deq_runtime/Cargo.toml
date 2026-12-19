@@ -72,10 +72,10 @@ dylib = ["dep:deq-decoder-abi"]
 bitflags = "2.13.0"
 num-traits = "0.2.19"
 serde = { version = "1.0.217", features = ["derive", "rc"] }
-serde_json = { version = ">=1.0.138, <1.0.142", features = [
+serde_json = { version = ">=1.0.138, <1.0.158", features = [
     "arbitrary_precision",
 ] }
-hashbrown = "0.16.0"
+hashbrown = "0.17.2"
 ordered-float = "5.1.0"
 pyo3 = { version = "0.30", features = [
     "abi3-py39",
@@ -110,10 +110,10 @@ log = { version = "0.4.28", optional = true }
 rand_distr = "0.6.0"
 binar = { version = "0.1.1", path = "../../binar" }
 ctrlc = { version = "3.4.0", optional = true }
-relay-bp = { version = "0.2.2", optional = true }
-crc32fast = "=1.5.0"
-ndarray = { version = "=0.16.1", optional = true }
-sprs = { version = "=0.11.3", optional = true }
+relay-bp = { version = "0.3.0", optional = true }
+crc32fast = "=1.5.6"
+ndarray = { version = "=0.17.2", optional = true }
+sprs = { version = "=0.11.6", optional = true }
 fastrace = { version = "0.7.14", features = ["enable"], optional = true }
 stim = { version = "0.4.1", optional = true }
 rhai = { version = "1", features = ["sync"], optional = true }
@@ -122,7 +122,7 @@ deq-decoder-abi = { version = "0.3.0", path = "../deq_decoder_abi", features = [
 fusion-blossom = { version = "0.2.12", features = ["disable_visualizer"], optional = true }
 mwpf = { version = "0.2.16", default-features = false, features = ["f64_weight"], optional = true }
 rangemap = "1.7.1"
-lru = "0.16"
+lru = "0.19"
 flate2 = { version = "1", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
