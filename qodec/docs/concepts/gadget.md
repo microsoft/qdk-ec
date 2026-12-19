@@ -109,6 +109,9 @@ Operands consume wires from left to right according to their layer-bound code wi
 - **Single-type shorthand.** When `circuit.instruction_set` declares one block type, bare labels `[0, 2, 1, 3]` infer that block type automatically.
 - **`in[i]` and `out[i]` address operand codes.** Parity equations and model paths write `in[0].stabilizers[0]` and `out[0].z[1]`, indexing the operand codes bound by the layer.
 
+Omit `circuit.in` or `circuit.out` to infer wires. An explicit `[]` declares
+zero wires. `null` is not a wire list and is rejected.
+
 Loading and saving check that wire labels are unique per side and that wire block types are declared in `circuit.instruction_set`. Audit checks whether the wires have the exact capacity required by the operand codes.
 
 **Eliding `circuit.in` / `circuit.out` at the default layout.** When `circuit.instruction_set` declares a single block type whose `encodes` width divides each operand code's qubit count, and the wires are `0 .. M - 1` in order, `circuit.in` or `circuit.out` may be omitted on disk and is inferred on load (and re-elided on save). Write `in` or `out` on `circuit` only when wires are permuted, non-contiguous (such as skipping ancilla or seam wires), non-numeric, or multi-typed.

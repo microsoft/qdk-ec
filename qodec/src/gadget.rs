@@ -159,10 +159,7 @@ where
     D: serde::Deserializer<'de>,
 {
     use serde::de::Error as _;
-    let Some(value) = Option::<serde_yaml::Value>::deserialize(deserializer)? else {
-        return Ok(None);
-    };
-    let serde_yaml::Value::Sequence(items) = value else {
+    let serde_yaml::Value::Sequence(items) = serde_yaml::Value::deserialize(deserializer)? else {
         return Err(D::Error::custom(
             "circuit `in`/`out` must be an ordered list of wires (e.g. `[0, 1]` or `[\"0\": qubit, \"1\": qubit]`)",
         ));

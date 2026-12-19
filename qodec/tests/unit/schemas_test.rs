@@ -975,6 +975,24 @@ fn action_unknown_fields_are_rejected_by_rust() {
 }
 
 #[test]
+fn circuit_wire_lists_may_be_omitted_or_empty_but_not_null() {
+    let validator = load_schema("gadget_schema.json");
+    let valid = serde_json::json!({"circuit": {"source": "./idle.stim", "out": []}});
+    assert!(validator.is_valid(&valid));
+    let parsed = serde_yaml::from_str::<crate::GadgetSpec>(&valid.to_string()).unwrap();
+    assert_eq!(parsed.circuit.inputs, None);
+    assert_eq!(parsed.circuit.outputs, Some(vec![]));
+
+    for side in ["in", "out"] {
+        let mut gadget = valid.clone();
+        gadget["circuit"][side] = serde_json::Value::Null;
+        assert!(!validator.is_valid(&gadget));
+        let error = serde_yaml::from_str::<crate::GadgetSpec>(&gadget.to_string()).unwrap_err();
+        assert!(error.to_string().contains("ordered list of wires"), "{error}");
+    }
+}
+
+#[test]
 fn gadget_schema_accepts_named_readouts_and_single_term_parities() {
     let validator = load_schema("gadget_schema.json");
     let mut value = serde_json::json!({
