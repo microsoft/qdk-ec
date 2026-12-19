@@ -40,6 +40,7 @@ definitions/unused:
   z: [Z_0]
 ---
 operations/a:
+  in: [../definitions/code]
   circuit: ../source.stim
   checks: ../checks
   readouts: ../readouts
@@ -553,6 +554,31 @@ fn code_and_instruction_set_edits_are_saved() {
         read_document(directory.path(), "definitions/physical")["description"],
         "edited instruction set"
     );
+}
+
+#[test]
+fn explicit_gadget_code_paths_follow_layer_edits_without_adding_omitted_sides() {
+    let mut protocol = protocol_with_shared_artifacts();
+    let layer = &mut protocol.layers_mut()[0];
+    let replacement = layer.codes["spare"].clone();
+    layer.codes.insert("q".to_owned(), replacement.clone());
+    for gadget in layer.gadgets.values_mut() {
+        gadget.inputs[0] = replacement.clone();
+        gadget.outputs[0] = replacement.clone();
+    }
+    let bundled = Qodec::from_bundle_str(&protocol.to_bundle_string().unwrap()).unwrap();
+    for model in [&protocol, &bundled] {
+        let directory = save_to_temporary_directory(model);
+        let first = read_document(directory.path(), "operations/a");
+        let second = read_document(directory.path(), "operations/b");
+        assert_eq!(
+            Path::new(first["in"][0].as_str().unwrap()),
+            Path::new("../definitions/unused")
+        );
+        assert!(first.get("out").is_none());
+        assert!(second.get("in").is_none() && second.get("out").is_none());
+        assert_eq!(Qodec::load(directory.path().join("entry")).unwrap(), protocol);
+    }
 }
 
 #[test]

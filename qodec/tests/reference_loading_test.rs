@@ -453,6 +453,38 @@ fn bundle() -> &'static str {
 }
 
 #[test]
+fn gadget_code_paths_check_operand_order_without_supplying_bindings() {
+    let text = bundle()
+        .replace("codes: {q: code}", "codes: {q: code, r: other}")
+        .replace("blocks: {q: 1}", "blocks: {q: 1, r: 1}")
+        .replace("    in: [q]", "    in: [q, r, q]")
+        .replace(
+            "  circuit: ../source",
+            "  in: [../code, ./../other, ../code]\n  circuit: ../source",
+        )
+        + "---\nother:\n  name: second\n  stabilizers: []\n  x: [X_0]\n  z: [Z_0]\n";
+    let model = Qodec::from_bundle_str(&text).unwrap();
+    let inputs = &idle(&model).inputs;
+    assert_eq!(inputs[1].name, "second");
+    assert!(std::sync::Arc::ptr_eq(&inputs[0], &inputs[2]));
+
+    for (invalid, expected) in [
+        (text.replace("./../other", "../code"), "gadget `in[1]`"),
+        (
+            text.replace("  in: [../code, ./../other, ../code]", "  in: []"),
+            "0 code paths for 3 operands",
+        ),
+        (text.replace(", r: other", ""), "does not bind to a code"),
+    ] {
+        let LoadError::InvalidGadget { gadget, error } = Qodec::from_bundle_str(&invalid).unwrap_err() else {
+            panic!("expected an invalid gadget");
+        };
+        assert_eq!(gadget, Path::new("operations/run.isa.yaml"));
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
 fn bundle_roles_come_from_references_not_suffixes() {
     let protocol = Qodec::from_bundle_str(bundle()).expect("extensionless manifest and mislabeled artifacts");
     assert_eq!(protocol.manifest_filename(), "entry");

@@ -143,20 +143,18 @@ The artifacts fit together:
 - Every gadget implements an instruction in the source ISA (the layer above the
   gadget's circuit target). It is supplied by the layer that lists it, or stated
   explicitly via `implements` and then checked to agree with the layer.
-- Every gadget's circuit targets an ISA in the layer below, and its `in`/`out`
-  code lists align with the implemented instruction's `in`/`out` positions.
+- Every gadget's circuit targets an ISA in the layer below.
 - **Logical capacity (audit).** A layer-bound code's `x` and `z` lists have equal lengths,
   matching the logical-qubit count its block type declares.
 - **Boundary wire capacity and index bounds (audit).** Code Pauli indices are
   non-negative, and `circuit.in` / `circuit.out` must supply the exact total
   capacity required by the operand codes without splitting a multi-qubit lower
   block across two operands.
-- **Codes are bound once, on the layer.** Each layer's manifest binds every source
-  block type to a single code, in its `codes:` map. Gadget YAML documents never
-  name a code, so two gadgets in a loaded layer cannot disagree about how a
-  block type is encoded. In-memory authoring can create conflicting bindings,
-  which validation rejects. Code switching uses different block types bound to
-  different codes.
+- **Codes are bound once, on the layer.** The layer's `codes` map supplies a
+  code for each operand's block type. A gadget may repeat the code paths in
+  `in` or `out`. Each supplied list must match the corresponding operand count
+  and refer to the same code documents in operand order. Code switching uses
+  different block types bound to different codes.
 
 ### Circuit sources
 

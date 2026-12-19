@@ -256,14 +256,6 @@ fn resolve_gadget_readouts<'a>(
     }
 }
 
-/// Resolve a gadget's realization (its resolved [`resolved::Circuit`] plus
-/// the boundary `inputs`/`outputs` encodings) into the fields
-/// `(circuit, inputs, outputs)`.
-///
-/// The resolved circuit carries the loaded source text. The code each encoding
-/// entry uses is bound on the gadget's
-/// source layer (`layer_codes`), keyed by the block type the gadget's
-/// `implements` instruction declares at that position; the path is then
 /// Resolved circuit and operand code lists for one gadget.
 type ResolvedRealizationFields = (resolved::Circuit, Vec<Arc<Code>>, Vec<Arc<Code>>);
 
@@ -289,17 +281,18 @@ fn resolve_realization_for_gadget(
 
     let bindings = CodeBindings {
         side: "in",
+        gadget_path,
         layer_codes,
         codes,
         target_instruction_set,
     };
-    let inputs = bindings.operand_codes(&instruction.inputs)?;
+    let inputs = bindings.operand_codes(&instruction.inputs, gadget.inputs.as_deref())?;
     let circuit_inputs = bindings.circuit_wires(gadget.circuit.inputs.as_deref(), &inputs)?;
     let out_bindings = CodeBindings {
         side: "out",
         ..bindings
     };
-    let outputs = out_bindings.operand_codes(&instruction.outputs)?;
+    let outputs = out_bindings.operand_codes(&instruction.outputs, gadget.outputs.as_deref())?;
     let circuit_outputs = out_bindings.circuit_wires(gadget.circuit.outputs.as_deref(), &outputs)?;
 
     let resolved_circuit = resolved::Circuit {
@@ -323,21 +316,36 @@ fn resolve_realization_for_gadget(
 #[derive(Clone, Copy)]
 struct CodeBindings<'a> {
     side: &'a str,
+    gadget_path: &'a Path,
     layer_codes: &'a BTreeMap<String, String>,
     codes: &'a BTreeMap<PathBuf, Arc<Code>>,
     target_instruction_set: &'a InstructionSet,
 }
 
 impl CodeBindings<'_> {
-    fn operand_codes(&self, operands: &[crate::BlockOperand]) -> Result<Vec<Arc<Code>>, String> {
+    fn operand_codes(
+        &self,
+        operands: &[crate::BlockOperand],
+        declared: Option<&[String]>,
+    ) -> Result<Vec<Arc<Code>>, String> {
+        if let Some(paths) = declared
+            && paths.len() != operands.len()
+        {
+            return Err(format!(
+                "gadget `{}` declares {} code paths for {} operands",
+                self.side,
+                paths.len(),
+                operands.len()
+            ));
+        }
         operands
             .iter()
             .enumerate()
-            .map(|(entry, operand)| self.resolve(entry, &operand.block))
+            .map(|(entry, operand)| self.resolve(entry, &operand.block, declared.map(|paths| paths[entry].as_str())))
             .collect()
     }
 
-    fn resolve(&self, entry: usize, block_type: &str) -> Result<Arc<Code>, String> {
+    fn resolve(&self, entry: usize, block_type: &str, declared: Option<&str>) -> Result<Arc<Code>, String> {
         let side = self.side;
         let code_path = self.layer_codes.get(block_type).ok_or_else(|| {
             format!(
@@ -346,6 +354,16 @@ impl CodeBindings<'_> {
             )
         })?;
         let code_key = PathBuf::from(normalize_relative(code_path));
+        if let Some(path) = declared {
+            let resolved = resolve_relative(self.gadget_path, path);
+            if resolved != code_key {
+                return Err(format!(
+                    "gadget `{side}[{entry}]` references '{path}' (resolving to {}), but the layer binds block '{block_type}' to '{}'",
+                    resolved.display(),
+                    code_key.display()
+                ));
+            }
+        }
         let code = self.codes.get(&code_key).ok_or_else(|| {
             format!(
                 "code '{code_path}' (for block type '{block_type}') not found (tried key '{}')",

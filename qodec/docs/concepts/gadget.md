@@ -25,12 +25,14 @@ readouts:
   - ["circuit.readouts[0]", "in[0].z[0]"]
 ```
 
-Only `circuit` is required, and the minimal gadget above leaves out everything that can be inferred (`implements` and `circuit.in`/`circuit.out`). `parameter_bindings` turns up only when the implemented instruction declares parameters. The full field list:
+Only `circuit` is required. The layer supplies the implemented instruction and its operand codes, so the example can refer to `in[0]` without writing `in:`. The circuit uses the default wire order.
 
 | Field         | Required | Meaning                                                                                |
 | ------------- | -------- | -------------------------------------------------------------------------------------- |
 | `circuit`     | yes      | The implementation in the target ISA: `source`, optional `instruction_set`, ordered `in`/`out` boundary wires, and `format`. See [Circuit object](#circuit-object) for fields and shorthands. |
 | `implements`  | no       | The instruction this gadget realizes: `<instruction_set>#<mnemonic>`. Optional — when omitted, the layer that lists the gadget supplies the source ISA and mnemonic; when present, it is checked against the layer. |
+| `in`          | no       | Code document paths in input operand order. Each must agree with the layer's `codes` map. |
+| `out`         | no       | Code document paths in output operand order. Each must agree with the layer's `codes` map. |
 | `checks`      | no       | Parity equations, containing reference strings and integer bits, that XOR to zero on noiseless execution. |
 | `readouts`    | no       | The readouts the gadget exposes, as one positional list: the implemented instruction's `observe` outcomes first, then its `flags:` flags. A caller receives these bits in its `circuit.readouts` record. Each entry is one parity equation: a bare array (anonymous) or a single-key `{name: array}` map (named). See [Readouts](#readouts). |
 | `parameter_bindings` | no  | Maps instruction parameter names to circuit-source parameter names: `{<parameter>: circuit.source.<name>}`. The `circuit.source.` prefix is on-disk only; the Rust and Python APIs store and return the bare source parameter name. Include only parameters whose supplied values are forwarded. See [Parameterized gadgets](#parameterized-gadgets). |
@@ -41,12 +43,12 @@ The `implements` field names the instruction this gadget delivers: an ISA path a
 
 The remaining fields connect that instruction to its implementation:
 
-- **The circuit** (`circuit`) calls instructions in the layer below and declares ordered `in` and `out` boundary wires. See [Circuit object](#circuit-object) and [the `in` / `out` boundary wires](#the-in--out-boundary-wires).
+- **The circuit** (`circuit`) calls instructions in the layer below. Its `in` and `out` list wires, not codes. See [Circuit object](#circuit-object).
 - **Parameter bindings** (`parameter_bindings`) forward classical instruction parameters into the circuit source.
 - **Checks, readouts, and frames** provide error-detection parities, declared
   classical outputs, and additional output-sign corrections.
 
-## The `in` / `out` boundary wires
+## Operand codes and circuit wires
 
 A gadget straddles two layers. The instruction it implements acts on blocks at the layer above; the circuit that realizes it acts on blocks at the layer below. One block above sits on several blocks below, and `circuit.in` / `circuit.out` list those lower blocks in order.
 
@@ -62,9 +64,13 @@ Three declarations work together:
 | **code** | on the layer, in `codes:` | which code each upper-level block type uses (giving its qubit count $N_i$) |
 | **wires** | on `circuit`, in `in:` / `out:` | the labels and block types of the lower-level blocks, in order |
 
-For example, transversal Hadamard on the `[[4,2,2]]` C4 code swaps the two middle wires on exit so the logical qubits stay unswapped:
+For example, the [C4 Hadamard gadget](../../examples/c4c6/c4/hadamard_all.gadget.yaml)
+has one input code and one output code. Its circuit swaps the two middle wires
+on exit so the logical qubits stay unswapped:
 
 ```yaml
+in: [../c4.code.yaml]
+out: [../c4.code.yaml]
 circuit:
   source: ./hadamard_all.stim
   out: [0, 2, 1, 3]
@@ -72,6 +78,14 @@ checks:
   - ["out[0].stabilizers[0]", "in[0].stabilizers[1]"]
   - ["out[0].stabilizers[1]", "in[0].stabilizers[0]"]
 ```
+
+Here `out[0]` is the C4 code, while `circuit.out` lists four wires.
+You can omit either top-level list independently. If present, it must give
+one path per operand, repeating the path for repeated operands. `[]` means
+zero operands, not "infer this list". Paths are relative to the gadget
+document and must resolve to the same code documents as the layer's bindings.
+They cannot supply a missing binding. Saving a loaded gadget preserves which
+lists were written and updates their paths if the files move.
 
 When `circuit.instruction_set` declares more than one block type, each wire names its block type explicitly as a single-key map:
 

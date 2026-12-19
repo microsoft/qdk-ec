@@ -449,7 +449,7 @@ pub(crate) fn locations(
 
 impl Collector<'_> {
     /// Record every located part of one gadget: its own document, the instruction
-    /// it implements, its equations, its boundary encodings, and its circuit source.
+    /// it implements, its equations, its operand codes, and its circuit source.
     fn gadget(
         &mut self,
         path: &str,
@@ -702,7 +702,9 @@ mod tests {
         let wire_node = hadamard.resolve("circuit.out[\"2\"]").unwrap();
         let wire = wire_node.source_location().unwrap();
         assert!(wire.path.ends_with("c4/hadamard_all.gadget.yaml"), "{wire:?}");
-        assert_eq!(wire.line, 3);
+        assert_eq!(wire.line, 5);
+        let outputs = hadamard.resolve("out").unwrap();
+        assert_eq!(outputs.source_location().unwrap().line, 2);
         let code_node = hadamard.resolve("out[0].stabilizers[0]").unwrap();
         let code = code_node.source_location().unwrap();
         assert!(code.path.ends_with("c4.code.yaml"), "{code:?}");

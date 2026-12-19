@@ -10,6 +10,14 @@
       "pattern": "^[\\s\\S]+#[^#]+$",
       "description": "Optional. The ISA-level instruction this gadget realizes, written `<instruction_set>#<mnemonic>`. The last `#` separates the instruction set file from the mnemonic; earlier `#` characters belong to the filename. Both parts must be nonempty. When omitted, the layer that lists this gadget supplies the source ISA and the mnemonic (the map key); when present, the loader checks both agree with the layer."
     },
+    "in": {
+      "$ref": "#/$defs/OperandCodes",
+      "description": "Optional input code paths in the implemented instruction's input operand order. Each must agree with the layer's binding."
+    },
+    "out": {
+      "$ref": "#/$defs/OperandCodes",
+      "description": "Optional output code paths in the implemented instruction's output operand order. Each must agree with the layer's binding."
+    },
     "circuit": {
       "description": "The gadget circuit: a source path, an inline call list, or an object with source and optional instruction_set, format, in, and out fields. Use the object form when the circuit needs fields beyond its source. Readout names belong to the gadget's readouts, not the circuit object.",
       "oneOf": [
@@ -100,6 +108,11 @@
   ],
   "additionalProperties": false,
   "$defs": {
+    "OperandCodes": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "description": "One code document path per operand, relative to the gadget document. Repeat the path for repeated operands. An empty list declares zero operands."
+    },
     "ParityEquation": {
       "type": "array",
       "items": {

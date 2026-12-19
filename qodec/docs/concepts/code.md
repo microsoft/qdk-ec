@@ -40,7 +40,7 @@ logical Z can be represented by Z on any one of them.
 The [instruction set](instruction-set.md) can declare a block type `surface`
 with `blocks: {surface: 1}` without choosing a code. A layer binds that type to a code,
 such as a distance-five surface code. Gadgets then place its code qubits on
-circuit blocks through their `in` and `out` encodings. At an intermediate
+circuit blocks through the ordered `circuit.in` and `circuit.out` wires. At an intermediate
 layer, those circuit blocks may themselves be encoded.
 
 ## Fields

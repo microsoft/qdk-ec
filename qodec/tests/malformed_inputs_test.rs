@@ -186,6 +186,8 @@ const TOP_ISA: &str = "name: top\ndescription: logical\nblocks: {b: 1}\ninstruct
 fn agreeing_gadget() -> serde_json::Value {
     serde_json::json!({
         "implements": "top.isa.yaml#real",
+        "in": [],
+        "out": ["./c.code.yaml"],
         "circuit": {"instruction_set": "stim.isa.yaml", "format": "yaml", "source": "- R: [0]"},
     })
 }
@@ -213,6 +215,9 @@ fn a_gadget_agreeing_with_its_layer_loads() {
     let fixture = qodec_with_gadget("agreeing_gadget", &agreeing_gadget());
     let protocol = qodec::Qodec::load(fixture.path().join("q.qodec.yaml")).expect("the gadget agrees with its layer");
     assert_eq!(protocol.layers()[0].gadgets["real"].implements.mnemonic, "real");
+    let text = protocol.to_bundle_string().unwrap();
+    assert!(text.contains("in: []"), "{text}");
+    assert!(text.contains("out: [c.code.yaml]"), "{text}");
 }
 
 #[test]
@@ -244,6 +249,12 @@ fn a_gadget_disagreeing_with_its_layer_names_both_sides() {
             "/implements",
             "stim.isa.yaml#real",
             "gadget states `implements` instruction set 'stim.isa.yaml' (resolving to stim.isa.yaml), but its layer's instruction set is top.isa.yaml",
+        ),
+        (
+            "output_code",
+            "/out/0",
+            "other.code.yaml",
+            "gadget `out[0]` references 'other.code.yaml' (resolving to other.code.yaml), but the layer binds block 'b' to 'c.code.yaml'",
         ),
         (
             "circuit_isa",

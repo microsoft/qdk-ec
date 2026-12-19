@@ -544,6 +544,28 @@ fn parity_bits_match_the_schema_without_accepting_booleans() {
 }
 
 #[test]
+fn gadget_operand_codes_are_optional_lists_of_nonempty_paths() {
+    let validator = load_schema("gadget_schema.json");
+    for (paths, accepted) in [
+        (serde_json::json!(["../c4.code.yaml", "../c4.code.yaml"]), true),
+        (serde_json::json!([]), true),
+        (serde_json::json!(null), false),
+        (serde_json::json!("code.yaml"), false),
+        (serde_json::json!([""]), false),
+        (serde_json::json!([0]), false),
+        (serde_json::json!([{"block": [0]}]), false),
+    ] {
+        for side in ["in", "out"] {
+            let mut document = serde_json::json!({"circuit": []});
+            document[side] = paths.clone();
+            assert_eq!(validator.is_valid(&document), accepted, "{document}");
+            let parsed = serde_yaml::from_str::<crate::GadgetSpec>(&document.to_string());
+            assert_eq!(parsed.is_ok(), accepted, "{document}: {parsed:?}");
+        }
+    }
+}
+
+#[test]
 fn implements_schema_and_parser_split_at_the_last_hash() {
     let validator = load_schema("gadget_schema.json");
     let mut schema_mismatches = Vec::new();

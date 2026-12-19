@@ -1,7 +1,7 @@
 //! The gadget format.
 //!
-//! A [`GadgetSpec`] describes the instruction it implements, its circuit,
-//! parameter bindings, and parity equations.
+//! A [`GadgetSpec`] describes the instruction it implements, its operand codes,
+//! circuit, parameter bindings, and parity equations.
 //! References such as `in[0].stabilizers[0]` and `circuit.readouts[0]`
 //! are paths relative to the gadget.
 
@@ -370,6 +370,24 @@ pub struct GadgetSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub implements: Option<Implements>,
 
+    /// Optional code paths in input operand order, checked against the layer.
+    #[serde(
+        rename = "in",
+        default,
+        deserialize_with = "code_paths",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub inputs: Option<Vec<String>>,
+
+    /// Optional code paths in output operand order, checked against the layer.
+    #[serde(
+        rename = "out",
+        default,
+        deserialize_with = "code_paths",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub outputs: Option<Vec<String>>,
+
     /// The realization circuit: source text plus ordered wire declarations.
     pub circuit: CircuitSpec,
 
@@ -414,6 +432,19 @@ pub struct GadgetSpec {
     /// Free-form, qodec-opaque annotations (see [`crate::Metadata`]).
     #[serde(default, skip_serializing_if = "crate::Metadata::is_empty")]
     pub metadata: crate::Metadata,
+}
+
+fn code_paths<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<String>>, D::Error> {
+    use serde::de::Error as _;
+    let paths = Vec::<serde_yaml::Value>::deserialize(deserializer)?;
+    paths
+        .into_iter()
+        .map(|value| match value {
+            serde_yaml::Value::String(path) if !path.is_empty() => Ok(path),
+            _ => Err(D::Error::custom("expected a non-empty code document path")),
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
 }
 
 // ── Defaults / emptiness predicates for #[serde(skip_serializing_if)] ─────

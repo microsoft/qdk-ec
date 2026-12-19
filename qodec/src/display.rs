@@ -59,6 +59,8 @@ impl fmt::Display for Gadget {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let spec = GadgetSpec {
             implements: None,
+            inputs: None,
+            outputs: None,
             circuit: circuit_spec(&self.circuit),
             checks: Sourced::inline(self.checks.clone()),
             readouts: Sourced::inline(self.readouts.iter().map(Readout::to_spec).collect()),

@@ -1,3 +1,5 @@
+in: [../c4.code.yaml]
+out: [../c4.code.yaml]
 circuit:
   source: ./hadamard_all.stim
   out: [0, 2, 1, 3]

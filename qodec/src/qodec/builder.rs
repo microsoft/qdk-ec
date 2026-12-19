@@ -634,6 +634,20 @@ impl<'model> ArtifactBuilder<'model> {
         self.paths.allocate(stem, "gadget.yaml")
     }
 
+    fn code_references(&self, gadget_path: &Path, codes: &[Arc<Code>]) -> Result<Vec<String>, SynthesisError> {
+        codes
+            .iter()
+            .map(|code| {
+                self.code_paths
+                    .get(&code.name)
+                    .map(|path| relative_reference(gadget_path, path))
+                    .ok_or_else(|| SynthesisError::CodeMissing {
+                        name: code.name.clone(),
+                    })
+            })
+            .collect()
+    }
+
     fn gadget_document(
         &mut self,
         index: usize,
@@ -643,7 +657,7 @@ impl<'model> ArtifactBuilder<'model> {
         original: Option<(&Path, &GadgetSpec)>,
     ) -> Result<GadgetSpec, SynthesisError> {
         let original_spec = original.map(|(_, spec)| spec);
-        let (circuit_in, circuit_out) = build_raw_wires(gadget, &self.code_paths, original_spec)?;
+        let (circuit_in, circuit_out) = build_raw_wires(gadget, original_spec)?;
         let (source, format) = prepare_source(
             &gadget.circuit,
             path,
@@ -678,6 +692,14 @@ impl<'model> ArtifactBuilder<'model> {
                     instruction_set: relative_reference(path, &self.instruction_set_paths[index]),
                     mnemonic: gadget.implements.mnemonic.clone(),
                 }),
+            inputs: original_spec
+                .filter(|spec| spec.inputs.is_some())
+                .map(|_| self.code_references(path, &gadget.inputs))
+                .transpose()?,
+            outputs: original_spec
+                .filter(|spec| spec.outputs.is_some())
+                .map(|_| self.code_references(path, &gadget.outputs))
+                .transpose()?,
             circuit: crate::CircuitSpec {
                 instruction_set: original_spec
                     .is_none_or(|spec| spec.circuit.instruction_set.is_some())
@@ -697,6 +719,9 @@ impl<'model> ArtifactBuilder<'model> {
 }
 
 fn rebase_gadget(gadget: &mut GadgetSpec, from: &Path, to: &Path) {
+    for path in gadget.inputs.iter_mut().chain(&mut gadget.outputs).flatten() {
+        *path = relative_reference(to, &super::resolver::resolve_relative(from, path));
+    }
     if let Some(implements) = &mut gadget.implements {
         implements.instruction_set = relative_reference(
             to,
@@ -1076,16 +1101,8 @@ fn normalize_wire_types(wires: &mut Option<Vec<WireSpec>>, target: &InstructionS
 
 fn build_raw_wires(
     resolved_gadget: &resolved::Gadget,
-    code_paths: &BTreeMap<String, PathBuf>,
     original: Option<&GadgetSpec>,
 ) -> Result<RawWires, SynthesisError> {
-    for code in resolved_gadget.inputs.iter().chain(&resolved_gadget.outputs) {
-        if !code_paths.contains_key(&code.name) {
-            return Err(SynthesisError::CodeMissing {
-                name: code.name.clone(),
-            });
-        }
-    }
     resolved_gadget
         .circuit
         .validate_wires()

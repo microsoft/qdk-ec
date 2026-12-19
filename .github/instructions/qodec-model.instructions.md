@@ -88,9 +88,11 @@ in [validation.rs](../../qodec/src/validation.rs).
   Equations are flat lists of references to bits and signs relative to the gadget
   root; an equation does not by itself assert that its parity is zero.
 - Operand-code references are positional, for example `in[0].stabilizers[1]`.
-  Never author the rejected named-operand form `in.target.stabilizers[0]` or
-  gadget-level `in` / `out` YAML sections; ordered circuit boundary wires live on
-  `circuit.in` and `circuit.out`. Reference slices and unions expand to multiple atoms.
+  Never author the rejected named-operand form `in.target.stabilizers[0]`.
+  Optional gadget-level `in` / `out` lists contain code paths relative to
+  the gadget, checked against layer bindings in operand order. Preserve their
+  presence independently on save. `circuit.in` and `circuit.out` list ordered
+  wires instead. Reference slices and unions expand to multiple atoms.
 - `Reference` is a general owner-independent model address, not a parity descriptor.
   Its `segments` expose Field, Key, Index, Slice, and Union (Rust `ReferenceSegment`;
   immutable nested Python `Reference` types). Do not restore parity-specific

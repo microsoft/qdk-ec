@@ -2,8 +2,10 @@
 
 ## Unreleased
 
-- On-disk schema `2` removes gadget-level `in`/`out` encoding declarations and
-  replaces `circuit.in`/`circuit.out` maps with ordered wire lists
+- On-disk schema `2` replaces gadget-level `in`/`out` encoding declarations
+  with optional lists of code paths in operand order. They must agree with
+  the layer's bindings. Saving preserves which lists were explicit.
+- Schema `2` replaces `circuit.in`/`circuit.out` maps with ordered wire lists
   (`["0": qubit, "1": rebit]`, or `[0, 1]` when `circuit.instruction_set` has
   one block type). Omitted wires infer sequential labels `0 .. N - 1` when the
   sole block's width divides each operand code's qubit count.
