@@ -126,8 +126,9 @@ class Circuit:
         ``enumerate`` rather than filtering first.
         Uses the same registered parser as :meth:`calls`.
 
-        Raises ``ValueError`` if a call names an instruction absent from
-        the instruction set, in addition to the parsing errors described on :class:`Circuit`.
+        Raises ``ValueError`` for an unknown instruction, an undeclared flag
+        in ``select``, an invalid selection shape, or invalid operand grouping
+        or block reuse, in addition to the parsing errors described on :class:`Circuit`.
         """
         ...
     def __eq__(self, other: object, /) -> bool:

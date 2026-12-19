@@ -243,7 +243,8 @@ operand group. For groups `[a, b]` and `[u, v]`, the stripes are `(a, u)` and
 A call's `select` is a run of `QodecSelectChoice` items; selection matches
 any choice, and `count == 0` means no selection constraint. Each choice stores
 patterns as flat `constraints` with offsets, and a pattern matches when all its
-constraints match. When `per_stripe` is false, the choice holds one pattern
+constraints match. Each constraint names a flag declared by the called
+instruction, not its position. When `per_stripe` is false, the choice holds one pattern
 over the call's flags. When `per_stripe` is true, the choice holds one pattern
 per stripe of a mapped call, in stripe order, and matches when every stripe's
 flags match its pattern. Do not read offsets when `count == 0` or constraints

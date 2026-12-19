@@ -43,6 +43,24 @@ def test_flags_occupy_record_positions(c4c6: qodec.Qodec) -> None:
     assert {readout.name for readout in idle if isinstance(readout, Flag)} == {"reject"}
 
 
+def test_c6_controlled_x_is_one_call_with_three_c4_pairs(c4c6: qodec.Qodec) -> None:
+    circuit = c4c6.layers[0].gadgets["controlled_x_all"].circuit
+    (call,) = circuit.calls()
+    assert call.mnemonic == "controlled_x_all"
+    assert call.stripes(circuit.instruction_set) == [[0, 3], [1, 4], [2, 5]]
+    assert not circuit.readouts
+
+
+def test_select_keys_are_flag_names_not_positions() -> None:
+    from qodec.gadgets import Circuit
+
+    probe = qodec.Instruction("probe", flags=["reject"])
+    isa = qodec.InstructionSet("example", instructions=[probe])
+    assert len(Circuit(isa, "- probe: {select: [{reject: 0}]}").readouts) == 1
+    with pytest.raises(ValueError, match=r"unknown flag 'flags\[0\]'"):
+        _ = Circuit(isa, "- probe: {select: [{'flags[0]': 0}]}").readouts
+
+
 def test_a_call_contributes_observations_then_flags(c4c6: qodec.Qodec) -> None:
     for gadget in _gadgets(c4c6):
         seen_flag: set[int] = set()

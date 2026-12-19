@@ -137,6 +137,7 @@ fn select_on_a_mapped_call_lists_one_pattern_per_stripe() {
     assert!(with_select("[[{reject: 0}, {}], [{}, {reject: 0}]]").readouts().is_ok());
     assert!(with_select("[]").readouts().is_ok());
     for (select, message) in [
+        ("[[{reject: 0}, {'flags[0]': 1}]]", "unknown flag 'flags[0]'"),
         ("[{reject: 0}]", "select entry 0 must list one pattern per stripe"),
         (
             "[[{}, {}], [{reject: 0}]]",

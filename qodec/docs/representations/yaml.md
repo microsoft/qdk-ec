@@ -413,7 +413,7 @@ values without noise. It applies to that call, not to the gadget as a whole.
 
 For an unmapped call, the value is a list of patterns. All flag values within one pattern must match;
 at least one pattern in the list must match. A key names a flag declared by the
-called instruction, such as `reject`, or refers to it by position as `flags[i]`.
+called instruction, such as `reject`.
 An undeclared flag is an error. Omitting `select` or using `[]` imposes no
 selection constraint. A bare map, such as `select: {reject: 0}`, is invalid.
 

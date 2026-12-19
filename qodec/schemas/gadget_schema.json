@@ -29,7 +29,7 @@
               "description": "Optional. The ISA the circuit's source calls into; block-type names in `in:` / `out:` are interpreted in this ISA's `blocks:` table. When omitted, the layer that lists the owning gadget supplies the target ISA (the layer below's); when present, the loader checks it agrees with that layer."
             },
             "source": {
-              "description": "The circuit source: a path relative to the gadget, inline Stim/OpenQASM text with `format`, or an inline-YAML call list. A referenced file or bundle entry supplies source text. Each inline-YAML call is a single-key mnemonic map. The standard call object has optional `operands`, `arguments`, and `select` fields. The list shorthand starts with block operands, followed by named arguments; every named pair is an argument, with no reserved names. Saving preserves the authored source rather than converting calls to the standard form.",
+              "description": "The circuit source: a path relative to the gadget, inline Stim/OpenQASM text with `format`, or an inline-YAML call list. A referenced file or bundle entry supplies source text. Each inline-YAML call is a single-key mnemonic map. The standard call object has optional `operands`, `arguments`, and `select` fields. Each `select` pattern maps declared flag names to 0 or 1. The list shorthand starts with block operands, followed by named arguments; every named pair is an argument, with no reserved names. Saving preserves the authored source rather than converting calls to the standard form.",
               "oneOf": [
                 { "type": "string" },
                 { "type": "array" }

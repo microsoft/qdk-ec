@@ -228,14 +228,14 @@ class InstructionCall:
         """Accepted flag patterns for this call, returned as a live sequence.
 
         Each sparse ``{flag: 0|1}`` dictionary requires all its entries to
-        match; the list accepts any matching entry. Keys are declared
-        flag names or ``flags[i]``, where ``i`` indexes the called
-        instruction's flag list. Empty means no selection is applied.
+        match; the list accepts any matching entry. Keys are flag names
+        declared by the called instruction, not positions in its flag list.
+        Empty means no selection is applied.
 
         For a mapped instruction, each entry is instead a list with one
         dictionary per stripe, in stripe order; it matches when every stripe's
-        flags match its dictionary. :meth:`stripes` rejects an entry whose
-        shape does not match the call.
+        flags match its dictionary. Deriving circuit readouts rejects
+        undeclared flag names and entries whose shape does not match the call.
         """
         ...
     @select.setter
