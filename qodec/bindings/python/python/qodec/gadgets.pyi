@@ -14,7 +14,7 @@ from typing_extensions import Self
 
 __all__ = [
     "Check", "Circuit", "Encoding", "Flag", "Gadget", "Outcome",
-    "Readout", "ReadoutLike",
+    "Readout", "ReadoutLike", "circuit", "inputs", "outputs", "readouts",
 ]
 
 @final
@@ -308,3 +308,38 @@ class Readout:
         """
         ...
     def _repr_pretty_(self, printer: Any, cycle: bool) -> None: ...
+
+
+@final
+class _ParityField:
+    def __init__(self, prefix: str) -> None: ...
+    def __getitem__(self, selector: int | slice | tuple[int, ...], /) -> _Reference: ...
+
+
+@final
+class _EncodingBuilder:
+    def __init__(self, prefix: str) -> None: ...
+    @property
+    def stabilizers(self) -> _ParityField: ...
+    @property
+    def x(self) -> _ParityField: ...
+    @property
+    def z(self) -> _ParityField: ...
+
+
+@final
+class _BoundaryBuilder:
+    def __init__(self, boundary: str) -> None: ...
+    def __getitem__(self, index: int, /) -> _EncodingBuilder: ...
+
+
+@final
+class _CircuitBuilder:
+    @property
+    def readouts(self) -> _ParityField: ...
+
+
+circuit: _CircuitBuilder
+inputs: _BoundaryBuilder
+outputs: _BoundaryBuilder
+readouts: _ParityField
