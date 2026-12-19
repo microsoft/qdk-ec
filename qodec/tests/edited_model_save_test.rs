@@ -433,6 +433,23 @@ fn path_like_names_produce_distinct_local_artifacts() {
 }
 
 #[test]
+fn c6_idle_infers_three_two_qubit_inputs_and_saves_only_the_output_wires() {
+    let protocol = Qodec::load("examples/c4c6/qodec.yaml").unwrap();
+    let circuit = &protocol.layers()[0].gadgets["idle"].circuit;
+    let expected = ["0", "1", "2"].map(|label| Wire {
+        label: label.to_owned(),
+        block: "c4c6_block".to_owned(),
+    });
+    assert_eq!(circuit.inputs, expected);
+
+    let directory = save_to_temporary_directory(&protocol);
+    let saved = read_document(directory.path(), "c6/idle.gadget.yaml");
+    let circuit = &saved["circuit"];
+    assert!(circuit.get("in").is_none());
+    assert_eq!(circuit["out"], serde_yaml::to_value([6, 7, 8]).unwrap());
+}
+
+#[test]
 fn saving_a_large_nondefault_code_does_not_expand_circuit_wires() {
     let documents = [
         serde_json::json!({"entry": {"layers": [

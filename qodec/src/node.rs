@@ -344,8 +344,15 @@ mod tests {
             gadget.resolve("in[0].stabilizers[1]").unwrap().as_str(),
             Some("Z_1 Z_2")
         );
-        assert!(gadget.resolve("in[0]").unwrap().as_code().is_some());
+        let input = gadget.resolve("in[0]").unwrap();
+        assert!(input.as_code().is_some());
+        assert!(format!("{input:?}").contains(r#"type: "Code""#));
+        assert_eq!(gadget.resolve("circuit.format").unwrap().as_str(), Some("stim"));
         assert_eq!(gadget.resolve("circuit.in[\"0\"]").unwrap().as_str(), Some("qubit"));
+        assert!(matches!(
+            gadget.resolve("circuit.in[\"3\"]"),
+            Err(PathError::Missing(_))
+        ));
         assert!(gadget.resolve("implements.in[0]").unwrap().as_block_operand().is_some());
         assert!(gadget.resolve("out").unwrap().as_sequence().is_some());
         for old_path in [
