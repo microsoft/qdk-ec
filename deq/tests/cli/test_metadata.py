@@ -52,8 +52,10 @@ PROGRAM Sub {
 PROGRAM Main {
     @METADATA(tools_scope="loop")
     @METADATA(tools_loop=["repeated"])
+    @START(at=0.1)
     REPEAT 2 {
         @METADATA(tools_scope="call")
+        @DELAY(0.1)
         Sub()
     }
     @METADATA(tools_instance=null)
@@ -122,7 +124,7 @@ def test_metadata_reaches_cli_output_files(tmp_path: Path):
     simulate__ler(
         str(source), program="Main", save=str(tmp_path / "output"),
         shots=1, errors=2, jobs=1, batch_size=1, simulator="static",
-        loss_model="none", seed=17,
+        strict_timing=True, loss_model="none", seed=17,
     )
     library = jit_pb.JitLibrary.FromString((tmp_path / "output/Main.deq.jit").read_bytes())
     compiled = pb.Library.FromString((tmp_path / "output/Main.deq.bin").read_bytes())
@@ -555,6 +557,8 @@ def test_metadata_requires_an_output_record(source):
 
 @pytest.mark.parametrize("annotation, message", [
     ("@METADATA(key=1)", "no output record"),
+    ("@START(at=1)", "START and DELAY apply only"),
+    ("@DELAY(1)", "START and DELAY apply only"),
 ])
 @pytest.mark.parametrize("statement", ["VIRTUAL X0 0", "CONDITIONAL rec[-1] X0 0"])
 def test_deq_consumers_validate_correction_decorators(annotation, message, statement):

@@ -129,6 +129,7 @@ Once you become comfortable with the basics, let's look at some advanced topics:
 - [Plug in your own decoder in Python](chapters/python-decoder.md)
 - [Plug in your own coordinator in Rust](chapters/custom-coordinator.md)
 - [Driving the runtime from Python](chapters/python-runtime.md)
+- [Timed simulation for decoder speed evaluation](chapters/timed-simulation.md)
 - [Loss-aware simulation with the QDK backend](chapters/qdk-loss-simulation.md)
 - [Non-Clifford gates and adaptive decoding](chapters/non-clifford-gates.md)
 - [Pauli-envelope loss decoding](chapters/pauli-envelope-loss-decoding.md)

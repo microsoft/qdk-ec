@@ -6,10 +6,12 @@ import pytest
 from deq.compiler.jit_compiler import static_jit_compiler
 from deq.proto import deq_bin_pb2 as pb
 from deq.proto import deq_jit_pb2 as jit_pb
+from deq.transpiler.program_timing import TIMING_METADATA_KEY, Timing, set_gadget_timing
 
 
 @pytest.mark.parametrize("count", [4, 70])
-def test_native_static_export_layout_is_opt_in(count: int) -> None:
+@pytest.mark.parametrize("timed", [False, True])
+def test_native_static_export_layout_is_opt_in(count: int, timed: bool) -> None:
     source = jit_pb.JitLibrary(
         port_types=[
             jit_pb.JitPortType(
@@ -44,6 +46,8 @@ def test_native_static_export_layout_is_opt_in(count: int) -> None:
         gadget.gtype = 1
         gadget.gid = gid
         gadget.metadata.update({"custom.instance": {"id": str(gid), "notes": [None, True]}})
+        if timed:
+            set_gadget_timing(gadget, Timing(gid * 10, 5))
 
     serialized = source.SerializeToString()
     for compile_library, expected_type_count in [
@@ -80,6 +84,16 @@ def test_native_static_export_layout_is_opt_in(count: int) -> None:
                 range(1, count + 1)
             )
 
+
+def test_native_compilation_does_not_interpret_simulator_metadata():
+    source = jit_pb.JitLibrary(
+        gadget_types=[jit_pb.JitGadgetType(base=pb.GadgetType(gtype=1))],
+        program=[jit_pb.JitInstruction(gadget=pb.Gadget(
+            gtype=1, metadata={TIMING_METADATA_KEY: "not a simulator schedule"},
+        ))],
+    )
+    compiled = pb.Library.FromString(deq_runtime.static_jit_compile(source.SerializeToString()))
+    assert compiled.program[0].gadget.metadata == source.program[0].gadget.metadata
 
 
 @pytest.mark.parametrize("compact", [False, True])

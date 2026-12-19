@@ -21,7 +21,7 @@ fn simulate_with_controller(script: &str, remote: bool, controller: &str) -> (Ou
     let circuit = directory.path().join("circuit.stim");
     let library = directory.path().join("library.deq.jit");
     let trace = directory.path().join("trace.pb");
-    fs::write(&circuit, format!("#!rhai\n# {script}\nR 0\nM 0\n")).unwrap();
+    fs::write(&circuit, format!("#!rhai\n# {script}\nR 0\n")).unwrap();
     fs::write(&library, JitLibrary::default().encode_to_vec()).unwrap();
     let config = serde_json::json!({
         "filepath": circuit,

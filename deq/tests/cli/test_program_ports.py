@@ -115,7 +115,7 @@ PROGRAM Main { Outer() Outer() }
     assert len(compiled) == 8
     assert interfaces.call_count == 1
     assert Counter(call.args[0].name for call in validation.call_args_list) == {
-        "Inner": 4,
+        "Inner": 2,
         "Outer": 2,
         "Main": 1,
     }

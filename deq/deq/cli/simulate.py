@@ -191,6 +191,14 @@ def simulate__ler(
     #: TableauSimulator), or "qdk" (QDK loss-aware sampling with
     #: stabilizer branching for non-Clifford gates).
     simulator: str = "static",
+    #: Honor PROGRAM timing and deliver whole-gadget measurements at absolute deadlines.
+    strict_timing: bool = False,
+    #: Native trace output; requires one worker and a single batch.
+    trace: str | None = None,
+    #: Register JIT instructions this many seconds before their scheduled measurements.
+    registration_lead_seconds: float | None = None,
+    #: Maximum wall time per native simulation batch, in seconds.
+    timeout: float = DEFAULT_TIMEOUT,
 ) -> None:
     """
     Run logical error rate simulation from .deq files.
@@ -263,6 +271,17 @@ def simulate__ler(
 
     if not deq_files:
         raise ValueError("At least one .deq file is required")
+    import math
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("timeout must be positive and finite")
+    if strict_timing and simulator not in ("static", "jit-static"):
+        raise ValueError("timed simulation currently supports static and jit-static")
+    if trace is not None and (jobs != 1 or batch_size < shots):
+        raise ValueError("--trace requires --jobs 1 and --batch-size at least --shots")
+    if registration_lead_seconds is not None and (
+        not strict_timing or simulator not in ("static", "jit-static")
+    ):
+        raise ValueError("registration lead requires strict-timing static or jit-static")
     if gap_decoder_config is not None:
         gap_config = json.loads(gap_decoder_config)
         if not isinstance(gap_config, dict):
@@ -470,6 +489,10 @@ def simulate__ler(
                     simulator=simulator,
                     loss_config=simulation_loss_config.to_json_object(),
                     simulator_trace_output=batch_trace_output,
+                    strict_timing=strict_timing,
+                    trace=trace,
+                    registration_lead_seconds=registration_lead_seconds,
+                    timeout=timeout,
                 )
                 futures[fut] = (this_batch, batch_trace_output, batch_id)
                 if next_seed is not None:
@@ -600,6 +623,9 @@ def _run_batch(
     timeout: float = DEFAULT_TIMEOUT,
     gap_decoder: str | None = None,
     gap_decoder_config: str | None = None,
+    strict_timing: bool = False,
+    trace: str | None = None,
+    registration_lead_seconds: float | None = None,
 ) -> dict[str, int | float]:
     """Spawn one deq_runtime server process for a batch of shots."""
     coordinator_config = _configure_loss_imputation(
@@ -612,6 +638,10 @@ def _run_batch(
         "shots": batch_size,
         "errors": max_errors,
     }
+    if strict_timing:
+        simulator_config["strict_timing"] = True
+    if registration_lead_seconds is not None:
+        simulator_config["registration_lead_seconds"] = registration_lead_seconds
     if seed is not None:
         simulator_config["seed"] = seed
     if simulator_trace_output is not None:
@@ -656,6 +686,8 @@ def _run_batch(
     ]
     if decoder_config is not None:
         cmd += ["--decoder-config", decoder_config]
+    if trace is not None:
+        cmd += ["--trace", os.path.abspath(trace)]
     if gap_decoder is not None:
         cmd += ["--gap-decoder", gap_decoder]
     if gap_decoder_config is not None:
