@@ -240,7 +240,7 @@ decoded = qodec.Gadget(
   circuit=Circuit(
     physical.instruction_set, "CX 0 1 0 2\nM 0 1 2", format="stim"
   ),
-  codes=logical.codes,
+  inputs=direct.inputs,
   checks=[
     ["circuit.readouts[1]", "in[0].stabilizers[0]"],
     ["circuit.readouts[1]", "circuit.readouts[2]", "in[0].stabilizers[1]"],
