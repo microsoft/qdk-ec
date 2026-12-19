@@ -77,8 +77,9 @@ class Circuit:
         ``format`` defaults to ``None``, which infers the format from the
         source text when needed. ``inputs`` and ``outputs`` default to ``None``,
         which lets a :class:`qodec.Gadget` infer sequential wires on its copy
-        when ``instruction_set`` declares a single block type. Pass ``[]`` to
-        retain zero wires.
+        once the operand codes are bound and the sole block type's width
+        divides each code's width. Each side is inferred at most once.
+        Pass ``[]`` to declare zero wires instead.
 
         Supply :class:`Wire` values or ``(label, block)`` pairs in order. Labels must be
         unique on each side. Construction and whole-property assignment also

@@ -641,7 +641,7 @@ impl PyLayer {
             drop(instruction);
             gadget.inputs = inputs;
             gadget.outputs = outputs;
-            gadget.sync_default_wires(py);
+            gadget.infer_missing_wires(py);
         }
     }
 

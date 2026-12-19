@@ -82,6 +82,4 @@ def _replace(owner: Any, changes: dict[str, Any]) -> Any:
     result = type(owner)(**values)
     if name == "Qodec":
         owner._copy_history_to(result)
-    elif name == "Circuit":
-        owner._copy_wire_defaults_to(result, "inputs" not in changes, "outputs" not in changes)
     return result

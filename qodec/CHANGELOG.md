@@ -23,6 +23,8 @@
 - In Python, a layer copies the gadgets it receives and a gadget copies its
   circuit. Shallow copies and replacements follow the same ownership rule.
   Instruction sets, instructions, and codes remain shared.
+- Python infers omitted circuit wires once per side. Changing or removing
+  a layer code binding does not rewrite wires already inferred.
 - Instructions can set `map` to apply the whole action once per stripe, pairing
   blocks at matching positions in variadic operand groups.
 - Mapped calls produce flags once per stripe. Each gadget describes one action

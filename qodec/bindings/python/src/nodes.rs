@@ -314,10 +314,14 @@ impl Query<'_> {
             if let Ok(circuit) = object.extract::<PyRef<'_, PyCircuit>>() {
                 match field.as_str() {
                     "in" => {
-                        return self.native_field(object, Value::Mapping(Mapping::Wires(&circuit.inputs)), start);
+                        return self.native_field(object, Value::Mapping(Mapping::Wires(circuit.input_wires())), start);
                     }
                     "out" => {
-                        return self.native_field(object, Value::Mapping(Mapping::Wires(&circuit.outputs)), start);
+                        return self.native_field(
+                            object,
+                            Value::Mapping(Mapping::Wires(circuit.output_wires())),
+                            start,
+                        );
                     }
                     _ => {}
                 }

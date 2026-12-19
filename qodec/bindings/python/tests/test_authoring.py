@@ -700,7 +700,8 @@ def test_gadget_codes_follow_operand_order_and_bind_each_side_independently() ->
     assert standalone.outputs == (second,)
     assert len(standalone.circuit.outputs) == 3
     assert layer.gadgets["convert"].inputs == layer.gadgets["convert"].outputs == ()
-    assert not layer.gadgets["convert"].circuit.outputs
+    assert not layer.gadgets["convert"].circuit.inputs
+    assert layer.gadgets["convert"].circuit.outputs == standalone.circuit.outputs
     assert second.name not in protocol.codes
     with pytest.raises(ValueError, match="0 input codes for 3 operands"):
         protocol.validate()
@@ -717,9 +718,25 @@ def test_gadget_codes_follow_operand_order_and_bind_each_side_independently() ->
 
     del layer.codes["left"]
     assert gadget.inputs == ()
-    assert not gadget.circuit.inputs
+    assert len(gadget.circuit.inputs) == 5
     assert gadget.outputs == (second,)
     assert len(gadget.circuit.outputs) == 3
+
+
+@pytest.mark.parametrize("reload", [False, True], ids=["authored", "loaded"])
+def test_rebinding_operand_codes_preserves_inferred_wires(reload: bool) -> None:
+    protocol = _build_repetition3()
+    if reload:
+        protocol = qodec.Qodec.loads(protocol.dumps())
+    layer = protocol.layers[0]
+    one = Code("one", [], ["X_0"], ["Z_0"])
+    layer.codes["repetition3"] = one
+    assert layer.gadgets["measure_z"].inputs[0] is one
+    assert layer.gadgets["prepare_z"].outputs[0] is one
+    expected = [("0", "qubit"), ("1", "qubit"), ("2", "qubit")]
+    for current in (layer, qodec.Qodec.loads(protocol.dumps()).layers[0]):
+        assert current.gadgets["measure_z"].circuit.inputs == expected
+        assert current.gadgets["prepare_z"].circuit.outputs == expected
 
 
 def test_standalone_gadget_requires_one_code_per_supplied_operand() -> None:

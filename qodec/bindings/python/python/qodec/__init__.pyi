@@ -462,7 +462,8 @@ class Layer:
         """A live mapping of shared codes, keyed by layer block type.
 
         Unused block types may be omitted. Replacing or editing this mapping
-        updates each gadget's operand codes and inferred circuit wires.
+        updates each gadget's operand codes. It can supply missing information
+        for wire inference, but does not change wires already set or inferred.
         Removing a gadget does not remove its block types' bindings.
         """
         ...
@@ -936,8 +937,9 @@ class Gadget:
         ``None`` to leave it unbound. A :class:`Layer` binds both sides of
         its own copy using only :attr:`Layer.codes`.
 
-        Omitted circuit wires are inferred when the operand codes and target
-        instruction set determine them. Omitted ``checks`` and ``readouts`` are
+        Omitted circuit wires are inferred once per side, when the operand
+        codes and target instruction set determine them. Later code changes
+        do not change those wires. Omitted ``checks`` and ``readouts`` are
         empty, declaring no check or readout relations.
 
         Each readout is a returned :class:`qodec.gadgets.Readout`, a parity

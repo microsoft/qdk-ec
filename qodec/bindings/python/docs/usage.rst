@@ -448,6 +448,12 @@ If one input binding is missing, ``gadget.inputs`` is ``()`` until all input
 bindings are present. Outputs work independently. You can build the layer
 in stages, but validation and saving require all operand bindings.
 
+Wire inference happens once per side. For example, after ``measure`` gets
+three input wires, replacing the layer's code with a one-qubit code changes
+``measure.inputs`` but leaves its three circuit wires intact. Removing the
+binding also leaves the wires intact. Edit ``measure.circuit.inputs`` if
+the new code needs a different layout.
+
 For example, this measurement has one input and no outputs. It reuses
 the readouts directly, without extracting equations or losing names:
 

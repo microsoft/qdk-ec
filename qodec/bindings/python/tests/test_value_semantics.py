@@ -718,8 +718,10 @@ def test_gadget_replacement_shares_definitions_but_owns_circuit_and_equations() 
     other = Code("other", [], ["X_0"], ["Z_0"])
     changed = gadget.__replace__(outputs=[other])
     assert changed.inputs[0] is code and changed.outputs[0] is other
-    assert len(changed.circuit.outputs) == 1
+    assert changed.circuit.outputs == gadget.circuit.outputs
     assert len(gadget.circuit.outputs) == 2
+    fresh = gadget.__replace__(outputs=[other], circuit=gadget.circuit.__replace__(outputs=None))
+    assert fresh.circuit.outputs == [Wire("0", "q")]
     with pytest.raises(TypeError, match="no replaceable field"):
         gadget.__replace__(codes={"q": code})
     assert gadget.outputs[0] is code
@@ -728,7 +730,7 @@ def test_gadget_replacement_shares_definitions_but_owns_circuit_and_equations() 
 def test_circuit_attachment_isolates_inferred_and_explicit_wires() -> None:
     code, original, _, _, _ = _container_equality_case("Gadget")
     standalone = qodec.Gadget(original.implements, original.circuit)
-    assert not standalone.circuit.outputs
+    assert standalone.circuit.outputs == original.circuit.outputs
     assert len(original.circuit.outputs) == 2
     circuit = Circuit(_isa(), "", inputs=[("aux", "q")])
     original.circuit = circuit

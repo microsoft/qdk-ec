@@ -419,7 +419,7 @@ fn extract_circuit_wires(value: &Bound<'_, PyAny>, instruction_set: &PyInstructi
     Ok(wires)
 }
 
-pub(crate) fn default_wires_for_codes(
+fn default_wires_for_codes(
     py: Python<'_>,
     codes: &[Py<PyCode>],
     instruction_set: &PyInstructionSet,
@@ -476,15 +476,22 @@ pub struct PyCircuit {
     /// Optional explicit source format (`stim` / `openqasm`). `None`
     /// leaves the format to be inferred from the source on demand.
     pub(crate) format: Option<String>,
-    pub(crate) inputs: Vec<Wire>,
-    pub(crate) inputs_defaulted: bool,
-    pub(crate) outputs: Vec<Wire>,
-    pub(crate) outputs_defaulted: bool,
+    /// Only an omitted, not yet inferred side is `None`. An empty list is a layout.
+    inputs: Option<Vec<Wire>>,
+    outputs: Option<Vec<Wire>>,
 }
 
 impl PyCircuit {
     fn owned_copy(py: Python<'_>, circuit: &Py<Self>) -> PyResult<Py<Self>> {
         Py::new(py, circuit.try_borrow(py)?.copy_shell(py))
+    }
+
+    pub(crate) fn input_wires(&self) -> &[Wire] {
+        self.inputs.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn output_wires(&self) -> &[Wire] {
+        self.outputs.as_deref().unwrap_or_default()
     }
 
     /// The core circuit this wrapper mirrors, for the derived accessors.
@@ -493,8 +500,8 @@ impl PyCircuit {
             instruction_set: self.instruction_set.borrow(py).to_arc(py),
             source: self.source.clone(),
             format: self.format.clone(),
-            inputs: self.inputs.clone(),
-            outputs: self.outputs.clone(),
+            inputs: self.input_wires().to_vec(),
+            outputs: self.output_wires().to_vec(),
         }
     }
 }
@@ -511,22 +518,15 @@ impl PyCircuit {
         inputs: Option<Bound<'_, PyAny>>,
         outputs: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let (inputs, inputs_defaulted) = match inputs {
-            None => (Vec::new(), true),
-            Some(value) => (extract_circuit_wires(&value, &instruction_set.borrow(py))?, false),
-        };
-        let (outputs, outputs_defaulted) = match outputs {
-            None => (Vec::new(), true),
-            Some(value) => (extract_circuit_wires(&value, &instruction_set.borrow(py))?, false),
-        };
+        let extract = |value| extract_circuit_wires(value, &instruction_set.borrow(py));
+        let inputs = inputs.as_ref().map(extract).transpose()?;
+        let outputs = outputs.as_ref().map(extract).transpose()?;
         Ok(Self {
             instruction_set,
             source,
             format,
             inputs,
-            inputs_defaulted,
             outputs,
-            outputs_defaulted,
         })
     }
 
@@ -542,9 +542,7 @@ impl PyCircuit {
             source: self.source.clone(),
             format: self.format.clone(),
             inputs: self.inputs.clone(),
-            inputs_defaulted: self.inputs_defaulted,
             outputs: self.outputs.clone(),
-            outputs_defaulted: self.outputs_defaulted,
         }
     }
 
@@ -554,19 +552,13 @@ impl PyCircuit {
         fields.set_item("instruction_set", self.instruction_set.clone_ref(py))?;
         fields.set_item("source", &self.source)?;
         fields.set_item("format", &self.format)?;
-        fields.set_item("inputs", self.get_inputs(py)?)?;
-        fields.set_item("outputs", self.get_outputs(py)?)?;
+        if let Some(inputs) = &self.inputs {
+            fields.set_item("inputs", wires_to_py(py, inputs)?)?;
+        }
+        if let Some(outputs) = &self.outputs {
+            fields.set_item("outputs", wires_to_py(py, outputs)?)?;
+        }
         Ok(fields)
-    }
-
-    #[pyo3(name = "_copy_wire_defaults_to")]
-    fn copy_wire_defaults_to(&self, mut target: PyRefMut<'_, Self>, keep_inputs: bool, keep_outputs: bool) {
-        if keep_inputs {
-            target.inputs_defaulted = self.inputs_defaulted;
-        }
-        if keep_outputs {
-            target.outputs_defaulted = self.outputs_defaulted;
-        }
     }
 
     #[setter]
@@ -601,7 +593,7 @@ impl PyCircuit {
 
     #[pyo3(name = "_get_inputs")]
     fn get_inputs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        wires_to_py(py, &self.inputs)
+        wires_to_py(py, self.input_wires())
     }
 
     #[setter]
@@ -609,9 +601,7 @@ impl PyCircuit {
         let py = slf.py();
         let instruction_set = slf.borrow().instruction_set.clone_ref(py);
         let wires = extract_circuit_wires(value, &instruction_set.borrow(py))?;
-        let mut circuit = slf.borrow_mut();
-        circuit.inputs = wires;
-        circuit.inputs_defaulted = false;
+        slf.borrow_mut().inputs = Some(wires);
         Ok(())
     }
 
@@ -622,7 +612,7 @@ impl PyCircuit {
 
     #[pyo3(name = "_get_outputs")]
     fn get_outputs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        wires_to_py(py, &self.outputs)
+        wires_to_py(py, self.output_wires())
     }
 
     #[setter]
@@ -630,9 +620,7 @@ impl PyCircuit {
         let py = slf.py();
         let instruction_set = slf.borrow().instruction_set.clone_ref(py);
         let wires = extract_circuit_wires(value, &instruction_set.borrow(py))?;
-        let mut circuit = slf.borrow_mut();
-        circuit.outputs = wires;
-        circuit.outputs_defaulted = false;
+        slf.borrow_mut().outputs = Some(wires);
         Ok(())
     }
 
@@ -823,21 +811,19 @@ impl PyGadget {
         if codes.len() == operands.len() { codes } else { &[] }
     }
 
-    /// Populate omitted (`defaulted`) circuit wires when operand codes and a
-    /// single-block target instruction set determine sequential defaults.
-    pub(crate) fn sync_default_wires(&self, py: Python<'_>) {
-        let mut circuit = self.circuit.borrow_mut(py);
-        let target = circuit.instruction_set.clone_ref(py);
-        let target_ref = target.borrow(py);
-        if circuit.inputs_defaulted
-            && let Some(wires) = default_wires_for_codes(py, self.operand_codes(py, true), &target_ref)
-        {
-            circuit.inputs = wires;
+    /// Infer each omitted side once, after all its operand codes are bound.
+    pub(crate) fn infer_missing_wires(&self, py: Python<'_>) {
+        let circuit = &mut *self.circuit.borrow_mut(py);
+        if circuit.inputs.is_some() && circuit.outputs.is_some() {
+            return;
         }
-        if circuit.outputs_defaulted
-            && let Some(wires) = default_wires_for_codes(py, self.operand_codes(py, false), &target_ref)
-        {
-            circuit.outputs = wires;
+        let instruction = self.implements.borrow(py);
+        let target = circuit.instruction_set.borrow(py);
+        if circuit.inputs.is_none() && self.inputs.len() == instruction.inner.inputs.len() {
+            circuit.inputs = default_wires_for_codes(py, &self.inputs, &target);
+        }
+        if circuit.outputs.is_none() && self.outputs.len() == instruction.inner.outputs.len() {
+            circuit.outputs = default_wires_for_codes(py, &self.outputs, &target);
         }
     }
 
@@ -881,10 +867,8 @@ impl PyGadget {
                 instruction_set,
                 source: gadget.circuit.source.clone(),
                 format: gadget.circuit.format.clone(),
-                inputs: gadget.circuit.inputs.clone(),
-                inputs_defaulted: false,
-                outputs: gadget.circuit.outputs.clone(),
-                outputs_defaulted: false,
+                inputs: Some(gadget.circuit.inputs.clone()),
+                outputs: Some(gadget.circuit.outputs.clone()),
             },
         )?;
         Ok(Self {
@@ -906,8 +890,8 @@ impl PyGadget {
 fn circuit_struct_eq(a: &PyCircuit, b: &PyCircuit, py: Python<'_>) -> bool {
     a.source == b.source
         && a.format == b.format
-        && a.inputs == b.inputs
-        && a.outputs == b.outputs
+        && a.input_wires() == b.input_wires()
+        && a.output_wires() == b.output_wires()
         && a.instruction_set.borrow(py).to_inner(py) == b.instruction_set.borrow(py).to_inner(py)
 }
 
@@ -1002,7 +986,7 @@ impl PyGadget {
                 .unwrap_or_default(),
             metadata: crate::metadata_from_py(metadata.as_ref())?,
         };
-        gadget.sync_default_wires(py);
+        gadget.infer_missing_wires(py);
         Ok(gadget)
     }
 
@@ -1019,7 +1003,7 @@ impl PyGadget {
             ));
         }
         self.implements = value;
-        self.sync_default_wires(py);
+        self.infer_missing_wires(py);
         Ok(())
     }
 
@@ -1031,7 +1015,7 @@ impl PyGadget {
     #[setter]
     fn set_circuit(&mut self, py: Python<'_>, value: Py<PyCircuit>) -> PyResult<()> {
         self.circuit = PyCircuit::owned_copy(py, &value)?;
-        self.sync_default_wires(py);
+        self.infer_missing_wires(py);
         Ok(())
     }
 
