@@ -407,6 +407,14 @@ pub(crate) fn locations(
                 origins,
             );
         }
+        for (block, code_file) in &layer.codes {
+            if let Some(code) = origins.get(Path::new(code_file)) {
+                collector.record(&key_path(&format!("{layer_path}.codes"), block), &code.file, &code.root);
+                if let Some(name) = code.root.field("name").and_then(|name| name.scalar.as_deref()) {
+                    collector.record(&key_path("codes", name), &code.file, &code.root);
+                }
+            }
+        }
         let mut instructions = std::collections::HashMap::new();
         if !layer.gadgets.is_empty()
             && let Some(document) = instruction_set
@@ -441,7 +449,7 @@ pub(crate) fn locations(
 
 impl Collector<'_> {
     /// Record every located part of one gadget: its own document, the instruction
-    /// it implements, its equations, its boundary encodings, and its circuit source.
+    /// it implements, its equations, its operand codes, and its circuit source.
     fn gadget(
         &mut self,
         path: &str,
@@ -475,33 +483,36 @@ impl Collector<'_> {
             }
         }
         let resolved = &self.model.layers()[index].gadgets[mnemonic];
-        for (authored, side, operands) in [
-            ("in", "in", &resolved.implements.inputs),
-            ("out", "out", &resolved.implements.outputs),
+        for (side, operands) in [
+            ("in", &resolved.implements.inputs),
+            ("out", &resolved.implements.outputs),
         ] {
             for (entry, operand) in operands.iter().enumerate() {
-                if let Some(support) = document
-                    .root
-                    .field(authored)
-                    .and_then(|boundary| boundary.sequence.get(entry))
-                    .and_then(|encoding| encoding.mapping.first())
-                    .map(|(_, support)| support)
-                {
-                    self.json(&format!("{path}.{side}[{entry}].support"), &document.file, support);
-                }
                 if let Some(code) = layer
                     .codes
                     .get(&operand.block)
                     .and_then(|file| origins.get(Path::new(file)))
                 {
-                    self.record(&format!("{path}.{side}[{entry}].code"), &code.file, &code.root);
-                    for property in ["stabilizers", "x", "z"] {
-                        if let Some(mark) = code.root.field(property) {
-                            self.json(&format!("{path}.{side}[{entry}].{property}"), &code.file, mark);
-                        }
-                    }
+                    self.record(&format!("{path}.{side}[{entry}]"), &code.file, &code.root);
                     if let Some(name) = code.root.field("name").and_then(|name| name.scalar.as_deref()) {
                         self.record(&key_path("codes", name), &code.file, &code.root);
+                    }
+                }
+            }
+        }
+        if let Some(circuit) = document.root.field("circuit") {
+            for side in ["in", "out"] {
+                if let Some(wires) = circuit.field(side) {
+                    let wires_path = format!("{path}.circuit.{side}");
+                    self.put(&wires_path, &document.file, wires);
+                    for entry in &wires.sequence {
+                        if let Some(label) = entry.scalar.as_deref() {
+                            self.put(&key_path(&wires_path, label), &document.file, entry);
+                        } else if let Some((label, value)) = entry.mapping.first()
+                            && let Some(label) = label.scalar.as_deref()
+                        {
+                            self.put(&key_path(&wires_path, label), &document.file, value);
+                        }
                     }
                 }
             }
@@ -682,5 +693,20 @@ mod tests {
         }
         model.layers_mut();
         assert!(model.resolve("").unwrap().source_location().is_none());
+    }
+
+    #[test]
+    fn gadget_codes_and_circuit_wires_record_authored_locations() {
+        let model = crate::Qodec::load("examples/c4c6/qodec.yaml").unwrap();
+        let hadamard = model.resolve("layers[1].gadgets[\"hadamard_all\"]").unwrap();
+        let wire_node = hadamard.resolve("circuit.out[\"2\"]").unwrap();
+        let wire = wire_node.source_location().unwrap();
+        assert!(wire.path.ends_with("c4/hadamard_all.gadget.yaml"), "{wire:?}");
+        assert_eq!(wire.line, 5);
+        let outputs = hadamard.resolve("out").unwrap();
+        assert_eq!(outputs.source_location().unwrap().line, 2);
+        let code_node = hadamard.resolve("out[0].stabilizers[0]").unwrap();
+        let code = code_node.source_location().unwrap();
+        assert!(code.path.ends_with("c4.code.yaml"), "{code:?}");
     }
 }

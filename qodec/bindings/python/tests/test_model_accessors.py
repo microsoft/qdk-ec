@@ -10,10 +10,12 @@ from __future__ import annotations
 import pathlib
 import json
 import struct
+from typing import assert_type
 
 import pytest
 
 import qodec
+from qodec.gadgets import Wire
 
 EXAMPLES = pathlib.Path(__file__).resolve().parents[3] / "examples"
 
@@ -109,19 +111,24 @@ def test_circuit_effective_format_falls_back_to_the_inferred_one() -> None:
     assert circuit.effective_format == "stim"
 
 
-def test_encoding_exposes_block_types() -> None:
-    gadget = next(iter(load_c4c6().layers[0].gadgets.values()))
-    encoding = (gadget.inputs or gadget.outputs)[0]
-    assert len(encoding.block_types) == len(encoding.support)
+def test_circuit_exposes_ordered_wires_and_block_types() -> None:
+    gadget = load_c4c6().layers[1].gadgets["hadamard_all"]
+    wires = gadget.circuit.outputs
+    assert [wire.label for wire in wires] == ["0", "2", "1", "3"]
     declared = {block.name for block in gadget.circuit.instruction_set.blocks}
-    assert set(encoding.block_types) <= declared, "every block type must be declared by the circuit's ISA"
-    assert all(encoding.block_types), "an exposed block type must be named, not blank"
+    assert all(wire.block in declared for wire in wires)
 
 
-def test_encoding_accepts_block_types_on_construction() -> None:
-    code = qodec.Code(name="c4", stabilizers=["X_0 X_1 X_2 X_3"], x=["X_0 X_1"], z=["Z_0 Z_2"])
-    encoding = qodec.gadgets.Encoding(code, support=["0", "1"], block_types=["qubit", "qubit"])
-    assert encoding.block_types == ["qubit", "qubit"]
+def test_circuit_accepts_shorthand_and_typed_wires_on_construction() -> None:
+    single = qodec.InstructionSet("single", blocks=[qodec.instructions.Block("qubit", 1)])
+    circuit = qodec.gadgets.Circuit(single, "", format="stim", inputs=["0", "2", "1"])
+    assert_type(circuit.inputs[0], Wire)
+    assert isinstance(circuit.inputs[0], Wire)
+    assert circuit.inputs == [("0", "qubit"), ("2", "qubit"), ("1", "qubit")]
+    multi = qodec.InstructionSet("multi", blocks=[qodec.instructions.Block("q", 1), qodec.instructions.Block("r", 1)])
+    typed = qodec.gadgets.Circuit(multi, "", format="stim", inputs=[{"0": "q"}, {"2": "r"}])
+    assert typed.inputs == [Wire(label="0", block="q"), Wire(label="2", block="r")]
+    assert dict(typed.inputs) == {"0": "q", "2": "r"}
 
 
 def test_manifest_filename_defaults_for_a_constructed_qodec() -> None:

@@ -1,21 +1,34 @@
-"""Describe a gadget's circuit, how its blocks are encoded, and how its bits relate.
+"""Describe a gadget's circuit, its input and output wires, and how its bits relate.
 
 These types supply the parts of a :class:`qodec.Gadget`.
 """
 
 from collections.abc import Callable, Mapping, MutableSequence, Sequence
-from typing import TYPE_CHECKING, Any, Literal, final
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, final
 from . import Gadget as Gadget
 from . import Reference as _Reference, ReferenceLike as _ReferenceLike
 if TYPE_CHECKING:
-    from . import Code, Instruction, InstructionSet, Metadata, PauliString
+    from . import InstructionSet
     from .instructions import InstructionCall
 from typing_extensions import Self
 
 __all__ = [
-    "Check", "Circuit", "Encoding", "Flag", "Gadget", "Outcome",
-    "Readout", "ReadoutLike",
+    "Check", "Circuit", "Flag", "Gadget", "Outcome",
+    "Readout", "ReadoutLike", "Wire",
 ]
+
+class Wire(NamedTuple):
+    """An input or output wire with its circuit label and resolved block type.
+
+    In ``Wire(label="aux", block="qubit")``, ``label`` identifies the
+    wire in the circuit and ``block`` names its type in the instruction set.
+    A numeric label such as ``"2"`` is not a position in the wire sequence.
+    """
+
+    label: str
+    block: str
+
+_WireBindings = Mapping[str, str] | Sequence[tuple[str, str] | str | Mapping[str, str]]
 
 @final
 class Circuit:
@@ -56,11 +69,23 @@ class Circuit:
         source: str,
         *,
         format: str | None = ...,
+        inputs: _WireBindings | None = None,
+        outputs: _WireBindings | None = None,
     ) -> Self:
-        """Store source text and a shared instruction set; no file is read.
+        """Store source text, ordered boundary wires, and a shared instruction set; no file is read.
 
         ``format`` defaults to ``None``, which infers the format from the
-        source text when needed. Construction does not parse the source.
+        source text when needed. ``inputs`` and ``outputs`` default to ``None``,
+        which lets an owning :class:`qodec.Layer` or :class:`qodec.Gadget`
+        populate sequential default wires when ``instruction_set`` declares a
+        single block type. Pass ``[]`` to retain zero wires.
+
+        Supply :class:`Wire` values or ``(label, block)`` pairs in order. Labels must be
+        unique on each side. Construction and whole-property assignment also
+        accept a label-to-type mapping in iteration order, single-entry
+        mappings in a sequence, or bare labels such as ``["0", "2", "1", "3"]``
+        when the instruction set declares one block type.
+        Construction does not parse the source.
         """
         ...
 
@@ -90,6 +115,20 @@ class Circuit:
         """The format tag if set, otherwise the one inferred from the source."""
         ...
 
+    @property
+    def inputs(self) -> MutableSequence[Wire]:
+        """Live sequence of input wires in operand order."""
+        ...
+    @inputs.setter
+    def inputs(self, value: _WireBindings) -> None: ...
+
+    @property
+    def outputs(self) -> MutableSequence[Wire]:
+        """Live sequence of output wires in operand order."""
+        ...
+    @outputs.setter
+    def outputs(self, value: _WireBindings) -> None: ...
+
     def calls(
         self, *, parser: Callable[[str, InstructionSet], Sequence[InstructionCall]] | None = None
     ) -> list["InstructionCall"]:
@@ -111,8 +150,7 @@ class Circuit:
 
         Uses the same registered parser as :meth:`calls`.
         Multi-qubit blocks are not expanded into individual qubits.
-        These are the labels used by :attr:`Encoding.support`, not physical
-        addresses or a simulator size.
+        These are circuit labels, not physical addresses or a simulator size.
         """
         ...
 
@@ -179,68 +217,6 @@ class Flag:
         ...
 
     def __eq__(self, other: object, /) -> bool: ...
-    def __repr__(self) -> str: ...
-@final
-class Encoding:
-    """Say which code and circuit labels represent one gadget block operand.
-
-    A block operand is a quantum block in the instruction's input or output
-    list. The labels are ordered to match the code's qubits.
-    Encodings align with the implemented instruction's input and output
-    operand lists. :attr:`qodec.Gadget.inputs` and :attr:`qodec.Gadget.outputs`
-    return live sequences of shared encoding objects. Changing an encoding
-    is visible to every gadget referencing it; its code is shared too.
-    """
-
-    def __copy__(self) -> Self: ...
-    def __deepcopy__(self, memo: dict[int, Any]) -> Self: ...
-    def __replace__(self, **changes: Any) -> Self: ...
-
-    def __new__(
-        cls,
-        code: "Code",
-        *,
-        support: Sequence[str] = ...,
-        block_types: Sequence[str] = ...,
-    ) -> Self:
-        """Store a shared code; omitted support and block types are empty lists."""
-        ...
-
-    @property
-    def code(self) -> "Code":
-        """The shared code; changes are visible to every encoding referencing it."""
-        ...
-    @code.setter
-    def code(self, value: "Code") -> None: ...
-
-    @property
-    def support(self) -> MutableSequence[str]:
-        """Circuit labels in code-qubit order, returned as a live sequence.
-
-        With ``support=["left", "right"]``, code qubit 0 uses label ``left``
-        and code qubit 1 uses ``right``.
-        """
-        ...
-    @support.setter
-    def support(self, value: Sequence[str]) -> None: ...
-
-    @property
-    def block_types(self) -> MutableSequence[str]:
-        """Optional block-type names parallel to :attr:`support`, returned as a live sequence.
-
-        Empty when not supplied. Names refer to the circuit's instruction set. Explicit
-        lists must match the support length. A circuit label must have the
-        same type throughout one gadget input or output boundary, but its
-        types on the two boundaries may differ. These rules are checked by
-        :meth:`qodec.Qodec.validate` and when saving.
-        """
-        ...
-    @block_types.setter
-    def block_types(self, value: Sequence[str]) -> None: ...
-
-    def __eq__(self, other: object, /) -> bool:
-        """Value equality, comparing fields rather than identity. Instances are unhashable."""
-        ...
     def __repr__(self) -> str: ...
 
 

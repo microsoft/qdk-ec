@@ -2,15 +2,34 @@
 
 ## Unreleased
 
+- On-disk schema `2` replaces gadget-level `in`/`out` encoding declarations
+  with optional lists of code paths in operand order. They must agree with
+  the layer's bindings. Saving preserves which lists were explicit.
+- Schema `2` replaces `circuit.in`/`circuit.out` maps with ordered wire lists
+  (`["0": qubit, "1": rebit]`, or `[0, 1]` when `circuit.instruction_set` has
+  one block type). Omitted wires infer sequential labels `0 .. N - 1` when the
+  sole block's width divides each operand code's qubit count.
+- Remove Rust `Encoding`, Python `qodec.gadgets.Encoding`, and C
+  `QodecEncoding` / `QodecEncodings`. `Circuit.inputs` and `Circuit.outputs`
+  carry ordered `Wire` values with `label` and `block` fields: `Vec<Wire>`
+  in Rust and live sequences of `qodec.gadgets.Wire` named tuples in Python.
+  `Gadget.inputs` and `Gadget.outputs` expose
+  the operand `Code`s directly, so `in[k]` and `out[k]` resolve directly to
+  `Code`. In Python these are read-only tuples, populated by `Layer` or by
+  passing `inputs=` and `outputs=` in operand order to a standalone `Gadget`.
+- Layers no longer infer code bindings from gadgets. Bind every block type
+  used by gadget operands in `Layer.codes`. In Python a missing binding leaves
+  the entire input or output side unbound until the layer supplies it.
 - Instructions can set `map` to apply the whole action once per stripe, pairing
-  blocks at matching positions in variadic operand groups. Flat calls and schema
-  version `1` are unchanged.
+  blocks at matching positions in variadic operand groups.
 - Mapped calls produce flags once per stripe. Each gadget describes one action
   application; each `select` choice contains one flag pattern per stripe. Rust
   represents both selection shapes with `SelectChoice`.
-- C ABI `2` exposes mapped instructions, grouped labels, and per-stripe selection
-  through `QodecSelectChoice`. Rust `Operand` distinguishes one `BlockLabel` from
-  a group.
+- C ABI `3` projects `QodecGadget.inputs` / `outputs` as `QodecCodes`, ordered
+  circuit wires on `QodecCircuit` (`input_labels` / `input_block_types`,
+  `output_labels` / `output_block_types`), and mapped instructions, grouped
+  labels, and per-stripe selection through `QodecSelectChoice`. Rust `Operand`
+  distinguishes one `BlockLabel` from a group.
 
 ## 0.2.2 - 2026-11-18
 

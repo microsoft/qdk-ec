@@ -5,7 +5,7 @@
 # with the same name across both binding projections.
 ---
 qodec.yaml:
-  schema_version: 1
+  schema_version: 2
   name: argument-shapes
   description: Fixture — a body binding every call-site argument shape.
   layers:

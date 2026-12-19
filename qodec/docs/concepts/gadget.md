@@ -25,14 +25,14 @@ readouts:
   - ["circuit.readouts[0]", "in[0].z[0]"]
 ```
 
-Only `circuit` is required, and the minimal gadget above leaves out everything that can be inferred (`implements` and `in`/`out`). `parameter_bindings` turns up only when the implemented instruction declares parameters. The full field list:
+Only `circuit` is required. The layer supplies the implemented instruction and its operand codes, so the example can refer to `in[0]` without writing `in:`. The circuit uses the default wire order.
 
 | Field         | Required | Meaning                                                                                |
 | ------------- | -------- | -------------------------------------------------------------------------------------- |
-| `circuit`     | yes      | The implementation in the target ISA: `source`, optional `instruction_set`, typed `in`/`out` operands, and `format`. See [Circuit object](#circuit-object) for fields and shorthands. |
+| `circuit`     | yes      | The implementation in the target ISA: `source`, optional `instruction_set`, ordered `in`/`out` boundary wires, and `format`. See [Circuit object](#circuit-object) for fields and shorthands. |
 | `implements`  | no       | The instruction this gadget realizes: `<instruction_set>#<mnemonic>`. Optional — when omitted, the layer that lists the gadget supplies the source ISA and mnemonic; when present, it is checked against the layer. |
-| `in`          | no       | Input encodings: an ordered list of single-key `{<block-type>: [support…]}` entries, one per input block. See [the boundary encodings section](#the-in--out-boundary-encodings) for how the key is checked, where the code is bound, and when the whole field may be omitted. |
-| `out`         | no       | Output encodings (same shape as `in`). Omitted for destructive gadgets that consume their input, and elidable at the default layout. |
+| `in`          | no       | Code document paths in input operand order. Each must agree with the layer's `codes` map. |
+| `out`         | no       | Code document paths in output operand order. Each must agree with the layer's `codes` map. |
 | `checks`      | no       | Parity equations, containing reference strings and integer bits, that XOR to zero on noiseless execution. |
 | `readouts`    | no       | The readouts the gadget exposes, as one positional list: the implemented instruction's `observe` outcomes first, then its `flags:` flags. A caller receives these bits in its `circuit.readouts` record. Each entry is one parity equation: a bare array (anonymous) or a single-key `{name: array}` map (named). See [Readouts](#readouts). |
 | `parameter_bindings` | no  | Maps instruction parameter names to circuit-source parameter names: `{<parameter>: circuit.source.<name>}`. The `circuit.source.` prefix is on-disk only; the Rust and Python APIs store and return the bare source parameter name. Include only parameters whose supplied values are forwarded. See [Parameterized gadgets](#parameterized-gadgets). |
@@ -43,84 +43,77 @@ The `implements` field names the instruction this gadget delivers: an ISA path a
 
 The remaining fields connect that instruction to its implementation:
 
-- **The circuit** (`circuit`) calls instructions in the layer below. See [Circuit object](#circuit-object).
-- **The boundary encodings** (`in`, `out`, `parameter_bindings`) say where the instruction's blocks and parameters land in the circuit. They are also where gadgets meet: one gadget's `out` is what the next gadget acting on that block reads as its `in`. See [the `in` / `out` boundary encodings](#the-in--out-boundary-encodings).
+- **The circuit** (`circuit`) calls instructions in the layer below. Its `in` and `out` list wires, not codes. See [Circuit object](#circuit-object).
+- **Parameter bindings** (`parameter_bindings`) forward classical instruction parameters into the circuit source.
 - **Checks, readouts, and frames** provide error-detection parities, declared
   classical outputs, and additional output-sign corrections.
 
-## The `in` / `out` boundary encodings
+## Operand codes and circuit wires
 
-A gadget straddles two layers. The instruction it implements acts on blocks at the layer above; the circuit that realizes it acts on blocks at the layer below. One block above sits on several blocks below, and `in`/`out` say which ones.
+A gadget straddles two layers. The instruction it implements acts on blocks at the layer above; the circuit that realizes it acts on blocks at the layer below. One block above sits on several blocks below, and `circuit.in` / `circuit.out` list those lower blocks in order.
 
 ```text
-one block, layer above  ──sits on──▶  these blocks, layer below
+operands, layer above  ──consume in order──▶  circuit.in / circuit.out wires, layer below
 ```
 
-Three words get used around this:
+Three declarations work together:
 
-| word | said where | what it says |
-| ---- | ---------- | ------------ |
-| **code** | on the layer, in `codes:` | which code a block of a given kind uses |
-| **support** | in the gadget's `in:` / `out:` | which blocks below carry one block above |
-| **boundary** | the gadget as a whole | the blocks going in and the blocks coming out |
+| piece | said where | what it says |
+| ----- | ---------- | ------------ |
+| **operands** | on `implements` (`in:` / `out:`) | which upper-level block types enter and leave the instruction |
+| **code** | on the layer, in `codes:` | which code each upper-level block type uses (giving its qubit count $N_i$) |
+| **wires** | on `circuit`, in `in:` / `out:` | the labels and block types of the lower-level blocks, in order |
 
-`in` lists the blocks the instruction starts with, `out` the blocks it leaves behind. An entry looks like this:
+For example, the [C4 Hadamard gadget](../../examples/c4c6/c4/hadamard_all.gadget.yaml)
+has one input code and one output code. Its circuit swaps the two middle wires
+on exit so the logical qubits stay unswapped:
 
 ```yaml
-in:
-  - c4c6_block: [0, 1, 2]
+in: [../c4.code.yaml]
+out: [../c4.code.yaml]
+circuit:
+  source: ./hadamard_all.stim
+  out: [0, 2, 1, 3]
+checks:
+  - ["out[0].stabilizers[0]", "in[0].stabilizers[1]"]
+  - ["out[0].stabilizers[1]", "in[0].stabilizers[0]"]
 ```
 
-Read it as: *this block is a `c4c6_block`, and it sits on the blocks named 0, 1 and 2 on the layer below.* That list is its **support**. Notice the entry never names a code — the layer already did that, once, for every block of that kind.
+Here `out[0]` is the C4 code, while `circuit.out` lists four wires.
+You can omit either top-level list independently. If present, it must give
+one path per operand, repeating the path for repeated operands. `[]` means
+zero operands, not "infer this list". Paths are relative to the gadget
+document and must resolve to the same code documents as the layer's bindings.
+They cannot supply a missing binding. Saving a loaded gadget preserves which
+lists were written and updates their paths if the files move.
 
-One thing to watch: a block's *name* comes from the ISA, but its *code* comes from the layer.
-
-The rest is bookkeeping:
-
-- **Order matters.** The i-th name in the support carries the i-th piece of the block above.
-- **Position picks the operand.** Two operands of the same kind are two entries with the same key, told apart by order.
-- **Types come from the circuit instruction set.** With one block type, qodec infers it. With multiple types, each support name needs an entry in the corresponding circuit `in` or `out` map.
-
-The two maps point opposite ways: the circuit's says what each of its own blocks is, the gadget's says which of them a block above sits on.
+When `circuit.instruction_set` declares more than one block type, each wire names its block type explicitly as a single-key map:
 
 ```yaml
 circuit:
-  instruction_set: ../c4c6.isa.yaml
-  source: ./controlled_x_all.stim
-  # layer below: what each of the circuit's own blocks is
-  in:  {"0": c4c6_block, "1": c4c6_block, "2": c4c6_block, "3": c4c6_block, "4": c4c6_block, "5": c4c6_block}
-  out: {"0": c4c6_block, "1": c4c6_block, "2": c4c6_block, "3": c4c6_block, "4": c4c6_block, "5": c4c6_block}
-# layer above: which of those blocks each one sits on
-in:
-  - c4c6_block: [0, 1, 2]   # control (entry 0)
-  - c4c6_block: [3, 4, 5]   # target  (entry 1)
-out:
-  - c4c6_block: [0, 1, 2]
-  - c4c6_block: [3, 4, 5]
+  instruction_set: ./mixed.isa.yaml
+  source: ./gadget.yaml
+  in:  ["0": qubit, "1": qubit, "2": rebit]
+  out: ["0": qubit, "1": qubit, "2": rebit]
 ```
 
-Follow the block named `1`. Two lines mention it, and they say different things:
+Each resolved `Wire` has a `label` and a `block`. For example, if `qubit`
+is the only declared block type, the input list `[2, 0]` gives two wires:
+`("2", "qubit")` followed by `("0", "qubit")`. Each wire can carry more than
+one qubit if its block type does.
 
-- `circuit.in` says `"1": c4c6_block`. That is what block `1` *is*, at the layer below, where the layer gives `c4c6_block` the C4 code. So block `1` is a C4 block.
-- The gadget's first `in` entry says `c4c6_block: [0, 1, 2]`. `1` is the second name in that list, so block `1` is the second of the three blocks carrying the instruction's first operand, the control.
+Operands consume wires from left to right according to their layer-bound code widths:
 
-The control is also called a `c4c6_block`, but it lives at the layer above, where the layer gives that name the C6 code. C6 needs six code qubits, and each block below supplies two (the ISA declares `c4c6_block: 2`), so it takes three of them: `0`, `1` and `2`. Block `1` is the middle one.
+- **Order matters.** The list sets the qubit order within each codeword (such as `[0, 2, 1, 3]`) and the order of the operands.
+- **Widths slice multiple operands.** Upper operand $i$ needs $N_i$ code qubits from `layer.codes[operand_i.block]`; each lower wire supplies `encodes` qubits from `circuit.instruction_set`. For example, if `implements.in` is `[c4c6_block, c4c6_block]` with C6 ($N_0 = N_1 = 6$) over lower `c4c6_block`s (`encodes = 2`), six wires `0..5` slice into `0, 1, 2` for `in[0]` and `3, 4, 5` for `in[1]`.
+- **Single-type shorthand.** When `circuit.instruction_set` declares one block type, bare labels `[0, 2, 1, 3]` infer that block type automatically.
+- **`in[i]` and `out[i]` address operand codes.** Parity equations and model paths write `in[0].stabilizers[0]` and `out[0].z[1]`, indexing the operand codes bound by the layer.
 
-So the one name `c4c6_block` appears three times in that snippet meaning two different things, and the block named `1` is simultaneously a whole C4 block below and one third of a C6 block above. Nothing in the file resolves that for you, the layer does.
+Loading and saving check that wire labels are unique per side and that wire block types are declared in `circuit.instruction_set`. Audit checks whether the wires have the exact capacity required by the operand codes.
 
-Support names may be integers, as in Stim, or strings such as `qreg[0]`.
-When the circuit instruction set declares one block type, qodec infers that
-type for each support name; the circuit's `in`/`out` type maps may be omitted.
-With multiple block types, those maps must give the type of each support name.
+**Eliding `circuit.in` / `circuit.out` at the default layout.** When `circuit.instruction_set` declares a single block type whose `encodes` width divides each operand code's qubit count, and the wires are `0 .. M - 1` in order, `circuit.in` or `circuit.out` may be omitted on disk and is inferred on load (and re-elided on save). Write `in` or `out` on `circuit` only when wires are permuted, non-contiguous (such as skipping ancilla or seam wires), non-numeric, or multi-typed.
 
-Loading and saving check that the types are declared and consistent on each
-boundary. Audit checks whether the support has the capacity required by the
-code. A one-qubit code placed on two single-qubit blocks can therefore load and
-save as a draft; successful loading does not establish a correct encoding.
-
-**Eliding `in`/`out` at the default layout.** When the boundary takes the canonical sequential layout (operand 0 on the first $k_0$ circuit qubits, operand 1 on the next $k_1$, and so on, where each $k_i$ is the qubit count of that operand's layer-bound code), the `in`/`out` declaration is inferred and may be omitted entirely. Write the entry out only to place a block by hand. This elides the *support declaration*, not the boundary: `in`/`out` survive as **reference roots** (a check still reads `in[0].stabilizers[0]`), because the input block and its signs come from the instruction and the layer-bound code, not from the `in:` text. (The `controlled_x_all` gadget above keeps its support explicit because its operands address sub-block ids rather than the full physical qubit range, so the simple sequential rule does not infer them.)
-
-Ancilla operands used inside the gadget circuit but not bound to any input/output encoding are typed by the source representation itself (e.g. Stim's implicit `qubit` typing, OpenQASM's `qreg` declarations, or inline-YAML instruction-operand types from the source ISA). The gadget schema does not declare them.
+Ancilla wires used inside `circuit.source` but absent from `circuit.in` and `circuit.out` are local to the gadget circuit.
 
 ## Circuit object
 
@@ -133,10 +126,10 @@ or an inline call list; see [shorthands and alternative forms](../representation
 | `instruction_set`                | no       | The ISA the circuit's source calls into. Block-type names in `in:`/`out:` are interpreted in this ISA's `blocks:` table. When omitted, the layer that lists the gadget supplies the target ISA (the layer below's); when present, it is checked against that layer. |
 | `source`             | yes      | The circuit source: a path string (e.g. `./foo.stim`), inline Stim/OpenQASM content (a string, requires `format`), or an inline-YAML call list (a sequence) |
 | `format`             | no       | Tags a string `source` as inline content, for example `stim`, `yaml`, or `openqasm`. A tag can name a language without a qodec parser. Without a tag, a string source is a file reference. Inline call lists need no tag. |
-| `in`                 | no       | Typed input operands: map from in-circuit operand name to a block type in `circuit.instruction_set`. Elidable when `circuit.instruction_set` declares a single block type. |
-| `out`                | no       | Typed output operands (same shape as `in`)                                                       |
+| `in`                 | no       | Ordered input wires: list of `{<label>: <block-type>}` entries (written `"0": qubit` in flow style), or bare labels `[0, 1, 2]` when `circuit.instruction_set` declares one block type. Elidable at the sequential `0 .. M - 1` layout. |
+| `out`                | no       | Ordered output wires (same shape as `in`).                                                       |
 
-Use the object form when the circuit needs metadata the source itself doesn't carry, usually the `in:`/`out:` operand types. Spell those out only when the circuit ISA declares more than one block type; with a single type they are boilerplate, re-inferred on load and omitted on save.
+Use the object form when the circuit needs fields beyond its source, such as inline `format` or non-default `in:`/`out:` wires.
 
 Circuit bits are addressed as `circuit.readouts[<i>]`. Each call contributes its
 `observe` outcomes first, then its declared flags. Both count toward the next
@@ -146,9 +139,7 @@ call's readout indices; hidden reset outcomes do not.
 circuit:
   instruction_set: ./stim.isa.yaml
   source: ./measure_zz.stim
-  in:  {"0": qubit, "1": qubit, "2": qubit, "3": qubit}
-in:
-  - c422: [0, 1, 2, 3]
+  in: [0, 3, 1, 2]
 checks:
   - ["circuit.readouts[0]", "in[0].stabilizers[1]"]
 ```

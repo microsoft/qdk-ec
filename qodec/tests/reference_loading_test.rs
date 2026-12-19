@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use qodec::{Gadget, LoadError, Qodec, ReferenceSegment};
+use qodec::{Gadget, LoadError, Qodec, ReferenceSegment, Wire};
 
 fn load_from_text_and_file(text: &str) -> [Result<Qodec, LoadError>; 2] {
     let directory = tempfile::tempdir().expect("create bundle fixture");
@@ -59,10 +59,8 @@ fn round_trip_all_save_forms(protocol: &Qodec) -> [Qodec; 3] {
 fn inconsistent_model_cases() -> [(String, &'static str, &'static str); 2] {
     [
         (
-            bundle()
-                .replace("    in: [q]", "    in: [q, q]")
-                .replace("  circuit: ../source", "  in: [{q: [0]}]\n  circuit: ../source"),
-            "input encodings for 2 operands",
+            bundle().replace("    codes: {q: code}", "    codes: {}"),
+            "does not bind to a code",
             "operations/run.isa.yaml",
         ),
         (
@@ -332,19 +330,10 @@ fn synthesis_preserves_unknown_formats_and_invalid_sources() {
     }
 }
 
-fn invalid_encoding_cases() -> [(Vec<&'static str>, Vec<&'static str>, &'static str); 3] {
+fn invalid_circuit_wire_cases() -> [(&'static str, &'static str, &'static str); 2] {
     [
-        (
-            vec!["0", "0"],
-            vec!["qubit", "other"],
-            "conflicting block types 'qubit' and 'other'",
-        ),
-        (
-            vec!["0", "1"],
-            vec!["qubit"],
-            "different support and block-type lengths",
-        ),
-        (vec!["0"], vec!["missing"], "undeclared circuit block type 'missing'"),
+        ("", "qubit", "circuit wire label must be non-empty"),
+        ("0", "missing", "undeclared circuit block type 'missing'"),
     ]
 }
 
@@ -376,16 +365,37 @@ fn assert_all_save_forms_reject(protocol: &Qodec, expected: &str) {
 }
 
 #[test]
-fn encoding_support_validation_and_serialization_agree() {
-    for (support, block_types, expected) in invalid_encoding_cases() {
+fn circuit_wire_validation_and_serialization_agree() {
+    for (label, block, expected) in invalid_circuit_wire_cases() {
         let mut protocol = protocol_with_two_physical_block_types();
-        let encoding = &mut protocol.layers_mut()[0].gadgets.get_mut("idle").unwrap().inputs[0];
-        encoding.support = support.into_iter().map(str::to_owned).collect();
-        encoding.block_types = block_types.into_iter().map(str::to_owned).collect();
-        let error = protocol.validate().expect_err("invalid encoding");
+        let wires = &mut protocol.layers_mut()[0].gadgets.get_mut("idle").unwrap().circuit.inputs;
+        wires.clear();
+        wires.push(Wire {
+            label: label.to_owned(),
+            block: block.to_owned(),
+        });
+        let error = protocol.validate().expect_err("invalid circuit wire");
         assert!(error.contains(expected), "{error}");
         assert_all_save_forms_reject(&protocol, expected);
     }
+}
+
+#[test]
+fn edited_circuit_wires_reject_duplicate_labels_before_saving() {
+    let mut protocol = protocol_with_two_physical_block_types();
+    let wires = &mut protocol.layers_mut()[0]
+        .gadgets
+        .get_mut("idle")
+        .unwrap()
+        .circuit
+        .outputs;
+    wires.push(Wire {
+        label: wires[0].label.clone(),
+        block: "other".to_owned(),
+    });
+    let expected = "duplicate circuit wire label";
+    assert!(protocol.validate().unwrap_err().contains(expected));
+    assert_all_save_forms_reject(&protocol, expected);
 }
 
 fn write_extensionless_artifact_fixture(root: &Path) {
@@ -427,7 +437,7 @@ fn referenced_artifacts_are_typed_by_context() {
     let protocol = Qodec::load(root.join("protocol")).expect("load by reference context");
     assert_eq!(protocol.layers().len(), 2);
     let idle = &protocol.layers()[0].gadgets["idle"];
-    assert_eq!(idle.inputs[0].code.name, "qubit");
+    assert_eq!(idle.inputs[0].name, "qubit");
     assert_eq!(idle.checks, [] as [Vec<qodec::ParityTerm>; 0]);
     assert_eq!(idle.readouts, []);
 
@@ -443,13 +453,45 @@ fn bundle() -> &'static str {
 }
 
 #[test]
+fn gadget_code_paths_check_operand_order_without_supplying_bindings() {
+    let text = bundle()
+        .replace("codes: {q: code}", "codes: {q: code, r: other}")
+        .replace("blocks: {q: 1}", "blocks: {q: 1, r: 1}")
+        .replace("    in: [q]", "    in: [q, r, q]")
+        .replace(
+            "  circuit: ../source",
+            "  in: [../code, ./../other, ../code]\n  circuit: ../source",
+        )
+        + "---\nother:\n  name: second\n  stabilizers: []\n  x: [X_0]\n  z: [Z_0]\n";
+    let model = Qodec::from_bundle_str(&text).unwrap();
+    let inputs = &idle(&model).inputs;
+    assert_eq!(inputs[1].name, "second");
+    assert!(std::sync::Arc::ptr_eq(&inputs[0], &inputs[2]));
+
+    for (invalid, expected) in [
+        (text.replace("./../other", "../code"), "gadget `in[1]`"),
+        (
+            text.replace("  in: [../code, ./../other, ../code]", "  in: []"),
+            "0 code paths for 3 operands",
+        ),
+        (text.replace(", r: other", ""), "does not bind to a code"),
+    ] {
+        let LoadError::InvalidGadget { gadget, error } = Qodec::from_bundle_str(&invalid).unwrap_err() else {
+            panic!("expected an invalid gadget");
+        };
+        assert_eq!(gadget, Path::new("operations/run.isa.yaml"));
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
 fn bundle_roles_come_from_references_not_suffixes() {
     let protocol = Qodec::from_bundle_str(bundle()).expect("extensionless manifest and mislabeled artifacts");
     assert_eq!(protocol.manifest_filename(), "entry");
     assert_eq!(protocol.layers()[0].instruction_set.name, "logical");
     let idle = &protocol.layers()[0].gadgets["idle"];
     assert_eq!(idle.circuit.source, "I 0\n");
-    assert_eq!(idle.inputs[0].code.name, "qubit");
+    assert_eq!(idle.inputs[0].name, "qubit");
     assert_eq!(idle.circuit.effective_format(), "stim");
 
     for single_file in [false, true] {
@@ -590,7 +632,7 @@ fn assert_nested_protocol_contents(protocol: &Qodec) {
     assert_eq!(protocol.layers()[1].instruction_set.name, "physical");
     let gadget = idle(protocol);
     assert_eq!(gadget.circuit.source, "I 0\n");
-    assert_eq!(gadget.inputs[0].code.name, "qubit");
+    assert_eq!(gadget.inputs[0].name, "qubit");
     assert_eq!(gadget.checks, [] as [Vec<qodec::ParityTerm>; 0]);
     assert_eq!(gadget.readouts, []);
 }
@@ -716,7 +758,7 @@ fn assert_stim_nested_protocol(protocol: &Qodec, manifest_filename: &str) {
     assert_eq!(Path::new(protocol.manifest_filename()), Path::new(manifest_filename));
     assert_nested_protocol_contents(protocol);
     assert_eq!(idle(protocol).circuit.effective_format(), "stim");
-    assert_eq!(idle(protocol).outputs[0].code.name, "qubit");
+    assert_eq!(idle(protocol).outputs[0].name, "qubit");
 }
 
 fn assert_stim_nested_layout(protocol: &Qodec, single_file: bool) {
@@ -879,16 +921,12 @@ fn assert_gadget_semantics(actual: &Gadget, expected: &Gadget) {
     assert_eq!(actual.circuit.instruction_set, expected.circuit.instruction_set);
     assert_eq!(actual.circuit.source.trim(), expected.circuit.source.trim());
     assert_eq!(actual.circuit.effective_format(), expected.circuit.effective_format());
+    assert_eq!(actual.circuit.inputs, expected.circuit.inputs);
+    assert_eq!(actual.circuit.outputs, expected.circuit.outputs);
     assert_eq!(actual.checks, expected.checks);
     assert_eq!(actual.readouts, expected.readouts);
-    for (actual, expected) in [(&actual.inputs, &expected.inputs), (&actual.outputs, &expected.outputs)] {
-        assert_eq!(actual.len(), expected.len());
-        for (actual, expected) in actual.iter().zip(expected) {
-            assert_eq!(actual.code, expected.code);
-            assert_eq!(actual.support, expected.support);
-            assert_eq!(actual.block_types, expected.block_types);
-        }
-    }
+    assert_eq!(actual.inputs, expected.inputs);
+    assert_eq!(actual.outputs, expected.outputs);
 }
 
 fn assert_collision_semantics(actual: &Qodec, expected: &Qodec) {
@@ -955,5 +993,29 @@ fn synthesized_artifacts_avoid_manifest_filename_collisions() {
             let reloaded = reload_saved_protocol(&synthesized, destination.path());
             assert_collision_semantics(&reloaded, &protocol);
         }
+    }
+}
+
+#[test]
+fn explicit_empty_and_permuted_circuit_wires_preserve_exact_order_across_saves() {
+    let custom = bundle()
+        .replace("  x: [X_0]\n  z: [Z_0]", "  x: [X_0 X_2]\n  z: [Z_0 Z_1]")
+        .replace(
+            "  circuit: ../source",
+            "  circuit:\n    format: stim\n    source: 'I 0'\n    in: []\n    out: [2, 0, 1]",
+        );
+    let protocol = Qodec::from_bundle_str(&custom).expect("load explicit wires");
+    let expected = ["2", "0", "1"].map(|label| Wire {
+        label: label.to_owned(),
+        block: "qubit".to_owned(),
+    });
+    for model in [
+        round_trip_bundle_text(&protocol),
+        round_trip_bundle_text(&rebuild_from_layers(&protocol)),
+        protocol,
+    ] {
+        let circuit = &idle(&model).circuit;
+        assert_eq!(circuit.inputs, []);
+        assert_eq!(circuit.outputs, expected);
     }
 }

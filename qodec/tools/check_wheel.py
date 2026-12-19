@@ -24,7 +24,7 @@ assert (package / '__init__.pyi').is_file()
 assert not hasattr(qodec._native, '_test_native_calls')
 assert not hasattr(qodec._native, '_test_register_native_empty')
 assert not hasattr(qodec._native, '_test_node_snapshots')
-protocol = qodec.Qodec.loads('qodec.yaml: {schema_version: 1, layers: []}')
+protocol = qodec.Qodec.loads('qodec.yaml: {schema_version: 2, layers: []}')
 assert qodec.Qodec.loads(protocol.dumps()) == protocol
 code = qodec.Code('test', stabilizers=['Z_0'], x=[], z=[])
 assert code.physical_qubit_count == 1

@@ -5,9 +5,6 @@ circuit:
   - measure_x_all: [0]
   - measure_x_all: [1]
   - measure_x_all: [2]
-  in: {"0": c4c6_block, "1": c4c6_block, "2": c4c6_block}
-in:
-- c4c6_block: [0, 1, 2]
 checks:
 - - circuit.readouts[0]
   - circuit.readouts[3]

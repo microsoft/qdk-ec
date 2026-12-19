@@ -404,6 +404,8 @@ fn yaml_circuit(source: &str) -> crate::Circuit {
         instruction_set: std::sync::Arc::new(serde_yaml::from_str("name: test\nblocks: {}\ninstructions: []").unwrap()),
         source: source.to_owned(),
         format: Some("yaml".to_owned()),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
     }
 }
 
@@ -537,6 +539,28 @@ fn parity_bits_match_the_schema_without_accepting_booleans() {
             assert_eq!(validator.is_valid(&gadget), accepted, "{gadget}");
             let parsed = serde_json::from_value::<crate::GadgetSpec>(gadget.clone());
             assert_eq!(parsed.is_ok(), accepted, "{gadget}: {parsed:?}");
+        }
+    }
+}
+
+#[test]
+fn gadget_operand_codes_are_optional_lists_of_nonempty_paths() {
+    let validator = load_schema("gadget_schema.json");
+    for (paths, accepted) in [
+        (serde_json::json!(["../c4.code.yaml", "../c4.code.yaml"]), true),
+        (serde_json::json!([]), true),
+        (serde_json::json!(null), false),
+        (serde_json::json!("code.yaml"), false),
+        (serde_json::json!([""]), false),
+        (serde_json::json!([0]), false),
+        (serde_json::json!([{"block": [0]}]), false),
+    ] {
+        for side in ["in", "out"] {
+            let mut document = serde_json::json!({"circuit": []});
+            document[side] = paths.clone();
+            assert_eq!(validator.is_valid(&document), accepted, "{document}");
+            let parsed = serde_yaml::from_str::<crate::GadgetSpec>(&document.to_string());
+            assert_eq!(parsed.is_ok(), accepted, "{document}: {parsed:?}");
         }
     }
 }
@@ -969,4 +993,13 @@ fn gadget_schema_accepts_named_readouts_and_single_term_parities() {
         !validator.is_valid(&value),
         "a single term still needs its parity array"
     );
+    assert!(validator.is_valid(&serde_json::json!({
+        "circuit": {"source": "./idle.stim", "in": [0, "q1", {"2": "rebit"}], "out": [{"0": "qubit"}]}
+    })));
+    for invalid in [
+        serde_json::json!({"circuit": {"source": "./idle.stim", "in": {"0": "qubit"}}}),
+        serde_json::json!({"circuit": {"source": "./idle.stim"}, "in": [{"block": [0]}]}),
+    ] {
+        assert!(!validator.is_valid(&invalid), "accepted {invalid}");
+    }
 }

@@ -16,7 +16,7 @@ mod types;
 
 use codes::PyCode;
 use container::{PyLayer, PyQodec};
-use gadgets::{PyCircuit, PyEncoding, PyFlag, PyGadget, PyOutcome, PyReadout, PyReference};
+use gadgets::{PyCircuit, PyFlag, PyGadget, PyOutcome, PyReadout, PyReference};
 use types::{
     PyBlock, PyBlockOperand, PyClifford, PyCondition, PyInstruction, PyInstructionCall, PyInstructionSet, PyObserve,
     PyParameter, PyPauli, PyRotate, PyStabilize,
@@ -122,7 +122,6 @@ fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyFlag>()?;
     module.add_class::<PyReadout>()?;
     module.add_class::<PyReference>()?;
-    module.add_class::<PyEncoding>()?;
     module.add_class::<PyInstructionCall>()?;
     module.add_class::<nodes::PyModelPath>()?;
     module.add_function(wrap_pyfunction!(nodes::node_query, module)?)?;

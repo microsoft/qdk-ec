@@ -65,8 +65,13 @@ def _pauli(basis: str, qubits: list[int]) -> str:
     return " ".join(f"{basis}_{qubit}" for qubit in qubits)
 
 
-def _circuit(lines: list[str]) -> _Artifact:
-    return {"format": "stim", "source": "\n".join(lines)}
+def _circuit(lines: list[str], *, inputs: list[int] | None = None, outputs: list[int] | None = None) -> _Artifact:
+    artifact: _Artifact = {"format": "stim", "source": "\n".join(lines)}
+    if inputs is not None:
+        artifact["in"] = inputs
+    if outputs is not None:
+        artifact["out"] = outputs
+    return artifact
 
 
 def _prepare(distance: int, basis: str, stabilizers: list[Stabilizer]) -> _Artifact:
@@ -88,7 +93,7 @@ def _prepare(distance: int, basis: str, stabilizers: list[Stabilizer]) -> _Artif
             if stabilizer_basis == basis
         ]
     )
-    return {"circuit": _circuit(source), "out": [{"surface": list(range(qubit_count))}], "checks": checks}
+    return {"circuit": _circuit(source), "checks": checks}
 
 
 def _idle(distance: int, stabilizers: list[Stabilizer]) -> _Artifact:
@@ -106,7 +111,7 @@ def _idle(distance: int, stabilizers: list[Stabilizer]) -> _Artifact:
 
 
 def _measure(
-    basis: str, qubit_count: int, stabilizers: list[Stabilizer], logical: list[int], *, block: str = "surface"
+    basis: str, qubit_count: int, stabilizers: list[Stabilizer], logical: list[int]
 ) -> _Artifact:
     instruction = "M" if basis == "Z" else "MX"
     field = "z" if basis == "Z" else "x"
@@ -118,7 +123,6 @@ def _measure(
     selector = ",".join(map(str, logical))
     return {
         "circuit": _circuit([f"{instruction} {' '.join(map(str, range(qubit_count)))}"]),
-        "in": [{block: list(range(qubit_count))}],
         "checks": checks,
         "readouts": [[f"circuit.readouts[{selector}]", f"in[0].{field}[0]"]],
     }
@@ -148,9 +152,7 @@ def _merge_zz() -> _Artifact:
         checks.append([f"circuit.readouts[{index}]", f"out[0].stabilizers[{index}]"])
     readout = [f"circuit.readouts[{index}]" for index in _ZZ_READOUT_SUBSET] + ["in[0].z[0]", "in[1].z[0]"]
     return {
-        "circuit": _circuit(source),
-        "in": [{"surface": list(range(9))}, {"surface": list(range(12, 21))}],
-        "out": [{"merged": list(range(21))}],
+        "circuit": _circuit(source, inputs=list(range(9)) + list(range(12, 21))),
         "checks": checks,
         "readouts": [readout],
     }
@@ -249,8 +251,8 @@ def _add_surgery(instruction_set: _Artifact, codes: dict[str, _Artifact], gadget
         "(qubits 9-11). Logical X = left column, Z = top row (= Z_A).",
     )
     gadgets["merge_zz"] = _merge_zz()
-    gadgets["measure_merged_z"] = _measure("Z", 21, stabilizers, logical_z, block="merged")
-    gadgets["measure_merged_x"] = _measure("X", 21, stabilizers, logical_x, block="merged")
+    gadgets["measure_merged_z"] = _measure("Z", 21, stabilizers, logical_z)
+    gadgets["measure_merged_x"] = _measure("X", 21, stabilizers, logical_x)
 
 
 def _manifest(distance: int, codes: dict[str, _Artifact], gadgets: dict[str, _Artifact]) -> _Artifact:

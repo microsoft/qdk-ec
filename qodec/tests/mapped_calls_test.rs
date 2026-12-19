@@ -10,6 +10,8 @@ fn circuit(inputs: &str, outputs: &str, source: &str) -> Circuit {
         instruction_set: serde_yaml::from_str::<InstructionSet>(&isa).unwrap().into(),
         source: source.into(),
         format: Some("yaml".into()),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
     }
 }
 
