@@ -176,6 +176,7 @@ impl<N: RelayBPDecoderDataType + 'static> RelayBPDecoderInstance<N> {
             max_data_value: None,
             int_bits: None,
             frac_bits: None,
+            min_log_prior_ratio: None,
         };
         let relay_decoder_config = RelayDecoderConfig {
             pre_iter: config.relay_decoder_config.pre_iter,
