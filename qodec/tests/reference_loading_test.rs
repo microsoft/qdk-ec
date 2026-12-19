@@ -330,13 +330,6 @@ fn synthesis_preserves_unknown_formats_and_invalid_sources() {
     }
 }
 
-fn invalid_circuit_wire_cases() -> [(&'static str, &'static str, &'static str); 2] {
-    [
-        ("", "qubit", "circuit wire label must be non-empty"),
-        ("0", "missing", "undeclared circuit block type 'missing'"),
-    ]
-}
-
 fn protocol_with_two_physical_block_types() -> Qodec {
     let loaded = Qodec::from_bundle_str(bundle()).unwrap();
     let mut layers = loaded.layers().to_vec();
@@ -365,19 +358,27 @@ fn assert_all_save_forms_reject(protocol: &Qodec, expected: &str) {
 }
 
 #[test]
-fn circuit_wire_validation_and_serialization_agree() {
-    for (label, block, expected) in invalid_circuit_wire_cases() {
-        let mut protocol = protocol_with_two_physical_block_types();
-        let wires = &mut protocol.layers_mut()[0].gadgets.get_mut("idle").unwrap().circuit.inputs;
-        wires.clear();
-        wires.push(Wire {
-            label: label.to_owned(),
-            block: block.to_owned(),
-        });
-        let error = protocol.validate().expect_err("invalid circuit wire");
-        assert!(error.contains(expected), "{error}");
-        assert_all_save_forms_reject(&protocol, expected);
+fn empty_wire_labels_round_trip_and_resolve_on_both_sides() {
+    let text = bundle().replace(
+        "  circuit: ../source",
+        "  circuit: {source: [{I: ['']}], in: [''], out: [{'': qubit}]}",
+    );
+    let protocol = Qodec::from_bundle_str(&text).unwrap();
+    for saved in round_trip_all_save_forms(&protocol) {
+        let gadget = idle(&saved);
+        assert_eq!(gadget.circuit.blocks().unwrap(), [""]);
+        assert_eq!(gadget.resolve(r#"circuit.in[""]"#).unwrap().as_str(), Some("qubit"));
+        assert_eq!(gadget.resolve(r#"circuit.out[""]"#).unwrap().as_str(), Some("qubit"));
     }
+}
+
+#[test]
+fn undeclared_wire_block_types_fail_validation_and_serialization() {
+    let mut protocol = protocol_with_two_physical_block_types();
+    protocol.layers_mut()[0].gadgets.get_mut("idle").unwrap().circuit.inputs[0].block = "missing".to_owned();
+    let expected = "undeclared circuit block type 'missing'";
+    assert!(protocol.validate().unwrap_err().contains(expected));
+    assert_all_save_forms_reject(&protocol, expected);
 }
 
 #[test]

@@ -22,6 +22,7 @@ class Wire(NamedTuple):
 
     In ``Wire(label="aux", block="qubit")``, ``label`` identifies the
     wire in the circuit and ``block`` names its type in the instruction set.
+    Both strings may be empty. Labels must be unique on each side.
     A numeric label such as ``"2"`` is not a position in the wire sequence.
     """
 

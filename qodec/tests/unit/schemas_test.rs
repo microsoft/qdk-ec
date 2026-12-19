@@ -975,6 +975,29 @@ fn action_unknown_fields_are_rejected_by_rust() {
 }
 
 #[test]
+fn empty_strings_are_valid_block_names_and_wire_labels() {
+    let isa = serde_json::json!({
+        "name": "physical", "blocks": {"": 1, "aux": 1},
+        "instructions": [{"mnemonic": "combine", "description": "", "in": [[""]], "out": [""]}]
+    });
+    assert!(load_schema("instruction_set_schema.json").is_valid(&isa));
+
+    let validator = load_schema("gadget_schema.json");
+    for (wire, valid) in [
+        (serde_json::json!({"0": ""}), true),
+        (serde_json::json!(""), true),
+        (serde_json::json!({"": "aux"}), true),
+        (serde_json::json!(null), false),
+        (serde_json::json!({"0": null}), false),
+    ] {
+        let gadget = serde_json::json!({"circuit": {"source": [], "out": [wire]}});
+        assert_eq!(validator.is_valid(&gadget), valid, "{gadget}");
+        let parsed = serde_yaml::from_str::<crate::GadgetSpec>(&gadget.to_string());
+        assert_eq!(parsed.is_ok(), valid, "{gadget}: {parsed:?}");
+    }
+}
+
+#[test]
 fn circuit_wire_lists_may_be_omitted_or_empty_but_not_null() {
     let validator = load_schema("gadget_schema.json");
     let valid = serde_json::json!({"circuit": {"source": "./idle.stim", "out": []}});

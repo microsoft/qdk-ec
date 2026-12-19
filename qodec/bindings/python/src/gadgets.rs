@@ -405,13 +405,7 @@ fn extract_circuit_wires(value: &Bound<'_, PyAny>, instruction_set: &PyInstructi
         .map(|item| extract_circuit_wire(&item?, instruction_set))
         .collect::<PyResult<Vec<_>>>()?;
     let mut seen = HashSet::with_capacity(wires.len());
-    for Wire { label, block } in &wires {
-        if label.is_empty() {
-            return Err(PyValueError::new_err("circuit wire label must be non-empty"));
-        }
-        if block.is_empty() {
-            return Err(PyValueError::new_err("circuit wire block type must be non-empty"));
-        }
+    for Wire { label, .. } in &wires {
         if !seen.insert(label) {
             return Err(PyValueError::new_err(format!("duplicate circuit wire label {label:?}")));
         }

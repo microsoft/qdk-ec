@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Block type names and circuit wire labels may be empty strings. Wire labels
+  must still be unique on each side.
 - On-disk schema `2` replaces gadget-level `in`/`out` encoding declarations
   with optional lists of code paths in operand order. They must agree with
   the layer's bindings. Saving preserves which lists were explicit.

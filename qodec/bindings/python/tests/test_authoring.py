@@ -235,6 +235,25 @@ def _build_two_block_protocol() -> tuple[qodec.Qodec, qodec.Gadget]:
     return codec, codec.layers[0].gadgets["idle"]
 
 
+def test_empty_block_name_round_trips_when_inferred_wires_need_explicit_types() -> None:
+    from qodec.gadgets import Circuit, Wire
+    from qodec.instructions import Block
+
+    prepare = Instruction("prepare", outputs=[BlockOperand("")])
+    logical = InstructionSet("logical", blocks=[Block("", 1)], instructions=[prepare])
+    physical = InstructionSet("physical", blocks=[Block("", 1)])
+    code = Code("one", [], ["X_0"], ["Z_0"])
+    gadget = qodec.Gadget(prepare, Circuit(physical, "R 0", format="stim"))
+    layer = qodec.Layer(logical, gadgets=[gadget], codes={"": code})
+    protocol = qodec.Qodec([layer, qodec.Layer(physical)])
+
+    physical.blocks.append(Block("aux", 1))
+    protocol.validate()
+    restored = qodec.Qodec.loads(protocol.dumps())
+    assert restored.layers[0].gadgets["prepare"].circuit.outputs == [Wire("0", "")]
+    assert restored == protocol
+
+
 @pytest.mark.parametrize("side", ["inputs", "outputs"])
 def test_undeclared_circuit_wire_types_fail_before_saving(side: str, tmp_path: Path) -> None:
     codec, gadget = _build_two_block_protocol()

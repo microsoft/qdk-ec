@@ -110,7 +110,8 @@ Operands consume wires from left to right according to their layer-bound code wi
 - **`in[i]` and `out[i]` address operand codes.** Parity equations and model paths write `in[0].stabilizers[0]` and `out[0].z[1]`, indexing the operand codes bound by the layer.
 
 Omit `circuit.in` or `circuit.out` to infer wires. An explicit `[]` declares
-zero wires. `null` is not a wire list and is rejected.
+zero wires. `[""]` declares one wire with an empty label, and `[{"": qubit}]`
+also specifies its block type. `null` is not a wire list and is rejected.
 
 Loading and saving check that wire labels are unique per side and that wire block types are declared in `circuit.instruction_set`. Audit checks whether the wires have the exact capacity required by the operand codes.
 

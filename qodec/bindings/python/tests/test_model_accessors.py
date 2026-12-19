@@ -131,5 +131,14 @@ def test_circuit_accepts_shorthand_and_typed_wires_on_construction() -> None:
     assert dict(typed.inputs) == {"0": "q", "2": "r"}
 
 
+def test_empty_wire_label_is_one_wire_and_must_be_unique_per_side() -> None:
+    target = qodec.InstructionSet("physical", blocks=[qodec.instructions.Block("", 1)])
+    circuit = qodec.gadgets.Circuit(target, "", inputs=[""], outputs={"": ""})
+    assert circuit.inputs == circuit.outputs == [Wire("", "")]
+    with pytest.raises(ValueError, match="duplicate circuit wire label"):
+        circuit.inputs.append(Wire("", ""))
+    assert circuit.inputs == [Wire("", "")]
+
+
 def test_manifest_filename_defaults_for_a_constructed_qodec() -> None:
     assert qodec.Qodec(layers=[]).manifest_filename == "qodec.yaml"

@@ -286,9 +286,6 @@ impl Circuit {
             check_unique(wires.iter().map(|wire| wire.label.as_str()), "circuit wire label")
                 .map_err(|error| format!("{side}: {error}"))?;
             for Wire { label, block } in wires {
-                if label.is_empty() {
-                    return Err(format!("{side} circuit wire label must be non-empty"));
-                }
                 if !self
                     .instruction_set
                     .blocks

@@ -142,20 +142,16 @@
     },
     "WireList": {
       "type": "array",
-      "description": "Ordered list of circuit wires. Each item is either a bare wire label (integer >= 0 or non-empty string, inferring the sole block type of `circuit.instruction_set`) or a single-key map `{<label>: <block-type>}`.",
+      "description": "Ordered list of circuit wires. Each item is either a bare wire label (integer >= 0 or string, inferring the sole block type of `circuit.instruction_set`) or a single-key map `{<label>: <block-type>}`. Labels may be empty strings and must be unique on each side.",
       "items": {
         "oneOf": [
           { "type": "integer", "minimum": 0 },
-          { "type": "string", "minLength": 1 },
+          { "type": "string" },
           {
             "type": "object",
             "minProperties": 1,
             "maxProperties": 1,
-            "propertyNames": { "minLength": 1 },
-            "additionalProperties": {
-              "type": "string",
-              "minLength": 1
-            }
+            "additionalProperties": { "type": "string" }
           }
         ]
       }

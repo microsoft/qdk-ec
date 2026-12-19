@@ -111,9 +111,6 @@ impl<'de> Deserialize<'de> for WireSpec {
         match value {
             serde_yaml::Value::Number(_) | serde_yaml::Value::String(_) => {
                 let label: BlockName = serde_yaml::from_value(value).map_err(D::Error::custom)?;
-                if label.0.is_empty() {
-                    return Err(D::Error::custom("circuit wire label must be non-empty"));
-                }
                 Ok(Self { label, block: None })
             }
             serde_yaml::Value::Mapping(map) => {
@@ -133,15 +130,9 @@ impl<'de> Deserialize<'de> for WireSpec {
                     return Err(D::Error::custom("circuit wire label must be an integer or string"));
                 }
                 let label: BlockName = serde_yaml::from_value(raw_label).map_err(D::Error::custom)?;
-                if label.0.is_empty() {
-                    return Err(D::Error::custom("circuit wire label must be non-empty"));
-                }
                 let serde_yaml::Value::String(block) = raw_type else {
                     return Err(D::Error::custom("circuit wire block type must be a string"));
                 };
-                if block.is_empty() {
-                    return Err(D::Error::custom("circuit wire block type must be non-empty"));
-                }
                 Ok(Self {
                     label,
                     block: Some(block),
