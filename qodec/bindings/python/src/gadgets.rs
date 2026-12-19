@@ -483,6 +483,10 @@ pub struct PyCircuit {
 }
 
 impl PyCircuit {
+    fn owned_copy(py: Python<'_>, circuit: &Py<Self>) -> PyResult<Py<Self>> {
+        Py::new(py, circuit.try_borrow(py)?.copy_shell(py))
+    }
+
     /// The core circuit this wrapper mirrors, for the derived accessors.
     pub(crate) fn resolved(&self, py: Python<'_>) -> qodec::Circuit {
         qodec::Circuit {
@@ -781,8 +785,7 @@ impl PyFlag {
 #[pyclass(name = "Gadget", module = "qodec")]
 pub struct PyGadget {
     pub(crate) implements: Py<PyInstruction>,
-    /// The gadget circuit: the program source, its target instruction set, and format
-    /// tag.
+    #[pyo3(get, set, name = "_circuit")]
     pub(crate) circuit: Py<PyCircuit>,
     #[pyo3(get, set, name = "_inputs")]
     pub(crate) inputs: Vec<Py<PyCode>>,
@@ -805,6 +808,10 @@ pub struct PyGadget {
 }
 
 impl PyGadget {
+    pub(crate) fn owned_copy(py: Python<'_>, gadget: &Py<Self>) -> PyResult<Py<Self>> {
+        Py::new(py, gadget.try_borrow(py)?.copy_shell(py)?)
+    }
+
     /// A live instruction edit can leave a side without a matching code sequence.
     pub(crate) fn operand_codes(&self, py: Python<'_>, is_input: bool) -> &[Py<PyCode>] {
         let instruction = self.implements.borrow(py);
@@ -983,7 +990,7 @@ impl PyGadget {
         };
         let gadget = Self {
             implements,
-            circuit,
+            circuit: PyCircuit::owned_copy(py, &circuit)?,
             inputs: inputs.unwrap_or_default(),
             outputs: outputs.unwrap_or_default(),
             parameter_bindings: parameter_bindings.unwrap_or_default(),
@@ -1022,9 +1029,10 @@ impl PyGadget {
     }
 
     #[setter]
-    fn set_circuit(&mut self, py: Python<'_>, value: Py<PyCircuit>) {
-        self.circuit = value;
+    fn set_circuit(&mut self, py: Python<'_>, value: Py<PyCircuit>) -> PyResult<()> {
+        self.circuit = PyCircuit::owned_copy(py, &value)?;
         self.sync_default_wires(py);
+        Ok(())
     }
 
     #[getter]
@@ -1155,10 +1163,10 @@ impl PyGadget {
     }
 
     #[pyo3(name = "_copy_shell")]
-    fn copy_shell(&self, py: Python<'_>) -> Self {
-        Self {
+    fn copy_shell(&self, py: Python<'_>) -> PyResult<Self> {
+        Ok(Self {
             implements: self.implements.clone_ref(py),
-            circuit: self.circuit.clone_ref(py),
+            circuit: PyCircuit::owned_copy(py, &self.circuit)?,
             inputs: self.inputs.iter().map(|code| code.clone_ref(py)).collect(),
             outputs: self.outputs.iter().map(|code| code.clone_ref(py)).collect(),
             checks: self.checks.clone(),
@@ -1166,7 +1174,7 @@ impl PyGadget {
             frames: self.frames.clone(),
             parameter_bindings: self.parameter_bindings.clone(),
             metadata: self.metadata.clone(),
-        }
+        })
     }
 
     fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> bool {

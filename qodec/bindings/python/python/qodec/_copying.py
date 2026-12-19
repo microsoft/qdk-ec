@@ -26,14 +26,16 @@ _FIELDS = {
     "Reference": ("value",),
 }
 
+# Use the private storage for children already copied through deepcopy's memo.
+# The public setters would copy them again and break shared references.
 _CHILDREN = {
     "Qodec": ("layers",),
-    "Layer": ("instruction_set", "gadgets", "codes"),
+    "Layer": ("instruction_set", "codes", "_gadgets"),
     "Code": (),
     "InstructionSet": ("instructions",),
     "Instruction": (),
     "Circuit": ("instruction_set",),
-    "Gadget": ("implements", "circuit", "_inputs", "_outputs"),
+    "Gadget": ("implements", "_circuit", "_inputs", "_outputs"),
     "Block": (),
     "BlockOperand": (),
     "Parameter": (),

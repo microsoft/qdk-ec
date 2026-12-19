@@ -278,14 +278,11 @@ def _container_equality_case(container: str) -> tuple[Code, qodec.Gadget, qodec.
     code = Code(name="c", stabilizers=["Z_0 Z_1"], x=["X_0 X_1"], z=["Z_0"])
     instruction = Instruction("idle", inputs=[BlockOperand("q")], outputs=[BlockOperand("q")])
     instruction_set = InstructionSet(name="logical", blocks=[Block("q", encodes=1)], instructions=[instruction])
-    first_gadget = qodec.Gadget(
-        instruction, Circuit(instruction_set=_isa(), source=""), inputs=[code], outputs=[code]
-    )
-    second_gadget = qodec.Gadget(
-        instruction, Circuit(instruction_set=_isa(), source=""), inputs=[code], outputs=[code]
-    )
-    first_layer = qodec.Layer(instruction_set, gadgets=[first_gadget], codes={"q": code})
-    second_layer = qodec.Layer(instruction_set, gadgets=[second_gadget], codes={"q": code})
+    gadget = qodec.Gadget(instruction, Circuit(instruction_set=_isa(), source=""))
+    first_layer = qodec.Layer(instruction_set, gadgets=[gadget], codes={"q": code})
+    second_layer = qodec.Layer(instruction_set, gadgets=[gadget], codes={"q": code})
+    first_gadget = first_layer.gadgets["idle"]
+    second_gadget = second_layer.gadgets["idle"]
     first, second = {
         "Gadget": (first_gadget, second_gadget),
         "Layer": (first_layer, second_layer),
@@ -331,8 +328,13 @@ def test_gadget_mapping_writes_through_and_survives_bulk_replacement() -> None:
     layer = qodec.Layer(_isa())
     view = layer.gadgets
     view["R"] = gadget
-    assert layer.gadgets["R"] is gadget
+    attached = layer.gadgets["R"]
+    assert attached is not gadget
+    assert attached.implements is instruction
+    view["other"] = qodec.Gadget(Instruction("other"), gadget.circuit)
+    assert view["R"] is attached
     layer.gadgets = view
+    assert layer.gadgets["R"] is attached
     layer.instruction_set.instructions = layer.instruction_set.instructions
     layer.instruction_set.metadata = layer.instruction_set.metadata
     layer.gadgets = []
@@ -570,7 +572,8 @@ def test_model_copy_protocols_preserve_ownership() -> None:
     code, gadget, _, _, _ = _container_equality_case("Gadget")
     shallow = copy(gadget)
     assert shallow is not gadget and shallow == gadget
-    assert shallow.circuit is gadget.circuit
+    assert shallow.circuit is not gadget.circuit
+    assert shallow.circuit.instruction_set is gadget.circuit.instruction_set
     assert shallow.inputs[0] is code
     assert shallow.implements is gadget.implements
     detached, same_code = deepcopy((gadget, code))
@@ -633,8 +636,15 @@ def test_replace_preserves_unspecified_fields_and_shares_children() -> None:
 
 def test_loaded_instructions_and_deep_copies_share_within_their_protocols() -> None:
     protocol = qodec.Qodec.load(Path(__file__).parents[3] / "examples/repetition3/repetition3.qodec.yaml")
-    copied, copied_layer = deepcopy((protocol, protocol.layers[0]))
+    original_layer = protocol.layers[0]
+    original_gadget = original_layer.gadgets["prepare_z"]
+    copied, copied_layer, copied_gadget, copied_circuit = deepcopy(
+        (protocol, original_layer, original_gadget, original_gadget.circuit)
+    )
     assert copied == protocol and copied.layers[0] is copied_layer
+    assert copied_layer.gadgets["prepare_z"] is copied_gadget
+    assert copied_gadget.circuit is copied_circuit
+    assert copied_gadget.outputs[0] is copied_layer.codes["repetition3"]
     assert copied.manifest_filename == protocol.manifest_filename
     for mnemonic, gadget in copied_layer.gadgets.items():
         assert gadget.implements is copied_layer.instruction_set.instructions[mnemonic]
@@ -693,13 +703,14 @@ def test_reference_replacement_preserves_authored_spelling() -> None:
         reference.__replace__(value="not a reference")
 
 
-def test_gadget_replacement_shares_children_but_copies_equations() -> None:
+def test_gadget_replacement_shares_definitions_but_owns_circuit_and_equations() -> None:
     code, gadget, _, _, _ = _container_equality_case("Gadget")
     gadget.checks = [["circuit.readouts[0]"]]
     replacement = gadget.__replace__(checks=[])
     assert replacement is not gadget
     assert replacement.implements is gadget.implements
-    assert replacement.circuit is gadget.circuit
+    assert replacement.circuit is not gadget.circuit
+    assert replacement.circuit.instruction_set is gadget.circuit.instruction_set
     assert replacement.inputs[0] is replacement.outputs[0] is code
     assert not replacement.checks and len(gadget.checks) == 1
     replacement.checks.append((1,))
@@ -707,9 +718,44 @@ def test_gadget_replacement_shares_children_but_copies_equations() -> None:
     other = Code("other", [], ["X_0"], ["Z_0"])
     changed = gadget.__replace__(outputs=[other])
     assert changed.inputs[0] is code and changed.outputs[0] is other
+    assert len(changed.circuit.outputs) == 1
+    assert len(gadget.circuit.outputs) == 2
     with pytest.raises(TypeError, match="no replaceable field"):
         gadget.__replace__(codes={"q": code})
     assert gadget.outputs[0] is code
+
+
+def test_circuit_attachment_isolates_inferred_and_explicit_wires() -> None:
+    code, original, _, _, _ = _container_equality_case("Gadget")
+    standalone = qodec.Gadget(original.implements, original.circuit)
+    assert not standalone.circuit.outputs
+    assert len(original.circuit.outputs) == 2
+    circuit = Circuit(_isa(), "", inputs=[("aux", "q")])
+    original.circuit = circuit
+    assert original.circuit is not circuit
+    assert original.circuit.instruction_set is circuit.instruction_set
+    assert original.circuit.inputs == [("aux", "q")]
+    assert len(original.circuit.outputs) == code.physical_qubit_count
+    assert not circuit.outputs
+    circuit.source = "edited"
+    assert original.circuit.source == ""
+
+
+def test_rebinding_a_layer_copy_leaves_the_original_protocol_valid() -> None:
+    original = qodec.Qodec.load(Path(__file__).parents[3] / "examples/repetition3/repetition3.qodec.yaml")
+    layer = original.layers[0]
+    before = original.dumps()
+    code = Code("other", [], ["X_0"], ["Z_0"])
+    replacement = layer.__replace__(codes={"repetition3": code})
+    shallow = copy(layer)
+    shallow.codes["repetition3"] = code
+    for changed in (replacement, shallow):
+        gadget = changed.gadgets["measure_z"]
+        assert gadget.inputs[0] is code
+        assert gadget.implements is layer.gadgets["measure_z"].implements
+        assert gadget.circuit is not layer.gadgets["measure_z"].circuit
+    original.validate()
+    assert original.dumps() == before
 
 
 def test_model_replacement_does_not_install_or_rebind_children() -> None:
@@ -743,9 +789,9 @@ def test_model_replacement_does_not_install_or_rebind_children() -> None:
         (explicit_out, {"0": "q"}, {}),
     ]:
         gadget = qodec.Gadget(logical.instructions["idle"], candidate)
-        qodec.Layer(logical, gadgets=[gadget], codes={"q": code})
-        assert dict(candidate.inputs) == expected_in
-        assert dict(candidate.outputs) == expected_out
+        bound = qodec.Layer(logical, gadgets=[gadget], codes={"q": code}).gadgets["idle"].circuit
+        assert dict(bound.inputs) == expected_in
+        assert dict(bound.outputs) == expected_out
 
 
 def test_qodec_replacement_preserves_loaded_history(tmp_path: Path) -> None:

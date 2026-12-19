@@ -20,6 +20,9 @@
 - Layers no longer infer code bindings from gadgets. Bind every block type
   used by gadget operands in `Layer.codes`. In Python a missing binding leaves
   the entire input or output side unbound until the layer supplies it.
+- In Python, a layer copies the gadgets it receives and a gadget copies its
+  circuit. Shallow copies and replacements follow the same ownership rule.
+  Instruction sets, instructions, and codes remain shared.
 - Instructions can set `map` to apply the whole action once per stripe, pairing
   blocks at matching positions in variadic operand groups.
 - Mapped calls produce flags once per stripe. Each gadget describes one action

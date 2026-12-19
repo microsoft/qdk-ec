@@ -420,9 +420,8 @@ class Layer:
     """Pair an instruction set with its implementations in the next layer.
 
     The instruction set architecture (ISA) says which instructions this
-    layer offers. Its gadgets implement those instructions using the next
-    layer's instruction set. The bottom layer has no gadgets. instruction set and gadget objects
-    are shared.
+    layer offers. Each layer owns its gadgets and their circuits, but shares
+    instruction sets, instructions, and codes. The bottom layer has no gadgets.
     """
 
     def __copy__(self) -> Self: ...
@@ -443,10 +442,10 @@ class Layer:
         duplicate mnemonics raise ``ValueError``. A dictionary's keys are
         used as supplied. Construction does not check instruction set membership.
 
-        ``codes`` binds block type names to shared code definitions. Adding a
-        gadget replaces its standalone input and output codes with the layer's
-        bindings in operand order. If any binding is missing on a side, that
-        side becomes ``()`` until all its bindings are supplied. The other
+        ``codes`` binds block type names to shared code definitions. The layer
+        copies each gadget and its circuit, then binds the copy's input and
+        output codes in operand order. If any binding is missing on a side,
+        that side becomes ``()`` until all its bindings are supplied. The other
         side is independent. Validation and saving require complete bindings.
         """
         ...
@@ -472,9 +471,11 @@ class Layer:
 
     @property
     def gadgets(self) -> MutableMapping[str, "Gadget"]:
-        """A live mapping of shared gadgets, keyed by source instruction set mnemonic.
+        """A live mapping of this layer's gadgets, keyed by instruction mnemonic.
 
-        Assign a list or dictionary to replace the collection.
+        Inserting a gadget copies it and its circuit. Edit the attached copy
+        through this mapping. Assign a list or dictionary to replace the
+        collection.
         """
         ...
     @gadgets.setter
@@ -926,14 +927,14 @@ class Gadget:
         parameter_bindings: dict[str, str] | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> Self:
-        """Connect an instruction to a shared circuit and its declared relations.
+        """Connect a shared instruction to a copy of the supplied circuit.
 
         For a standalone gadget, supply ``inputs`` and ``outputs`` in the
         implemented instruction's operand order. Each supplied sequence must
         contain one :class:`Code` per operand, including repeated operands.
         A length mismatch raises ``ValueError``. Omit either side or pass
-        ``None`` to leave it unbound. Adding the gadget to a :class:`Layer`
-        replaces both sides using only :attr:`Layer.codes`.
+        ``None`` to leave it unbound. A :class:`Layer` binds both sides of
+        its own copy using only :attr:`Layer.codes`.
 
         Omitted circuit wires are inferred when the operand codes and target
         instruction set determine them. Omitted ``checks`` and ``readouts`` are
@@ -961,7 +962,7 @@ class Gadget:
 
     @property
     def circuit(self) -> "Circuit":
-        """The shared circuit; changing it is visible on this gadget."""
+        """This gadget's circuit. Assignment copies the circuit but shares its instruction set."""
         ...
     @circuit.setter
     def circuit(self, value: "Circuit") -> None: ...

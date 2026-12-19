@@ -232,7 +232,7 @@ def _build_two_block_protocol() -> tuple[qodec.Qodec, qodec.Gadget]:
     codec = qodec.Qodec([qodec.Layer(source, gadgets=[gadget], codes={"q": code}), qodec.Layer(target)])
     codec.validate()
     qodec.Qodec.loads(codec.dumps()).validate()
-    return codec, gadget
+    return codec, codec.layers[0].gadgets["idle"]
 
 
 @pytest.mark.parametrize("side", ["inputs", "outputs"])
@@ -694,18 +694,20 @@ def test_gadget_codes_follow_operand_order_and_bind_each_side_independently() ->
     physical = InstructionSet("physical", blocks=[qodec.instructions.Block("qubit", 1)])
     first = Code("one", [], ["X_0"], ["Z_0"])
     second = _repetition3_code()
-    gadget = qodec.Gadget(instruction, qodec.gadgets.Circuit(physical, ""), outputs=[second])
-    assert gadget.outputs == (second,)
-    layer = qodec.Layer(logical, gadgets=[gadget], codes={"left": first})
+    standalone = qodec.Gadget(instruction, qodec.gadgets.Circuit(physical, ""), outputs=[second])
+    layer = qodec.Layer(logical, gadgets=[standalone], codes={"left": first})
     protocol = qodec.Qodec([layer, qodec.Layer(physical)])
+    assert standalone.outputs == (second,)
+    assert len(standalone.circuit.outputs) == 3
     assert layer.gadgets["convert"].inputs == layer.gadgets["convert"].outputs == ()
-    assert not gadget.circuit.outputs
+    assert not layer.gadgets["convert"].circuit.outputs
     assert second.name not in protocol.codes
     with pytest.raises(ValueError, match="0 input codes for 3 operands"):
         protocol.validate()
     with pytest.raises(qodec.QodecSaveError, match="0 input codes for 3 operands"):
         protocol.dumps()
 
+    gadget = layer.gadgets["convert"]
     layer.codes["right"] = second
     assert gadget.inputs == (first, second, first)
     assert gadget.inputs[1] is gadget.outputs[0] is second
@@ -744,12 +746,16 @@ def test_layer_populates_gadget_codes_and_default_wires_while_preserving_explici
         qodec.gadgets.Circuit(physical, "R 0 1 2", format="stim", outputs=[]),
     )
     layer = qodec.Layer(logical, gadgets=[defaulted], codes={"repetition3": code})
-    assert defaulted.outputs == (code,)
-    assert defaulted.circuit.outputs == [("0", "qubit"), ("1", "qubit"), ("2", "qubit")]
+    attached = layer.gadgets["prepare_z"]
+    assert attached.outputs == (code,)
+    assert attached.circuit.outputs == [("0", "qubit"), ("1", "qubit"), ("2", "qubit")]
+    assert defaulted.outputs == ()
+    assert defaulted.circuit.outputs == []
 
     layer.gadgets = [explicit_empty]
-    assert explicit_empty.outputs == (code,)
-    assert explicit_empty.circuit.outputs == []
+    assert layer.gadgets["prepare_z"].outputs == (code,)
+    assert layer.gadgets["prepare_z"].circuit.outputs == []
+    assert explicit_empty.outputs == ()
 
     unbound = qodec.Gadget(logical.instructions["prepare_z"], qodec.gadgets.Circuit(physical, "R 0 1 2", format="stim"))
     incomplete = qodec.Qodec([qodec.Layer(logical, gadgets=[unbound]), qodec.Layer(physical)])

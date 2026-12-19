@@ -416,10 +416,10 @@ This instruction has one outcome and no flags.
 5. Assemble the layers
 ~~~~~~~~~~~~~~~~~~~~~~
 
-Put the logical layer first, binding its ``repetition3`` block type to ``code``
-so the layer populates ``Gadget.inputs``, ``Gadget.outputs``, and sequential
-default circuit wires automatically. The physical layer comes last and has no
-gadgets: there is no lower layer to implement its operations.
+Put the logical layer first, binding its ``repetition3`` block type to ``code``.
+The layer copies the gadgets and their circuits. It sets the operand codes and
+infers sequential wires on the copies. The physical layer comes last and has
+no gadgets: there is no lower layer to implement its operations.
 
 .. testcode:: build-qodec
 
@@ -430,7 +430,9 @@ gadgets: there is no lower layer to implement its operations.
       ],
       name="repetition3",
    )
-   assert measure.inputs == (code,)
+   assert measure.inputs == ()
+   measure = codec.layers[0].gadgets["measure_z"]
+   assert measure.inputs[0] is code
    assert len(measure.circuit.readouts) == 3
    assert len(measure.readouts) == 1
    assert qodec.Qodec.loads(codec.dumps()).name == "repetition3"
@@ -441,7 +443,7 @@ result.
 
 For a standalone gadget, supply ``inputs`` and ``outputs`` in instruction
 operand order. Repeat the code for each occurrence of a block type.
-Adding a gadget to a layer replaces both sequences using only ``layer.codes``.
+The attached copy gets both sequences from ``layer.codes``.
 If one input binding is missing, ``gadget.inputs`` is ``()`` until all input
 bindings are present. Outputs work independently. You can build the layer
 in stages, but validation and saving require all operand bindings.
@@ -459,6 +461,8 @@ the readouts directly, without extracting equations or losing names:
       readouts=measure.readouts,
    )
    assert draft.inputs[0] is code
+   assert draft.circuit is not measure.circuit
+   assert draft.circuit.instruction_set is measure.circuit.instruction_set
    assert draft.readouts == measure.readouts
    assert str(draft.readouts[0]) == '["circuit.readouts[0]", "in[0].z[0]"]'
 
@@ -583,7 +587,11 @@ Use ``dict(circuit.inputs)`` for a snapshot indexed by label.
    assert dict(measure.circuit.inputs)["aux"] == "qubit"
    measure.circuit.inputs = original_wires
 
-Layers, gadgets, instructions, circuits, and codes retain object identity.
+To edit a gadget in a layer, use ``layer.gadgets[mnemonic]``. Inserting a
+gadget copies it and its circuit. Assigning ``gadget.circuit`` also copies
+the supplied circuit. Editing the original does not change the attached copy.
+
+Instruction sets, instructions, and codes remain shared.
 Instructions are mutable except for their mnemonic. A loaded gadget's
 ``implements`` is the same instruction object as its layer's declaration.
 Editing that instruction changes both views; replacing a mapping entry changes
@@ -626,7 +634,9 @@ attached to the same children.
 Copying
 -------
 
-``copy.copy`` returns a new outer object while sharing its model children.
+``copy.copy`` copies owned values: a layer's gadgets and each gadget's circuit.
+It shares instruction sets, instructions, and codes. A shallow copy of a
+protocol still shares its layers.
 ``copy.deepcopy`` detaches mutable children and preserves repeated references
 inside the new graph, including across objects copied together. Both preserve
 drafts and loaded layout history without parsing source or accessing files.
@@ -650,8 +660,9 @@ They do not copy external files or change save destinations.
 
 On Python 3.13+, use ``copy.replace(original, flags=["reject"])``. The
 ``__replace__`` protocol also works directly on older supported Python versions.
-It returns a new outer object, preserves unspecified fields and shared children,
-and accepts constructor keyword names. Unknown fields raise ``TypeError``;
+It follows the same ownership rules as construction. For example, replacing
+the codes on a layer rebinds only the new layer's gadgets. It accepts
+constructor keyword names. Unknown fields raise ``TypeError``;
 explicit ``None`` clears nullable fields. Replacement applies constructor
 guards, not protocol auditing, and does not install the result into any owner.
 There are no direct ``copy`` or ``replace`` methods on model objects.

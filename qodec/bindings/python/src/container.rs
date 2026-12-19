@@ -597,10 +597,23 @@ impl PyQodec {
 pub struct PyLayer {
     instruction_set: Py<PyInstructionSet>,
     pub(crate) codes: BTreeMap<String, Py<PyCode>>,
+    #[pyo3(get, set, name = "_gadgets")]
     pub(crate) gadgets: BTreeMap<String, Py<PyGadget>>,
 }
 
 impl PyLayer {
+    fn attach_gadgets(&mut self, py: Python<'_>, mut gadgets: BTreeMap<String, Py<PyGadget>>) -> PyResult<()> {
+        for (name, gadget) in &mut gadgets {
+            // Live mapping edits pass back all entries, including unchanged ones.
+            if !self.gadgets.get(name).is_some_and(|current| current.is(&*gadget)) {
+                *gadget = PyGadget::owned_copy(py, gadget)?;
+            }
+        }
+        self.gadgets = gadgets;
+        self.sync_gadgets(py);
+        Ok(())
+    }
+
     fn code_bindings(&self, py: Python<'_>) -> BTreeMap<String, Py<PyCode>> {
         let instruction_set = self.instruction_set.borrow(py);
         self.codes
@@ -689,16 +702,16 @@ impl PyLayer {
             None => BTreeMap::new(),
             Some(value) => extract_gadgets(py, &value)?,
         };
-        let layer = Self {
+        let mut layer = Self {
             instruction_set,
             codes: codes
                 .as_ref()
                 .map(|value| crate::collections::mapping(value)?.extract())
                 .transpose()?
                 .unwrap_or_default(),
-            gadgets: map,
+            gadgets: BTreeMap::new(),
         };
-        layer.sync_gadgets(py);
+        layer.attach_gadgets(py, map)?;
         Ok(layer)
     }
 
@@ -749,26 +762,20 @@ impl PyLayer {
     #[setter]
     fn set_gadgets(slf: &Bound<'_, Self>, value: Bound<'_, PyAny>) -> PyResult<()> {
         let gadgets = extract_gadgets(slf.py(), &value)?;
-        slf.borrow_mut().gadgets = gadgets;
-        slf.borrow().sync_gadgets(slf.py());
-        Ok(())
+        slf.borrow_mut().attach_gadgets(slf.py(), gadgets)
     }
 
     #[pyo3(name = "_copy_shell")]
-    fn copy_shell(&self, py: Python<'_>) -> Self {
-        Self {
+    fn copy_shell(&self, py: Python<'_>) -> PyResult<Self> {
+        Ok(Self {
             instruction_set: self.instruction_set.clone_ref(py),
             gadgets: self
                 .gadgets
                 .iter()
-                .map(|(key, value)| (key.clone(), value.clone_ref(py)))
-                .collect(),
-            codes: self
-                .codes
-                .iter()
-                .map(|(key, value)| (key.clone(), value.clone_ref(py)))
-                .collect(),
-        }
+                .map(|(name, gadget)| Ok((name.clone(), PyGadget::owned_copy(py, gadget)?)))
+                .collect::<PyResult<_>>()?,
+            codes: self.get_codes(py),
+        })
     }
 
     fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> bool {
