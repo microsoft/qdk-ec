@@ -1194,6 +1194,23 @@ mod tests {
             "loss_mask should stay absent when the sampler did not produce one"
         );
     }
+
+    #[test]
+    fn streamed_samples_accept_any_readouts_and_have_no_error_tags() {
+        let readouts = BitVector { size: 1, data: vec![0] };
+        let flipped = BitVector {
+            size: 1,
+            data: vec![0x80],
+        };
+        assert!(StreamedSamples.readouts_match(&readouts, &flipped));
+        assert_eq!(StreamedSamples.error_tag(0, 0), "");
+    }
+
+    #[test]
+    #[should_panic(expected = "do not support single-error iteration")]
+    fn streamed_samples_cannot_count_single_errors() {
+        let _ = StreamedSamples.count_single_error();
+    }
 }
 
 /// Placeholder sampler: streamed samples are read by the streaming client.

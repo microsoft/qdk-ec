@@ -12,7 +12,7 @@ const BUCKETS: usize = (64 - SUB_BUCKET_BITS as usize + 1) << SUB_BUCKET_BITS;
 
 /// The bucket counting `nanoseconds`.
 fn bucket(nanoseconds: u64) -> usize {
-    if nanoseconds < SUB_BUCKETS {
+    if nanoseconds >> SUB_BUCKET_BITS == 0 {
         return usize::try_from(nanoseconds).unwrap();
     }
     let exponent = nanoseconds.ilog2();
@@ -23,7 +23,7 @@ fn bucket(nanoseconds: u64) -> usize {
 /// The smallest and largest latency, in nanoseconds, counted in `bucket`.
 fn bounds(bucket: usize) -> (u64, u64) {
     let bucket = u64::try_from(bucket).unwrap();
-    if bucket < SUB_BUCKETS {
+    if bucket >> SUB_BUCKET_BITS == 0 {
         return (bucket, bucket);
     }
     let shift = bucket / SUB_BUCKETS - 1;

@@ -31,7 +31,7 @@ use crate::controller::static_controller::{StaticController, static_controller_s
 use crate::misc::bit_vector;
 use crate::misc::log_histogram::LogHistogram;
 use crate::misc::program_stream::ProgramStream;
-use crate::misc::sample_stream::{DEFAULT_READ_AHEAD_MIB, SampleStream};
+use crate::misc::sample_stream::{DEFAULT_READ_AHEAD, SampleStream};
 use crate::simulator::program_timing::gadget_timing;
 use crate::util::BitVector;
 use hashbrown::HashMap;
@@ -44,6 +44,10 @@ use tokio::sync::oneshot::Sender;
 
 /// Words of a [`DecodedReadouts`] chunk: 2^22 readouts in 512 KiB.
 const DECODED_CHUNK_WORDS: usize = 1 << 16;
+/// Chunks a [`DecodedReadouts`] holds in memory at once, 2 GiB at its chunk
+/// size: a readout arriving further ahead of the earliest one still awaited
+/// fails the shot instead of exhausting memory.
+const MAX_RESIDENT_CHUNKS: usize = 1 << 12;
 
 /// A chunk of decoded readout bits and how many of its readouts arrived.
 struct DecodedChunk {
@@ -129,6 +133,11 @@ impl DecodedReadouts {
                 .checked_sub(self.first_chunk)
                 .ok_or_else(|| format!("readout {index} arrived after its chunk was stored"))?;
             while self.resident.len() <= position {
+                if self.resident.len() == MAX_RESIDENT_CHUNKS {
+                    return Err(format!(
+                        "readout {index} arrived {MAX_RESIDENT_CHUNKS} chunks or more after an earlier readout still awaited"
+                    ));
+                }
                 let words = self
                     .recycled
                     .try_recv()
@@ -141,7 +150,8 @@ impl DecodedReadouts {
             for readout in index..end {
                 if bit_vector::get_bit(bits, u64::try_from(readout - start).unwrap()) {
                     let local = readout - chunk * chunk_bits;
-                    resident.words[local / 64] ^= 1 << (local % 64);
+                    // Each readout is recorded once into zeroed words, so adding sets its bit.
+                    resident.words[local / 64] += 1 << (local & 63);
                 }
             }
             resident.received += end - index;
@@ -181,15 +191,6 @@ impl DecodedReadouts {
     }
 }
 
-impl Drop for DecodedReadouts {
-    fn drop(&mut self) {
-        drop(self.stored.take());
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
-        }
-    }
-}
-
 /// A finished shot's decoded readouts, partly in memory and partly stored.
 pub(super) struct FinishedReadouts {
     chunk_bits: usize,
@@ -207,14 +208,14 @@ impl FinishedReadouts {
             .checked_sub(self.first_chunk)
             .and_then(|position| self.resident.get(position));
         match resident {
-            Some(Some(resident)) => Ok(resident.words[local / 64] >> (local % 64) & 1 != 0),
+            Some(Some(resident)) => Ok(resident.words[local / 64] >> (local & 63) & 1 != 0),
             Some(None) | None if chunk < self.first_chunk + self.resident.len() => {
                 let mut word = [0; 8];
                 let offset = u64::try_from(chunk * self.chunk_bits / 8 + local / 64 * 8).unwrap();
                 self.file
                     .read_exact_at(&mut word, offset)
                     .map_err(|error| format!("cannot read stored readout {index}: {error}"))?;
-                Ok(u64::from_le_bytes(word) >> (local % 64) & 1 != 0)
+                Ok(u64::from_le_bytes(word) >> (local & 63) & 1 != 0)
             }
             _ => Ok(false),
         }
@@ -281,7 +282,11 @@ impl ShotSummary {
 
 /// Peak resident memory of this process, from `/proc/self/status` on Linux.
 fn peak_rss_gib() -> Option<f64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    peak_rss_gib_in(&std::fs::read_to_string("/proc/self/status").ok()?)
+}
+
+/// The peak resident memory (`VmHWM`) in a `/proc/<pid>/status` text.
+fn peak_rss_gib_in(status: &str) -> Option<f64> {
     let kib: f64 = status
         .lines()
         .find_map(|line| line.strip_prefix("VmHWM:"))?
@@ -472,20 +477,25 @@ struct Pace {
 }
 
 /// Execute every gadget `pace.lead` before its completion and deliver its
-/// measurements at its completion; returns the gadget and measurement counts
+/// measurements at its completion, receiving each scheduled gadget from
+/// `next_delivery` as it is needed; returns the gadget and measurement counts
 /// and the latest delivery's lateness.
+///
+/// `execute_through(gadgets)` executes the program through its first `gadgets`
+/// gadgets, and `decode_through(measurements, gadgets)` delivers the
+/// measurements completing them.
 fn deliver_shot(
-    controller: &StaticController,
-    runtime: &tokio::runtime::Handle,
     samples: &mut SampleStream,
-    deliveries: &mpsc::Receiver<Delivery>,
+    mut next_delivery: impl FnMut() -> Option<Delivery>,
     schedule: &Schedule,
     pace: Pace,
+    mut execute_through: impl FnMut(usize) -> Result<(), String>,
+    mut decode_through: impl FnMut(BitVector, usize) -> Result<(), String>,
 ) -> Result<(usize, usize, u64), String> {
     let Pace { origin, lead, spin } = pace;
     let wait = |deadline: Instant| {
         if spin {
-            while Instant::now() < deadline {
+            while Instant::now().cmp(&deadline).is_lt() {
                 std::hint::spin_loop();
             }
         } else {
@@ -493,7 +503,8 @@ fn deliver_shot(
         }
     };
     // Scheduled gadgets not yet delivered, from gadget `through` on; the first
-    // `executed - through` of them were executed.
+    // `executed - through` of them were executed. Without a lead, none is
+    // executed ahead, so `executed` stays `through`.
     let mut pending: VecDeque<Delivery> = VecDeque::new();
     let mut scheduled_all = false;
     let mut through = 0;
@@ -501,28 +512,26 @@ fn deliver_shot(
     let mut measurements = 0;
     let mut max_late_ns = 0;
     let lead_ns = u64::try_from(lead.as_nanos()).unwrap_or(u64::MAX);
-    let receive = |pending: &mut VecDeque<Delivery>, scheduled_all: &mut bool| match deliveries.recv() {
-        Ok(delivery) => pending.push_back(delivery),
-        Err(_) => *scheduled_all = true,
+    let mut receive = |pending: &mut VecDeque<Delivery>, scheduled_all: &mut bool| match next_delivery() {
+        Some(delivery) => pending.push_back(delivery),
+        None => *scheduled_all = true,
     };
     loop {
         if schedule.failed.load(Ordering::Acquire) {
             return Ok((through, measurements, max_late_ns));
         }
-        while pending.len() <= executed - through && !scheduled_all && lead_ns > 0 {
-            receive(&mut pending, &mut scheduled_all);
-        }
-        if pending.is_empty() && !scheduled_all {
+        while pending.len() <= executed - through && !scheduled_all {
             receive(&mut pending, &mut scheduled_all);
         }
         let Some(first) = pending.front() else {
             break;
         };
         let completion = first.completion_ns;
+        // Without a lead, this is the first gadget, whose deadline is its completion.
         let execute = pending
             .get(executed - through)
             .map(|delivery| delivery.completion_ns.saturating_sub(lead_ns))
-            .filter(|&deadline| lead_ns > 0 && deadline < completion);
+            .filter(|&deadline| deadline < completion);
         if let Some(deadline) = execute {
             wait(origin + Duration::from_nanos(deadline));
             while pending
@@ -530,13 +539,12 @@ fn deliver_shot(
                 .is_some_and(|delivery| delivery.completion_ns.saturating_sub(lead_ns) <= deadline)
             {
                 executed += 1;
-                if pending.len() <= executed - through && !scheduled_all {
+                // Only the gadget after those executed is ever pending unexecuted.
+                if !scheduled_all {
                     receive(&mut pending, &mut scheduled_all);
                 }
             }
-            runtime
-                .block_on(controller.execute_through(executed))
-                .map_err(|status| format!("executing through gadget {executed} failed: {}", status.message()))?;
+            execute_through(executed)?;
             continue;
         }
         while !scheduled_all && pending.back().is_some_and(|delivery| delivery.completion_ns == completion) {
@@ -550,9 +558,8 @@ fn deliver_shot(
             through += 1;
         }
         executed = executed.max(through);
-        if let Some(next) = pending.front()
-            && next.completion_ns < completion
-        {
+        // Every gadget completing with this batch was taken, so the next completes at another time.
+        if pending.front().is_some_and(|next| next.completion_ns <= completion) {
             return Err("gadget completion times must be nondecreasing".into());
         }
         if pending.is_empty() && scheduled_all {
@@ -563,29 +570,23 @@ fn deliver_shot(
         wait(deadline);
         let late = u64::try_from(Instant::now().saturating_duration_since(deadline).as_nanos()).unwrap_or(u64::MAX);
         max_late_ns = max_late_ns.max(late);
-        let request = crate::coordinator::Outcomes {
-            outcomes: Some(batch),
-            ..Default::default()
-        };
-        runtime
-            .block_on(controller.decode_gadgets_through(tonic::Request::new(request), Some(through)))
-            .map_err(|status| format!("delivery through gadget {through} failed: {}", status.message()))?;
+        decode_through(batch, through)?;
     }
     samples.end_shot();
     Ok((through, measurements, max_late_ns))
 }
 
 /// Time and record each readout as it arrives, then judge the assertions.
-/// Wakes the readout thread when it parks between polls.
-struct Unpark(std::thread::Thread);
+/// Wakes the readout thread when it parks between polls, by calling its unpark.
+struct Unpark<F>(F);
 
-impl std::task::Wake for Unpark {
+impl<F: Fn() + Send + Sync + 'static> std::task::Wake for Unpark<F> {
     fn wake(self: Arc<Self>) {
-        self.0.unpark();
+        (self.0)();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.0.unpark();
+        (self.0)();
     }
 }
 
@@ -605,7 +606,8 @@ fn consume_shot(
         .map_err(|error| format!("cannot store readouts: {error}"))?;
     let mut streams = futures_util::stream::SelectAll::new();
     let mut subscribed = true;
-    let waker = std::task::Waker::from(Arc::new(Unpark(std::thread::current())));
+    let thread = std::thread::current();
+    let waker = std::task::Waker::from(Arc::new(Unpark(move || thread.unpark())));
     let mut context = std::task::Context::from_waker(&waker);
     loop {
         while subscribed {
@@ -724,7 +726,7 @@ pub async fn run(config: ReplayConfig, controller: crate::controller::Controller
             .expect("replaying samples needs the local static controller, not --simulator-use-remote-client"),
     );
     let runtime = tokio::runtime::Handle::current();
-    let result = tokio::task::spawn_blocking(move || replay(&config, &controller, &runtime))
+    let result = tokio::task::spawn_blocking(move || replay(&config, &controller, &runtime, |line| println!("{line}")))
         .await
         .map_err(|error| error.to_string())
         .and_then(|result| result);
@@ -735,10 +737,29 @@ pub async fn run(config: ReplayConfig, controller: crate::controller::Controller
     }
 }
 
+/// Scheduled gadgets the delivery thread may fall behind the schedule thread.
+const DELIVERY_BACKLOG: usize = 65_536;
+/// How long after its start a shot's program time begins.
+const SHOT_START_DELAY: Duration = Duration::from_millis(20);
+
+/// The instant a shot starting now begins its program time.
+fn shot_origin() -> Instant {
+    Instant::now() + SHOT_START_DELAY
+}
+
+/// `nanoseconds` in units of `unit` nanoseconds.
+#[allow(clippy::cast_precision_loss)]
+fn nanoseconds_in(nanoseconds: u64, unit: f64) -> f64 {
+    nanoseconds as f64 / unit
+}
+
+/// Replay the configured shots, passing each shot's JSON line to `report`;
+/// returns the aggregate of the measured shots.
 fn replay(
     config: &ReplayConfig,
     controller: &Arc<StaticController>,
     runtime: &tokio::runtime::Handle,
+    mut report: impl FnMut(&serde_json::Value),
 ) -> Result<serde_json::Value, String> {
     let program = config
         .program
@@ -747,7 +768,7 @@ fn replay(
     let placement = Placement::new(config.cpus.clone());
     // This thread stays unpinned: threads the controller starts while it
     // resets a shot inherit its affinity.
-    let mut samples = SampleStream::open(&config.samples, DEFAULT_READ_AHEAD_MIB << 20, placement.readers.clone())?;
+    let mut samples = SampleStream::open(&config.samples, DEFAULT_READ_AHEAD, placement.readers.clone())?;
     let lead = config.lead;
     let started = Instant::now();
     let mut series = config
@@ -774,8 +795,8 @@ fn replay(
             .block_on(controller.subscribe_readouts())
             .map_err(|status| status.message().to_string())?;
         let schedule = Schedule::new(config.schedule_window);
-        let (delivery_sender, deliveries) = mpsc::sync_channel(1 << 16);
-        let origin = Instant::now() + Duration::from_millis(20);
+        let (delivery_sender, deliveries) = mpsc::sync_channel(DELIVERY_BACKLOG);
+        let origin = shot_origin();
         let (summary, delivered) = std::thread::scope(|scope| {
             let (schedule, samples, placement) = (&schedule, &mut samples, &placement);
             let series = series.as_mut().map(|series| (series, shot));
@@ -793,8 +814,31 @@ fn replay(
                     lead,
                     spin: placement.dedicated,
                 };
-                let result = bind(placement.delivery.as_deref())
-                    .and_then(|()| deliver_shot(controller, runtime, samples, &deliveries, schedule, pace));
+                let execute_through = |gadgets| {
+                    runtime
+                        .block_on(controller.execute_through(gadgets))
+                        .map_err(|status| format!("executing through gadget {gadgets} failed: {}", status.message()))
+                };
+                let decode_through = |batch, through| {
+                    let request = crate::coordinator::Outcomes {
+                        outcomes: Some(batch),
+                        ..Default::default()
+                    };
+                    runtime
+                        .block_on(controller.decode_gadgets_through(tonic::Request::new(request), Some(through)))
+                        .map(drop)
+                        .map_err(|status| format!("delivery through gadget {through} failed: {}", status.message()))
+                };
+                let result = bind(placement.delivery.as_deref()).and_then(|()| {
+                    deliver_shot(
+                        samples,
+                        || deliveries.recv().ok(),
+                        schedule,
+                        pace,
+                        execute_through,
+                        decode_through,
+                    )
+                });
                 if let Err(error) = &result {
                     schedule.fail(error.clone());
                 }
@@ -830,16 +874,13 @@ fn replay(
         let (gadgets, measurements, max_late_ns) = delivered??;
         summary.gadgets = gadgets;
         summary.measurements = measurements;
-        #[allow(clippy::cast_precision_loss)]
-        {
-            summary.max_late_input_us = max_late_ns as f64 / 1e3;
-            summary.scheduled_seconds = schedule.final_completion_ns.load(Ordering::Acquire) as f64 / 1e9;
-        }
+        summary.max_late_input_us = nanoseconds_in(max_late_ns, 1e3);
+        summary.scheduled_seconds = nanoseconds_in(schedule.final_completion_ns.load(Ordering::Acquire), 1e9);
         let mut line = summary.to_json();
         line["shot"] = serde_json::json!(shot);
         line["warmup"] = serde_json::json!(shot < config.warmup_shots);
         line["peak_rss_gib"] = serde_json::json!(peak_rss_gib());
-        println!("{line}");
+        report(&line);
         failed += usize::from(summary.failed_assertions > 0);
         summaries.push(summary);
     }

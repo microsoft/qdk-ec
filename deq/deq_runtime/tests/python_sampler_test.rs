@@ -260,3 +260,31 @@ class Sampler:
     let _sampler = PythonSampler::new(TEST_CIRCUIT, &config, 99, 3, 2);
     drop(file);
 }
+
+#[test]
+fn the_builtin_b8_sampler_replays_packed_shots_after_skipping() {
+    let mut file = tempfile::Builder::new().suffix(".b8").tempfile().expect("create tempfile");
+    file.write_all(&[0x01, 0x00, 0x81, 0x05]).expect("write tempfile");
+    let config = PythonSamplerConfig {
+        sampler: "@b8_sampler".to_string(),
+        name: "Sampler".to_string(),
+        py_config: Some(serde_json::json!({"path": file.path().to_string_lossy()})),
+    };
+    let sampler = PythonSampler::new("", &config, 0, 1, 11);
+    let sample = sampler.sample(&mut DeterministicRng::seed_from_u64(0));
+    assert_eq!(
+        bit_vector::unpack_bits(&sample.measurements.data, sample.measurements.size),
+        vec![true, false, false, false, false, false, false, true, true, false, true]
+    );
+}
+
+#[test]
+#[should_panic(expected = "Known builtins: @qdk_sampler, @b8_sampler")]
+fn unknown_builtin_samplers_list_the_known_ones() {
+    let config = PythonSamplerConfig {
+        sampler: "@missing_sampler".to_string(),
+        name: "Sampler".to_string(),
+        py_config: None,
+    };
+    let _ = PythonSampler::new("", &config, 0, 0, 1);
+}
