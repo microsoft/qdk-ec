@@ -559,6 +559,13 @@ mod tests {
                 if measured {
                     assert!(origin.elapsed() >= Duration::from_millis(if terminal_measured { 20 } else { 10 }));
                 }
+                let last_measured_completion = match (measured, terminal_measured) {
+                    (false, _) => 0.0,
+                    (true, false) => 0.01,
+                    (true, true) => 0.02,
+                };
+                assert!(client.last_latency_secs > 0.0);
+                assert!(client.last_latency_secs <= origin.elapsed().as_secs_f64() - last_measured_completion + 1e-6);
                 client.reset().await.unwrap();
             }
             client.instruction_completions = vec![Duration::from_secs(1), Duration::from_secs(2)];

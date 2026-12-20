@@ -403,8 +403,10 @@ def test_degenerate_generators_share_canonical_error_indices() -> None:
         for line in rendered.splitlines()
         if line.lstrip().startswith("LOSS(0.1)")
     ]
-    assert "CE4 CE5" in source_losses[3]
-    assert "CE4 CE5" in source_losses[4]
+    # L0 and L2 re-randomize qubit 0 before different CX gates, yet both
+    # insertions project onto the same footprint and share one error row.
+    assert "CE2" in source_losses[0]
+    assert "CE2" in source_losses[2]
 
 
 def test_multi_target_gates_and_swap_round_trip() -> None:

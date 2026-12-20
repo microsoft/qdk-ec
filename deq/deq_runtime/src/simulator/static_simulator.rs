@@ -99,17 +99,23 @@ fn default_schedule_window() -> usize {
 }
 
 impl StaticSimulatorConfig {
-    /// Check the registration lead, that replay settings come with
-    /// `samples_filepath`, and that replay settings are consistent.
-    fn validate_replay(&self) -> Result<(), &'static str> {
+    /// Check that a registration lead comes with strict timing and is a valid duration.
+    fn validate_registration_timing(&self) -> Result<(), &'static str> {
         if let Some(lead) = self.registration_lead_seconds {
             if !self.common.strict_timing {
                 return Err("registration_lead_seconds requires strict_timing");
             }
-            if lead < 0.0 || std::time::Duration::try_from_secs_f64(lead).is_err() {
+            if std::time::Duration::try_from_secs_f64(lead).is_err() {
                 return Err("registration_lead_seconds must be finite and nonnegative");
             }
         }
+        Ok(())
+    }
+
+    /// Check the registration lead, that replay settings come with
+    /// `samples_filepath`, and that replay settings are consistent.
+    fn validate_replay(&self) -> Result<(), &'static str> {
+        self.validate_registration_timing()?;
         if self.latency_series_readouts == 0 {
             return Err("latency_series_readouts must be positive");
         }
@@ -466,7 +472,7 @@ impl DecoderClient for StaticDecoderClient {
             return Err("schedule does not consume every sample measurement".into());
         }
         let timer = crate::misc::deadline::DeadlineTimer::new()?;
-        if self.schedule.first().is_some_and(|batch| batch.completion > Duration::ZERO) {
+        if self.schedule.first().is_some_and(|batch| !batch.completion.is_zero()) {
             self.deliver(sample, 0, 0, Some(0)).await?;
         }
         let mut previous = 0;

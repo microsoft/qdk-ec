@@ -115,7 +115,7 @@ impl DeadlineTimer {
         receiver
             .await
             .map_err(|_| io::Error::other("input deadline worker stopped"))?;
-        while Instant::now() < deadline {
+        while !deadline.saturating_duration_since(Instant::now()).is_zero() {
             tokio::task::yield_now().await;
         }
         Ok(())

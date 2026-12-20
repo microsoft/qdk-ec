@@ -375,6 +375,197 @@ async fn a_registration_lead_executes_each_gadget_before_its_delivery() {
     }
 }
 
+#[tokio::test]
+async fn registration_leads_execute_batches_at_their_due_times() {
+    let block = Duration::from_millis(200);
+    for (lead, executed_early) in [(Duration::ZERO, 0), (block, 1), (block * 2, 2)] {
+        let (mut client, mock) = local_client(true, block).await;
+        client.lead = lead;
+        let start = Instant::now();
+        let decoding = tokio::spawn(async move { client.decode_at(&sample(true), start).await });
+        tokio::time::sleep_until((start + block / 2).into()).await;
+        assert_eq!(mock.state.read().await.gadgets.len(), executed_early, "lead {lead:?}");
+        decoding.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn remote_delivery_executes_leading_gadgets_without_measurements_when_the_shot_starts() {
+    let library = bin::Library {
+        gadget_types: vec![
+            bin::GadgetType {
+                gtype: 1,
+                ..Default::default()
+            },
+            bin::GadgetType {
+                gtype: 2,
+                measurements: vec![bin::gadget_type::Measurement::default()],
+                ..Default::default()
+            },
+        ],
+        program: (1..=2)
+            .map(|gid| bin::Instruction {
+                create: Some(bin::instruction::Create::Gadget(bin::Gadget {
+                    gid,
+                    gtype: gid,
+                    ..Default::default()
+                })),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), library.encode_to_vec()).unwrap();
+    let controller = Arc::new(StaticController::new(serde_json::json!({"filepath": file.path()})));
+    let mock = MockCoordinator::new();
+    controller
+        .start(CoordinatorClient::Local(DynCoordinator::Mock(Arc::clone(&mock))))
+        .await;
+    let incoming = tonic::transport::server::TcpIncoming::bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{}", incoming.local_addr().unwrap())).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let service =
+        crate::controller::static_controller::static_controller_server::StaticControllerServer::from_arc(controller);
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming_shutdown(incoming, async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let delivery = Duration::from_millis(200);
+    let mut client = StaticDecoderClient {
+        client: ControllerClient::remote(endpoint).static_controller().await.unwrap(),
+        schedule: vec![DeliveryBatch {
+            cumulative_count: 1,
+            completion: delivery,
+            completed_gadgets: None,
+        }],
+        lead: Duration::ZERO,
+        last_latency_secs: 0.0,
+    };
+    let start = Instant::now();
+    let decoding = tokio::spawn(async move { client.decode_at(&sample(true), start).await });
+    tokio::time::sleep_until((start + delivery / 2).into()).await;
+    assert_eq!(mock.state.read().await.gadgets.len(), 1);
+    decoding.await.unwrap().unwrap();
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn timed_delivery_slices_measurements_and_loss_flags_per_batch() {
+    use crate::controller::static_controller::{BatchReadouts, static_controller_server};
+    use tonic::{Request, Response, Status};
+
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<std::sync::Mutex<Vec<coordinator::Outcomes>>>);
+
+    #[tonic::async_trait]
+    impl static_controller_server::StaticController for Recorder {
+        async fn decode(&self, _: Request<coordinator::Outcomes>) -> Result<Response<coordinator::Readouts>, Status> {
+            Err(Status::unimplemented("test requires per-gadget readouts"))
+        }
+
+        async fn decode_gadgets(&self, request: Request<coordinator::Outcomes>) -> Result<Response<BatchReadouts>, Status> {
+            self.0.lock().unwrap().push(request.into_inner());
+            Ok(Response::new(BatchReadouts::default()))
+        }
+
+        async fn reset(&self, _: Request<()>) -> Result<Response<()>, Status> {
+            Ok(Response::new(()))
+        }
+    }
+
+    let recorder = Recorder::default();
+    let incoming = tonic::transport::server::TcpIncoming::bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{}", incoming.local_addr().unwrap())).unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let service = static_controller_server::StaticControllerServer::new(recorder.clone());
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(service)
+            .serve_with_incoming_shutdown(incoming, async {
+                let _ = stopped.await;
+            })
+            .await
+            .unwrap();
+    });
+    let mut client = StaticDecoderClient {
+        client: ControllerClient::remote(endpoint).static_controller().await.unwrap(),
+        schedule: [(1, Duration::ZERO), (3, Duration::from_millis(1))]
+            .into_iter()
+            .map(|(cumulative_count, completion)| DeliveryBatch {
+                cumulative_count,
+                completion,
+                completed_gadgets: None,
+            })
+            .collect(),
+        lead: Duration::ZERO,
+        last_latency_secs: 0.0,
+    };
+    let measurements = BitVector {
+        size: 3,
+        data: vec![0b011],
+    };
+    let loss_mask = BitVector {
+        size: 3,
+        data: vec![0b110],
+    };
+    let lossy = ErrorSet {
+        measurements: measurements.clone(),
+        loss_mask: Some(loss_mask.clone()),
+        errors: vec![],
+    };
+    client.decode(&lossy).await.unwrap();
+    let slice = crate::misc::bit_vector::slice;
+    assert_eq!(
+        recorder
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|outcomes| (outcomes.outcomes.clone(), outcomes.loss_mask.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            (Some(slice(&measurements, 0, 1)), Some(slice(&loss_mask, 0, 1))),
+            (Some(slice(&measurements, 1, 2)), Some(slice(&loss_mask, 1, 2))),
+        ],
+    );
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[test]
+fn registration_leads_need_strict_timing_and_a_valid_duration() {
+    let config = |lead: f64, strict_timing: bool| -> StaticSimulatorConfig {
+        let mut config: StaticSimulatorConfig = serde_json::from_value(serde_json::json!({
+            "filepath": "circuit.stim",
+            "strict_timing": strict_timing,
+        }))
+        .unwrap();
+        config.registration_lead_seconds = Some(lead);
+        config
+    };
+    assert!(config(0.0, true).validate_registration_timing().is_ok());
+    assert!(config(0.14, true).validate_registration_timing().is_ok());
+    assert_eq!(
+        config(0.14, false).validate_registration_timing(),
+        Err("registration_lead_seconds requires strict_timing")
+    );
+    for invalid in [-1.0, f64::NAN, f64::INFINITY, 1e300] {
+        assert_eq!(
+            config(invalid, true).validate_registration_timing(),
+            Err("registration_lead_seconds must be finite and nonnegative")
+        );
+    }
+    let mut unset = config(0.0, false);
+    unset.registration_lead_seconds = None;
+    assert!(unset.validate_registration_timing().is_ok());
+}
+
 #[test]
 fn replay_schedule_windows_must_be_powers_of_two() {
     let config = |window: usize| -> StaticSimulatorConfig {
