@@ -1,6 +1,9 @@
 include!("proto/deq.jit.rs");
 include!("proto/deq.jit.fields.rs");
 
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod benchmark;
 pub mod jit_compiler;
 pub mod loss_compiler;
 pub mod sampler;

@@ -796,6 +796,67 @@ possible type definitions.
 
 ---
 
+## Measuring JIT Scalability
+
+The compiler should keep up as a logical circuit grows, not merely produce the
+right models for a small example. An optional
+[Rust benchmark](../examples/jit-basics/README.md) measures the production
+JIT compilation path on connected surface-code lattice-surgery circuits.
+Use it occasionally after substantial compiler changes, rather than treating
+machine-dependent timing as a test to run on every edit.
+
+### Workload
+
+The fixtures use distance-7 surface codes, a circuit-noise parameter of
+`p=0.003`, and brickwall CNOT layers implemented with ZZ/XX surgery, ancilla
+readout, and conditional Paulis. Width counts data patches. The large fixture
+contains **200 data patches, 100 layers, and 110,150 runtime gadgets**; it is
+one connected circuit, not independent copies of a small program.
+
+**This measures online compilation from a precompiled `.deq.jit` library, not
+compilation of each physical circuit from scratch.** Gadget-type checks,
+propagation information, and noise-derived error hypotheses are already present
+in the fixture. The timed compiler resolves their instance-specific connections
+and check bindings; it does not repeat the physical-circuit analysis for each
+gadget instance.
+
+The large program uses only **eight of the library's 22 declared gadget types**.
+It contains 40,100 seven-round `Syndrome` instances and 29,850 zero-measurement
+conditional-Pauli wrappers. `PrepareXNonFT` prepares each surgery ancilla in
+one SE round, scheduled to overlap preceding work. The initial data preparation
+and idle blocks still use d rounds. Instance counts therefore represent gadgets
+of different costs, not equally expensive seven-round compilations.
+
+The [recorded baseline](../examples/jit-basics/results/jit_compiler_baseline.md)
+from December 2, 2026 used 24 compiler threads on an Intel Core Ultra 9 285K,
+with an optimized build and `-C target-cpu=native`:
+
+| Width | CNOT layers | Runtime gadgets | Cached mean | Uncached mean |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 2 | 47 | 13.1 ms | 51.7 ms |
+| 200 | 100 | 110,150 | 5.22 s | 121.8 s |
+
+Both start from a fresh compiler. **Cached** reuses an error-model template
+whenever a gadget type appears again in the same context; **uncached** rebuilds
+every one. Repetition is what makes large programs cheap: caching makes the
+W=200 program 23 times faster, or 17 ms per d-round epoch. These are
+measurements on one machine, not a guarantee on another.
+
+### What the numbers mean
+
+Timing includes instruction/check compilation, resolution of every deferred
+error-model future, asynchronous scheduling, and incremental retirement of
+compiler state. Each pass verifies the expected gadget, check, and error counts
+and that no completed gadget state remains.
+
+Fixture loading, library registration, and input preparation are outside the
+timer. There is **no controller, window coordinator, decoder, physical sampling,
+or intentional input delay** in this benchmark. It measures compilation
+throughput, not logical-readout latency.
+
+
+---
+
 ## Summary
 
 The deq-JIT compiler bridges offline gadget analysis and online circuit execution:
