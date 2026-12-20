@@ -344,6 +344,36 @@ def test_annotate_preserves_explicit_errors_without_loss() -> None:
     )
 
 
+def test_annotate_preserves_exclusive_error_links() -> None:
+    qfile = parse("""
+        CODE RepetitionCode [[3,1,1]] {
+            LOGICAL X0*X1*X2 Z0
+            STABILIZER Z0*Z1 Z1*Z2
+        }
+        GADGET Syndrome {
+            INPUT RepetitionCode 0 2 4
+            PAULI_CHANNEL_1(0.01, 0.02, 0.03) 0 2
+            R 1 3
+            CX 0 1 2 3
+            CX 2 1 4 3
+            E(0.01) X1 X3
+            ELSE_CORRELATED_ERROR(0.02) X3
+            M 1 3
+            OUTPUT RepetitionCode 0 2 4
+        }
+        """)
+    def untagged(errors):
+        for error in errors:
+            error.base.ClearField("tag")
+        return [error.SerializeToString() for error in errors]
+
+    original = build_jit_library(qfile).gadget_types[0].errors
+    linked = [error for error in original if "co" in error.base.metadata]
+    assert len(linked) > 2
+    round_trip = build_jit_library(parse(annotate(qfile))).gadget_types[0].errors
+    assert untagged(round_trip) == untagged(original)
+
+
 # ---------------------------------------------------------------------------
 # READOUT propagation comments
 # ---------------------------------------------------------------------------
