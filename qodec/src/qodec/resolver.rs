@@ -19,6 +19,7 @@ use crate::Sourced;
 use crate::Wire;
 use crate::WireSpec;
 use crate::resolved::{self, Layer};
+use crate::wires::{self, WidthError};
 use crate::{LayerSpec, Manifest};
 use crate::{ParityEquation, ReadoutsList};
 
@@ -164,28 +165,54 @@ fn build_one_gadget(
             instruction_set: edge.source.name.clone(),
         })?;
 
-    let (circuit, inputs, outputs) = resolve_realization_for_gadget(
-        gadget,
-        &instruction,
-        edge.layer_codes,
-        edge.target,
-        artifacts.codes_by_path,
+    let circuit = &gadget.circuit;
+    let source = circuit
+        .source
+        .resolve(gadget_path, artifacts.source_files, "circuit source")?;
+    let boundary = |side| CodeBindings {
+        side,
         gadget_path,
-        artifacts.source_files,
-    )
-    .map_err(invalid)?;
-    let readouts = resolve_gadget_readouts(gadget_path, gadget, artifacts.readout_lists).map_err(invalid)?;
+        layer_codes: edge.layer_codes,
+        codes: artifacts.codes_by_path,
+        target_instruction_set: edge.target,
+    };
+    let (inputs, input_wires) = boundary("in")
+        .resolve(&instruction.inputs, gadget.inputs.as_deref(), circuit.inputs.as_deref())
+        .map_err(invalid)?;
+    let (outputs, output_wires) = boundary("out")
+        .resolve(
+            &instruction.outputs,
+            gadget.outputs.as_deref(),
+            circuit.outputs.as_deref(),
+        )
+        .map_err(invalid)?;
+    let readouts = gadget
+        .readouts
+        .resolve(gadget_path, artifacts.readout_lists, "readouts")?;
     let readouts = crate::Readout::resolve_list(readouts, instruction.observe_count());
-    let checks = resolve_gadget_checks(gadget_path, gadget, artifacts.check_lists)
-        .map_err(invalid)?
-        .to_vec();
+    let checks = gadget.checks.resolve(gadget_path, artifacts.check_lists, "checks")?;
     Ok(resolved::Gadget {
         implements: instruction,
-        circuit,
+        circuit: resolved::Circuit {
+            instruction_set: Arc::clone(edge.target),
+            source: source.clone(),
+            format: circuit
+                .format
+                .as_deref()
+                .or_else(|| {
+                    circuit
+                        .source
+                        .path()
+                        .and_then(super::parsers::ParserRegistry::format_for_path)
+                })
+                .map(str::to_owned),
+            inputs: input_wires,
+            outputs: output_wires,
+        },
         inputs,
         outputs,
         parameter_bindings: gadget.parameter_bindings.clone(),
-        checks,
+        checks: checks.clone(),
         readouts,
         frames: gadget.frames.clone(),
         metadata: gadget.metadata.clone(),
@@ -240,80 +267,22 @@ impl LoweringEdge<'_> {
     }
 }
 
-fn resolve_gadget_readouts<'a>(
-    gadget_path: &Path,
-    gadget: &'a GadgetSpec,
-    readout_lists: &'a BTreeMap<PathBuf, ReadoutsList>,
-) -> Result<&'a ReadoutsList, String> {
-    match &gadget.readouts {
-        Sourced::Inline(list) => Ok(list),
-        Sourced::File { path } => {
-            let resolved = resolve_relative(gadget_path, path);
-            readout_lists
-                .get(&resolved)
-                .ok_or_else(|| format!("readouts reference {} not found", resolved.display()))
+impl<T> Sourced<T> {
+    fn resolve<'a>(&'a self, owner: &Path, files: &'a BTreeMap<PathBuf, T>, kind: &str) -> Result<&'a T, LoadError> {
+        match self {
+            Self::Inline(value) => Ok(value),
+            Self::File { path } => {
+                let resolved = resolve_relative(owner, path);
+                files.get(&resolved).ok_or_else(|| LoadError::InvalidGadget {
+                    gadget: owner.to_path_buf(),
+                    error: format!("{kind} reference {} not found", resolved.display()),
+                })
+            }
         }
     }
 }
 
-/// Resolved circuit and operand code lists for one gadget.
-type ResolvedRealizationFields = (resolved::Circuit, Vec<Arc<Code>>, Vec<Arc<Code>>);
-
-fn resolve_realization_for_gadget(
-    gadget: &GadgetSpec,
-    instruction: &crate::Instruction,
-    layer_codes: &BTreeMap<String, String>,
-    target_instruction_set: &Arc<InstructionSet>,
-    codes: &BTreeMap<PathBuf, Arc<Code>>,
-    gadget_path: &Path,
-    source_files: &BTreeMap<PathBuf, String>,
-) -> Result<ResolvedRealizationFields, String> {
-    let source = match &gadget.circuit.source {
-        Sourced::Inline(text) => text.clone(),
-        Sourced::File { path } => {
-            let resolved_path = resolve_relative(gadget_path, path);
-            source_files
-                .get(&resolved_path)
-                .cloned()
-                .ok_or_else(|| format!("circuit source {} was not loaded", resolved_path.display()))?
-        }
-    };
-
-    let bindings = CodeBindings {
-        side: "in",
-        gadget_path,
-        layer_codes,
-        codes,
-        target_instruction_set,
-    };
-    let inputs = bindings.operand_codes(&instruction.inputs, gadget.inputs.as_deref())?;
-    let circuit_inputs = bindings.circuit_wires(gadget.circuit.inputs.as_deref(), &inputs)?;
-    let out_bindings = CodeBindings {
-        side: "out",
-        ..bindings
-    };
-    let outputs = out_bindings.operand_codes(&instruction.outputs, gadget.outputs.as_deref())?;
-    let circuit_outputs = out_bindings.circuit_wires(gadget.circuit.outputs.as_deref(), &outputs)?;
-
-    let resolved_circuit = resolved::Circuit {
-        instruction_set: Arc::clone(target_instruction_set),
-        source,
-        format: gadget.circuit.format.clone().or_else(|| {
-            gadget
-                .circuit
-                .source
-                .path()
-                .and_then(super::parsers::ParserRegistry::format_for_path)
-                .map(str::to_owned)
-        }),
-        inputs: circuit_inputs,
-        outputs: circuit_outputs,
-    };
-    Ok((resolved_circuit, inputs, outputs))
-}
-
 /// One side of one gadget boundary, with everything needed to bind its codes and wires.
-#[derive(Clone, Copy)]
 struct CodeBindings<'a> {
     side: &'a str,
     gadget_path: &'a Path,
@@ -323,11 +292,12 @@ struct CodeBindings<'a> {
 }
 
 impl CodeBindings<'_> {
-    fn operand_codes(
+    fn resolve(
         &self,
         operands: &[crate::BlockOperand],
         declared: Option<&[String]>,
-    ) -> Result<Vec<Arc<Code>>, String> {
+        wires: Option<&[WireSpec]>,
+    ) -> Result<(Vec<Arc<Code>>, Vec<Wire>), String> {
         if let Some(paths) = declared
             && paths.len() != operands.len()
         {
@@ -338,14 +308,21 @@ impl CodeBindings<'_> {
                 operands.len()
             ));
         }
-        operands
+        let codes = operands
             .iter()
             .enumerate()
-            .map(|(entry, operand)| self.resolve(entry, &operand.block, declared.map(|paths| paths[entry].as_str())))
-            .collect()
+            .map(|(entry, operand)| {
+                self.operand_code(entry, &operand.block, declared.map(|paths| paths[entry].as_str()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let wires = match wires {
+            Some(entries) => self.declared_wires(entries)?,
+            None => self.default_wires(&codes)?,
+        };
+        Ok((codes, wires))
     }
 
-    fn resolve(&self, entry: usize, block_type: &str, declared: Option<&str>) -> Result<Arc<Code>, String> {
+    fn operand_code(&self, entry: usize, block_type: &str, declared: Option<&str>) -> Result<Arc<Code>, String> {
         let side = self.side;
         let code_path = self.layer_codes.get(block_type).ok_or_else(|| {
             format!(
@@ -373,13 +350,6 @@ impl CodeBindings<'_> {
         Ok(Arc::clone(code))
     }
 
-    fn circuit_wires(&self, declared: Option<&[WireSpec]>, operand_codes: &[Arc<Code>]) -> Result<Vec<Wire>, String> {
-        match declared {
-            Some(entries) => self.declared_wires(entries),
-            None => self.default_wires(operand_codes),
-        }
-    }
-
     fn declared_wires(&self, entries: &[WireSpec]) -> Result<Vec<Wire>, String> {
         let side = self.side;
         let sole_block_type = match self.target_instruction_set.blocks.as_slice() {
@@ -397,12 +367,7 @@ impl CodeBindings<'_> {
                     self.target_instruction_set.blocks.len()
                 )
             })?;
-            if !self
-                .target_instruction_set
-                .blocks
-                .iter()
-                .any(|block| block.name == block_type)
-            {
+            if !self.target_instruction_set.declares_block(block_type) {
                 return Err(format!(
                     "circuit `{side}` wire '{}' uses undeclared circuit block type '{block_type}'",
                     wire.label
@@ -429,55 +394,21 @@ impl CodeBindings<'_> {
                 self.target_instruction_set.blocks.len()
             ));
         };
-        if sole.encodes == 0 {
-            return Err(format!(
+        let widths = operand_codes.iter().map(|code| code.physical_qubit_count());
+        let count = wires::count(sole, widths).map_err(|error| match error {
+            WidthError::ZeroBlockWidth => format!(
                 "circuit `{side}` wires are elided, and block type '{}' encodes 0 qubits",
                 sole.name
-            ));
-        }
-        let mut total_blocks = 0usize;
-        for (entry, code) in operand_codes.iter().enumerate() {
-            let width = code.physical_qubit_count();
-            if !width.is_multiple_of(sole.encodes) {
-                return Err(format!(
-                    "circuit `{side}` wires are elided, and `{side}` operand {entry} code '{}' uses {width} qubits, \
-                     which is not a multiple of block '{}' width ({})",
-                    code.name, sole.name, sole.encodes
-                ));
-            }
-            let blocks = width / sole.encodes;
-            total_blocks = total_blocks
-                .checked_add(blocks)
-                .ok_or_else(|| format!("circuit `{side}` wires: default wire index range overflows"))?;
-        }
-        let mut wires = Vec::new();
-        wires.try_reserve(total_blocks).map_err(|error| {
-            format!("circuit `{side}` wires: cannot allocate {total_blocks} default wires: {error}")
+            ),
+            WidthError::PartialBlock { operand, width } => format!(
+                "circuit `{side}` wires are elided, and `{side}` operand {operand} code '{}' uses {width} qubits, \
+                 which is not a multiple of block '{}' width ({})",
+                operand_codes[operand].name, sole.name, sole.encodes
+            ),
+            WidthError::Overflow => format!("circuit `{side}` wires: default wire index range overflows"),
         })?;
-        for index in 0..total_blocks {
-            wires.push(Wire {
-                label: index.to_string(),
-                block: sole.name.clone(),
-            });
-        }
-        Ok(wires)
-    }
-}
-
-fn resolve_gadget_checks<'a>(
-    gadget_path: &Path,
-    gadget: &'a GadgetSpec,
-    check_lists: &'a BTreeMap<PathBuf, Vec<ParityEquation>>,
-) -> Result<&'a [ParityEquation], String> {
-    match &gadget.checks {
-        Sourced::Inline(list) => Ok(list.as_slice()),
-        Sourced::File { path } => {
-            let resolved = resolve_relative(gadget_path, path);
-            check_lists
-                .get(&resolved)
-                .map(Vec::as_slice)
-                .ok_or_else(|| format!("checks reference {} not found", resolved.display()))
-        }
+        wires::sequential(sole, count)
+            .map_err(|error| format!("circuit `{side}` wires: cannot allocate {count} default wires: {error}"))
     }
 }
 

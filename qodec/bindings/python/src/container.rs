@@ -440,9 +440,9 @@ impl PyQodec {
     fn get_codes(&self, py: Python<'_>) -> BTreeMap<String, Py<PyCode>> {
         let mut codes: BTreeMap<String, Py<PyCode>> = BTreeMap::new();
         for layer in &self.layers {
-            for code in layer.borrow(py).code_bindings(py).into_values() {
+            for (_, code) in layer.borrow(py).code_bindings(py) {
                 let name = code.borrow(py).inner.name.clone();
-                codes.entry(name).or_insert(code);
+                codes.entry(name).or_insert_with(|| code.clone_ref(py));
             }
         }
         codes
@@ -475,7 +475,11 @@ impl PyQodec {
             .collect();
         if let Some(last) = layers.last_mut() {
             let instruction_set = last.borrow(py).instruction_set.clone_ref(py);
-            let codes = last.borrow(py).code_bindings(py);
+            let codes = last
+                .borrow(py)
+                .code_bindings(py)
+                .map(|(block, code)| (block.clone(), code.clone_ref(py)))
+                .collect();
             *last = Py::new(
                 py,
                 PyLayer {
@@ -574,18 +578,9 @@ impl PyQodec {
             }
         }
 
-        let mut code_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for layer in &self.layers {
-            for code in layer.borrow(py).code_bindings(py).into_values() {
-                code_names.insert(code.borrow(py).inner.name.clone());
-            }
-        }
+        let code_names: Vec<_> = self.get_codes(py).into_keys().collect();
         if !code_names.is_empty() {
-            let _ = writeln!(
-                out,
-                "  Codes: {}",
-                code_names.into_iter().collect::<Vec<_>>().join(", "),
-            );
+            let _ = writeln!(out, "  Codes: {}", code_names.join(", "));
         }
 
         // Drop trailing newline
@@ -614,18 +609,16 @@ impl PyLayer {
         Ok(())
     }
 
-    fn code_bindings(&self, py: Python<'_>) -> BTreeMap<String, Py<PyCode>> {
+    fn code_bindings<'py>(&'py self, py: Python<'py>) -> impl Iterator<Item = (&'py String, &'py Py<PyCode>)> {
         let instruction_set = self.instruction_set.borrow(py);
         self.codes
             .iter()
-            .filter(|(block, _)| instruction_set.blocks.iter().any(|declared| &declared.name == *block))
-            .map(|(block, code)| (block.clone(), code.clone_ref(py)))
-            .collect()
+            .filter(move |(block, _)| instruction_set.blocks.iter().any(|declared| &declared.name == *block))
     }
 
     /// Bind each side as a whole so a missing code never shifts operand positions.
     fn sync_gadgets(&self, py: Python<'_>) {
-        let bindings = self.code_bindings(py);
+        let bindings: BTreeMap<_, _> = self.code_bindings(py).collect();
         let bind = |operands: &[qodec::BlockOperand]| {
             operands
                 .iter()
@@ -634,13 +627,10 @@ impl PyLayer {
                 .unwrap_or_default()
         };
         for gadget in self.gadgets.values() {
-            let mut gadget = gadget.borrow_mut(py);
+            let gadget = &mut *gadget.borrow_mut(py);
             let instruction = gadget.implements.borrow(py);
-            let inputs = bind(&instruction.inner.inputs);
-            let outputs = bind(&instruction.inner.outputs);
-            drop(instruction);
-            gadget.inputs = inputs;
-            gadget.outputs = outputs;
+            gadget.inputs = bind(&instruction.inner.inputs);
+            gadget.outputs = bind(&instruction.inner.outputs);
             gadget.infer_missing_wires(py);
         }
     }
@@ -648,10 +638,6 @@ impl PyLayer {
     /// Materialize a `qodec::Layer` snapshot.
     pub fn to_resolved(&self, py: Python<'_>) -> qodec::Layer {
         let instruction_set = self.instruction_set.borrow(py).to_arc(py);
-        let mut gadgets = BTreeMap::new();
-        for (name, gadget) in &self.gadgets {
-            gadgets.insert(name.clone(), gadget.borrow(py).to_resolved(py));
-        }
         qodec::Layer {
             instruction_set,
             codes: self
@@ -659,7 +645,11 @@ impl PyLayer {
                 .iter()
                 .map(|(block, code)| (block.clone(), code.borrow(py).to_arc()))
                 .collect(),
-            gadgets,
+            gadgets: self
+                .gadgets
+                .iter()
+                .map(|(name, gadget)| (name.clone(), gadget.borrow(py).to_resolved(py)))
+                .collect(),
         }
     }
 
@@ -668,16 +658,13 @@ impl PyLayer {
     /// by `PyQodec`.
     pub(crate) fn struct_eq(&self, other: &PyLayer, py: Python<'_>) -> bool {
         self.instruction_set.borrow(py).to_inner(py) == other.instruction_set.borrow(py).to_inner(py)
-            && {
-                let codes = self.code_bindings(py);
-                let other_codes = other.code_bindings(py);
-                codes.len() == other_codes.len()
-                    && codes.iter().all(|(block, code)| {
-                        other_codes
-                            .get(block)
-                            .is_some_and(|other_code| code.borrow(py).inner == other_code.borrow(py).inner)
-                    })
-            }
+            && self.instruction_set.borrow(py).blocks.iter().all(|block| {
+                match (self.codes.get(&block.name), other.codes.get(&block.name)) {
+                    (Some(left), Some(right)) => left.borrow(py).inner == right.borrow(py).inner,
+                    (None, None) => true,
+                    _ => false,
+                }
+            })
             && self.gadgets.len() == other.gadgets.len()
             && self.gadgets.iter().all(|(name, gadget)| {
                 other

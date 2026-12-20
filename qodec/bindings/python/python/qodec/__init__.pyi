@@ -55,9 +55,7 @@ class Reference:
 
     Equality and hashing compare normalized model addresses, not spelling or
     resolved values. Numeric spelling, selector spacing, and JSON key escapes
-    do not affect identity. Gadget-local ``in[k].code.x[i]`` and corresponding
-    out/z/stabilizer paths alias the direct encoding paths; the same aliases
-    work under ``layers[n].gadgets["name"]``. Other roots require resolution.
+    do not affect identity. ``in[k]`` and ``out[k]`` select codes directly.
     Selection shape, order, and duplicates remain significant. References do
     not compare equal to strings; construct a Reference to compare addresses.
     ``path`` and ``segments`` retain the authored form.
@@ -126,7 +124,7 @@ class Reference:
         """Expand the final index selector, preserving order and duplicates.
 
         Every result has canonical spelling, even for a singleton or a path
-        without a selector. Encoding aliases are shortened. For example,
+        without a selector. For example,
         ``Reference("layers[0,2]").expand()`` returns references to ``layers[0]``
         and ``layers[2]``. Earlier selectors are retained, not broadcast over.
         """
@@ -274,7 +272,7 @@ class Qodec:
         """Check preservation preconditions without file access.
 
         Raises ``ValueError`` for ambiguous definitions, inconsistent layer
-        bindings, unaligned encodings, or derived roles that would change on
+        bindings, misaligned operand codes, or derived roles that would change on
         reload. The bottom layer must have no gadgets because it has no target.
         This does not audit the protocol. Short layer lists, unequal logical
         lists, incomplete readouts, and invalid uses inside actions, circuit

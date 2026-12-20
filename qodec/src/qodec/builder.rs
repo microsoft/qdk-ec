@@ -534,12 +534,12 @@ impl<'model> ArtifactBuilder<'model> {
                     .find(|(_, original)| original.name == code.name)
                     .map(|(path, _)| path.clone())
                     .or_else(|| {
-                        let reference = self.original_layers[index]?.codes.get(&block)?;
+                        let reference = self.original_layers[index]?.codes.get(block)?;
                         self.loaded_path(reference)
                     });
-                let path = self.store_code(&code, preferred.as_deref());
+                let path = self.store_code(code, preferred.as_deref());
                 self.artifacts.manifest_layers[index].codes.insert(
-                    block,
+                    block.clone(),
                     relative_reference(Path::new(&self.model.manifest_filename), &path),
                 );
             }
@@ -657,7 +657,8 @@ impl<'model> ArtifactBuilder<'model> {
         original: Option<(&Path, &GadgetSpec)>,
     ) -> Result<GadgetSpec, SynthesisError> {
         let original_spec = original.map(|(_, spec)| spec);
-        let (circuit_in, circuit_out) = build_raw_wires(gadget, original_spec)?;
+        let target = &gadget.circuit.instruction_set;
+        let original_circuit = original_spec.map(|spec| &spec.circuit);
         let (source, format) = prepare_source(
             &gadget.circuit,
             path,
@@ -706,8 +707,18 @@ impl<'model> ArtifactBuilder<'model> {
                     .then(|| relative_reference(path, &self.instruction_set_paths[index + 1])),
                 source,
                 format,
-                inputs: circuit_in,
-                outputs: circuit_out,
+                inputs: saved_wires(
+                    &gadget.circuit.inputs,
+                    &gadget.inputs,
+                    target,
+                    original_circuit.and_then(|c| c.inputs.as_deref()),
+                ),
+                outputs: saved_wires(
+                    &gadget.circuit.outputs,
+                    &gadget.outputs,
+                    target,
+                    original_circuit.and_then(|c| c.outputs.as_deref()),
+                ),
             },
             checks,
             readouts,
@@ -831,21 +842,8 @@ fn are_default_wires(wires: &[resolved::Wire], codes: &[Arc<Code>], target: &Ins
     let [sole] = target.blocks.as_slice() else {
         return false;
     };
-    if sole.encodes == 0 {
-        return false;
-    }
-    let mut total_blocks = 0usize;
-    for code in codes {
-        let width = code.physical_qubit_count();
-        if !width.is_multiple_of(sole.encodes) {
-            return false;
-        }
-        let Some(next) = total_blocks.checked_add(width / sole.encodes) else {
-            return false;
-        };
-        total_blocks = next;
-    }
-    wires.len() == total_blocks
+    let widths = codes.iter().map(|code| code.physical_qubit_count());
+    crate::wires::count(sole, widths).is_ok_and(|count| wires.len() == count)
         && wires
             .iter()
             .enumerate()
@@ -1085,8 +1083,6 @@ pub(super) fn bundle_string(qodec: &Qodec) -> std::io::Result<String> {
     build_single_file_bundle(&artifacts, &inlined_gadgets, &manifest, &qodec.manifest_filename)
 }
 
-type RawWires = (Option<Vec<WireSpec>>, Option<Vec<WireSpec>>);
-
 fn normalize_wire_types(wires: &mut Option<Vec<WireSpec>>, target: &InstructionSet) {
     if let ([sole], Some(entries)) = (target.blocks.as_slice(), wires.as_mut())
         && entries
@@ -1099,28 +1095,11 @@ fn normalize_wire_types(wires: &mut Option<Vec<WireSpec>>, target: &InstructionS
     }
 }
 
-fn build_raw_wires(
-    resolved_gadget: &resolved::Gadget,
-    original: Option<&GadgetSpec>,
-) -> Result<RawWires, SynthesisError> {
-    resolved_gadget
-        .circuit
-        .validate_wires()
-        .map_err(|error| SynthesisError::InvalidCircuitWires { error })?;
-    let target = &resolved_gadget.circuit.instruction_set;
-    let circuit_in = if original.is_none_or(|spec| spec.circuit.inputs.is_none())
-        && are_default_wires(&resolved_gadget.circuit.inputs, &resolved_gadget.inputs, target)
-    {
-        None
-    } else {
-        Some(WireSpec::from_resolved(&resolved_gadget.circuit.inputs, target))
-    };
-    let circuit_out = if original.is_none_or(|spec| spec.circuit.outputs.is_none())
-        && are_default_wires(&resolved_gadget.circuit.outputs, &resolved_gadget.outputs, target)
-    {
-        None
-    } else {
-        Some(WireSpec::from_resolved(&resolved_gadget.circuit.outputs, target))
-    };
-    Ok((circuit_in, circuit_out))
+fn saved_wires(
+    wires: &[resolved::Wire],
+    codes: &[Arc<Code>],
+    target: &InstructionSet,
+    original: Option<&[WireSpec]>,
+) -> Option<Vec<WireSpec>> {
+    (original.is_some() || !are_default_wires(wires, codes, target)).then(|| WireSpec::from_resolved(wires, target))
 }

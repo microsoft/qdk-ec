@@ -52,7 +52,7 @@ impl Qodec {
     /// Check that current resolved values can be preserved without ambiguity.
     ///
     /// Checks named definitions, gadget membership, layer code bindings,
-    /// aligned encodings, and derived readout roles. Incomplete protocols and
+    /// aligned operand codes, and derived readout roles. Incomplete protocols and
     /// invalid uses inside circuit text, actions, and parity equations are
     /// preserved for audit. This does not guarantee readiness for analysis.
     ///
@@ -139,7 +139,7 @@ impl Qodec {
 
 impl Layer {
     fn validate(&self, target: &InstructionSet, layer_index: usize) -> Result<(), ModelIssue> {
-        let code_bindings = self.code_bindings();
+        let code_bindings: BTreeMap<_, _> = self.code_bindings().collect();
         for (mnemonic, gadget) in &self.gadgets {
             let located = |error| ModelIssue::Gadget {
                 layer: layer_index,
@@ -155,7 +155,7 @@ impl Layer {
                 (&gadget.outputs, &gadget.implements.outputs),
             ] {
                 for (code, operand) in codes.iter().zip(operands) {
-                    let Some(bound) = code_bindings.get(&operand.block) else {
+                    let Some(&bound) = code_bindings.get(&operand.block) else {
                         return Err(located(format!(
                             "layer does not bind block '{}' to a code",
                             operand.block
@@ -224,7 +224,7 @@ impl InstructionSet {
             if !operand.is_variadic {
                 return Err(invalid("all operands must be variadic groups"));
             }
-            if !self.blocks.iter().any(|block| block.name == operand.block) {
+            if !self.declares_block(&operand.block) {
                 return Err(invalid(&format!("unknown block type '{}'", operand.block)));
             }
             Ok(())
@@ -286,12 +286,7 @@ impl Circuit {
             check_unique(wires.iter().map(|wire| wire.label.as_str()), "circuit wire label")
                 .map_err(|error| format!("{side}: {error}"))?;
             for Wire { label, block } in wires {
-                if !self
-                    .instruction_set
-                    .blocks
-                    .iter()
-                    .any(|declared| &declared.name == block)
-                {
+                if !self.instruction_set.declares_block(block) {
                     return Err(format!(
                         "{side} circuit wire '{label}' uses undeclared circuit block type '{block}'"
                     ));
@@ -304,7 +299,8 @@ impl Circuit {
 
 impl Gadget {
     pub(crate) fn validate(&self) -> Result<(), String> {
-        self.validate_encodings()?;
+        self.validate_operand_codes()?;
+        self.circuit.validate_wires()?;
         for target in self.frames.keys() {
             target.require_parity().map_err(|error| error.to_string())?;
         }
@@ -322,7 +318,7 @@ impl Gadget {
         self.validate_readout_roles()
     }
 
-    fn validate_encodings(&self) -> Result<(), String> {
+    fn validate_operand_codes(&self) -> Result<(), String> {
         for (side, codes, operands) in [
             ("input", &self.inputs, &self.implements.inputs),
             ("output", &self.outputs, &self.implements.outputs),
@@ -331,7 +327,7 @@ impl Gadget {
                 return Err(format!("{} {side} codes for {} operands", codes.len(), operands.len()));
             }
         }
-        self.circuit.validate_wires()
+        Ok(())
     }
 
     fn validate_readout_roles(&self) -> Result<(), String> {
@@ -347,7 +343,7 @@ impl Gadget {
     }
 }
 
-fn check_unique<'a>(items: impl Iterator<Item = &'a str>, kind: &str) -> Result<(), String> {
+pub(crate) fn check_unique<'a>(items: impl Iterator<Item = &'a str>, kind: &str) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for item in items {
         if !seen.insert(item) {

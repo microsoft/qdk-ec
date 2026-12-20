@@ -43,9 +43,6 @@ pub(crate) enum SynthesisError {
     /// A referenced code is missing from the synthesized code map.
     #[display("synthesis: code '{name}' missing from synthesized code map")]
     CodeMissing { name: String },
-    /// A circuit's wire block types are undeclared in its target instruction set.
-    #[display("synthesis: {error}")]
-    InvalidCircuitWires { error: String },
 }
 
 #[cfg(test)]
@@ -85,13 +82,6 @@ mod tests {
         assert_eq!(
             SynthesisError::CodeMissing { name: "c6".to_owned() }.to_string(),
             "synthesis: code 'c6' missing from synthesized code map"
-        );
-        assert_eq!(
-            SynthesisError::InvalidCircuitWires {
-                error: "undeclared circuit block type".to_owned(),
-            }
-            .to_string(),
-            "synthesis: undeclared circuit block type"
         );
     }
 

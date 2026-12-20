@@ -1339,6 +1339,14 @@ fn build_code(arena: &mut Arena, code: &Code) -> Result<QodecCode, NulError> {
     })
 }
 
+fn build_codes(arena: &mut Arena, codes: &[std::sync::Arc<Code>]) -> Result<QodecCodes, NulError> {
+    let built = codes
+        .iter()
+        .map(|code| build_code(arena, code))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(run!(arena, codes, built, QodecCodes))
+}
+
 fn build_gadget(
     arena: &mut Arena,
     gadget: &Gadget,
@@ -1356,19 +1364,6 @@ fn build_gadget(
     let parameter_names = arena.text_list(gadget.parameter_bindings.keys().map(String::as_str))?;
     let parameter_targets = arena.text_list(gadget.parameter_bindings.values().map(String::as_str))?;
 
-    let inputs_built: Vec<QodecCode> = gadget
-        .inputs
-        .iter()
-        .map(|code| build_code(arena, code))
-        .collect::<Result<_, _>>()?;
-    let inputs = run!(arena, codes, inputs_built, QodecCodes);
-    let outputs_built: Vec<QodecCode> = gadget
-        .outputs
-        .iter()
-        .map(|code| build_code(arena, code))
-        .collect::<Result<_, _>>()?;
-    let outputs = run!(arena, codes, outputs_built, QodecCodes);
-
     Ok(QodecGadget {
         implements,
         circuit,
@@ -1378,8 +1373,8 @@ fn build_gadget(
         observe_count: gadget.implements.observe_count(),
         parameter_names,
         parameter_targets,
-        inputs,
-        outputs,
+        inputs: build_codes(arena, &gadget.inputs)?,
+        outputs: build_codes(arena, &gadget.outputs)?,
         metadata_json: arena.metadata(&gadget.metadata)?,
         frame_targets: arena.text_list(gadget.frames.keys().map(qodec::Reference::path))?,
         frames: arena.parity(gadget.frames.values().map(|terms| terms.iter()))?,

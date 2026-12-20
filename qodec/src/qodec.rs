@@ -475,10 +475,8 @@ impl Qodec {
     #[must_use]
     pub fn codes(&self) -> BTreeMap<String, Arc<Code>> {
         let mut codes = BTreeMap::new();
-        for layer in &self.layers {
-            for code in layer.code_bindings().into_values() {
-                codes.entry(code.name.clone()).or_insert(code);
-            }
+        for (_, code) in self.layers.iter().flat_map(Layer::code_bindings) {
+            codes.entry(code.name.clone()).or_insert_with(|| Arc::clone(code));
         }
         codes
     }
@@ -554,8 +552,8 @@ impl Qodec {
         }
         let mut layers = self.layers[start..stop].to_vec();
         if let Some(last) = layers.last_mut() {
-            last.codes = last.code_bindings();
-            last.gadgets = BTreeMap::new();
+            last.codes.retain(|name, _| last.instruction_set.declares_block(name));
+            last.gadgets.clear();
         }
         let mut sliced = Self::new(self.manifest.name.clone(), self.manifest.description.clone(), layers);
         sliced.manifest.metadata.clone_from(&self.manifest.metadata);

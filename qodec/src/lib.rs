@@ -93,6 +93,7 @@ pub(crate) mod qodec;
 pub(crate) mod resolved;
 pub(crate) mod sourced;
 pub(crate) mod validation;
+mod wires;
 mod yaml_output;
 
 pub(crate) use block::BlockName;

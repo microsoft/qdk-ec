@@ -686,7 +686,7 @@ Call :meth:`qodec.Qodec.validate` after constructing or editing a protocol:
 
 It checks whether current resolved values can be preserved without guessing or
 discarding information. Ambiguous names, conflicting layer code bindings, and
-unaligned encodings raise ``ValueError``. The bottom layer cannot have gadgets
+misaligned operand codes raise ``ValueError``. The bottom layer cannot have gadgets
 because there is no next layer to supply their target. These guards also run
 on load and before writing. They do not certify protocol correctness.
 

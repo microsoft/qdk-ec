@@ -107,41 +107,25 @@ impl<'de> Deserialize<'de> for WireSpec {
         D: serde::Deserializer<'de>,
     {
         use serde::de::Error as _;
-        let value = serde_yaml::Value::deserialize(deserializer)?;
-        match value {
-            serde_yaml::Value::Number(_) | serde_yaml::Value::String(_) => {
-                let label: BlockName = serde_yaml::from_value(value).map_err(D::Error::custom)?;
-                Ok(Self { label, block: None })
-            }
-            serde_yaml::Value::Mapping(map) => {
+        use serde_yaml::Value;
+        let (label, block) = match Value::deserialize(deserializer)? {
+            Value::Mapping(map) => {
                 let mut entries = map.into_iter();
-                let (raw_label, raw_type) = entries.next().ok_or_else(|| {
-                    D::Error::custom(
-                        "a circuit wire entry must be a label or a single-key `{label: block}` map, got an empty map",
-                    )
-                })?;
-                if entries.next().is_some() {
+                let (Some((label, block)), None) = (entries.next(), entries.next()) else {
                     return Err(D::Error::custom(
-                        "a circuit wire entry must be a single-key `{label: block}` map; \
-                         list one entry per wire instead of several keys in one map",
+                        "a circuit wire mapping must contain exactly one `{label: block}` entry",
                     ));
-                }
-                if !matches!(raw_label, serde_yaml::Value::Number(_) | serde_yaml::Value::String(_)) {
-                    return Err(D::Error::custom("circuit wire label must be an integer or string"));
-                }
-                let label: BlockName = serde_yaml::from_value(raw_label).map_err(D::Error::custom)?;
-                let serde_yaml::Value::String(block) = raw_type else {
+                };
+                let Value::String(block) = block else {
                     return Err(D::Error::custom("circuit wire block type must be a string"));
                 };
-                Ok(Self {
-                    label,
-                    block: Some(block),
-                })
+                (label, Some(block))
             }
-            _ => Err(D::Error::custom(
-                "a circuit wire entry must be a label or a single-key `{label: block}` map",
-            )),
-        }
+            label => (label, None),
+        };
+        let label = BlockName::deserialize(label)
+            .map_err(|_| D::Error::custom("circuit wire label must be a non-negative integer or string"))?;
+        Ok(Self { label, block })
     }
 }
 
@@ -150,23 +134,15 @@ where
     D: serde::Deserializer<'de>,
 {
     use serde::de::Error as _;
-    let serde_yaml::Value::Sequence(items) = serde_yaml::Value::deserialize(deserializer)? else {
+    let value = serde_yaml::Value::deserialize(deserializer)?;
+    if !value.is_sequence() {
         return Err(D::Error::custom(
             "circuit `in`/`out` must be an ordered list of wires (e.g. `[0, 1]` or `[\"0\": qubit, \"1\": qubit]`)",
         ));
-    };
-    let mut wires = Vec::with_capacity(items.len());
-    let mut seen = std::collections::HashSet::with_capacity(items.len());
-    for item in items {
-        let wire: WireSpec = serde_yaml::from_value(item).map_err(D::Error::custom)?;
-        if !seen.insert(wire.label.0.clone()) {
-            return Err(D::Error::custom(format!(
-                "duplicate circuit wire label '{}'",
-                wire.label.0
-            )));
-        }
-        wires.push(wire);
     }
+    let wires = Vec::<WireSpec>::deserialize(value).map_err(D::Error::custom)?;
+    crate::validation::check_unique(wires.iter().map(|wire| wire.label.0.as_str()), "circuit wire label")
+        .map_err(D::Error::custom)?;
     Ok(Some(wires))
 }
 
@@ -232,41 +208,30 @@ impl Serialize for CircuitSpec {
     {
         use serde::ser::SerializeMap;
 
-        /// The `source` field follows the A1 rule: a file path serializes as
-        /// the bare path string, inline content with an explicit `format` as a
-        /// raw string, and inline content without one as a YAML sequence.
-        struct SourceField<'a> {
-            source: &'a Sourced<String>,
-            format: Option<&'a String>,
-        }
-        impl Serialize for SourceField<'_> {
-            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-            where
-                S: serde::Serializer,
-            {
-                match self.source {
-                    Sourced::File { path, .. } => path.serialize(serializer),
-                    Sourced::Inline(text) if self.format.is_some() => text.serialize(serializer),
-                    Sourced::Inline(_) => source_serde::serialize(self.source, serializer),
-                }
-            }
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Source<'a> {
+            Text(&'a str),
+            Calls(serde_yaml::Sequence),
         }
 
+        let source = match &self.source {
+            Sourced::Inline(text) if self.format.is_none() => serde_yaml::from_str::<serde_yaml::Sequence>(text)
+                .map(Source::Calls)
+                .map_err(|error| {
+                    serde::ser::Error::custom(format!("inline source must be a YAML sequence: {error}"))
+                })?,
+            Sourced::Inline(text) | Sourced::File { path: text } => Source::Text(text),
+        };
         if self.is_shorthand_compatible() {
-            return source_serde::serialize(&self.source, serializer);
+            return source.serialize(serializer);
         }
 
         let mut map = serializer.serialize_map(None)?;
         if let Some(instruction_set) = &self.instruction_set {
             map.serialize_entry("instruction_set", instruction_set)?;
         }
-        map.serialize_entry(
-            "source",
-            &SourceField {
-                source: &self.source,
-                format: self.format.as_ref(),
-            },
-        )?;
+        map.serialize_entry("source", &source)?;
         if let Some(format) = &self.format {
             map.serialize_entry("format", format)?;
         }
@@ -302,9 +267,6 @@ impl<'de> Deserialize<'de> for CircuitSpec {
         use serde::de::Error as _;
 
         #[derive(Deserialize)]
-        struct Shim(#[serde(with = "source_serde")] Sourced<String>);
-
-        #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct CircuitMap {
             #[serde(default)]
@@ -320,13 +282,10 @@ impl<'de> Deserialize<'de> for CircuitSpec {
 
         let value = serde_yaml::Value::deserialize(deserializer)?;
         match &value {
-            serde_yaml::Value::String(_) | serde_yaml::Value::Sequence(_) => {
-                let shim: Shim = serde_yaml::from_value(value).map_err(D::Error::custom)?;
-                Ok(Self {
-                    source: shim.0,
-                    ..Self::default()
-                })
-            }
+            serde_yaml::Value::String(_) | serde_yaml::Value::Sequence(_) => Ok(Self {
+                source: source_from_value(value, None).map_err(D::Error::custom)?,
+                ..Self::default()
+            }),
             serde_yaml::Value::Mapping(_) => {
                 let parsed: CircuitMap = serde_yaml::from_value(value).map_err(D::Error::custom)?;
                 let source = source_from_value(parsed.source, parsed.format.as_deref()).map_err(D::Error::custom)?;
@@ -487,45 +446,6 @@ mod parameter_bindings_serde {
                 Ok((implements, source_name.to_owned()))
             })
             .collect()
-    }
-}
-
-// ── source: Sourced<String> serde adapter ────────────────────────────────────
-
-mod source_serde {
-    use crate::Sourced;
-    use serde::de::Error as _;
-    use serde::{Deserialize, Serialize};
-    use serde_yaml::Sequence;
-
-    pub fn serialize<S>(source: &Sourced<String>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        match source {
-            Sourced::Inline(text) => serde_yaml::from_str::<Sequence>(text)
-                .map_err(|error| serde::ser::Error::custom(format!("inline source must be a YAML sequence: {error}")))?
-                .serialize(serializer),
-            Sourced::File { path, .. } => path.serialize(serializer),
-        }
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Sourced<String>, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Repr {
-            Path(String),
-            Inline(Sequence),
-        }
-        match Repr::deserialize(deserializer)? {
-            Repr::Path(path) => Ok(Sourced::file(path)),
-            Repr::Inline(sequence) => serde_yaml::to_string(&sequence)
-                .map(Sourced::inline)
-                .map_err(|error| D::Error::custom(format!("inline source sequence should serialize: {error}"))),
-        }
     }
 }
 

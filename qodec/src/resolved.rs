@@ -34,17 +34,10 @@ pub struct Layer {
 }
 
 impl Layer {
-    pub(crate) fn code_bindings(&self) -> BTreeMap<String, Arc<Code>> {
+    pub(crate) fn code_bindings(&self) -> impl Iterator<Item = (&String, &Arc<Code>)> {
         self.codes
             .iter()
-            .filter(|(block, _)| {
-                self.instruction_set
-                    .blocks
-                    .iter()
-                    .any(|declared| &declared.name == *block)
-            })
-            .map(|(block, code)| (block.clone(), Arc::clone(code)))
-            .collect()
+            .filter(|(name, _)| self.instruction_set.declares_block(name))
     }
 }
 
@@ -52,7 +45,7 @@ impl PartialEq for Layer {
     fn eq(&self, other: &Self) -> bool {
         self.instruction_set == other.instruction_set
             && self.gadgets == other.gadgets
-            && self.code_bindings() == other.code_bindings()
+            && self.code_bindings().eq(other.code_bindings())
     }
 }
 
@@ -213,6 +206,10 @@ pub struct Gadget {
 }
 
 impl InstructionSet {
+    pub(crate) fn declares_block(&self, name: &str) -> bool {
+        self.blocks.iter().any(|block| block.name == name)
+    }
+
     /// Look up the [`Instruction`] a mnemonic names, such as a gadget's
     /// `implements`.
     ///

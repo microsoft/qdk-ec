@@ -7,10 +7,17 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PyMapping, PyString, PyTuple};
-use qodec::{ParityTerm, Reference, ReferenceSegment, Wire};
+use qodec::{Block, ParityTerm, Reference, ReferenceSegment, Wire};
 
 use crate::codes::PyCode;
 use crate::types::{PyInstruction, PyInstructionCall, PyInstructionSet, instruction_call_to_py};
+
+#[allow(
+    dead_code,
+    reason = "Only the YAML loader needs the operand and width for diagnostics."
+)]
+#[path = "../../../src/wires.rs"]
+mod wires;
 
 // ── Reference wrapping ───────────────────────────────────────────────────────────
 
@@ -424,26 +431,9 @@ fn default_wires_for_codes(
     let [sole] = instruction_set.blocks.as_slice() else {
         return None;
     };
-    if sole.encodes == 0 {
-        return None;
-    }
-    let mut total_blocks = 0usize;
-    for code in codes {
-        let width = code.borrow(py).inner.physical_qubit_count();
-        if !width.is_multiple_of(sole.encodes) {
-            return None;
-        }
-        total_blocks = total_blocks.checked_add(width / sole.encodes)?;
-    }
-    let mut wires = Vec::new();
-    wires.try_reserve(total_blocks).ok()?;
-    for index in 0..total_blocks {
-        wires.push(Wire {
-            label: index.to_string(),
-            block: sole.name.clone(),
-        });
-    }
-    Some(wires)
+    let widths = codes.iter().map(|code| code.borrow(py).inner.physical_qubit_count());
+    let count = wires::count(sole, widths).ok()?;
+    wires::sequential(sole, count).ok()
 }
 
 fn wires_to_py<'py>(py: Python<'py>, wires: &[Wire]) -> PyResult<Bound<'py, PyList>> {
