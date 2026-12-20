@@ -62,7 +62,7 @@ pub(crate) fn validate(library: &jit::JitLibrary) -> Result<Option<ProgramTiming
 }
 
 /// Validate a static library's simulation timing, if it declares any.
-#[cfg(feature = "cli")]
+#[cfg(any(feature = "cli", feature = "python"))]
 pub(crate) fn validate_static(library: &bin::Library) -> Result<Option<ProgramTiming>, String> {
     validate_gadgets(
         library

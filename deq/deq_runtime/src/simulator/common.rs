@@ -515,21 +515,19 @@ pub fn load_stim_circuit(
     skip_shots: usize,
     strict_timing: bool,
 ) -> (Box<dyn Sampler>, Vec<DelayBatch>, Option<String>) {
-    let circuit_text =
-        std::fs::read_to_string(filepath).unwrap_or_else(|e| panic!("Failed to read Stim circuit file '{filepath}': {e}"));
+    let circuit_text = std::sync::Arc::new(
+        std::fs::read_to_string(filepath).unwrap_or_else(|e| panic!("Failed to read Stim circuit file '{filepath}': {e}")),
+    );
     let embedded_rhai_script = crate::simulator::rhai_assert::extract_rhai_script(&circuit_text);
-    let preselect_schedule = crate::simulator::preselect_directives::extract_preselect_schedule(&circuit_text);
-    // The upstream `stim` crate does not understand PREPARE/REQUIRE, so
-    // feed it the residual text with those directives removed.
-    let stim_only_text = crate::simulator::preselect_directives::strip_preselect_directives(&circuit_text);
-    let sampler = StimSampler::new(&stim_only_text, seed, skip_shots, strict_timing);
-    let delay_schedule = {
-        let circuit: stim::Circuit = stim_only_text
-            .parse()
-            .expect("Failed to parse Stim circuit for measurement counting");
-        let expected = usize::try_from(circuit.num_measurements()).unwrap();
-        crate::simulator::stim_delays::extract_delay_schedule(&circuit_text, expected)
+    let (stim_only_text, preselect_schedule) =
+        crate::simulator::preselect_directives::split_preselect_directives(&circuit_text);
+    let sampler_text = match stim_only_text {
+        std::borrow::Cow::Borrowed(_) => std::sync::Arc::clone(&circuit_text),
+        std::borrow::Cow::Owned(text) => std::sync::Arc::new(text),
     };
+    let sampler = StimSampler::from_text(sampler_text, seed, skip_shots, strict_timing);
+    let delay_schedule = crate::simulator::stim_delays::extract_delay_schedule(&circuit_text, sampler.measurement_count);
+    drop(circuit_text);
     let sampler: Box<dyn Sampler> = if preselect_schedule.is_empty() {
         Box::new(sampler)
     } else {
@@ -595,8 +593,8 @@ impl SamplerType {
             Self::Stim => {
                 let config: StimSamplerConfig =
                     serde_json::from_value(config).map_err(|e| format!("invalid stim simulator_config: {e}"))?;
-                let schedule = crate::simulator::preselect_directives::extract_preselect_schedule(circuit_text);
-                let stim_only_text = crate::simulator::preselect_directives::strip_preselect_directives(circuit_text);
+                let (stim_only_text, schedule) =
+                    crate::simulator::preselect_directives::split_preselect_directives(circuit_text);
                 let base = StimSampler::new(&stim_only_text, seed, skip_shots, false);
                 if schedule.is_empty() {
                     Ok(std::sync::Arc::new(base))
@@ -731,11 +729,12 @@ impl Default for StimSamplerConfig {
 }
 
 /// A sampler that pulls measurements from a Stim circuit via a background
-/// thread.  The thread parses the circuit text, builds a `stim::MeasurementSampler`,
-/// and streams one shot at a time through a channel.  The thread stops
+/// thread. The constructor waits for that thread to parse the circuit once, then it builds a
+/// `stim::MeasurementSampler` and streams one shot at a time through a channel. The thread stops
 /// automatically when the `StimSampler` (and its receiver) is dropped.
 #[cfg(feature = "simulator")]
 pub struct StimSampler {
+    measurement_count: usize,
     receiver: std::sync::Mutex<std::sync::mpsc::Receiver<Vec<bool>>>,
     /// In strict-timing mode, a request is sent before each sample so the
     /// background thread only works on-demand.
@@ -751,8 +750,12 @@ impl StimSampler {
     /// the decoder is running, keeping timing measurements accurate.  When
     /// false the thread samples ahead into a bounded buffer for throughput.
     pub fn new(circuit_text: &str, seed: u64, skip_shots: usize, strict_timing: bool) -> Self {
+        Self::from_text(std::sync::Arc::new(circuit_text.to_owned()), seed, skip_shots, strict_timing)
+    }
+
+    fn from_text(circuit_text: std::sync::Arc<String>, seed: u64, skip_shots: usize, strict_timing: bool) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<bool>>(if strict_timing { 0 } else { 16 });
-        let circuit_text = circuit_text.to_owned();
+        let (parsed_tx, parsed_rx) = std::sync::mpsc::sync_channel(0);
 
         let (request, request_rx) = if strict_timing {
             let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<()>(0);
@@ -765,8 +768,13 @@ impl StimSampler {
             .name("stim-sampler".into())
             .spawn(move || {
                 let circuit: stim::Circuit = circuit_text.parse().expect("Failed to parse Stim circuit");
+                drop(circuit_text);
+                if parsed_tx.send(usize::try_from(circuit.num_measurements()).unwrap()).is_err() {
+                    return;
+                }
                 let has_measurements = circuit.num_measurements() != 0;
                 let mut sampler = circuit.compile_sampler_with_seed(false, seed);
+                drop(circuit);
 
                 if has_measurements {
                     for _ in 0..skip_shots {
@@ -795,6 +803,7 @@ impl StimSampler {
             .expect("Failed to spawn stim sampler thread");
 
         Self {
+            measurement_count: parsed_rx.recv().expect("Stim circuit parsing thread stopped unexpectedly"),
             receiver: std::sync::Mutex::new(rx),
             request,
         }
@@ -1184,5 +1193,28 @@ mod tests {
             shot.loss_mask.is_none(),
             "loss_mask should stay absent when the sampler did not produce one"
         );
+    }
+}
+
+/// Placeholder sampler: streamed samples are read by the streaming client.
+#[cfg(feature = "simulator")]
+pub(crate) struct StreamedSamples;
+
+#[cfg(feature = "simulator")]
+impl Sampler for StreamedSamples {
+    fn sample(&self, _rng: &mut DeterministicRng) -> ErrorSet {
+        panic!("streamed samples are read by the replaying client")
+    }
+    fn sample_single_error(&self, _index: usize) -> ErrorSet {
+        panic!("streamed samples do not support single-error iteration")
+    }
+    fn count_single_error(&self) -> usize {
+        panic!("streamed samples do not support single-error iteration")
+    }
+    fn readouts_match(&self, _actual: &crate::util::BitVector, _expected: &crate::util::BitVector) -> bool {
+        true
+    }
+    fn error_tag(&self, _marginal_index: usize, _error_index: usize) -> &str {
+        ""
     }
 }
