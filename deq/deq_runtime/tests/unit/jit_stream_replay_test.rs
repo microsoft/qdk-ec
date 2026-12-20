@@ -58,13 +58,18 @@ fn row(readouts: &[u64], value: bool) -> prost_types::Value {
 /// The timed program, asserting each readout's noiseless value except for
 /// memory `flipped`; with `decreasing`, the third gadget completes first.
 fn memories(flipped: Option<u64>, decreasing: bool) -> jit::JitLibrary {
+    spaced_memories(flipped, decreasing, SPACING_NS)
+}
+
+/// [`memories`] with gadgets completing `spacing` nanoseconds apart.
+fn spaced_memories(flipped: Option<u64>, decreasing: bool, spacing: u64) -> jit::JitLibrary {
     let mut program = Vec::new();
     let mut gid = 0;
     for chain in 0..CHAINS {
         let gtypes: &[u64] = if chain == 0 { &[1, 4, 2] } else { &[1, 2] };
         for &gtype in gtypes {
             gid += 1;
-            let completion = if decreasing && gid == 3 { 0 } else { gid * SPACING_NS };
+            let completion = if decreasing && gid == 3 { 0 } else { gid * spacing };
             let mut metadata = crate::simulator::program_timing::timing_metadata(completion, 0).unwrap();
             if gtype == 2 {
                 let mut rows = vec![row(&[chain], readout(chain) ^ (flipped == Some(chain)))];
@@ -185,9 +190,20 @@ async fn shots_are_delivered_on_schedule_and_judged_by_their_assertions() {
     let (server, controller) = local_controller().await;
     let mut client = controller.jit_controller().await.unwrap();
     let mut stream = SampleStream::open(&samples, 1 << 20, None).unwrap();
+    // Gadgets complete far enough apart that delivering any before its completion
+    // ends the shot measurably early, and all are registered at once.
+    const LONG_SPACING_NS: u64 = 2_000_000;
     for (flipped, strict) in [(None, true), (Some(66), true), (None, false)] {
-        let library = write_library(directory.path(), "memories.deq.jit", &memories(flipped, false));
-        let shot = decode_shot::<MAX_OUTSTANDING_GADGETS>(&config(library, &samples, strict), &mut client, &mut stream)
+        let library = write_library(
+            directory.path(),
+            "memories.deq.jit",
+            &spaced_memories(flipped, false, LONG_SPACING_NS),
+        );
+        let config = StreamConfig {
+            registration_lead: Duration::from_secs(10),
+            ..config(library, &samples, strict)
+        };
+        let shot = decode_shot::<MAX_OUTSTANDING_GADGETS>(&config, &mut client, &mut stream)
             .await
             .unwrap();
         assert_eq!(shot.gadgets, GADGETS);
@@ -204,7 +220,7 @@ async fn shots_are_delivered_on_schedule_and_judged_by_their_assertions() {
             // The identity gadget, without readouts, is delivered apart from
             // the measured gadgets, and the last of them no earlier than its
             // completion.
-            let program = Duration::from_nanos(GADGETS * SPACING_NS);
+            let program = Duration::from_nanos(GADGETS * LONG_SPACING_NS);
             assert!(statistics.readout_batches < statistics.batches);
             assert!(statistics.last_completion <= program);
             assert!(shot.elapsed >= program);
