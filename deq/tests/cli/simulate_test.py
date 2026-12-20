@@ -125,6 +125,16 @@ def test_failed_shots_are_reported_separately_from_logical_errors() -> None:
     assert _LerResult(shots=10, failed_shots=10).error_rate == 0
 
 
+def test_ler_batches_accumulate_and_missing_counts_add_nothing() -> None:
+    result = _LerResult()
+    result.add_batch(
+        {"shots": 5, "logical_errors": 1, "failed_shots": 2, "retries": 3, "decode_time_per_shot": 0.5}
+    )
+    result.add_batch({"logical_errors": 1})
+    assert (result.shots, result.logical_errors, result.failed_shots, result.retries) == (5, 2, 2, 3)
+    assert result.decode_time_total == 2.5
+
+
 @pytest.mark.parametrize(
     "options, message",
     [

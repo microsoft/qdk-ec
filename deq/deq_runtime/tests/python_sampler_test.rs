@@ -34,6 +34,22 @@ class Sampler:
 }
 
 #[test]
+fn whole_packed_bytes_have_no_padding_to_check() {
+    let body = r#"
+class Sampler:
+    def __init__(self, circuit_text, config):
+        pass
+    def sample(self):
+        return bytes([0x00, 0x80])
+"#;
+    let (_file, sampler) = make_sampler(body, 16);
+    let sample = sampler.sample(&mut DeterministicRng::seed_from_u64(0));
+    let bits = bit_vector::unpack_bits(&sample.measurements.data, sample.measurements.size);
+    assert_eq!(bits.iter().filter(|&&bit| bit).count(), 1);
+    assert!(bits[15]);
+}
+
+#[test]
 fn malformed_packed_bytes_are_rejected() {
     for (length, value) in [(9, "bytes([1])"), (9, "bytes([0, 2])"), (0, "bytes([0])")] {
         let body = format!(

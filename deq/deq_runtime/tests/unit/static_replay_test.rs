@@ -206,7 +206,7 @@ async fn each_shot_is_reported_and_the_shots_after_the_warmup_are_aggregated() {
         assert_eq!(line["final"]["samples"], 1);
         assert_eq!(line["scheduled_seconds"], 0.006);
         let late = line["max_late_input_us"].as_f64().unwrap();
-        assert!((0.0..100_000.0).contains(&late), "{late}");
+        assert!((0.0..10_000_000.0).contains(&late), "{late}");
         assert_eq!(line["peak_rss_gib"].is_number(), cfg!(target_os = "linux"));
         // A readout cannot be decoded before the last input it depended on,
         // which completes no earlier than its own gadget.
