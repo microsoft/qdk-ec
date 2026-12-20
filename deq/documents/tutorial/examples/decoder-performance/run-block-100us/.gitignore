@@ -1,0 +1,4 @@
+# Raw runs and JSON data of each error rate; only performance.png is tracked.
+/p*/
+*.json
+*.log

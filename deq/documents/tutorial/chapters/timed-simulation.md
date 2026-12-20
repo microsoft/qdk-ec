@@ -11,7 +11,9 @@ readout until it is decoded. Answering that needs three things:
 3. for very long programs, **samples that do not require simulating the whole
    circuit** (`deq sample --fast-dem`).
 
-This chapter takes them in turn.
+This chapter takes them in turn, then shows how `@METADATA` carries such
+information through compilation. Measured results are in
+[decoder performance](decoder-performance.md).
 
 ## Scheduling a PROGRAM
 
@@ -46,7 +48,9 @@ in order of completion time, and rejects schedules that overlap on a wire or run
 a gadget before its inputs. A `CONDITIONAL` correction only updates the Pauli
 frame, so the next gadget on its wire may start before the readout that decides
 the correction arrives; it must not finish earlier. Timing does not add noise: idle errors must still be
-written in the gadgets.
+written in the gadgets. The
+[CNOT-ladder workload](decoder-performance.md#the-workload-a-ladder-of-logical-cnots)
+is a complete timed lattice-surgery program.
 
 ## Running a timed simulation
 
@@ -106,7 +110,8 @@ stream, so the samples of a seed do not depend on the thread count. For each
 gadget, it:
 
 - samples which of the gadget's errors occur. Errors linked by the `co` metadata
-  are alternatives of one fault, and the rest are independent;
+  (see [below](#metadata-interpreted-by-deq-tools)) are alternatives of one
+  fault, and the rest are independent;
 - picks each logical readout: the value an `ASSERT_EQ` fixes, or a random bit;
 - solves for measurement values that flip exactly the sampled checks and
   produce those readouts, choosing every remaining free bit at random.
@@ -127,4 +132,124 @@ without changing the detection events or logical outcomes, and shrinks a
 which makes timed runs of wide programs practical. `deq simulate timing`
 streams the program and samples (a file or a FIFO) into
 the decoder on the program's schedule, or as fast as possible with `--untimed`,
-and reports how late each shot's readouts were.
+and reports how late each shot's readouts were. The
+[large-circuit guide](../examples/decoder-performance/README.md#programs-with-millions-of-logical-gates)
+runs this for programs of millions of logical gates.
+
+## Custom metadata
+
+Metadata is an extension point for tools and custom coordinators. It carries
+tool- and user-defined information from DEQ source into `.deq.jit` and
+`.deq.bin`, so a new coordinator can use that information without modifying
+the DEQ transpiler frontend. The frontend preserves the data; its consumer
+defines its meaning.
+
+`@METADATA(key=value, ...)` attaches information for your own tools to the
+following definition or statement. Values are JSON-like: strings, numbers,
+`true`, `false`, `null`, arrays, and objects with quoted keys:
+
+```deq
+@METADATA(mytool_code={"family": "repetition", "tags": ["demo", null]})
+CODE Bit [[1,1]] {
+    @METADATA(mytool_logical={"label": "data"})
+    LOGICAL X0 Z0
+}
+
+@METADATA(mytool_type={"calibration": {"revision": 3}}, label="readout")
+# @METADATA(notes="temporarily disabled")
+@METADATA(enabled=true)
+GADGET Read {
+    INPUT Bit 0
+    @METADATA(mytool_measurement={"basis": "Z"})
+    M 0
+    @METADATA(mytool_readout={"label": "result"})
+    READOUT M0
+}
+```
+
+Several decorators can annotate one target, which makes it easy to comment one
+out. The annotations survive into `.deq.jit` and `.deq.bin` files:
+
+| Source target | Metadata destination |
+| --- | --- |
+| CODE | Port type |
+| LOGICAL | Both logical observables of that declaration |
+| STABILIZER | Each declared JIT stabilizer and its selected observable |
+| GADGET / COMPOSE | Gadget type |
+| INPUT / OUTPUT inside GADGET or COMPOSE | Gadget-type port |
+| Measurement instruction | Each measurement it produces |
+| CHECK / READOUT / ERROR / LOSS | Corresponding check, readout, error, or loss record |
+| Selected PROGRAM definition | Output library |
+| GADGET / COMPOSE call inside PROGRAM | Gadget instance |
+
+Metadata on a PROGRAM call or REPEAT block is inherited by the gadget calls
+inside it, and an inner annotation overrides an outer one with the same key.
+COMPOSE boundary ports inherit metadata from their constituent ports; explicit
+annotations on the COMPOSE's INPUT/OUTPUT override matching keys. Annotation
+output preserves these effective port values, including through nested COMPOSEs.
+Statements without a record to carry metadata, such as corrections and
+assertions, reject it. Keys must be identifiers; prefix yours with your tool's
+name to avoid the keys below.
+
+The compiler-owned keys `loss_strategy` and `private_gadgets`, and `co`, which
+links mutually exclusive error rows, are protected: regular `@METADATA` rejects
+them on every target, including programmatically constructed definitions. Other
+keys stay flat in the destination metadata; they are not moved into a namespace.
+
+The gadget-instance key `timing` holds the schedule written from `@START` and
+`@DELAY`. It is reserved for them: a PROGRAM call rejects `timing` from
+`@METADATA` or `@METADATA_OVERRIDE`, including inherited metadata.
+
+Use `@METADATA_OVERRIDE(key=value, ...)` only when intentionally replacing
+compiler-owned data, for example for a custom consumer with configuration the
+current compiler does not support:
+
+```deq
+@METADATA_OVERRIDE(loss_strategy={"custom_consumer": "future_strategy"})
+PROGRAM CustomRun {}
+```
+
+This opt-in writes the supplied value unchanged (replacing the entire value at
+that key), including unsupported configuration. It does **not** make the current
+runtime support that configuration: built-in consumers may reject it. Both
+decorators use the same value validation and inheritance rules; duplicate keys
+on one target are rejected even across the two forms. Explicit overrides survive
+inheritance and annotation/reparse, with compiler-owned keys rendered using
+`@METADATA_OVERRIDE`.
+
+Selecting a PROGRAM against an existing JIT library replaces its instructions
+and root metadata rather than appending to the previous program. Only the
+compiler-owned root keys `loss_strategy` and `private_gadgets` are retained;
+the selected PROGRAM's annotations are then applied, including explicit
+overrides. Gadget, type, and port metadata is unaffected. Other root metadata,
+including data added by external tools, must be supplied again for the selected
+program or added after compilation.
+
+Overrides are destructive: the library does not retain previous values. A
+compiler-owned value explicitly overwritten by an earlier PROGRAM remains the
+baseline for subsequent compilation unless overridden again. To recover the
+original compiler configuration, use the original library or rebuild it from
+source. Built-in simulation validates the effective loss configuration after
+PROGRAM selection and rejects unsupported values.
+
+### Metadata interpreted by deq tools
+
+Decoders never read metadata. The simulators and the sampler read three keys
+that the transpiler writes:
+
+| Key | On | Written from | Read by |
+| --- | --- | --- | --- |
+| `timing` | Gadget instances | `@START` / `@DELAY` | Timed simulators and replays |
+| `assertions` | Gadget instances | `ASSERT_EQ` | `--fast-dem` sampler |
+| `co` | Error rows | `PAULI_CHANNEL_1/2` targets and `E` / `ELSE_CORRELATED_ERROR` chains | `--fast-dem` sampler |
+
+- `timing` holds each gadget's start and duration in nanoseconds, written only
+  from `@START` and `@DELAY` (see above).
+- `assertions` stores each `ASSERT_EQ` on the gadget producing its last readout,
+  so a streaming sampler can fix that readout when it reaches the gadget.
+- `co` links an error row to the next row of the same fault. Without links,
+  every row is sampled independently, which is exact for `DEPOLARIZE1/2` but
+  not for general Pauli channels or correlated-error chains. `deq annotate`
+  writes the links back as `@METADATA_OVERRIDE(co=...)` on `ERROR` lines, so an
+  annotated source keeps its correlations. Tools that reorder error rows must
+  rewrite or drop the links; dropping them affects only `--fast-dem` sampling.
