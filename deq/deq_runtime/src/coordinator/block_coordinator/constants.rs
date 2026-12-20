@@ -37,6 +37,11 @@ pub use crate::misc::topology::DEDICATED_IDLE_SPIN_US;
 /// the last N readouts". Larger: more memory, one bit and one index per readout.
 pub(super) const READOUT_LOOKBACK: usize = 1 << 20;
 
+/// Most readouts a history may hold: 32 GiB of input indices. Larger
+/// configurations (`slots` times the largest gadget's readouts) are rejected
+/// when the library loads instead of being allocated.
+pub(super) const MAX_READOUT_HISTORY: u64 = 1 << 32;
+
 // Tuning: speed only.
 
 /// Planner entries the owner registers before it checks again for
@@ -78,6 +83,11 @@ pub(super) const PROFILE_ARRIVALS: usize = 1 << 20;
 pub(super) const SYNDROME: usize = 0;
 pub(super) const WINDOW: usize = 1;
 pub(super) const FRAME: usize = 2;
+
+/// Task `kind` of the gadget in slot (or with ID) `gadget`.
+pub(super) const fn task(gadget: usize, kind: usize) -> usize {
+    3 * gadget + kind
+}
 
 /// The measurement address of a check source without a gadget, which no check
 /// reads; never a real address.

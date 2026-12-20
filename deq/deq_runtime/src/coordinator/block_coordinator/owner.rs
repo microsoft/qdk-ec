@@ -6,7 +6,7 @@
 //! and satisfies the tasks waiting for them, hands the windows that need the
 //! decoder to it, and reuses the slots nothing keeps any more.
 
-use super::constants::{ENTRIES_PER_PASS, ENTRY_GROUP, FRAME, NO_SOURCE, SYNDROME, WINDOW};
+use super::constants::{ENTRIES_PER_PASS, ENTRY_GROUP, FRAME, NO_SOURCE, SYNDROME, WINDOW, task};
 use super::dataflow::Dataflow;
 use super::executor::Executor;
 use super::planner::{BlockEntry, Entry, Prerequisite, WindowEntry};
@@ -94,10 +94,6 @@ struct Owner<'a> {
 }
 
 impl Owner<'_> {
-    fn profile(&self) -> Option<std::sync::MutexGuard<'_, super::profile::Profile>> {
-        self.dataflow.profile.as_ref().map(|profile| profile.lock().unwrap())
-    }
-
     /// The slot of a gadget a task reads.
     fn slot_of(&self, gid: usize) -> Result<usize, String> {
         self.slot_of_gid
@@ -153,8 +149,8 @@ impl Owner<'_> {
             .iter()
             .map(|input| self.slot_of(input.gid))
             .collect::<Result<Vec<_>, _>>()?;
-        if let Some(mut profile) = self.profile() {
-            profile.register(slot);
+        if let Some(profile) = &self.dataflow.profile {
+            profile.lock().unwrap().register(slot);
         }
         // The planner's hold, and its syndrome task's.
         self.slots.hold(slot, 1 + usize::from(entry.syndrome_prerequisites.is_some()));
@@ -178,7 +174,7 @@ impl Owner<'_> {
         self.peak_live = self.peak_live.max(self.slot_of_gid.len());
         self.registered += 1;
         if let Some(prerequisites) = entry.syndrome_prerequisites {
-            self.add_task(3 * slot + SYNDROME, prerequisites, false)?;
+            self.add_task(task(slot, SYNDROME), prerequisites, false)?;
         }
         Ok(())
     }
@@ -221,9 +217,9 @@ impl Owner<'_> {
         // the window waits for, run before other ready work.
         let urgent = !live.plan.frame.readouts.is_empty();
         if let Some(prerequisites) = entry.window_prerequisites {
-            self.add_task(3 * slot + WINDOW, prerequisites, urgent)?;
+            self.add_task(task(slot, WINDOW), prerequisites, urgent)?;
         }
-        self.add_task(3 * slot + FRAME, entry.frame_prerequisites, urgent)
+        self.add_task(task(slot, FRAME), entry.frame_prerequisites, urgent)
     }
 
     fn add_task(&mut self, task: usize, prerequisites: Vec<Prerequisite>, urgent: bool) -> Result<(), String> {
@@ -250,7 +246,7 @@ impl Owner<'_> {
                 // A freed gadget's frame has finished.
                 Prerequisite::Readouts(gid) => {
                     if let Some(&source) = self.slot_of_gid.get(&gid) {
-                        self.dataflow.wait_for_task(task, 3 * source + FRAME);
+                        self.dataflow.wait_for_task(task, super::constants::task(source, FRAME));
                     }
                 }
             }
@@ -322,8 +318,8 @@ impl Owner<'_> {
             }
             self.slots.write_measurements(slot, &bits);
             *self.slots.replies[slot].lock().unwrap() = Some(reply);
-            if let Some(mut profile) = self.profile() {
-                profile.arrive(gid);
+            if let Some(profile) = &self.dataflow.profile {
+                profile.lock().unwrap().arrive(gid);
             }
             released.append(&mut self.input_dependents[slot]);
             self.published += 1;
@@ -395,8 +391,8 @@ impl Owner<'_> {
             std::pin::Pin::new(&mut self.decodes_in_flight).poll_next(&mut context)
         {
             progressed = true;
-            if let Some(mut profile) = self.profile() {
-                profile.solved(task / 3, solve);
+            if let Some(profile) = &self.dataflow.profile {
+                profile.lock().unwrap().solved(task, solve);
             }
             if let Err(error) = result
                 .map_err(|status| format!("{} failed: {}", self.slots.describe_task(task), status.message()))
@@ -441,12 +437,11 @@ impl Owner<'_> {
                 self.decodes_in_flight.clear();
                 return self.state.error().map_or(Ok(()), Err);
             }
-            let mut progressed = false;
             let mut phase = self.dataflow.profile.as_ref().map(|_| std::time::Instant::now());
             let pass_started = phase;
-            progressed |= self.service_decodes();
-            if let (Some(mut profile), Some(started)) = (self.profile(), phase.as_mut()) {
-                profile.phase(0, started);
+            let mut progressed = self.service_decodes();
+            if let (Some(profile), Some(started)) = (&self.dataflow.profile, phase.as_mut()) {
+                profile.lock().unwrap().phase(0, started);
             }
             loop {
                 match try_receive(inputs) {
@@ -467,15 +462,14 @@ impl Owner<'_> {
                     }
                 }
             }
-            if let (Some(mut profile), Some(started)) = (self.profile(), phase.as_mut()) {
-                profile.phase(1, started);
+            if let (Some(profile), Some(started)) = (&self.dataflow.profile, phase.as_mut()) {
+                profile.lock().unwrap().phase(1, started);
             }
             // Reuse freed slots as they free up, rather than many at once.
             self.reuse_freed_slots();
             // Register in bounded steps, so that inputs and decodes are not held
             // back, unless received measurements wait for their gadgets' blocks.
-            let waiting = self.pending_batches.iter().any(|batch| !batch.gadgets.is_empty());
-            let limit = if waiting { ENTRY_GROUP } else { ENTRIES_PER_PASS };
+            let limit = registration_limit(&self.pending_batches);
             let mut blocks = false;
             for _ in 0..limit {
                 if received.is_empty()
@@ -502,18 +496,23 @@ impl Owner<'_> {
             if blocks && let Err(error) = self.write_received() {
                 self.state.fail(error);
             }
-            if let (Some(mut profile), Some(started)) = (self.profile(), phase.as_mut()) {
-                profile.phase(2, started);
+            if let (Some(profile), Some(started)) = (&self.dataflow.profile, phase.as_mut()) {
+                profile.lock().unwrap().phase(2, started);
             }
-            if let (Some(mut profile), Some(started)) = (self.profile(), pass_started) {
-                profile.pass(progressed, started);
+            if let (Some(profile), Some(started)) = (&self.dataflow.profile, pass_started) {
+                profile.lock().unwrap().pass(progressed, started);
             }
             if progressed {
                 idle_since = None;
-            } else if idle_since.get_or_insert_with(std::time::Instant::now).elapsed() < self.config.idle_spin {
-                std::hint::spin_loop();
-            } else {
+            } else if self
+                .config
+                .idle_spin
+                .saturating_sub(idle_since.get_or_insert_with(std::time::Instant::now).elapsed())
+                .is_zero()
+            {
                 std::thread::park_timeout(std::time::Duration::from_millis(1));
+            } else {
+                std::hint::spin_loop();
             }
         }
     }
@@ -529,6 +528,11 @@ pub(super) fn run_owner(
     channels: &OwnerChannels,
 ) -> Result<(), String> {
     let count = config.slots;
+    // Diagnostics (`DEQ_TRACE_DIAGNOSTICS=1`) record a profile of the shot.
+    #[cfg(feature = "cli")]
+    let profile = crate::misc::fastrace::system_diagnostics_enabled();
+    #[cfg(not(feature = "cli"))]
+    let profile = false;
     let (decode_sender, decode_requests) = mpsc::channel();
     let mut owner = Owner {
         config,
@@ -542,7 +546,7 @@ pub(super) fn run_owner(
             Arc::clone(executor),
             config.worker_threads,
             decode_sender,
-            super::profile::enabled().then(|| super::profile::Profile::new(count)),
+            profile.then(|| super::profile::Profile::new(count)),
         )),
         decode_requests,
         slot_of_gid: HashMap::new(),
@@ -570,8 +574,105 @@ pub(super) fn run_owner(
     owner.slots.clear();
     result?;
     let most_live = owner.peak_live;
-    if let Some(mut profile) = owner.profile() {
-        profile.report(most_live);
+    if let Some(profile) = &owner.dataflow.profile {
+        eprintln!("{}", profile.lock().unwrap().report(most_live));
     }
     Ok(())
+}
+
+/// Entries registered per pass: whole groups while received measurements wait
+/// for their gadgets' blocks, otherwise a few, so inputs and decodes go first.
+#[inline]
+fn registration_limit(pending: &VecDeque<PendingBatch>) -> usize {
+    if pending.iter().any(|batch| !batch.gadgets.is_empty()) {
+        ENTRY_GROUP
+    } else {
+        ENTRIES_PER_PASS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::executor::Placement;
+    use super::super::types::LibraryTypes;
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn passes_register_whole_groups_only_while_measurements_wait() {
+        let batch = |waiting: bool| PendingBatch {
+            gadgets: waiting
+                .then(|| (BitVector::default(), Reply::One(tokio::sync::oneshot::channel().0)))
+                .into_iter()
+                .collect(),
+        };
+        assert_eq!(registration_limit(&VecDeque::new()), ENTRIES_PER_PASS);
+        assert_eq!(registration_limit(&VecDeque::from([batch(false)])), ENTRIES_PER_PASS);
+        assert_eq!(registration_limit(&VecDeque::from([batch(false), batch(true)])), ENTRY_GROUP);
+    }
+
+    #[test]
+    fn serviced_decodes_report_progress_when_they_start_or_finish() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let config = ShotConfig {
+            types: Arc::new(LibraryTypes::new(&crate::bin::Library::default()).unwrap()),
+            slots: 1,
+            stride: 1,
+            readout_history: 64,
+            worker_threads: 1,
+            max_templates: 1,
+            owner_cpus: None,
+            planner_cpus: None,
+            idle_spin: Duration::ZERO,
+        };
+        let state = Arc::new(ShotState::default());
+        let slots = Arc::new(Slots::new(1, 1, 64));
+        let executor = Arc::new(Executor::new(1, Placement::Inherit, Duration::ZERO).unwrap());
+        let decoder = DynDecoder::Mock(Arc::new(crate::decoder::mock_decoder::MockDecoder::new()));
+        let (decode_sender, decode_requests) = mpsc::channel();
+        let dataflow = Dataflow::new(
+            Arc::clone(&slots),
+            Arc::clone(&state),
+            executor,
+            1,
+            decode_sender.clone(),
+            None,
+        );
+        let mut owner = Owner {
+            config: &config,
+            state: &state,
+            slots,
+            decoder: &decoder,
+            runtime: runtime.handle(),
+            dataflow: Arc::new(dataflow),
+            decode_requests,
+            slot_of_gid: HashMap::new(),
+            free_slots: vec![0],
+            input_dependents: vec![Vec::new()],
+            decodes_in_flight: futures_util::stream::FuturesUnordered::new(),
+            decode_wake: Arc::new(DecodeWake {
+                woken: AtomicBool::new(false),
+                owner: std::thread::current(),
+            }),
+            registered: 0,
+            published: 0,
+            received: 0,
+            pending_batches: VecDeque::new(),
+            awaiting_measurements: VecDeque::new(),
+            peak_live: 0,
+        };
+        let finish_one = |owner: &mut Owner<'_>| {
+            owner.decodes_in_flight.push(Box::pin(async {
+                (task(0, WINDOW), Err(Status::internal("no solution")), Duration::ZERO)
+            }));
+            owner.decode_wake.woken.store(true, Ordering::Release);
+        };
+        assert!(!owner.service_decodes(), "no decode started or finished");
+        finish_one(&mut owner);
+        assert!(owner.service_decodes(), "a decode finished");
+        assert_eq!(state.error().unwrap(), "task 1 of slot 0 failed: no solution");
+        finish_one(&mut owner);
+        decode_sender.send(tasks::PendingDecode::for_slot(0)).unwrap();
+        assert!(owner.service_decodes(), "a decode started and another finished");
+    }
 }

@@ -286,6 +286,74 @@ async fn run_paced(
     Ok(readouts)
 }
 
+/// `chain(count)` with a leading measurement in each gadget that no check or
+/// readout reads. Later gadgets' checks reach both their measurements through
+/// remote gadgets, with a measurement bias: the previous gadget through the
+/// input port, and the gadget itself back through that gadget's output.
+fn padded_chain(count: u64) -> bin::Library {
+    use bin::check_model_type::{RemoteGadget, RemoteMeasurement, remote_gadget::Port};
+    let mut input = chain(count);
+    for kind in &mut input.gadget_types {
+        kind.measurements.insert(0, bin::gadget_type::Measurement::default());
+        kind.physical_correction = Some(zeros(1, 2));
+        for readout in &mut kind.readouts {
+            for index in &mut readout.measurement_indices {
+                *index += 1;
+            }
+        }
+    }
+    for kind in &mut input.check_model_types {
+        if kind.remote_gadgets.is_empty() {
+            kind.checks[0].measurements[0].measurement_index += 1;
+            continue;
+        }
+        kind.remote_gadgets = vec![
+            RemoteGadget {
+                port: Some(Port::Input(0)),
+                measurement_bias: 1,
+                ..Default::default()
+            },
+            RemoteGadget {
+                previous_remote_gadget: Some(0),
+                port: Some(Port::Output(0)),
+                measurement_bias: 1,
+                ..Default::default()
+            },
+        ];
+        kind.checks[0].measurements = [1, 0]
+            .map(|remote| RemoteMeasurement {
+                remote_gadget: Some(remote),
+                measurement_index: 0,
+            })
+            .to_vec();
+    }
+    input
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checks_and_readouts_read_measurements_past_the_start_of_their_gadgets() {
+    const COUNT: u64 = 20;
+    let faults = [3, 4, 11];
+    let plain = chain(COUNT);
+    let padded = padded_chain(COUNT);
+    let reference = coordinator();
+    reference.load_library(Request::new(types(&plain))).await.unwrap();
+    let expected = run_shot(&reference, &plain, &from_sparse_indices(COUNT, &faults))
+        .await
+        .unwrap();
+    reference.cancel_pending().await;
+    let shifted = coordinator();
+    shifted.load_library(Request::new(types(&padded))).await.unwrap();
+    let pads = (0..COUNT).map(|gadget| 2 * gadget);
+    let mut indices: Vec<u64> = pads.chain(faults.iter().map(|&fault| 2 * fault + 1)).collect();
+    indices.sort_unstable();
+    let actual = run_shot(&shifted, &padded, &from_sparse_indices(2 * COUNT, &indices))
+        .await
+        .unwrap();
+    assert_eq!(actual, expected);
+    shifted.cancel_pending().await;
+}
+
 /// A chain of `count` gadgets whose errors also flip the next gadget's check.
 fn forward_chain(count: u64) -> bin::Library {
     let mut input = chain(count);
@@ -450,6 +518,53 @@ async fn reset_cancels_a_running_shot_and_isolates_its_queued_work() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resets_keep_the_library_and_reuse_only_cleared_slots() {
+    let coordinator = coordinator();
+    let input = library();
+    coordinator.load_library(Request::new(types(&input))).await.unwrap();
+    for flags in [
+        coordinator::ResetRequest {
+            reset_library: true,
+            ..Default::default()
+        },
+        coordinator::ResetRequest {
+            reset_decoder_service: true,
+            ..Default::default()
+        },
+    ] {
+        let error = coordinator.reset(Request::new(flags)).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    }
+    let slots = || Arc::clone(coordinator.slots.lock().unwrap().as_ref().unwrap());
+    let stats = || async { coordinator.get_memory_stats(Request::new(())).await.unwrap().into_inner() };
+    assert_eq!(stats().await.gadgets, 0);
+    let outcomes = from_sparse_indices(3, &[1]);
+    let expected = run_shot(&coordinator, &input, &outcomes).await.unwrap();
+    let executed = stats().await;
+    assert!(executed.persistent_decoder && !executed.automatic_collection);
+    let counts = [
+        executed.gadgets,
+        executed.check_models,
+        executed.error_models,
+        executed.frame_gadgets,
+    ];
+    assert_eq!(counts, [3; 4]);
+    let unloaded = coordinator
+        .unload(Request::new(coordinator::UnloadLibrary::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(unloaded.code(), tonic::Code::Unimplemented);
+    let first = slots();
+    assert_eq!(run_shot(&coordinator, &input, &outcomes).await.unwrap(), expected);
+    assert!(Arc::ptr_eq(&first, &slots()), "a reset reuses the cleared slots");
+    coordinator.cancel_pending().await;
+    assert!(first.claim(), "a stopped shot leaves its slots clean");
+    assert_eq!(run_shot(&coordinator, &input, &outcomes).await.unwrap(), expected);
+    assert!(!Arc::ptr_eq(&first, &slots()), "slots claimed elsewhere are not shared");
+    coordinator.cancel_pending().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn immutable_frames_correct_each_single_fault_and_reset_without_recompilation() {
     let coordinator = coordinator();
     let input = library();
@@ -467,9 +582,12 @@ async fn immutable_frames_correct_each_single_fault_and_reset_without_recompilat
             response.iter().map(|value| value.correction_count).sum::<u64>(),
             u64::from(fault.is_some())
         );
-        let repeated = coordinator
-            .decode(Request::new(gadget_outcomes(&input, &from_sparse_indices(3, &[]))[0].clone()))
-            .await;
+        let repeated = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            coordinator.decode(Request::new(gadget_outcomes(&input, &from_sparse_indices(3, &[]))[0].clone())),
+        )
+        .await
+        .expect("a repeated decode is answered");
         assert!(repeated.is_err());
     }
     coordinator.cancel_pending().await;
@@ -518,7 +636,9 @@ async fn a_blocked_decode_leaves_cpu_workers_free_for_other_windows() {
         let coordinator = Arc::clone(&coordinator);
         async move { run_shot(&coordinator, &input, &from_sparse_indices(2, &[0, 1])).await }
     });
-    blocker.wait_until_started().await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), blocker.wait_until_started())
+        .await
+        .expect("the first window's decode starts");
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while mock.state.read().await.decode_loaded_calls.len() < 2 {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
@@ -529,6 +649,40 @@ async fn a_blocked_decode_leaves_cpu_workers_free_for_other_windows() {
     blocker.release();
     let readouts = shot.await.unwrap().unwrap();
     assert_eq!(readouts.iter().map(|value| value.correction_count).sum::<u64>(), 2);
+    coordinator.cancel_pending().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decodes_carry_the_shot_decoder_seed() {
+    let input = library();
+    let mock = Arc::new(crate::decoder::mock_decoder::MockDecoder::new());
+    let coordinator = BlockCoordinator::new(small_config(0), crate::decoder::DynDecoder::Mock(Arc::clone(&mock)));
+    coordinator.load_library(Request::new(types(&input))).await.unwrap();
+    execute_all(&coordinator, &input).await.unwrap();
+    let outcomes = gadget_outcomes(&input, &from_sparse_indices(3, &[1, 2]))
+        .into_iter()
+        .map(|request| coordinator::Outcomes {
+            decoder_seed: Some(7),
+            ..request
+        })
+        .collect();
+    let stream = coordinator
+        .decode_batch(Request::new(coordinator::OutcomesBatch { outcomes }))
+        .await
+        .unwrap()
+        .into_inner();
+    // The mock's empty corrections fail the shot; only the decoder calls matter here.
+    let _ = collect(stream).await;
+    let seeds: Vec<_> = mock
+        .state
+        .read()
+        .await
+        .decode_loaded_calls
+        .iter()
+        .map(|call| call.decoder_seed)
+        .collect();
+    assert!(!seeds.is_empty());
+    assert!(seeds.iter().all(|&seed| seed == Some(7)), "{seeds:?}");
     coordinator.cancel_pending().await;
 }
 
@@ -615,9 +769,16 @@ async fn the_protocol_order_is_enforced_but_gadgets_may_be_decoded_in_any_order(
         .await
         .unwrap()
         .into_inner();
-    let duplicate = coordinator.decode(Request::new(requests[0].clone())).await.unwrap_err();
+    let in_time = std::time::Duration::from_secs(5);
+    let duplicate = tokio::time::timeout(in_time, coordinator.decode(Request::new(requests[0].clone())))
+        .await
+        .expect("a repeated decode is answered")
+        .unwrap_err();
     assert_eq!(duplicate.code(), tonic::Code::AlreadyExists);
-    assert_eq!(collect(reversed).await.unwrap(), expected);
+    let reversed = tokio::time::timeout(in_time, collect(reversed))
+        .await
+        .expect("every decode is answered");
+    assert_eq!(reversed.unwrap(), expected);
     coordinator.cancel_pending().await;
 }
 
@@ -652,6 +813,21 @@ fn repeated_error_effects_do_not_expand_instance_binding_storage() {
         assert_eq!(length, 1);
         assert!(capacity <= 4);
     }
+}
+
+#[test]
+fn readout_histories_cover_the_lookback_and_every_live_readout() {
+    for (slots, readouts) in [(1, 0), (3, 5), (1 << 10, 1 << 10)] {
+        let required = super::constants::READOUT_LOOKBACK + slots * readouts;
+        let history = super::readout_history(slots, readouts).unwrap();
+        assert!(history.is_power_of_two(), "{slots} slots of {readouts}");
+        assert!((required..2 * required).contains(&history), "{slots} slots of {readouts}");
+    }
+    let limit = usize::try_from(super::constants::MAX_READOUT_HISTORY).unwrap();
+    let largest = (limit - super::constants::READOUT_LOOKBACK) >> 16;
+    assert_eq!(super::readout_history(1 << 16, largest), Some(limit));
+    assert_eq!(super::readout_history(1 << 16, largest + 1), None);
+    assert_eq!(super::readout_history(usize::MAX, usize::MAX), None);
 }
 
 #[test]
@@ -1160,4 +1336,875 @@ async fn a_window_ready_before_its_predecessors_waits_for_them() {
     assert_eq!(readouts.len(), 24);
     assert_eq!(readouts.iter().map(|readout| readout.correction_count).sum::<u64>(), 1);
     coordinator.cancel_pending().await;
+}
+
+/// Gadget `gadget` followed by its check model of type `ctype` and its error model of type `etype`.
+fn modeled(gadget: bin::Gadget, ctype: u64, etype: u64) -> [bin::Instruction; 3] {
+    use bin::instruction::Create;
+    let gid = gadget.gid;
+    [
+        bin::Instruction {
+            create: Some(Create::Gadget(gadget)),
+        },
+        bin::Instruction {
+            create: Some(Create::CheckModel(bin::CheckModel {
+                gid,
+                cid: gid,
+                ctype,
+                ..Default::default()
+            })),
+        },
+        bin::Instruction {
+            create: Some(Create::ErrorModel(bin::ErrorModel {
+                eid: gid,
+                cid: gid,
+                etype,
+                ..Default::default()
+            })),
+        },
+    ]
+}
+
+/// Gadget `gid` of type `gtype` without inputs.
+fn gadget(gid: u64, gtype: u64) -> bin::Gadget {
+    bin::Gadget {
+        gid,
+        gtype,
+        ..Default::default()
+    }
+}
+
+/// A check of measurement `index` of its own gadget.
+fn own_check(index: u64) -> bin::check_model_type::Check {
+    bin::check_model_type::Check {
+        measurements: vec![bin::check_model_type::RemoteMeasurement {
+            measurement_index: index,
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+/// An error flipping check 0 of remote check model `remote`, or of its own gadget.
+fn flip(remote: Option<u64>) -> bin::error_model_type::Error {
+    bin::error_model_type::Error {
+        checks: vec![bin::error_model_type::RemoteCheck {
+            remote_check_model: remote,
+            check_index: 0,
+        }],
+        probability: 0.01,
+        ..Default::default()
+    }
+}
+
+/// A planner for the types of `library`.
+fn planner(library: &bin::Library) -> super::planner::Planner {
+    let program_types = Arc::new(super::types::LibraryTypes::new(&types(library)).unwrap());
+    super::planner::Planner::new(program_types, 16, super::plans::TemplateCache::default())
+}
+
+/// Plan `library`'s program, returning each planned window's gadget and error support.
+fn planned_supports(library: &bin::Library) -> Result<Vec<(usize, Vec<usize>)>, String> {
+    let mut planner = planner(library);
+    let mut supports = Vec::new();
+    for instruction in &library.program {
+        planner.add(instruction.create.clone().ok_or("empty program instruction")?)?;
+        planner.advance(&mut |entry| {
+            if let super::planner::Entry::Window(window) = entry {
+                supports.push((window.gid, window.plans.error.support.clone()));
+            }
+            Ok(())
+        })?;
+    }
+    Ok(supports)
+}
+
+/// The first gadget of `library`, to live in `slot`, with its planned window,
+/// whose predecessors live in `predecessor_slots`.
+fn first_gadget(
+    library: &bin::Library,
+    slots: &super::slots::Slots,
+    slot: usize,
+    predecessor_slots: Vec<usize>,
+) -> super::slots::LiveGadget {
+    use super::planner::Entry;
+    let mut planner = planner(library);
+    let (mut block, mut window) = (None, None);
+    for instruction in &library.program[..3] {
+        planner.add(instruction.create.clone().unwrap()).unwrap();
+        planner
+            .advance(&mut |entry| {
+                match entry {
+                    Entry::Block(entry) => block = Some(entry),
+                    Entry::Window(entry) => window = Some(entry),
+                    Entry::Release(_) => {}
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let block = block.unwrap();
+    let live = super::slots::LiveGadget {
+        gid: block.gid,
+        plan: block.plan,
+        check_plan: block.check_plan,
+        measurement_start: slots.measurement_start(slot),
+        source_starts: Vec::new(),
+        input_slots: Vec::new(),
+        window: std::sync::OnceLock::new(),
+        syndrome: std::sync::OnceLock::new(),
+        correction: std::sync::OnceLock::new(),
+        frame: std::sync::OnceLock::new(),
+    };
+    let resolved = super::slots::ResolvedWindow {
+        plans: window.unwrap().plans,
+        check_slots: vec![slot],
+        predecessor_slots,
+    };
+    assert!(live.window.set(resolved).is_ok());
+    live
+}
+
+/// Wait until the windows of the first `count` gadgets are registered, each in
+/// the slot of its program position, as no gadget was freed yet.
+async fn wait_for_windows(coordinator: &BlockCoordinator, count: usize) {
+    let slots = Arc::clone(coordinator.slots.lock().unwrap().as_ref().unwrap());
+    let registered = |slot| slots.gadget(slot).is_ok_and(|live| live.window.get().is_some());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !(0..count).all(registered) {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("every window is registered");
+}
+
+#[test]
+fn planning_names_gadgets_referenced_after_their_release_or_before_their_execution() {
+    let input = chain(20);
+    let mut planner = planner(&input);
+    for instruction in input.program {
+        planner.add(instruction.create.unwrap()).unwrap();
+        planner.advance(&mut |_| Ok(())).unwrap();
+    }
+    let check_model = |gid| {
+        bin::instruction::Create::CheckModel(bin::CheckModel {
+            gid,
+            cid: gid,
+            ctype: 1,
+            ..Default::default()
+        })
+    };
+    let released = planner.add(check_model(1)).unwrap_err();
+    assert!(
+        released.starts_with("gadget 1 is referenced after it was released"),
+        "{released}"
+    );
+    let early = planner.add(check_model(21)).unwrap_err();
+    assert_eq!(early, "gadget 21 is referenced before it is executed");
+}
+
+#[test]
+fn typed_models_must_match_their_gadget_and_check_types() {
+    let mut input = chain(3);
+    for kind in &mut input.check_model_types {
+        kind.gtype = kind.ctype;
+    }
+    let mut first = input.error_model_types[0].clone();
+    first.etype = 2;
+    first.ctype = 2;
+    input.error_model_types[0].ctype = 1;
+    input.error_model_types.push(first);
+    if let Some(bin::instruction::Create::ErrorModel(model)) = &mut input.program[2].create {
+        model.etype = 2;
+    }
+    assert_eq!(planned_supports(&input).unwrap().len(), 3);
+    let mut other_gadget = input.clone();
+    other_gadget.check_model_types[0].gtype = 2;
+    assert_eq!(planned_supports(&other_gadget).unwrap_err(), "check/gadget type mismatch");
+    let mut other_check = input;
+    other_check.error_model_types[0].ctype = 2;
+    assert_eq!(planned_supports(&other_check).unwrap_err(), "error/check type mismatch");
+}
+
+#[test]
+fn error_frame_corrections_must_fit_their_gadgets() {
+    for (residual, readout) in [(1, 0), (0, 1)] {
+        let mut input = chain(2);
+        let error = &mut input.error_model_types[0].errors[0];
+        error.residual = vec![residual];
+        error.readout_flips = vec![readout];
+        assert_eq!(
+            planned_supports(&input).unwrap_err(),
+            "error frame correction is out of range"
+        );
+    }
+}
+
+#[test]
+fn measurement_biases_must_leave_the_measurements_checks_read() {
+    for (bias, error) in [
+        (2, "check references an unavailable measurement"),
+        (3, "measurement bias out of range"),
+    ] {
+        let mut input = padded_chain(2);
+        input.check_model_types[0].remote_gadgets[0].measurement_bias = bias;
+        assert_eq!(planned_supports(&input).unwrap_err(), error, "bias {bias}");
+    }
+}
+
+/// Gadgets without ports, each measuring once and checking that measurement,
+/// whose errors touch their own check and, by absolute ID, the checks of the
+/// gadgets listed for them.
+fn unported(touched: &[&[u64]]) -> bin::Library {
+    let mut library = bin::Library {
+        gadget_types: vec![bin::GadgetType {
+            gtype: 1,
+            measurements: vec![bin::gadget_type::Measurement::default()],
+            ..Default::default()
+        }],
+        check_model_types: vec![bin::CheckModelType {
+            ctype: 1,
+            checks: vec![own_check(0)],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for (gid, cids) in (1..).zip(touched) {
+        library.error_model_types.push(bin::ErrorModelType {
+            etype: gid,
+            remote_check_models: cids
+                .iter()
+                .map(|&cid| bin::error_model_type::RemoteCheckModel {
+                    absolute_cid: Some(cid),
+                    ..Default::default()
+                })
+                .collect(),
+            errors: std::iter::once(flip(None))
+                .chain((0..).take(cids.len()).map(|remote| flip(Some(remote))))
+                .collect(),
+            ..Default::default()
+        });
+        library.program.extend(modeled(gadget(gid, 1), 1, gid));
+    }
+    library
+}
+
+#[test]
+fn errors_reach_later_gadgets_by_absolute_id_but_not_earlier_ones() {
+    let supports = planned_supports(&unported(&[&[2], &[]])).unwrap();
+    assert_eq!(supports, [(0, vec![0, 1]), (1, vec![1])]);
+    let own = planned_supports(&unported(&[&[1], &[]])).unwrap();
+    assert_eq!(own, [(0, vec![0]), (1, vec![1])], "an error may name its own check model");
+    let error = planned_supports(&unported(&[&[], &[1]])).unwrap_err();
+    assert!(
+        error.contains("an error of gadget 2 touches a check of earlier gadget 1"),
+        "{error}"
+    );
+}
+
+#[test]
+fn error_paths_continue_only_from_earlier_entries() {
+    use bin::error_model_type::{RemoteCheckModel, remote_check_model::Port};
+    let mut input = forward_chain(4);
+    let error_type = &mut input.error_model_types[0];
+    error_type.remote_check_models.push(RemoteCheckModel {
+        previous_remote_check_model: Some(0),
+        port: Some(Port::Output(0)),
+        ..Default::default()
+    });
+    let mut farther = error_type.errors[0].clone();
+    farther.checks[1].remote_check_model = Some(1);
+    error_type.errors.push(farther);
+    assert_eq!(planned_supports(&input).unwrap()[0], (0, vec![0, 1, 2]));
+    input.error_model_types[0].remote_check_models[1].previous_remote_check_model = Some(1);
+    assert_eq!(
+        planned_supports(&input).unwrap_err(),
+        "remote check paths must refer to earlier path entries"
+    );
+}
+
+#[test]
+fn errors_reaching_a_gadget_twice_read_its_checks_once() {
+    let mut input = forward_chain(4);
+    let error_type = &mut input.error_model_types[0];
+    error_type.remote_check_models.push(error_type.remote_check_models[0].clone());
+    let mut again = error_type.errors[0].clone();
+    again.checks[1].remote_check_model = Some(1);
+    error_type.errors.push(again);
+    let mut supports = planned_supports(&input).unwrap();
+    supports.sort_unstable();
+    assert_eq!(supports, [(0, vec![0, 1]), (1, vec![1, 2]), (2, vec![2, 3]), (3, vec![3])]);
+}
+
+#[test]
+fn conditional_corrections_read_back_only_the_readout_lookback() {
+    use super::constants::READOUT_LOOKBACK;
+    const READOUTS: usize = 1 << 12;
+    let library = bin::Library {
+        gadget_types: vec![
+            bin::GadgetType {
+                gtype: 1,
+                readouts: vec![bin::gadget_type::Readout::default(); READOUTS],
+                readout_propagation: Some(zeros(READOUTS, 1)),
+                ..Default::default()
+            },
+            bin::GadgetType {
+                gtype: 2,
+                ..Default::default()
+            },
+        ],
+        check_model_types: vec![bin::CheckModelType {
+            ctype: 1,
+            ..Default::default()
+        }],
+        error_model_types: vec![bin::ErrorModelType {
+            etype: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let reader = |gid: usize, read: u64, index: usize| bin::Gadget {
+        gid: u64::try_from(gid).unwrap(),
+        gtype: 2,
+        modifier: Some(bin::GadgetModifier {
+            remote_conditional_correction: Some(bin::RemoteConditionalCorrection {
+                remote_readouts: vec![bin::remote_conditional_correction::RemoteReadout {
+                    gid: read,
+                    readout_index: u64::try_from(index).unwrap(),
+                }],
+                correction: Some(zeros(0, 1)),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // The readouts of all but the first two gadgets fit the lookback.
+    let gadgets = READOUT_LOOKBACK / READOUTS + 2;
+    let mut program: Vec<bin::Instruction> = (1..=u64::try_from(gadgets).unwrap())
+        .flat_map(|gid| modeled(gadget(gid, 1), 1, 1))
+        .collect();
+    program.extend(modeled(reader(gadgets + 1, 3, READOUTS - 1), 1, 1));
+    let mut planner = planner(&library);
+    let mut read = None;
+    for instruction in program {
+        planner.add(instruction.create.unwrap()).unwrap();
+        planner
+            .advance(&mut |entry| {
+                if let super::planner::Entry::Block(block) = entry
+                    && block.gid == gadgets
+                {
+                    let readout = &block.plan.remote_readouts[0];
+                    read = Some((readout.gid, readout.start, readout.index));
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(read, Some((2, 2 * READOUTS, 3 * READOUTS - 1)));
+    let create = bin::instruction::Create::Gadget(reader(gadgets + 2, 2, 0));
+    assert_eq!(
+        planner.add(create).unwrap_err(),
+        format!(
+            "gadget {} reads a readout of gadget 2 that is not among the last {READOUT_LOOKBACK} readouts",
+            gadgets + 2
+        )
+    );
+}
+
+#[test]
+fn windows_without_active_checks_or_inherited_flips_are_quiet() {
+    use super::tasks::{Correction, Syndrome};
+    let input = chain(1);
+    let slots = super::slots::Slots::new(5, 1, 64);
+    for (slot, flips) in [(0, Vec::new()), (1, vec![(0, 0)])] {
+        let live = first_gadget(&input, &slots, slot, Vec::new());
+        let mut correction = Correction::empty(&live.plan.frame, 0);
+        correction.flips = flips;
+        assert!(live.correction.set(correction).is_ok());
+        slots.place(slot, live);
+    }
+    // Each window's slot, its own active checks, its predecessor's slot, and whether it is quiet.
+    for (slot, count, predecessor, quiet) in [(2, 0, 0, true), (3, 1, 0, false), (4, 0, 1, false)] {
+        let live = first_gadget(&input, &slots, slot, vec![predecessor]);
+        let syndrome = Syndrome {
+            bits: vec![if count == 0 { 0 } else { 0x80 }],
+            count,
+        };
+        assert!(live.syndrome.set(syndrome).is_ok());
+        slots.place(slot, live);
+        let live = slots.gadget(slot).unwrap();
+        let resolved = live.resolved_window().unwrap();
+        assert_eq!(super::tasks::window_is_quiet(&slots, resolved).unwrap(), quiet, "slot {slot}");
+    }
+}
+
+#[test]
+fn slots_keep_a_readout_history_and_hand_back_their_gadgets() {
+    use super::constants::{FRAME, WINDOW, task};
+    use binar::BitwiseMut as _;
+    let wide = super::slots::Slots::new(4, 3, 64);
+    assert_eq!(wide.measurement_start(2), 48, "two slots of three bytes");
+    let slots = super::slots::Slots::new(4, 1, 128);
+    let readouts = |bits: &[bool]| {
+        let mut readouts = binar::BitVec::zeros(bits.len());
+        for (index, &bit) in bits.iter().enumerate() {
+            readouts.assign_index(index, bit);
+        }
+        readouts
+    };
+    let history = |places: std::ops::Range<usize>| places.map(|place| slots.readout(place)).collect::<Vec<_>>();
+    slots.record_readouts(5, &readouts(&[true, false, true]), 7);
+    slots.record_readouts(126, &readouts(&[true, true, false, true]), 9);
+    assert_eq!(history(4..8), [false, true, false, true]);
+    assert_eq!(history(125..130), [false, true, true, false, true]);
+    let inputs = [5, 126, 126 + 128].map(|start| slots.readout_input(start));
+    assert_eq!(inputs, [7, 9, 9]);
+    slots.record_readouts(5, &readouts(&[false, true]), 3);
+    assert_eq!(history(4..8), [false, false, true, true]);
+    assert_eq!(slots.readout_input(5), 3);
+
+    slots.place(2, first_gadget(&chain(1), &slots, 2, Vec::new()));
+    assert_eq!(slots.describe_task(task(2, WINDOW)), "task 1 of gadget 1");
+    assert_eq!(slots.describe_task(task(1, FRAME)), "task 2 of slot 1");
+    assert_eq!(slots.vacate(2).map(|live| live.gid), Some(0));
+    assert!(slots.vacate(2).is_none());
+    assert!(slots.gadget(2).is_err());
+}
+
+/// A gadget whose two output ports carry one and two frame bits, the last set
+/// by its second measurement, and a gadget consuming its second port whose
+/// readouts are the parity of its two measurements and its input's second bit.
+fn wide_ports() -> bin::Library {
+    let port = |ptype| bin::gadget_type::Port {
+        ptype,
+        ..Default::default()
+    };
+    let observables = |count| bin::PortType {
+        ptype: count,
+        observables: vec![bin::port_type::Observable::default(); usize::try_from(count).unwrap()],
+        ..Default::default()
+    };
+    let mut physical = zeros(3, 2);
+    append_bit(&mut physical, 2, 1);
+    let mut input_readout = zeros(2, 3);
+    append_bit(&mut input_readout, 1, 1);
+    let measurements = vec![bin::gadget_type::Measurement::default(); 2];
+    let mut library = bin::Library {
+        port_types: vec![observables(1), observables(2)],
+        gadget_types: vec![
+            bin::GadgetType {
+                gtype: 1,
+                outputs: vec![port(1), port(2)],
+                measurements: measurements.clone(),
+                correction_propagation: Some(zeros(3, 1)),
+                physical_correction: Some(physical),
+                ..Default::default()
+            },
+            bin::GadgetType {
+                gtype: 2,
+                inputs: vec![port(2)],
+                measurements,
+                readouts: vec![
+                    bin::gadget_type::Readout {
+                        measurement_indices: vec![0, 1],
+                        ..Default::default()
+                    },
+                    bin::gadget_type::Readout::default(),
+                ],
+                readout_propagation: Some(input_readout),
+                ..Default::default()
+            },
+        ],
+        check_model_types: vec![bin::CheckModelType {
+            ctype: 1,
+            ..Default::default()
+        }],
+        error_model_types: vec![bin::ErrorModelType {
+            etype: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    library.program.extend(modeled(gadget(1, 1), 1, 1));
+    let consumer = bin::Gadget {
+        connectors: vec![bin::gadget::Connector { gid: 1, port: 1 }],
+        ..gadget(2, 2)
+    };
+    library.program.extend(modeled(consumer, 1, 1));
+    library
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frames_read_every_bit_of_wide_ports_and_every_measurement_of_a_readout() {
+    let input = wide_ports();
+    let coordinator = coordinator();
+    coordinator.load_library(Request::new(types(&input))).await.unwrap();
+    // The first gadget measures 0 and 1, the second 1 and 1.
+    let readouts = run_shot(&coordinator, &input, &from_sparse_indices(4, &[1, 2, 3]))
+        .await
+        .unwrap();
+    let bits: Vec<Vec<bool>> = readouts
+        .iter()
+        .map(|readout| {
+            let bits = readout.readouts.as_ref().unwrap();
+            (0..bits.size).map(|index| get_bit(bits, index)).collect()
+        })
+        .collect();
+    assert_eq!(bits, [vec![], vec![false, true]]);
+    let latest: Vec<u64> = readouts.iter().map(|readout| readout.latest_input_gid).collect();
+    assert_eq!(latest, [1, 2]);
+    coordinator.cancel_pending().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frames_place_each_input_connection_after_the_previous_ones() {
+    let mut input = wide_ports();
+    // A consumer of both ports, whose readout is its third input bit: the second
+    // bit of the second port, which follows the first port's one bit.
+    let mut third_input_bit = zeros(1, 4);
+    append_bit(&mut third_input_bit, 0, 2);
+    input.gadget_types.push(bin::GadgetType {
+        gtype: 3,
+        inputs: input.gadget_types[0].outputs.clone(),
+        readouts: vec![bin::gadget_type::Readout::default()],
+        readout_propagation: Some(third_input_bit),
+        ..Default::default()
+    });
+    input.program.truncate(3);
+    let consumer = bin::Gadget {
+        connectors: vec![
+            bin::gadget::Connector { gid: 1, port: 0 },
+            bin::gadget::Connector { gid: 1, port: 1 },
+        ],
+        ..gadget(2, 3)
+    };
+    input.program.extend(modeled(consumer, 1, 1));
+    let coordinator = coordinator();
+    coordinator.load_library(Request::new(types(&input))).await.unwrap();
+    // The first gadget's second measurement sets its second port's second bit.
+    let readouts = run_shot(&coordinator, &input, &from_sparse_indices(2, &[1])).await.unwrap();
+    let bits: Vec<Vec<bool>> = readouts
+        .iter()
+        .map(|readout| {
+            let bits = readout.readouts.as_ref().unwrap();
+            (0..bits.size).map(|index| get_bit(bits, index)).collect()
+        })
+        .collect();
+    assert_eq!(bits, [vec![], vec![true]]);
+    coordinator.cancel_pending().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_read_gadgets_without_checks() {
+    let mut input = forward_chain(3);
+    input.check_model_types[1].checks.clear();
+    let mut forward_only = input.error_model_types[0].clone();
+    forward_only.etype = 3;
+    forward_only.errors[0].checks.remove(0);
+    input.error_model_types.push(forward_only);
+    if let Some(bin::instruction::Create::ErrorModel(model)) = &mut input.program[2].create {
+        model.etype = 3;
+    }
+    let coordinator = coordinator();
+    coordinator.load_library(Request::new(types(&input))).await.unwrap();
+    // The first gadget's error flips only the second gadget's check.
+    let readouts = run_shot(&coordinator, &input, &from_sparse_indices(3, &[1])).await.unwrap();
+    let counts: Vec<_> = readouts
+        .iter()
+        .map(|readout| (readout.syndrome_count, readout.correction_count))
+        .collect();
+    assert_eq!(counts, [(0, 1), (1, 0), (0, 0)]);
+    coordinator.cancel_pending().await;
+}
+
+/// `forward_chain(count)` whose gadgets measure three times, checking each
+/// measurement, and whose errors flip their own first check and, through a
+/// check bias of one, the next gadget's last.
+fn biased_chain(count: u64) -> bin::Library {
+    let mut input = forward_chain(count);
+    for kind in &mut input.gadget_types {
+        kind.measurements = vec![bin::gadget_type::Measurement::default(); 3];
+        kind.physical_correction = Some(zeros(1, 3));
+    }
+    for kind in &mut input.check_model_types {
+        kind.checks = (0..3).map(own_check).collect();
+    }
+    let error_type = &mut input.error_model_types[0];
+    error_type.remote_check_models[0].check_bias = 1;
+    error_type.errors[0].checks[1].check_index = 1;
+    input
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn corrections_flip_the_biased_checks_their_errors_reach() {
+    let input = biased_chain(3);
+    let coordinator = coordinator();
+    coordinator.load_library(Request::new(types(&input))).await.unwrap();
+    for fault in 0..2 {
+        // The fault flips the first measurement of gadget `fault` and the last of the next one.
+        let outcomes = from_sparse_indices(9, &[3 * fault, 3 * fault + 5]);
+        let readouts = run_shot(&coordinator, &input, &outcomes).await.unwrap();
+        let counts: Vec<_> = readouts
+            .iter()
+            .map(|readout| {
+                (
+                    readout.syndrome_count,
+                    readout.correction_count,
+                    readout.correction_weight > 0.0,
+                )
+            })
+            .collect();
+        let expected: Vec<_> = (0..3)
+            .map(|gid| {
+                (
+                    u64::from(gid == fault || gid == fault + 1),
+                    u64::from(gid == fault),
+                    gid == fault,
+                )
+            })
+            .collect();
+        assert_eq!(counts, expected, "fault {fault}");
+    }
+    coordinator.cancel_pending().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_task_fails_the_shot_naming_its_gadget() {
+    let mut input = chain(6);
+    let mut doubled = input.check_model_types[0].clone();
+    doubled.ctype = 3;
+    doubled.checks.push(doubled.checks[0].clone());
+    input.check_model_types.push(doubled);
+    // No error explains gadget 5's second check.
+    if let Some(bin::instruction::Create::CheckModel(model)) = &mut input.program[13].create {
+        model.ctype = 3;
+    }
+    let coordinator = coordinator();
+    coordinator.load_library(Request::new(types(&input))).await.unwrap();
+    execute_all(&coordinator, &input).await.unwrap();
+    wait_for_windows(&coordinator, 6).await;
+    let requests = gadget_outcomes(&input, &from_sparse_indices(6, &[4]));
+    let stream = coordinator
+        .decode_batch(Request::new(coordinator::OutcomesBatch {
+            outcomes: requests.clone(),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(10), collect(stream))
+        .await
+        .expect("the failure answers every decode")
+        .unwrap_err();
+    let failure = "task 1 of gadget 5 failed: active syndrome has no modelled error in its block window";
+    assert!(error.contains(failure), "{error}");
+    let later = coordinator.decode(Request::new(requests[0].clone())).await.unwrap_err();
+    assert!(later.message().contains(failure), "{later:?}");
+    coordinator.cancel_pending().await;
+}
+
+/// Gadgets without ports, each measuring once and checking that measurement
+/// with check type `ctype`, with a readout of it if `readout`, and with errors
+/// flipping it if `errors`.
+fn independent(gadgets: &[(u64, bool, bool)]) -> bin::Library {
+    let mut library = bin::Library {
+        gadget_types: vec![
+            bin::GadgetType {
+                gtype: 1,
+                measurements: vec![bin::gadget_type::Measurement::default()],
+                ..Default::default()
+            },
+            bin::GadgetType {
+                gtype: 2,
+                measurements: vec![bin::gadget_type::Measurement::default()],
+                readouts: vec![bin::gadget_type::Readout {
+                    measurement_indices: vec![0],
+                    ..Default::default()
+                }],
+                readout_propagation: Some(zeros(1, 1)),
+                ..Default::default()
+            },
+        ],
+        check_model_types: [1, 2]
+            .map(|ctype| bin::CheckModelType {
+                ctype,
+                checks: vec![own_check(0)],
+                ..Default::default()
+            })
+            .to_vec(),
+        error_model_types: vec![
+            bin::ErrorModelType {
+                etype: 1,
+                errors: vec![flip(None)],
+                ..Default::default()
+            },
+            bin::ErrorModelType {
+                etype: 2,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    for (gid, &(ctype, readout, errors)) in (1..).zip(gadgets) {
+        let gtype = if readout { 2 } else { 1 };
+        let etype = if errors { 1 } else { 2 };
+        library.program.extend(modeled(gadget(gid, gtype), ctype, etype));
+    }
+    library
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_work_a_readout_waits_for_runs_first() {
+    use futures_util::StreamExt as _;
+    // Each gadget's check type, whether it has a readout, and whether it has
+    // errors, and which gadgets a single worker answers first.
+    let cases = [
+        // A readout's syndrome runs before a longer queue of other syndromes.
+        (vec![(1, false, true), (1, false, true), (2, true, true)], 3..=3),
+        // Other windows do not hurry their syndromes past ready frames.
+        (
+            vec![(1, false, false), (1, false, false), (1, false, false), (2, false, true)],
+            1..=3,
+        ),
+    ];
+    for (gadgets, first) in cases {
+        let input = independent(&gadgets);
+        let coordinator = BlockCoordinator::new(
+            serde_json::json!({"worker_threads": 1, "cpus": "inherit", "idle_spin_us": 0, "slots": 64}),
+            DecoderType::BlackBoxMwpm.create(serde_json::json!({"parallel": 1})),
+        );
+        coordinator.load_library(Request::new(types(&input))).await.unwrap();
+        execute_all(&coordinator, &input).await.unwrap();
+        wait_for_windows(&coordinator, gadgets.len()).await;
+        let count = u64::try_from(gadgets.len()).unwrap();
+        let mut readouts = coordinator
+            .decode_batch(Request::new(coordinator::OutcomesBatch {
+                outcomes: gadget_outcomes(&input, &from_sparse_indices(count, &[])),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let answered = readouts.next().await.unwrap().unwrap().gid;
+        assert!(first.contains(&answered), "{gadgets:?}: gadget {answered} answered first");
+        coordinator.cancel_pending().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unnumbered_instructions_take_their_gadgets_ids() {
+    use bin::instruction::Create;
+    let input = chain(3);
+    let coordinator = coordinator();
+    coordinator.load_library(Request::new(types(&input))).await.unwrap();
+    let outcomes = from_sparse_indices(3, &[1]);
+    let expected = run_shot(&coordinator, &input, &outcomes).await.unwrap();
+    let mut unnumbered = input.program.clone();
+    for instruction in &mut unnumbered {
+        match instruction.create.as_mut().unwrap() {
+            Create::Gadget(gadget) => gadget.gid = 0,
+            Create::CheckModel(model) => model.cid = 0,
+            Create::ErrorModel(model) => model.eid = 0,
+        }
+    }
+    coordinator
+        .reset(Request::new(coordinator::ResetRequest::default()))
+        .await
+        .unwrap();
+    let ids = coordinator
+        .execute_batch(Request::new(coordinator::InstructionBatch {
+            instructions: unnumbered,
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .ids;
+    assert_eq!(ids, [1, 1, 1, 2, 2, 2, 3, 3, 3]);
+    let stream = coordinator
+        .decode_batch(Request::new(coordinator::OutcomesBatch {
+            outcomes: gadget_outcomes(&input, &outcomes),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(collect(stream).await.unwrap(), expected);
+    coordinator.cancel_pending().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_a_coordinator_stops_its_shot() {
+    let coordinator = coordinator();
+    let input = library();
+    coordinator.load_library(Request::new(types(&input))).await.unwrap();
+    execute_all(&coordinator, &input).await.unwrap();
+    let slots = Arc::clone(coordinator.slots.lock().unwrap().as_ref().unwrap());
+    tokio::task::spawn_blocking(move || drop(coordinator)).await.unwrap();
+    assert!(slots.claim(), "the stopped shot's owner cleared its slots");
+}
+
+#[cfg(feature = "cli")]
+mod timing_proto {
+    include!("../../proto/deq.misc.fastrace.rs");
+}
+
+#[cfg(feature = "cli")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readout_traces_name_their_gadgets_and_latest_inputs() {
+    use prost::Message as _;
+    const CHILD: &str = "DEQ_TEST_BLOCK_READOUT_TRACE";
+    if std::env::var_os(CHILD).is_some() {
+        let output = tempfile::NamedTempFile::new().unwrap();
+        crate::misc::fastrace::set_reporter(
+            crate::misc::fastrace::FileReporter::new(output.path().to_str().unwrap()),
+            fastrace::collector::Config::default().report_interval(std::time::Duration::from_hours(1)),
+        );
+        let input = chain(3);
+        let coordinator = coordinator();
+        coordinator.load_library(Request::new(types(&input))).await.unwrap();
+        run_shot(&coordinator, &input, &from_sparse_indices(3, &[])).await.unwrap();
+        coordinator.cancel_pending().await;
+        crate::misc::fastrace::flush();
+        let trace = timing_proto::TraceFile::decode(std::fs::read(output.path()).unwrap().as_slice()).unwrap();
+        let mut readouts: Vec<[String; 3]> = trace
+            .spans
+            .iter()
+            .filter(|span| span.name == "block_readout")
+            .map(|span| {
+                ["gid", "input_gid", "readout_count"].map(|key| {
+                    let property = span.properties.iter().find(|property| property.key == key);
+                    property.unwrap().value.clone()
+                })
+            })
+            .collect();
+        readouts.sort();
+        assert_eq!(readouts, [["1", "1", "1"], ["2", "2", "1"], ["3", "3", "1"]]);
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "coordinator::block_coordinator::tests::readout_traces_name_their_gadgets_and_latest_inputs",
+        ])
+        .env(CHILD, "1")
+        .env("DEQ_TRACE_MODE", "latency")
+        .env("DEQ_TRACE_DIAGNOSTICS", "0")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child exited with {}:\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[tokio::test]
+async fn libraries_whose_readout_history_exceeds_the_limit_are_rejected() {
+    let coordinator = BlockCoordinator::new(
+        serde_json::json!({"worker_threads": 1, "cpus": "inherit", "slots": usize::MAX}),
+        DecoderType::BlackBoxMwpm.create(serde_json::json!({"parallel": 1})),
+    );
+    let error = coordinator.load_library(Request::new(types(&chain(1)))).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(error.message().contains("readout history limit"), "{}", error.message());
 }

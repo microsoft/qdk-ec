@@ -74,6 +74,7 @@ pub(super) struct ShotConfig {
 }
 
 /// State shared by one shot's threads.
+#[derive(Default)]
 pub(super) struct ShotState {
     pub cancelled: AtomicBool,
     error: Mutex<Option<String>>,
@@ -225,13 +226,7 @@ impl Shot {
         slots: Arc<Slots>,
     ) -> Result<Self, String> {
         let runtime = tokio::runtime::Handle::current();
-        let state = Arc::new(ShotState {
-            cancelled: AtomicBool::new(false),
-            error: Mutex::new(None),
-            executed: AtomicUsize::new(0),
-            finished: AtomicBool::new(false),
-            owner: OnceLock::new(),
-        });
+        let state = Arc::new(ShotState::default());
         let (entry_sender, entries) = mpsc::channel();
         let (program_sender, program) = mpsc::channel();
         let (input_sender, inputs) = mpsc::channel();
@@ -417,7 +412,7 @@ impl Shot {
             coordinator::accept_decoder_seed(&mut seed, decoder_seed)?;
         }
         let first = feed.next;
-        let in_order = feed.waiting.is_empty() && checked.iter().enumerate().all(|(index, &(gid, ..))| gid == first + index);
+        let in_order = feed.waiting.is_empty() && checked.iter().zip(first..).all(|(&(gid, ..), next)| gid == next);
         let gadgets = if in_order {
             checked.into_iter().map(|(_, _, outcomes, reply)| (outcomes, reply)).collect()
         } else {
@@ -477,5 +472,137 @@ impl Shot {
 impl Drop for Shot {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A shot without threads, that has executed one gadget, and the receiver
+    /// of the measurements it would hand to its owner.
+    fn shot(state: ShotState) -> (Shot, mpsc::Receiver<MeasurementBatch>) {
+        let (program, _) = mpsc::channel();
+        let (inputs, received) = mpsc::channel();
+        state.executed.store(1, Ordering::Release);
+        let shot = Shot {
+            state: Arc::new(state),
+            program: Mutex::new(ProgramFeed {
+                sender: program,
+                gadgets: 1,
+            }),
+            measurements: Arc::new(Mutex::new(MeasurementFeed {
+                sender: Some(inputs),
+                ..MeasurementFeed::default()
+            })),
+            threads: Mutex::new(Vec::new()),
+        };
+        (shot, received)
+    }
+
+    fn first_gadget() -> Vec<(coordinator::Outcomes, Reply)> {
+        let (reply, _) = tokio::sync::oneshot::channel();
+        let outcomes = coordinator::Outcomes {
+            gid: 1,
+            outcomes: Some(BitVector::default()),
+            ..Default::default()
+        };
+        vec![(outcomes, Reply::One(reply))]
+    }
+
+    #[test]
+    fn stopped_shots_reject_measurements_with_their_error() {
+        let (running, received) = shot(ShotState::default());
+        running.submit(first_gadget()).unwrap();
+        assert_eq!(received.try_recv().unwrap().first, 0);
+        let failed = ShotState::default();
+        failed.fail("the decoder failed".into());
+        let finished = ShotState::default();
+        finished.finished.store(true, Ordering::Release);
+        for (state, message) in [
+            (failed, "the decoder failed"),
+            (finished, "the shot has ended; reset starts the next"),
+        ] {
+            let (stopped, received) = shot(state);
+            let status = stopped.submit(first_gadget()).unwrap_err();
+            assert_eq!((status.code(), status.message()), (tonic::Code::Aborted, message));
+            assert!(received.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn waking_unparks_the_owner() {
+        let state = ShotState::default();
+        state.wake();
+        state.owner.set(std::thread::current()).unwrap();
+        state.wake();
+        let parked = std::time::Instant::now();
+        std::thread::park_timeout(Duration::from_secs(10));
+        assert!(parked.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(feature = "mwpm")]
+    #[test]
+    fn planned_entries_reach_the_owner_in_groups() {
+        let library = super::super::tests::chain(200);
+        let config = ShotConfig {
+            types: Arc::new(LibraryTypes::new(&super::super::tests::types(&library)).unwrap()),
+            slots: 1,
+            stride: 1,
+            readout_history: 64,
+            worker_threads: 1,
+            max_templates: 16,
+            owner_cpus: None,
+            planner_cpus: None,
+            idle_spin: Duration::ZERO,
+        };
+        let decoder = DynDecoder::Mock(Arc::new(crate::decoder::mock_decoder::MockDecoder::new()));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (program_sender, program) = mpsc::channel();
+        let (entry_sender, entries) = mpsc::channel();
+        program_sender
+            .send(
+                library
+                    .program
+                    .into_iter()
+                    .map(|instruction| instruction.create.unwrap())
+                    .collect(),
+            )
+            .unwrap();
+        drop(program_sender);
+        run_planner(
+            &config,
+            &ShotState::default(),
+            &TemplateCache::default(),
+            &decoder,
+            runtime.handle(),
+            &program,
+            &entry_sender,
+        )
+        .unwrap();
+        drop(entry_sender);
+        let groups: Vec<usize> = entries.iter().map(|group| group.len()).collect();
+        assert!(groups.iter().all(|&length| length <= ENTRY_GROUP), "{groups:?}");
+        assert!(
+            groups.iter().filter(|&&length| length == ENTRY_GROUP).count() >= 5,
+            "{groups:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_threads_run_only_on_their_cpus() {
+        std::thread::spawn(|| {
+            let cpu = usize::try_from(unsafe { libc::sched_getcpu() }).unwrap();
+            pin_current_thread(Some(&[cpu][..]), "test");
+            let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            let result = unsafe { libc::sched_getaffinity(0, std::mem::size_of_val(&mask), &raw mut mask) };
+            assert_eq!(result, 0);
+            assert_eq!(unsafe { libc::CPU_COUNT(&mask) }, 1);
+            assert!(unsafe { libc::CPU_ISSET(cpu, &mask) });
+        })
+        .join()
+        .unwrap();
     }
 }

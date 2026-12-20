@@ -31,6 +31,31 @@ fn structural_error_hash_ignores_type_and_row_annotations() {
     assert_eq!(structural_hash(&model), expected);
 }
 
+#[cfg(feature = "simulator")]
+#[test]
+fn library_files_load_their_types_without_the_program() {
+    use std::io::Write;
+
+    let mut library = crate::test_library::test_jit_library();
+    library.program = vec![jit::JitInstruction {
+        gadget: Some(bin::Gadget {
+            gtype: 1,
+            gid: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }];
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("library.deq.jit.gz");
+    let mut encoder = flate2::write::GzEncoder::new(std::fs::File::create(&path).unwrap(), flate2::Compression::default());
+    encoder.write_all(&prost::Message::encode_to_vec(&library)).unwrap();
+    encoder.finish().unwrap();
+    let controller = JitController::new(serde_json::json!({"filepath": path}));
+    assert_eq!(controller.library.gadget_types, library.gadget_types);
+    assert_eq!(controller.library.port_types, library.port_types);
+    assert!(controller.library.program.is_empty());
+}
+
 #[cfg(feature = "relay-bp")]
 #[tokio::test]
 async fn completed_readouts_can_precede_background_error_model_collection() {

@@ -193,3 +193,21 @@ fn cgroup_cpusets_come_from_the_nearest_ancestor_defining_one() {
     std::fs::create_dir_all(undefined.path().join("leaf")).unwrap();
     assert_eq!(cgroup_cpus("0::/leaf\n", undefined.path()), None);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn threads_bind_only_to_nonempty_supported_cpu_sets() {
+    std::thread::spawn(|| {
+        let cpu = usize::try_from(unsafe { libc::sched_getcpu() }).unwrap();
+        let outside = usize::try_from(libc::CPU_SETSIZE).unwrap();
+        for rejected in [&[][..], &[cpu, outside][..]] {
+            let error = bind_current_thread(rejected).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.raw_os_error().is_none(), "{rejected:?} reached the kernel");
+        }
+        bind_current_thread(&[cpu]).unwrap();
+        assert_eq!(usize::try_from(unsafe { libc::sched_getcpu() }).unwrap(), cpu);
+    })
+    .join()
+    .unwrap();
+}

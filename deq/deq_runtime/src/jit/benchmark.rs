@@ -155,3 +155,37 @@ impl CompilerHarness {
         Ok(summary)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bin;
+    use crate::jit;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reset_forgets_the_gadgets_a_run_retired() {
+        let library = JitLibrary {
+            gadget_types: vec![jit::JitGadgetType {
+                base: Some(bin::GadgetType {
+                    gtype: 1,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let program = vec![JitInstruction {
+            gadget: Some(bin::Gadget {
+                gid: 1,
+                gtype: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        let harness = CompilerHarness::new(library, 0).await.unwrap();
+        harness.run(PreparedProgram::new(program).unwrap()).await.unwrap();
+        assert!(harness.compiler.was_collected(1).await);
+        harness.reset().await;
+        assert!(!harness.compiler.was_collected(1).await);
+    }
+}

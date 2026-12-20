@@ -4,6 +4,7 @@
 mod support;
 
 use deq_runtime::bin;
+use deq_runtime::jit;
 use deq_runtime::jit::benchmark::{CompilerHarness, PreparedProgram};
 use deq_runtime::jit::jit_compiler::{DEFAULT_CACHE_LIMIT_RATIO, cache_capacity};
 use deq_runtime::jit::{JitInstruction, JitLibrary};
@@ -16,6 +17,7 @@ fn fixture() -> &'static support::Fixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs fixtures from generate_jit_benchmark_fixture.py; run with --include-ignored"]
 async fn cached_and_uncached_compilation_cover_all_checks_errors_and_retirement() {
     let fixture = fixture();
     assert_eq!(
@@ -48,6 +50,62 @@ async fn cached_and_uncached_compilation_cover_all_checks_errors_and_retirement(
             assert_eq!(summary.gadgets, expected.gadgets);
             assert_eq!(summary.checks, expected.checks);
             assert_eq!(summary.errors, expected.errors);
+            assert!(summary.peak_live_gadgets > 0);
+            assert_eq!(summary.retained_gadgets, 0);
+        }
+    }
+}
+
+fn single_check_library() -> JitLibrary {
+    JitLibrary {
+        gadget_types: vec![jit::JitGadgetType {
+            base: Some(bin::GadgetType {
+                gtype: 1,
+                measurements: vec![bin::gadget_type::Measurement::default()],
+                ..Default::default()
+            }),
+            finished_checks: vec![jit::jit_gadget_type::Check {
+                base: Some(bin::check_model_type::Check::default()),
+                measurements: vec![jit::jit_gadget_type::PresentMeasurement::default()],
+            }],
+            errors: vec![jit::jit_gadget_type::Error {
+                base: Some(bin::error_model_type::Error {
+                    probability: 0.01,
+                    ..Default::default()
+                }),
+                finished_checks: vec![0],
+                unfinished_checks: vec![],
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generated_fixtures_are_not_needed_to_count_and_retire_compiled_gadgets() {
+    let program: Vec<_> = (1..=4)
+        .map(|gid| JitInstruction {
+            gadget: Some(bin::Gadget {
+                gid,
+                gtype: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .collect();
+    for ratio in [DEFAULT_CACHE_LIMIT_RATIO, 0] {
+        let compiler = CompilerHarness::new(single_check_library(), ratio).await.unwrap();
+        for _ in 0..2 {
+            compiler.reset().await;
+            let summary = tokio::time::timeout(
+                Duration::from_secs(30),
+                compiler.run(PreparedProgram::new(program.clone()).unwrap()),
+            )
+            .await
+            .expect("compilation must not deadlock")
+            .unwrap();
+            assert_eq!((summary.gadgets, summary.checks, summary.errors), (4, 4, 4));
             assert!(summary.peak_live_gadgets > 0);
             assert_eq!(summary.retained_gadgets, 0);
         }

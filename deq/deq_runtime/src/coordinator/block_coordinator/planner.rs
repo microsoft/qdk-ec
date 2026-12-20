@@ -20,7 +20,7 @@
 //! one patch. Feed-forward reads earlier readouts from a history of the last
 //! [`READOUT_LOOKBACK`] readouts instead.
 
-use super::constants::{FRAME, READOUT_LOOKBACK, SYNDROME, WINDOW};
+use super::constants::{FRAME, READOUT_LOOKBACK, SYNDROME, WINDOW, task};
 use super::frame::FrameType;
 use super::plans::{
     CheckPlan, ErrorPattern, ErrorPlan, FrameInput, GadgetPlan, RemoteReadout, Template, TemplateCache, WindowKey,
@@ -609,13 +609,15 @@ impl Planner {
             }
         }
         let has_errors = !pending.kind.errors.is_empty();
-        let waits: Vec<Wait> = remotes
-            .iter()
-            .filter_map(|remote| match remote {
-                RemoteCheck::Waiting(wait) => Some(*wait),
-                _ => None,
-            })
-            .collect();
+        // Remote checks waiting for the same event register this model once, so that it resolves once.
+        let mut waits: Vec<Wait> = Vec::new();
+        for remote in &remotes {
+            if let RemoteCheck::Waiting(wait) = *remote
+                && !waits.contains(&wait)
+            {
+                waits.push(wait);
+            }
+        }
         let added: Vec<usize> = touched
             .into_iter()
             .filter(|target| !pending.support.contains(target))
@@ -769,20 +771,20 @@ impl Planner {
                         .row_ends
                         .is_empty()
                     {
-                        prerequisites.push(Prerequisite::Task(cid * 3 + SYNDROME));
+                        prerequisites.push(Prerequisite::Task(task(cid, SYNDROME)));
                     }
                 }
                 for &owner in &plan.predecessors {
                     let owner_error = self.record(owner)?.error.as_ref().ok_or("owner error model missing")?;
                     if !owner_error.kind.errors.is_empty() {
-                        prerequisites.push(Prerequisite::Task(owner * 3 + WINDOW));
+                        prerequisites.push(Prerequisite::Task(task(owner, WINDOW)));
                     }
                 }
                 Some(prerequisites)
             }
         };
         let mut frame_prerequisites = vec![Prerequisite::Input(gid)];
-        frame_prerequisites.extend(gadget.inputs.iter().map(|input| Prerequisite::Task(input.gid * 3 + FRAME)));
+        frame_prerequisites.extend(gadget.inputs.iter().map(|input| Prerequisite::Task(task(input.gid, FRAME))));
         frame_prerequisites.extend(
             gadget
                 .remote_readouts
@@ -790,7 +792,7 @@ impl Planner {
                 .map(|readout| Prerequisite::Readouts(readout.gid)),
         );
         if window.is_some() {
-            frame_prerequisites.push(Prerequisite::Task(gid * 3 + WINDOW));
+            frame_prerequisites.push(Prerequisite::Task(task(gid, WINDOW)));
         }
         Ok(WindowEntry {
             gid,
@@ -911,14 +913,16 @@ impl Planner {
     }
 
     /// Gadgets kept for later instructions and unplanned windows.
-    #[cfg(all(test, feature = "mwpm"))]
+    #[cfg(test)]
+    #[cfg(feature = "mwpm")]
     pub fn kept(&self) -> usize {
         self.records.len()
     }
 }
 
 /// The length and capacity of each planned gadget's error support.
-#[cfg(all(test, feature = "mwpm"))]
+#[cfg(test)]
+#[cfg(feature = "mwpm")]
 pub(super) fn error_supports(library: bin::Library) -> Result<Vec<(usize, usize)>, String> {
     let types = Arc::new(LibraryTypes::new(&bin::Library {
         program: Vec::new(),

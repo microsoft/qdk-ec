@@ -1,4 +1,7 @@
 use super::*;
+use crate::bin::{check_model_type, error_model_type, gadget_type};
+use crate::jit::jit_gadget_type::{self, PresentMeasurement};
+use crate::test_library::test_jit_library;
 
 fn solve(plan: &SolvePlan, right_hand_side: &[u8], free: &mut impl FnMut() -> u8) -> Vec<u8> {
     let mut measured = vec![0; plan.pivot.len()];
@@ -52,7 +55,27 @@ fn solve_plan_reports_dependent_constraints() {
     assert_eq!(dependency, vec![0, 1, 2]);
 }
 
+#[test]
+fn solve_plan_pivots_on_the_sparsest_constraint() {
+    let plan = SolvePlan::new(2, &[vec![0, 1], vec![1]]);
+    assert!(
+        matches!(plan.steps[..], [SolveStep::General, SolveStep::Constraint(1)]),
+        "{:?}",
+        plan.steps
+    );
+}
+
+#[test]
+fn sparse_row_parities_add_their_columns_modulo_two() {
+    let rows = SparseRows::new(Some(&matrix(2, 3, &[(0, 0), (0, 2), (1, 1), (1, 2)])), 2, 3, "rows").unwrap();
+    assert_eq!([rows.row_parity(0, &[1, 0, 1]), rows.row_parity(1, &[1, 0, 1])], [0, 1]);
+}
+
 fn assertion_metadata(rows: Vec<(Vec<f64>, bool)>) -> Vec<u8> {
+    assertion_struct(rows).encode_to_vec()
+}
+
+fn assertion_struct(rows: Vec<(Vec<f64>, bool)>) -> prost_types::Struct {
     use prost_types::{ListValue, Struct, Value, value::Kind};
     let value = |kind| Value { kind: Some(kind) };
     let rows = rows
@@ -78,7 +101,6 @@ fn assertion_metadata(rows: Vec<(Vec<f64>, bool)>) -> Vec<u8> {
             .into_iter()
             .collect(),
     }
-    .encode_to_vec()
 }
 
 #[test]
@@ -95,10 +117,32 @@ fn assertions_are_parsed_by_pivot() {
         (vec![(vec![], true)], "contradict"),
         (vec![(vec![4.0], true)], "not produced by this gadget"),
         (vec![(vec![0.0], true), (vec![0.0], false)], "more than one assertion"),
+        (vec![(vec![0.0, 0.0], true)], "distinct"),
     ] {
         let error = parse_assertions(&assertion_metadata(rows), 0, 1).unwrap_err();
         assert!(error.contains(message), "{error}");
     }
+    let repeated_other = parse_assertions(&assertion_metadata(vec![(vec![1.0, 1.0, 5.0], true)]), 5, 1).unwrap_err();
+    assert!(repeated_other.contains("distinct"), "{repeated_other}");
+}
+
+#[test]
+fn assertion_readouts_must_be_nonnegative_integers() {
+    assert_eq!(
+        assertion_rows(&assertion_struct(vec![(vec![3.0], true)])).unwrap(),
+        vec![(vec![3], true)]
+    );
+    for readout in [-1.0, 0.5] {
+        let error = assertion_rows(&assertion_struct(vec![(vec![readout], true)])).unwrap_err();
+        assert_eq!(error, "assertion readouts must be nonnegative integers");
+    }
+}
+
+#[test]
+fn metadata_without_assertions_is_not_decoded() {
+    let not_a_struct = [0x08, 0x01].repeat(ASSERTIONS_KEY.len());
+    assert!(prost_types::Struct::decode(not_a_struct.as_slice()).is_err());
+    assert!(parse_assertions(&not_a_struct, 0, 1).unwrap().is_empty());
 }
 
 fn library_with_program(gids: impl IntoIterator<Item = u64>) -> jit::JitLibrary {
@@ -190,6 +234,19 @@ fn word_writes_match_bitwise_writes_at_every_alignment() {
 }
 
 #[test]
+fn bit_writer_writes_through_in_mebibyte_blocks() {
+    const BUFFER: usize = BitWriter::<Vec<u8>>::BUFFER;
+    let mut buffer = vec![];
+    let mut writer = BitWriter::new(&mut buffer);
+    writer.write_words(&[u64::MAX], 64).unwrap();
+    assert!(writer.writer.is_empty());
+    writer.write_words(&vec![u64::MAX; BUFFER / 8], BUFFER * 8).unwrap();
+    assert_eq!(writer.writer.len(), BUFFER);
+    assert_eq!(writer.finish().unwrap(), (BUFFER + 8) as u64);
+    assert_eq!(buffer, vec![0xff; BUFFER + 8]);
+}
+
+#[test]
 fn geometric_countdowns_match_the_bernoulli_rate() {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(9);
     let probability: f64 = 0.01;
@@ -247,8 +304,26 @@ fn compressed_samples_round_trip_across_blocks_and_raw_samples_pass_through() {
         let mut read = vec![];
         open_sample_file(&path).unwrap().read_to_end(&mut read).unwrap();
         assert_eq!(read, data);
+        let unflushed = directory.path().join(format!("unflushed-{name}"));
+        let mut writer = create_sample_file(&unflushed).unwrap();
+        writer.write_all(&data[..1000]).unwrap();
+        drop(writer);
+        let mut read = vec![];
+        open_sample_file(&unflushed).unwrap().read_to_end(&mut read).unwrap();
+        assert_eq!(read, data[..1000], "dropping a sample file writes what it buffered");
         let stored = std::fs::read(&path).unwrap();
         assert_eq!(stored == data, !is_compressed_sample_path(&path));
+        if is_compressed_sample_path(&path) {
+            let mut members = 0;
+            let mut remaining = stored.as_slice();
+            while !remaining.is_empty() {
+                let mut member = flate2::bufread::GzDecoder::new(remaining);
+                std::io::copy(&mut member, &mut std::io::sink()).unwrap();
+                remaining = member.into_inner();
+                members += 1;
+            }
+            assert_eq!(members, 3, "one gzip member per filled compression block, then the rest");
+        }
     }
 }
 
@@ -264,4 +339,1475 @@ fn gzip_files_are_rejected_without_the_simulator_feature() {
     for result in [create_sample_file(&samples).err(), open_sample_file(&samples).err()] {
         assert_eq!(result.unwrap().kind(), std::io::ErrorKind::Unsupported);
     }
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end sampling of small programs
+// ---------------------------------------------------------------------------
+
+const PREPARE: u64 = 1;
+const MEASURE: u64 = 2;
+const IDENTITY: u64 = 4;
+const IDLE: u64 = 5;
+const WIDE_PREPARE: u64 = 7;
+const WIDE_MEASURE: u64 = 8;
+const FAULTY: u64 = 9;
+const READOUT_IDLE: u64 = 10;
+const TANGLED: u64 = 11;
+const WIDE_PORT: u64 = 2;
+const WIDE: usize = 130;
+/// The checks of [`TANGLED`], as in `solve_plan_satisfies_chained_and_readout_constraints`.
+const TANGLED_CHECKS: [(&[u64], bool); 6] = [
+    (&[0, 3], false),
+    (&[1, 4], true),
+    (&[3, 6], false),
+    (&[4, 7], true),
+    (&[6, 7, 2], true),
+    (&[0, 1, 5], false),
+];
+
+fn local(measurement_index: u64) -> PresentMeasurement {
+    PresentMeasurement {
+        input_port: None,
+        measurement_index,
+    }
+}
+
+fn incoming(port: u64, measurement_index: u64) -> PresentMeasurement {
+    PresentMeasurement {
+        input_port: Some(port),
+        measurement_index,
+    }
+}
+
+fn check(measurements: Vec<PresentMeasurement>) -> jit_gadget_type::Check {
+    jit_gadget_type::Check {
+        base: Some(check_model_type::Check::default()),
+        measurements,
+    }
+}
+
+fn flipped(mut check: jit_gadget_type::Check, naturally_flipped: bool) -> jit_gadget_type::Check {
+    check.base.as_mut().unwrap().naturally_flipped = naturally_flipped;
+    check
+}
+
+fn error(probability: f64, finished_checks: Vec<u64>) -> jit_gadget_type::Error {
+    jit_gadget_type::Error {
+        base: Some(error_model_type::Error {
+            probability,
+            ..Default::default()
+        }),
+        finished_checks,
+        unfinished_checks: vec![],
+    }
+}
+
+fn linked_to(mut error: jit_gadget_type::Error, target: prost_types::value::Kind) -> jit_gadget_type::Error {
+    error.base.as_mut().unwrap().metadata = Some(prost_types::Struct {
+        fields: [(EXCLUSIVE_LINK_KEY.to_string(), prost_types::Value { kind: Some(target) })]
+            .into_iter()
+            .collect(),
+    });
+    error
+}
+
+fn link(error: jit_gadget_type::Error, target: f64) -> jit_gadget_type::Error {
+    linked_to(error, prost_types::value::Kind::NumberValue(target))
+}
+
+fn matrix(rows: u64, cols: u64, entries: &[(u64, u64)]) -> util::BitMatrix {
+    util::BitMatrix {
+        rows,
+        cols,
+        i: entries.iter().map(|&(row, _)| row).collect(),
+        j: entries.iter().map(|&(_, column)| column).collect(),
+    }
+}
+
+fn port(ptype: u64) -> gadget_type::Port {
+    gadget_type::Port {
+        ptype,
+        ..Default::default()
+    }
+}
+
+/// The shared test library without noise, extended with:
+/// - `WIDE_PREPARE`: `WIDE` free measurements exported through a `WIDE`-stabilizer port;
+/// - `WIDE_MEASURE`: `WIDE` measurements fixed by the imported stabilizers;
+/// - `FAULTY`: four measurements, each fixed by a check that only its error flips;
+///   errors 0 and 1 are exclusive;
+/// - `READOUT_IDLE`: an idle with one free measurement, read out;
+/// - `TANGLED`: eight measurements under `TANGLED_CHECKS`.
+fn sampler_library() -> jit::JitLibrary {
+    let mut library = test_jit_library();
+    for gadget_type in &mut library.gadget_types {
+        for error in &mut gadget_type.errors {
+            error.base.as_mut().unwrap().probability = 0.0;
+        }
+    }
+    library.port_types.push(jit::JitPortType {
+        base: Some(bin::PortType {
+            ptype: WIDE_PORT,
+            ..Default::default()
+        }),
+        stabilizers: vec![jit::jit_port_type::Stabilizer::default(); WIDE],
+        ..Default::default()
+    });
+    library.gadget_types.extend([
+        jit::JitGadgetType {
+            base: Some(bin::GadgetType {
+                gtype: WIDE_PREPARE,
+                name: "wide_prepare".into(),
+                measurements: vec![gadget_type::Measurement::default(); WIDE],
+                outputs: vec![port(WIDE_PORT)],
+                ..Default::default()
+            }),
+            unfinished_checks: (0..WIDE as u64).map(|index| check(vec![local(index)])).collect(),
+            ..Default::default()
+        },
+        jit::JitGadgetType {
+            base: Some(bin::GadgetType {
+                gtype: WIDE_MEASURE,
+                name: "wide_measure".into(),
+                measurements: vec![gadget_type::Measurement::default(); WIDE],
+                inputs: vec![port(WIDE_PORT)],
+                ..Default::default()
+            }),
+            finished_checks: (0..WIDE as u64)
+                .map(|index| check(vec![incoming(0, index), local(index)]))
+                .collect(),
+            ..Default::default()
+        },
+        jit::JitGadgetType {
+            base: Some(bin::GadgetType {
+                gtype: FAULTY,
+                name: "faulty".into(),
+                measurements: vec![gadget_type::Measurement::default(); 4],
+                ..Default::default()
+            }),
+            finished_checks: (0..4).map(|index| check(vec![local(index)])).collect(),
+            errors: vec![
+                link(error(0.1, vec![0]), 1.0),
+                error(0.3, vec![1]),
+                error(0.5, vec![2]),
+                error(1.0, vec![3]),
+            ],
+            ..Default::default()
+        },
+        jit::JitGadgetType {
+            base: Some(bin::GadgetType {
+                gtype: READOUT_IDLE,
+                name: "readout_idle".into(),
+                measurements: vec![gadget_type::Measurement::default()],
+                readouts: vec![gadget_type::Readout {
+                    measurement_indices: vec![0],
+                    ..Default::default()
+                }],
+                inputs: vec![port(1)],
+                outputs: vec![port(1)],
+                correction_propagation: Some(matrix(2, 3, &[(0, 0), (1, 1)])),
+                ..Default::default()
+            }),
+            unfinished_checks: vec![check(vec![incoming(0, 0)]), check(vec![incoming(0, 1)])],
+            ..Default::default()
+        },
+        jit::JitGadgetType {
+            base: Some(bin::GadgetType {
+                gtype: TANGLED,
+                name: "tangled".into(),
+                measurements: vec![gadget_type::Measurement::default(); 8],
+                ..Default::default()
+            }),
+            finished_checks: TANGLED_CHECKS
+                .iter()
+                .map(|&(measurements, naturally_flipped)| {
+                    flipped(check(measurements.iter().copied().map(local).collect()), naturally_flipped)
+                })
+                .collect(),
+            ..Default::default()
+        },
+    ]);
+    library
+}
+
+fn gadget_type_mut(library: &mut jit::JitLibrary, gtype: u64) -> &mut jit::JitGadgetType {
+    library
+        .gadget_types
+        .iter_mut()
+        .find(|gadget_type| gadget_type.base.as_ref().unwrap().gtype == gtype)
+        .unwrap()
+}
+
+fn set_probability(library: &mut jit::JitLibrary, gtype: u64, probability: f64) {
+    for error in &mut gadget_type_mut(library, gtype).errors {
+        error.base.as_mut().unwrap().probability = probability;
+    }
+}
+
+fn gadget(gtype: u64, gid: u64, inputs: &[u64]) -> jit::JitInstruction {
+    jit::JitInstruction {
+        gadget: Some(bin::Gadget {
+            gtype,
+            gid,
+            connectors: inputs
+                .iter()
+                .map(|&source| bin::gadget::Connector { gid: source, port: 0 })
+                .collect(),
+            ..Default::default()
+        }),
+        probability_modifier: None,
+    }
+}
+
+fn asserting(mut instruction: jit::JitInstruction, rows: Vec<(Vec<f64>, bool)>) -> jit::JitInstruction {
+    instruction.gadget.as_mut().unwrap().metadata = Some(assertion_struct(rows));
+    instruction
+}
+
+fn modified(mut instruction: jit::JitInstruction, modifier: bin::GadgetModifier) -> jit::JitInstruction {
+    instruction.gadget.as_mut().unwrap().modifier = Some(modifier);
+    instruction
+}
+
+fn referenced(mut instruction: jit::JitInstruction, references: u64) -> jit::JitInstruction {
+    instruction.gadget.as_mut().unwrap().expected_remote_references = references;
+    instruction
+}
+
+fn with_probabilities(mut instruction: jit::JitInstruction, probabilities: &[f64]) -> jit::JitInstruction {
+    instruction.probability_modifier = Some(bin::ProbabilityModifier {
+        probabilities: probabilities.to_vec(),
+        ..Default::default()
+    });
+    instruction
+}
+
+fn remote_correction(readouts: &[(u64, u64)], correction: util::BitMatrix) -> bin::GadgetModifier {
+    bin::GadgetModifier {
+        remote_conditional_correction: Some(bin::RemoteConditionalCorrection {
+            remote_readouts: readouts
+                .iter()
+                .map(|&(gid, readout_index)| bin::remote_conditional_correction::RemoteReadout { gid, readout_index })
+                .collect(),
+            correction: Some(correction),
+        }),
+        ..Default::default()
+    }
+}
+
+fn with_program(program: Vec<jit::JitInstruction>) -> jit::JitLibrary {
+    jit::JitLibrary {
+        program,
+        ..sampler_library()
+    }
+}
+
+fn options(seed: u64, shots: u64, threads: usize) -> JitSampleOptions {
+    JitSampleOptions {
+        seed,
+        shots,
+        fixed_gauge: false,
+        threads,
+    }
+}
+
+fn sample_file(
+    library: &jit::JitLibrary,
+    output_name: &str,
+    options: &JitSampleOptions,
+) -> Result<(JitSampleSummary, Vec<u8>)> {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("program.deq.jit");
+    std::fs::write(&input, library.encode_to_vec()).unwrap();
+    let output = directory.path().join(output_name);
+    let summary = sample_jit_file(&input, &output, options)?;
+    Ok((summary, std::fs::read(&output).unwrap()))
+}
+
+/// Sample `library` and unpack each shot's measurements.
+fn sample(library: &jit::JitLibrary, options: &JitSampleOptions) -> (JitSampleSummary, Vec<Vec<u8>>) {
+    let (summary, bytes) = sample_file(library, "samples.b8", options).unwrap();
+    let bits = usize::try_from(summary.measurements_per_shot).unwrap();
+    let stride = bits.div_ceil(8);
+    assert_eq!(bytes.len(), stride * usize::try_from(summary.shots).unwrap());
+    let shots = bytes
+        .chunks(stride)
+        .map(|shot| (0..bits).map(|bit| shot[bit / 8] >> (bit % 8) & 1).collect())
+        .collect();
+    (summary, shots)
+}
+
+fn sample_error(library: &jit::JitLibrary) -> String {
+    sample_file(library, "samples.b8", &options(1, 1, 2)).unwrap_err().to_string()
+}
+
+fn both_values_occur(bits: impl IntoIterator<Item = u8>) -> bool {
+    let mut seen = [false; 2];
+    for bit in bits {
+        seen[usize::from(bit)] = true;
+    }
+    seen == [true, true]
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+#[test]
+fn mix_is_the_splitmix64_finalizer() {
+    assert_eq!(mix(0), 0xe220_a839_7b1d_cdaf);
+    assert_eq!(mix(1), 0x910a_2dec_8902_5cc1);
+    assert_eq!(mix(0x0123_4567_89ab_cdef), 0x157a_3807_a48f_aa9d);
+}
+
+#[test]
+fn noiseless_chains_satisfy_their_checks_and_assertions() {
+    let mut program = vec![gadget(PREPARE, 1, &[])];
+    program.extend((2..=6).map(|gid| gadget(IDLE, gid, &[gid - 1])));
+    program.push(asserting(gadget(MEASURE, 7, &[6]), vec![(vec![0.0], true)]));
+    let (summary, shots) = sample(&with_program(program), &options(3, 20, 3));
+    assert_eq!(
+        summary,
+        JitSampleSummary {
+            shots: 20,
+            gadgets_per_shot: 7,
+            measurements_per_shot: 15,
+            readouts_per_shot: 1,
+            errors: 0,
+            bytes_written: 40,
+            stored_bytes: 40,
+        }
+    );
+    let expected = [vec![0; 12], vec![1; 3]].concat();
+    assert!(shots.iter().all(|shot| *shot == expected));
+}
+
+#[test]
+fn free_readouts_are_uniform_unless_the_gauge_is_fixed() {
+    let library = with_program(vec![gadget(PREPARE, 1, &[]), gadget(MEASURE, 2, &[1])]);
+    let (_, shots) = sample(&library, &options(5, 64, 2));
+    assert!(
+        shots
+            .iter()
+            .all(|shot| shot[..2] == [0, 0] && shot[2] == shot[3] && shot[3] == shot[4])
+    );
+    let ones = shots.iter().filter(|shot| shot[2] == 1).count();
+    assert!((12..=52).contains(&ones), "{ones}");
+    let fixed = JitSampleOptions {
+        fixed_gauge: true,
+        ..options(5, 64, 2)
+    };
+    let (_, shots) = sample(&library, &fixed);
+    assert!(shots.iter().flatten().all(|&bit| bit == 0));
+}
+
+#[test]
+fn wide_ports_carry_every_free_measurement() {
+    let library = with_program(vec![gadget(WIDE_PREPARE, 1, &[]), gadget(WIDE_MEASURE, 2, &[1])]);
+    let (summary, shots) = sample(&library, &options(9, 8, 2));
+    assert_eq!(summary.measurements_per_shot, 2 * WIDE as u64);
+    for shot in &shots {
+        assert_eq!(shot[..WIDE], shot[WIDE..]);
+        for coins in shot[..128].chunks(64) {
+            assert!(both_values_occur(coins.iter().copied()));
+        }
+    }
+    assert_ne!(shots[0], shots[1]);
+}
+
+#[test]
+fn tangled_checks_are_solved_with_random_free_measurements() {
+    let library = with_program((1..=50).map(|gid| gadget(TANGLED, gid, &[])).collect());
+    let (_, shots) = sample(&library, &options(13, 2, 3));
+    let gadgets: Vec<&[u8]> = shots.iter().flat_map(|shot| shot.chunks(8)).collect();
+    for bits in &gadgets {
+        for &(measurements, naturally_flipped) in &TANGLED_CHECKS {
+            let parity = measurements.iter().fold(0, |parity, &index| parity ^ bits[index as usize]);
+            assert_eq!(parity, u8::from(naturally_flipped), "{bits:?}");
+        }
+    }
+    for measurement in 0..8 {
+        assert!(both_values_occur(gadgets.iter().map(|bits| bits[measurement])));
+    }
+}
+
+#[test]
+fn errors_flip_their_finished_and_unfinished_checks() {
+    let mut library = with_program(vec![
+        gadget(PREPARE, 1, &[]),
+        with_probabilities(gadget(IDLE, 2, &[1]), &[1.0]),
+        with_probabilities(gadget(IDLE, 3, &[2]), &[0.0]),
+        asserting(gadget(MEASURE, 4, &[3]), vec![(vec![0.0], false)]),
+    ]);
+    set_probability(&mut library, PREPARE, 1.0);
+    set_probability(&mut library, IDLE, 0.5);
+    let (summary, shots) = sample(&library, &options(2, 16, 2));
+    assert_eq!(summary.errors, 32);
+    assert!(shots.iter().all(|shot| *shot == [0, 1, 0, 1, 0, 0, 0, 0, 0]), "{shots:?}");
+}
+
+#[test]
+fn input_stabilizers_and_flipped_checks_reach_later_gadgets() {
+    for (identity_flipped, expected) in [(false, [0, 0, 1, 0, 0, 1, 1]), (true, [0, 0, 1, 1, 1, 0, 1])] {
+        let mut library = with_program(vec![
+            gadget(PREPARE, 1, &[]),
+            gadget(IDENTITY, 2, &[1]),
+            gadget(IDLE, 3, &[2]),
+            asserting(gadget(MEASURE, 4, &[3]), vec![(vec![0.0], false)]),
+        ]);
+        let prepare = gadget_type_mut(&mut library, PREPARE);
+        prepare.errors[0] = jit_gadget_type::Error {
+            unfinished_checks: vec![0],
+            ..error(1.0, vec![])
+        };
+        let identity = gadget_type_mut(&mut library, IDENTITY);
+        identity.unfinished_checks[1] = flipped(identity.unfinished_checks[1].clone(), identity_flipped);
+        let (_, shots) = sample(&library, &options(4, 8, 2));
+        assert!(shots.iter().all(|shot| *shot == expected), "{shots:?}");
+    }
+}
+
+/// Assert that each of the four `FAULTY` measurements is 1 at its rate, and
+/// that the exclusive errors 0 and 1 never fire together.
+fn assert_fault_rates(summary: &JitSampleSummary, shots: &[Vec<u8>], rates: [f64; 4]) {
+    let gadgets: Vec<&[u8]> = shots.iter().flat_map(|shot| shot.chunks(4)).collect();
+    assert!(gadgets.iter().all(|bits| bits[0] & bits[1] == 0));
+    let count = gadgets.len() as f64;
+    for (index, rate) in rates.into_iter().enumerate() {
+        let fired = gadgets.iter().filter(|bits| bits[index] == 1).count() as f64;
+        let tolerance = 5.0 * (count * rate * (1.0 - rate)).sqrt() + 0.5;
+        assert!((fired - count * rate).abs() <= tolerance, "error {index}: {fired} of {count}");
+    }
+    let ones = shots.iter().flatten().filter(|&&bit| bit == 1).count();
+    assert_eq!(summary.errors, ones as u64);
+}
+
+#[test]
+fn linked_errors_are_exclusive_and_keep_their_probabilities() {
+    let faulty = |modifier: Option<bin::ProbabilityModifier>| {
+        with_program(
+            (1..=2000)
+                .map(|gid| jit::JitInstruction {
+                    probability_modifier: modifier.clone(),
+                    ..gadget(FAULTY, gid, &[])
+                })
+                .collect(),
+        )
+    };
+    let (summary, shots) = sample(&faulty(None), &options(21, 1, 4));
+    assert_fault_rates(&summary, &shots, [0.1, 0.3, 0.5, 1.0]);
+    let modifier = bin::ProbabilityModifier {
+        probabilities: vec![0.3, 0.1, 0.9, 1.0],
+        sparse_indices: vec![2],
+        sparse_probabilities: vec![0.25],
+    };
+    let (summary, shots) = sample(&faulty(Some(modifier)), &options(22, 1, 4));
+    assert_fault_rates(&summary, &shots, [0.3, 0.1, 0.25, 1.0]);
+}
+
+#[test]
+fn vanishing_error_probabilities_never_fire() {
+    let mut library = with_program((1..=100).map(|gid| gadget(FAULTY, gid, &[])).collect());
+    let faulty = gadget_type_mut(&mut library, FAULTY);
+    faulty.errors = (0..4).map(|check| error(1e-300, vec![check])).collect();
+    let (summary, _) = sample(&library, &options(3, 4, 2));
+    assert_eq!(summary.errors, 0);
+}
+
+#[test]
+fn malformed_probability_modifiers_are_rejected() {
+    for (modifier, message) in [
+        (
+            bin::ProbabilityModifier {
+                probabilities: vec![0.5, 0.5],
+                ..Default::default()
+            },
+            "probability modifier for prepare_z has the wrong length",
+        ),
+        (
+            bin::ProbabilityModifier {
+                sparse_indices: vec![1],
+                sparse_probabilities: vec![0.5],
+                ..Default::default()
+            },
+            "sparse probability index out of range",
+        ),
+    ] {
+        let library = with_program(vec![jit::JitInstruction {
+            probability_modifier: Some(modifier),
+            ..gadget(PREPARE, 1, &[])
+        }]);
+        let error = sample_error(&library);
+        assert!(error.contains(message), "{error}");
+    }
+}
+
+#[test]
+fn remote_corrections_read_their_source_readouts() {
+    let library = with_program(vec![
+        gadget(PREPARE, 1, &[]),
+        gadget(PREPARE, 2, &[]),
+        referenced(gadget(MEASURE, 3, &[1]), 1),
+        modified(gadget(IDLE, 4, &[2]), remote_correction(&[(3, 0)], matrix(2, 1, &[(0, 0)]))),
+        asserting(gadget(MEASURE, 5, &[4]), vec![(vec![1.0], false)]),
+    ]);
+    let (summary, shots) = sample(&library, &options(4, 64, 3));
+    assert_eq!(summary.readouts_per_shot, 2);
+    assert!(shots.iter().all(|shot| shot[4..7] == shot[9..12]));
+    assert!(both_values_occur(shots.iter().map(|shot| shot[4])));
+}
+
+#[test]
+fn remote_readouts_are_retained_for_their_expected_references() {
+    let reference = |gid: u64, source: u64, readout_index: u64| {
+        modified(
+            gadget(IDLE, gid, &[gid - 1]),
+            remote_correction(&[(source, readout_index)], matrix(2, 1, &[(0, 0)])),
+        )
+    };
+    let program = |references: u64, chain: Vec<jit::JitInstruction>| {
+        let mut program = vec![
+            gadget(PREPARE, 1, &[]),
+            referenced(gadget(MEASURE, 2, &[1]), references),
+            gadget(PREPARE, 3, &[]),
+        ];
+        program.extend(chain);
+        program
+    };
+    let mut twice = program(2, vec![reference(4, 2, 0), reference(5, 2, 0)]);
+    twice.push(asserting(gadget(MEASURE, 6, &[5]), vec![(vec![1.0], false)]));
+    let (_, shots) = sample(&with_program(twice), &options(5, 16, 2));
+    assert!(shots.iter().all(|shot| shot[11..] == [0, 0, 0]));
+    for (library, message) in [
+        (
+            program(2, vec![reference(4, 2, 0), reference(5, 2, 0), reference(6, 2, 0)]),
+            "remote readout source gid 2 is not retained",
+        ),
+        (program(1, vec![reference(4, 2, 1)]), "remote readout index is out of range"),
+        (
+            program(1, vec![reference(4, 1, 0)]),
+            "remote readout source gid 1 is not retained",
+        ),
+        (
+            program(0, vec![reference(4, 2, 0)]),
+            "remote readout source gid 2 is not retained",
+        ),
+        (
+            vec![
+                referenced(gadget(PREPARE, 1, &[]), 1),
+                gadget(PREPARE, 2, &[]),
+                reference(3, 1, 0),
+            ],
+            "remote readout source gid 1 is not retained",
+        ),
+    ] {
+        let error = sample_error(&with_program(library));
+        assert!(error.contains(message), "{error}");
+    }
+}
+
+fn wired(gtype: u64, gid: u64, inputs: &[(u64, u64)]) -> jit::JitInstruction {
+    let mut instruction = gadget(gtype, gid, &[]);
+    instruction.gadget.as_mut().unwrap().connectors = inputs
+        .iter()
+        .map(|&(source, port)| bin::gadget::Connector { gid: source, port })
+        .collect();
+    instruction
+}
+
+#[test]
+fn gadgets_are_wired_by_gid_and_port() {
+    let library = with_program(vec![
+        wired(PREPARE, 10, &[]),
+        wired(PREPARE, 20, &[]),
+        wired(3, 30, &[(10, 0), (20, 0)]),
+        wired(IDLE, 40, &[(30, 0)]),
+        wired(IDLE, 50, &[(30, 1)]),
+        asserting(wired(MEASURE, 60, &[(40, 0)]), vec![(vec![0.0], true)]),
+        asserting(wired(MEASURE, 70, &[(50, 0)]), vec![(vec![1.0], false)]),
+    ]);
+    let (_, shots) = sample(&library, &options(3, 8, 2));
+    let expected = [vec![0; 8], vec![1; 3], vec![0; 3]].concat();
+    assert!(shots.iter().all(|shot| *shot == expected), "{shots:?}");
+}
+
+#[test]
+fn gadgets_without_gids_are_numbered_by_program_position() {
+    let library = with_program(vec![
+        wired(PREPARE, 0, &[]),
+        wired(IDLE, 0, &[(1, 0)]),
+        asserting(wired(MEASURE, 0, &[(2, 0)]), vec![(vec![0.0], true)]),
+    ]);
+    let (_, shots) = sample(&library, &options(3, 4, 2));
+    assert!(shots.iter().all(|shot| *shot == [0, 0, 0, 0, 1, 1, 1]), "{shots:?}");
+}
+
+#[test]
+fn remote_corrections_read_readouts_after_the_first_of_a_later_gadget() {
+    let mut library = with_program(vec![
+        gadget(12, 1, &[]),
+        referenced(gadget(12, 2, &[]), 1),
+        gadget(PREPARE, 3, &[]),
+        modified(gadget(IDLE, 4, &[3]), remote_correction(&[(2, 1)], matrix(2, 1, &[(0, 0)]))),
+        asserting(gadget(MEASURE, 5, &[4]), vec![(vec![4.0], false)]),
+    ]);
+    library.gadget_types.push(jit::JitGadgetType {
+        base: Some(bin::GadgetType {
+            gtype: 12,
+            name: "pair".into(),
+            measurements: vec![gadget_type::Measurement::default(); 2],
+            readouts: (0..2)
+                .map(|index| gadget_type::Readout {
+                    measurement_indices: vec![index],
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let (_, shots) = sample(&library, &options(6, 64, 2));
+    assert!(shots.iter().all(|shot| shot[8..] == [shot[3]; 3]));
+    assert!(both_values_occur(shots.iter().map(|shot| shot[3])));
+}
+
+#[test]
+fn assertions_wait_for_every_readout_they_read() {
+    let mut program = vec![gadget(PREPARE, 1, &[])];
+    program.extend((2..=201).map(|gid| gadget(IDLE, gid, &[gid - 1])));
+    program.push(gadget(MEASURE, 202, &[201]));
+    for pair in 0..70 {
+        let gid = 203 + 2 * pair;
+        program.push(gadget(PREPARE, gid, &[]));
+        program.push(gadget(MEASURE, gid + 1, &[gid]));
+    }
+    program.push(gadget(PREPARE, 343, &[]));
+    program.push(asserting(gadget(MEASURE, 344, &[343]), vec![(vec![0.0, 71.0], true)]));
+    let (summary, shots) = sample(&with_program(program), &options(6, 24, 4));
+    assert_eq!(summary.readouts_per_shot, 72);
+    let first = 2 + 200 * 2;
+    for shot in &shots {
+        assert_eq!(shot[shot.len() - 3..], [1 ^ shot[first]; 3]);
+    }
+    assert!(both_values_occur(shots.iter().map(|shot| shot[first])));
+}
+
+#[test]
+fn gadget_modifiers_change_the_pauli_frame() {
+    let toggle = |rows, cols, entries: &[(u64, u64)]| bin::BitMatrixModifier {
+        toggle: Some(matrix(rows, cols, entries)),
+        overwrite: None,
+    };
+    let shifted = bin::GadgetModifier {
+        correction_propagation_mod: Some(toggle(2, 3, &[(0, 2)])),
+        ..Default::default()
+    };
+    let overwritten = bin::GadgetModifier {
+        correction_propagation_mod: Some(bin::BitMatrixModifier {
+            toggle: Some(matrix(2, 3, &[(0, 2)])),
+            overwrite: Some(matrix(2, 3, &[(0, 0), (1, 1)])),
+        }),
+        ..Default::default()
+    };
+    let ignores_frame = bin::GadgetModifier {
+        readout_propagation_mod: Some(bin::BitMatrixModifier {
+            toggle: None,
+            overwrite: Some(matrix(1, 3, &[])),
+        }),
+        ..Default::default()
+    };
+    let physical = bin::GadgetModifier {
+        physical_correction_mod: Some(toggle(2, 2, &[(0, 1)])),
+        ..Default::default()
+    };
+    for (idle_modifier, measure_modifier, idle_probability, expected) in [
+        (shifted.clone(), bin::GadgetModifier::default(), 0.0, 1),
+        (overwritten, bin::GadgetModifier::default(), 0.0, 0),
+        (shifted, ignores_frame, 0.0, 0),
+        (physical, bin::GadgetModifier::default(), 1.0, 1),
+    ] {
+        let mut library = with_program(vec![
+            gadget(PREPARE, 1, &[]),
+            with_probabilities(modified(gadget(IDLE, 2, &[1]), idle_modifier), &[idle_probability]),
+            modified(
+                asserting(gadget(MEASURE, 3, &[2]), vec![(vec![0.0], false)]),
+                measure_modifier,
+            ),
+        ]);
+        set_probability(&mut library, IDLE, 0.5);
+        let (_, shots) = sample(&library, &options(8, 8, 2));
+        assert!(shots.iter().all(|shot| shot[4..] == [expected; 3]), "{shots:?}");
+    }
+    let library = with_program(vec![
+        gadget(PREPARE, 1, &[]),
+        modified(
+            gadget(READOUT_IDLE, 2, &[1]),
+            bin::GadgetModifier {
+                logical_correction_mod: Some(toggle(2, 1, &[(0, 0)])),
+                ..Default::default()
+            },
+        ),
+        asserting(gadget(MEASURE, 3, &[2]), vec![(vec![1.0], false)]),
+    ]);
+    let (_, shots) = sample(&library, &options(10, 32, 2));
+    assert!(shots.iter().all(|shot| shot[3..] == [shot[2]; 3]));
+    assert!(both_values_occur(shots.iter().map(|shot| shot[2])));
+}
+
+#[test]
+fn programs_longer_than_the_dependency_window_are_written_in_order() {
+    let length = WINDOW as u64 + 4000;
+    let flips = |gid: u64| gid.is_multiple_of(7);
+    let mut program = vec![gadget(PREPARE, 1, &[])];
+    program.extend(
+        (2..=length).map(|gid| with_probabilities(gadget(IDLE, gid, &[gid - 1]), &[if flips(gid) { 1.0 } else { 0.0 }])),
+    );
+    program.push(asserting(gadget(MEASURE, length + 1, &[length]), vec![(vec![0.0], true)]));
+    let mut library = with_program(program);
+    set_probability(&mut library, IDLE, 0.5);
+    let (summary, shots) = sample(&library, &options(1, 2, 4));
+    assert_eq!(summary.gadgets_per_shot, length + 1);
+    let mut expected = vec![0, 0];
+    for gid in 2..=length {
+        expected.extend([0, u8::from(flips(gid))]);
+    }
+    expected.extend([1, 1, 1]);
+    assert!(shots.iter().all(|shot| *shot == expected));
+}
+
+/// A program using every sampled feature, with noise.
+fn mixed_library() -> jit::JitLibrary {
+    let mut program = vec![gadget(PREPARE, 1, &[])];
+    program.extend((2..=40).map(|gid| gadget(IDLE, gid, &[gid - 1])));
+    program.push(referenced(gadget(MEASURE, 41, &[40]), 1));
+    program.push(gadget(PREPARE, 42, &[]));
+    program.push(modified(
+        gadget(READOUT_IDLE, 43, &[42]),
+        remote_correction(&[(41, 0)], matrix(2, 1, &[(0, 0)])),
+    ));
+    program.push(asserting(gadget(MEASURE, 44, &[43]), vec![(vec![0.0, 1.0, 2.0], true)]));
+    program.extend((45..=80).map(|gid| gadget(FAULTY, gid, &[])));
+    program.push(with_probabilities(gadget(FAULTY, 81, &[]), &[1.0, 0.125, 0.25, 0.5]));
+    program.push(gadget(WIDE_PREPARE, 82, &[]));
+    program.push(gadget(WIDE_MEASURE, 83, &[82]));
+    program.extend((84..=90).map(|gid| gadget(TANGLED, gid, &[])));
+    let mut library = with_program(program);
+    set_probability(&mut library, PREPARE, 0.2);
+    set_probability(&mut library, IDLE, 0.2);
+    library
+}
+
+#[test]
+fn samples_do_not_depend_on_the_thread_count() {
+    let library = mixed_library();
+    let (summary, reference) = sample_file(&library, "samples.b8", &options(17, 30, 1)).unwrap();
+    assert!(summary.errors > 0);
+    for threads in [2, 5] {
+        assert_eq!(
+            sample_file(&library, "samples.b8", &options(17, 30, threads)).unwrap().1,
+            reference
+        );
+    }
+    assert_ne!(sample_file(&library, "samples.b8", &options(18, 30, 2)).unwrap().1, reference);
+}
+
+#[cfg(feature = "simulator")]
+#[test]
+fn compressed_samples_do_not_depend_on_the_thread_count() {
+    let library = mixed_library();
+    let (_, reference) = sample_file(&library, "samples.b8", &options(17, 30, 1)).unwrap();
+    let (summary, compressed) = sample_file(&library, "samples.b8.gz", &options(17, 30, 3)).unwrap();
+    let mut decompressed = vec![];
+    flate2::read::MultiGzDecoder::new(compressed.as_slice())
+        .read_to_end(&mut decompressed)
+        .unwrap();
+    assert_eq!(decompressed, reference);
+    assert_eq!(summary.bytes_written, reference.len() as u64);
+    assert_eq!(summary.stored_bytes, compressed.len() as u64);
+}
+
+/// Samples of a seed are reproducible. Every error probability class is 0 or 1
+/// (so no logarithm is evaluated) and member choices and coins only use exact
+/// arithmetic, so the bytes are the same on every platform.
+#[test]
+fn samples_of_a_seed_are_reproducible() {
+    let mut library = mixed_library();
+    set_probability(&mut library, PREPARE, 1.0);
+    set_probability(&mut library, IDLE, 1.0);
+    gadget_type_mut(&mut library, FAULTY).errors = vec![
+        error(1.0, vec![3]),
+        link(error(0.25, vec![0]), 2.0),
+        error(0.75, vec![1]),
+        error(0.0, vec![2]),
+    ];
+    let hashes: Vec<u64> = [false, true]
+        .into_iter()
+        .map(|fixed_gauge| {
+            let options = JitSampleOptions {
+                fixed_gauge,
+                ..options(12345, 6, 3)
+            };
+            fnv1a(&sample_file(&library, "samples.b8", &options).unwrap().1)
+        })
+        .collect();
+    assert_eq!(hashes, [0x2616_3618_f007_f298, 0xbc53_f08d_d8f7_4c71]);
+}
+
+#[test]
+fn samples_of_independent_shots_differ() {
+    let library = with_program(vec![gadget(WIDE_PREPARE, 1, &[])]);
+    let (_, shots) = sample(&library, &options(0, 3, 1));
+    assert_ne!(shots[0], shots[1]);
+    assert_ne!(shots[1], shots[2]);
+}
+
+/// One gadget sampled by [`ShotState::process`].
+#[derive(Debug, PartialEq, Eq)]
+struct Processed {
+    measured: Vec<u8>,
+    /// `(virtual values, observables)` of each output port.
+    outputs: Vec<(Vec<u8>, Vec<u8>)>,
+    readouts: Vec<u8>,
+}
+
+/// Sample one gadget of `gadget_type` with a fixed gauge. Input `i` is the
+/// port `(virtual values, observables)` of gid `100 + i`, and its readouts
+/// start at `first_readout`.
+fn process_gadget(
+    gadget_type: &jit::JitGadgetType,
+    metadata: Option<prost_types::Struct>,
+    inputs: &[(&[u8], &[u8])],
+    first_readout: u64,
+) -> Result<Processed> {
+    let library = SamplerLibrary::new(std::slice::from_ref(gadget_type), &sampler_library().port_types)?;
+    let base = gadget_type.base.as_ref().unwrap();
+    let ports = PortStore::new();
+    for (source, &(virtual_values, observables)) in (100..).zip(inputs) {
+        let state = PortState {
+            virtual_values: PackedBits::pack(virtual_values.iter().copied()),
+            observables: PackedBits::pack(observables.iter().copied()),
+        };
+        ports.insert((source, 0), state);
+    }
+    let readouts = ReadoutStore::new();
+    let readout_count = base.readouts.len() as u64;
+    readouts.reserve(first_readout + readout_count)?;
+    let state = ShotState {
+        library: &library,
+        shot_seed: 0,
+        fixed_gauge: true,
+        ports: &ports,
+        readouts: &readouts,
+        errors: std::sync::atomic::AtomicU64::new(0),
+    };
+    let mut instruction = gadget(base.gtype, 1, &(100..100 + inputs.len() as u64).collect::<Vec<_>>());
+    instruction.gadget.as_mut().unwrap().metadata = metadata;
+    let job = GadgetJob {
+        bytes: instruction.encode_to_vec(),
+        position: 0,
+        gid: 1,
+        first_readout,
+        remote_readouts: vec![],
+    };
+    let mut scratch = Scratch::default();
+    let bits = state.process(&job, &mut scratch)?;
+    let unpack = |bits: &PackedBits| {
+        let mut values = vec![];
+        bits.unpack_into(&mut values);
+        values
+    };
+    Ok(Processed {
+        measured: (0..bits)
+            .map(|bit| (scratch.words[bit / 64] >> (bit % 64) & 1) as u8)
+            .collect(),
+        outputs: (0..base.outputs.len() as u64)
+            .map(|port| {
+                let state = ports.take((1, port)).unwrap();
+                (unpack(&state.virtual_values), unpack(&state.observables))
+            })
+            .collect(),
+        readouts: (0..readout_count)
+            .map(|readout| readouts.get(first_readout + readout))
+            .collect(),
+    })
+}
+
+fn process_type(name: &str, measurements: usize, readouts: &[u64], inputs: usize, outputs: usize) -> jit::JitGadgetType {
+    jit::JitGadgetType {
+        base: Some(bin::GadgetType {
+            gtype: 20,
+            name: name.into(),
+            measurements: vec![gadget_type::Measurement::default(); measurements],
+            readouts: readouts
+                .iter()
+                .map(|&measurement| gadget_type::Readout {
+                    measurement_indices: vec![measurement],
+                    ..Default::default()
+                })
+                .collect(),
+            inputs: vec![port(1); inputs],
+            outputs: vec![port(1); outputs],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn certain_error(
+    finished_checks: Vec<u64>,
+    unfinished_checks: Vec<u64>,
+    readout_flips: Vec<u64>,
+    residual: Vec<u64>,
+) -> jit_gadget_type::Error {
+    jit_gadget_type::Error {
+        base: Some(error_model_type::Error {
+            probability: 1.0,
+            readout_flips,
+            residual,
+            ..Default::default()
+        }),
+        finished_checks,
+        unfinished_checks,
+    }
+}
+
+#[test]
+fn finished_checks_add_input_stabilizers_and_errors_modulo_two() {
+    let parity = jit::JitGadgetType {
+        finished_checks: vec![
+            check(vec![incoming(0, 0), incoming(0, 1), local(0)]),
+            flipped(check(vec![local(1)]), true),
+        ],
+        errors: vec![certain_error(vec![1], vec![], vec![], vec![])],
+        ..process_type("parity", 2, &[], 1, 0)
+    };
+    let processed = process_gadget(&parity, None, &[(&[1, 1], &[0, 0])], 0).unwrap();
+    assert_eq!(processed.measured, [0, 0]);
+}
+
+#[test]
+fn errors_flip_unfinished_checks_readouts_and_residuals_modulo_two() {
+    let flips = jit::JitGadgetType {
+        unfinished_checks: vec![check(vec![]), check(vec![])],
+        errors: vec![
+            certain_error(vec![], vec![0], vec![0], vec![0]),
+            certain_error(vec![], vec![0], vec![0], vec![0]),
+            certain_error(vec![], vec![1], vec![1], vec![1]),
+        ],
+        ..process_type("flips", 2, &[0, 1], 0, 1)
+    };
+    assert_eq!(
+        process_gadget(&flips, None, &[], 0).unwrap(),
+        Processed {
+            measured: vec![0, 1],
+            outputs: vec![(vec![0, 1], vec![0, 1])],
+            readouts: vec![0, 0],
+        }
+    );
+}
+
+#[test]
+fn readout_constraints_add_values_flips_and_propagated_observables() {
+    let mut readouts = jit::JitGadgetType {
+        errors: vec![certain_error(vec![], vec![], vec![0], vec![])],
+        ..process_type("readouts", 2, &[0, 1], 1, 0)
+    };
+    readouts.base.as_mut().unwrap().readout_propagation = Some(matrix(2, 3, &[(1, 2)]));
+    let asserted = assertion_struct(vec![(vec![5.0], true), (vec![6.0], true)]);
+    assert_eq!(
+        process_gadget(&readouts, Some(asserted), &[(&[0, 0], &[0, 0])], 5).unwrap(),
+        Processed {
+            measured: vec![0, 0],
+            outputs: vec![],
+            readouts: vec![1, 1],
+        }
+    );
+}
+
+#[test]
+fn each_output_port_gets_its_own_checks_and_observables() {
+    let mut fan_out = jit::JitGadgetType {
+        finished_checks: vec![flipped(check(vec![local(0)]), true), flipped(check(vec![local(1)]), true)],
+        unfinished_checks: vec![
+            check(vec![local(0), local(1)]),
+            check(vec![incoming(0, 0), incoming(0, 1)]),
+            flipped(check(vec![]), true),
+            flipped(check(vec![]), true),
+        ],
+        errors: vec![certain_error(vec![], vec![], vec![], vec![2])],
+        ..process_type("fan_out", 2, &[], 1, 2)
+    };
+    fan_out.base.as_mut().unwrap().correction_propagation = Some(matrix(4, 3, &[(2, 2), (3, 2)]));
+    assert_eq!(
+        process_gadget(&fan_out, None, &[(&[1, 1], &[0, 0])], 0).unwrap(),
+        Processed {
+            measured: vec![1, 1],
+            outputs: vec![(vec![0, 0], vec![0, 0]), (vec![1, 1], vec![0, 1])],
+            readouts: vec![],
+        }
+    );
+}
+
+#[test]
+fn solved_measurements_add_constraints_modulo_two() {
+    let eliminated = jit::JitGadgetType {
+        finished_checks: vec![
+            flipped(check(vec![local(0), local(1)]), true),
+            flipped(check(vec![local(1)]), true),
+        ],
+        ..process_type("eliminated", 2, &[], 0, 0)
+    };
+    assert_eq!(process_gadget(&eliminated, None, &[], 0).unwrap().measured, [0, 1]);
+    let redundant = jit::JitGadgetType {
+        finished_checks: vec![flipped(check(vec![local(0)]), true), flipped(check(vec![local(0)]), true)],
+        ..process_type("redundant", 1, &[], 0, 0)
+    };
+    assert_eq!(process_gadget(&redundant, None, &[], 0).unwrap().measured, [1]);
+}
+
+#[test]
+fn inputs_with_too_few_observables_are_rejected() {
+    let idle = gadget_type_mut(&mut sampler_library(), IDLE).clone();
+    let error = process_gadget(&idle, None, &[(&[0, 0], &[0])], 0).err().unwrap().to_string();
+    assert!(error.contains("connected port types differ"), "{error}");
+}
+
+fn dispatcher(position: u64, outputs: &[((u64, u64), u64)]) -> Dispatcher {
+    Dispatcher {
+        outputs: outputs.iter().copied().collect(),
+        retained: HashMap::new(),
+        position,
+        readouts: 0,
+        prerequisites: vec![],
+        remote_readouts: vec![],
+        ready: vec![],
+    }
+}
+
+/// Dispatch `instruction` once gadgets before `written` are written, and
+/// return whether it was dispatched and the gadgets waiting for gadget `written`.
+fn dispatch_after(
+    dispatcher: &mut Dispatcher,
+    instruction: &jit::JitInstruction,
+    written: u64,
+    failed: bool,
+) -> (bool, Vec<u64>) {
+    let library = sampler_library();
+    let library = SamplerLibrary::new(&library.gadget_types, &library.port_types).unwrap();
+    let ports = PortStore::new();
+    let readouts = ReadoutStore::new();
+    let state = ShotState {
+        library: &library,
+        shot_seed: 0,
+        fixed_gauge: false,
+        ports: &ports,
+        readouts: &readouts,
+        errors: std::sync::atomic::AtomicU64::new(0),
+    };
+    let slots: Vec<Slot> = (0..WINDOW).map(|_| Slot::default()).collect();
+    let schedule = Schedule {
+        state: &state,
+        slots: &slots,
+        written: std::sync::atomic::AtomicU64::new(written),
+        failed: std::sync::atomic::AtomicBool::new(failed),
+        error: std::sync::Mutex::new(None),
+    };
+    let data = instruction.encode_to_vec();
+    let mut batch = Batch {
+        ends: vec![data.len()],
+        data: vec![],
+        headers: vec![],
+        connectors: vec![],
+        remote_readouts: vec![],
+    };
+    batch
+        .headers
+        .push(scan_header(&data, &mut batch.connectors, &mut batch.remote_readouts).unwrap());
+    batch.data = data;
+    let dispatched = rayon::in_place_scope_fifo(|scope| dispatcher.dispatch(&schedule, scope, &batch, 0)).unwrap();
+    let dependents = std::mem::take(&mut schedule.slot(written).state.lock().unwrap().dependents);
+    (dispatched, dependents)
+}
+
+#[test]
+fn dispatch_waits_until_the_slot_it_reuses_is_written() {
+    let window = WINDOW as u64;
+    let prepare = gadget(PREPARE, 1, &[]);
+    assert!(dispatch_after(&mut dispatcher(window - 1, &[]), &prepare, 0, true).0);
+    assert!(!dispatch_after(&mut dispatcher(window, &[]), &prepare, 0, true).0);
+    assert!(dispatch_after(&mut dispatcher(window, &[]), &prepare, 1, true).0);
+}
+
+#[test]
+fn dispatched_gadgets_wait_only_for_unwritten_producers() {
+    let idle = gadget(IDLE, 6, &[50]);
+    let mut waiting = dispatcher(5, &[((50, 0), 3)]);
+    assert_eq!(dispatch_after(&mut waiting, &idle, 3, false), (true, vec![5]));
+    assert!(waiting.ready.is_empty());
+    let mut ready = dispatcher(5, &[((50, 0), 2)]);
+    assert_eq!(dispatch_after(&mut ready, &idle, 3, false), (true, vec![]));
+    assert_eq!(ready.ready, [5]);
+}
+
+#[test]
+fn malformed_libraries_are_rejected() {
+    use prost_types::value::Kind;
+    type Edit = Box<dyn Fn(&mut jit::JitLibrary)>;
+    let edit_type = |gtype: u64, edit: fn(&mut jit::JitGadgetType)| -> Edit {
+        Box::new(move |library| edit(gadget_type_mut(library, gtype)))
+    };
+    let edit_base = |gtype: u64, edit: fn(&mut bin::GadgetType)| -> Edit {
+        Box::new(move |library| edit(gadget_type_mut(library, gtype).base.as_mut().unwrap()))
+    };
+    let set_link = |gtype: u64, index: usize, target: prost_types::value::Kind| -> Edit {
+        Box::new(move |library| {
+            let errors = &mut gadget_type_mut(library, gtype).errors;
+            errors[index] = linked_to(errors[index].clone(), target.clone());
+        })
+    };
+    let cases: Vec<(Edit, &str)> = vec![
+        (
+            Box::new(|library| library.port_types[0].base = None),
+            "port type without base",
+        ),
+        (
+            Box::new(|library| library.gadget_types.push(jit::JitGadgetType::default())),
+            "gadget type without base",
+        ),
+        (edit_base(IDLE, |base| base.inputs[0].ptype = 99), "unknown port type 99"),
+        (
+            edit_type(IDLE, |idle| idle.finished_checks[0].measurements[0] = incoming(1, 0)),
+            "check refers to missing input port 1",
+        ),
+        (
+            edit_type(3, |cnot| cnot.finished_checks.push(check(vec![incoming(0, 2)]))),
+            "check refers to a missing input stabilizer",
+        ),
+        (
+            edit_type(IDLE, |idle| idle.finished_checks[0].measurements[1] = local(2)),
+            "check refers to a missing measurement",
+        ),
+        (
+            edit_type(IDLE, |idle| {
+                idle.unfinished_checks.pop();
+            }),
+            "unfinished checks do not match output stabilizers",
+        ),
+        (
+            edit_base(MEASURE, |measure| measure.readouts[0].measurement_indices = vec![3]),
+            "readout refers to a missing measurement",
+        ),
+        (
+            edit_base(PREPARE, |prepare| prepare.correction_propagation = Some(matrix(3, 1, &[]))),
+            "correction_propagation is 3x1, expected 2x1",
+        ),
+        (
+            edit_base(PREPARE, |prepare| prepare.correction_propagation = Some(matrix(2, 0, &[]))),
+            "correction_propagation is 2x0, expected 2x1",
+        ),
+        (
+            edit_base(PREPARE, |prepare| prepare.correction_propagation = Some(matrix(0, 1, &[]))),
+            "correction_propagation is 0x1, expected 2x1",
+        ),
+        (
+            edit_base(MEASURE, |measure| {
+                measure.readout_propagation = Some(util::BitMatrix {
+                    j: vec![],
+                    ..matrix(1, 3, &[(0, 0)])
+                });
+            }),
+            "sparse bit matrix has mismatched coordinates",
+        ),
+        (
+            edit_base(MEASURE, |measure| measure.readout_propagation = Some(matrix(1, 3, &[(1, 0)]))),
+            "sparse bit matrix entry is out of range",
+        ),
+        (
+            edit_base(MEASURE, |measure| measure.readout_propagation = Some(matrix(1, 3, &[(0, 3)]))),
+            "sparse bit matrix entry is out of range",
+        ),
+        (
+            edit_base(MEASURE, |measure| measure.logical_correction = Some(matrix(1, 1, &[]))),
+            "logical_correction is 1x1, expected 0x1",
+        ),
+        (
+            edit_base(IDLE, |idle| idle.physical_correction = Some(matrix(2, 3, &[]))),
+            "physical_correction is 2x3, expected 2x2",
+        ),
+        (
+            edit_type(PREPARE, |prepare| prepare.errors[0].finished_checks = vec![2]),
+            "error 0 refers to a missing check, readout, or observable",
+        ),
+        (
+            edit_type(PREPARE, |prepare| prepare.errors[0].unfinished_checks = vec![2]),
+            "error 0 refers to a missing check, readout, or observable",
+        ),
+        (
+            edit_type(PREPARE, |prepare| {
+                prepare.errors[0].base.as_mut().unwrap().readout_flips = vec![0]
+            }),
+            "error 0 refers to a missing check, readout, or observable",
+        ),
+        (
+            edit_type(PREPARE, |prepare| prepare.errors[0].base.as_mut().unwrap().residual = vec![2]),
+            "error 0 refers to a missing check, readout, or observable",
+        ),
+        (
+            edit_type(PREPARE, |prepare| prepare.errors[0].base.as_mut().unwrap().probability = -0.1),
+            "error 0 has probability -0.1 outside [0, 1]",
+        ),
+        (
+            edit_type(PREPARE, |prepare| prepare.errors[0].base.as_mut().unwrap().probability = 1.5),
+            "error 0 has probability 1.5 outside [0, 1]",
+        ),
+        (
+            set_link(FAULTY, 0, Kind::StringValue("1".into())),
+            "error 0 has a non-numeric \"co\" link",
+        ),
+        (set_link(FAULTY, 0, Kind::NumberValue(1.5)), "error 0 must link forward"),
+        (set_link(FAULTY, 1, Kind::NumberValue(1.0)), "error 1 must link forward"),
+        (set_link(FAULTY, 1, Kind::NumberValue(0.0)), "error 1 must link forward"),
+        (set_link(FAULTY, 2, Kind::NumberValue(4.0)), "error 2 must link forward"),
+        (
+            Box::new(move |library| {
+                set_link(FAULTY, 0, Kind::NumberValue(2.0))(library);
+                set_link(FAULTY, 1, Kind::NumberValue(2.0))(library);
+            }),
+            "error 2 is linked from more than one error",
+        ),
+        (
+            edit_type(FAULTY, |faulty| {
+                faulty.errors[0].base.as_mut().unwrap().probability = 0.6;
+                faulty.errors[1].base.as_mut().unwrap().probability = 0.6;
+            }),
+            "exclusive errors starting at 0 have total probability",
+        ),
+        (
+            Box::new(|library| {
+                let idle = gadget_type_mut(library, IDLE).clone();
+                library.gadget_types.push(idle);
+            }),
+            "duplicate gadget type 5",
+        ),
+    ];
+    for (edit, message) in cases {
+        let mut library = sampler_library();
+        edit(&mut library);
+        let error = sample_error(&library);
+        assert!(error.contains(message), "expected {message:?}, got {error:?}");
+    }
+}
+
+#[test]
+fn empty_and_exactly_full_probability_libraries_are_accepted() {
+    let mut library = with_program(vec![gadget(PREPARE, 1, &[]), gadget(FAULTY, 2, &[])]);
+    gadget_type_mut(&mut library, PREPARE)
+        .base
+        .as_mut()
+        .unwrap()
+        .correction_propagation = Some(matrix(0, 0, &[]));
+    let faulty = gadget_type_mut(&mut library, FAULTY);
+    faulty.errors[0].base.as_mut().unwrap().probability = 0.25;
+    faulty.errors[1].base.as_mut().unwrap().probability = 0.75;
+    faulty.errors[2].base.as_mut().unwrap().probability = 1.0;
+    let (summary, _) = sample(&library, &options(1, 4, 1));
+    assert_eq!(summary.errors, 4 * 3);
+}
+
+#[test]
+fn malformed_programs_are_rejected() {
+    let mut contradiction = sampler_library();
+    contradiction.gadget_types.push(jit::JitGadgetType {
+        base: Some(bin::GadgetType {
+            gtype: 12,
+            name: "contradiction".into(),
+            measurements: vec![gadget_type::Measurement::default()],
+            ..Default::default()
+        }),
+        finished_checks: vec![check(vec![local(0)]), flipped(check(vec![local(0)]), true)],
+        ..Default::default()
+    });
+    contradiction.program = vec![gadget(12, 1, &[])];
+    let overwritten = bin::GadgetModifier {
+        correction_propagation_mod: Some(bin::BitMatrixModifier {
+            toggle: None,
+            overwrite: Some(matrix(1, 1, &[])),
+        }),
+        ..Default::default()
+    };
+    let toggled = bin::GadgetModifier {
+        correction_propagation_mod: Some(bin::BitMatrixModifier {
+            toggle: Some(matrix(2, 3, &[(5, 0)])),
+            overwrite: None,
+        }),
+        ..Default::default()
+    };
+    for (library, message) in [
+        (with_program(vec![gadget(99, 1, &[])]), "gid 1 uses unknown gadget type 99"),
+        (
+            with_program(vec![jit::JitInstruction::default()]),
+            "JIT instruction without gadget",
+        ),
+        (
+            with_program(vec![gadget(IDLE, 1, &[])]),
+            "gid 1 (idle): connector count differs from input ports",
+        ),
+        (
+            with_program(vec![gadget(PREPARE, 1, &[]), gadget(IDLE, 2, &[1]), gadget(IDLE, 3, &[1])]),
+            "gid 3 (idle): input gid 1 port 0 is unknown or already consumed",
+        ),
+        (
+            with_program(vec![gadget(WIDE_PREPARE, 1, &[]), gadget(IDLE, 2, &[1])]),
+            "connected port types differ from the gadget's input ports",
+        ),
+        (
+            contradiction,
+            "gid 1 (contradiction): redundant checks or readouts cannot satisfy",
+        ),
+        (
+            with_program(vec![
+                gadget(PREPARE, 1, &[]),
+                referenced(gadget(MEASURE, 2, &[1]), 1),
+                gadget(PREPARE, 3, &[]),
+                modified(gadget(IDLE, 4, &[3]), remote_correction(&[(2, 0)], matrix(3, 1, &[]))),
+            ]),
+            "remote correction is 3x1, expected 2x1",
+        ),
+        (
+            with_program(vec![gadget(PREPARE, 1, &[]), modified(gadget(IDLE, 2, &[1]), overwritten)]),
+            "overwritten matrix is 1x1, expected 2x3",
+        ),
+        (
+            with_program(vec![gadget(PREPARE, 1, &[]), modified(gadget(IDLE, 2, &[1]), toggled)]),
+            "sparse bit matrix entry is out of range",
+        ),
+        (
+            with_program(vec![
+                gadget(PREPARE, 1, &[]),
+                asserting(gadget(MEASURE, 2, &[1]), vec![(vec![], true)]),
+            ]),
+            "the PROGRAM assertions contradict each other",
+        ),
+    ] {
+        let error = sample_error(&library);
+        assert!(error.contains(message), "expected {message:?}, got {error:?}");
+    }
+}
+
+#[test]
+fn headers_skip_fixed_width_fields_and_find_assertions() {
+    let mut gadget_bytes = vec![0x08, 0x04];
+    gadget_bytes.extend([0x49, 1, 2, 3, 4, 5, 6, 7, 8]);
+    gadget_bytes.extend([0x55, 1, 2, 3, 4]);
+    gadget_bytes.extend([0x28, 0x07, 0x38, 0x02]);
+    let mut instruction = vec![0x0a, u8::try_from(gadget_bytes.len()).unwrap()];
+    instruction.extend(&gadget_bytes);
+    let (mut connectors, mut remote_readouts) = (vec![], vec![]);
+    let header = scan_header(&instruction, &mut connectors, &mut remote_readouts).unwrap();
+    assert_eq!((header.gtype, header.gid, header.expected_remote_references), (4, 7, 2));
+    assert!(!header.asserts);
+
+    let asserted = asserting(gadget(MEASURE, 3, &[1]), vec![(vec![0.0], true)]).encode_to_vec();
+    assert!(scan_header(&asserted, &mut connectors, &mut remote_readouts).unwrap().asserts);
+    assert_eq!(connectors, vec![(1, 0)]);
+    let mut other_key = gadget(MEASURE, 3, &[1]);
+    other_key.gadget.as_mut().unwrap().metadata = Some(prost_types::Struct {
+        fields: [("label".to_string(), prost_types::Value::default())].into_iter().collect(),
+    });
+    assert!(
+        !scan_header(&other_key.encode_to_vec(), &mut connectors, &mut remote_readouts)
+            .unwrap()
+            .asserts
+    );
+
+    for (bytes, message) in [
+        (vec![0x0a, 0x05, 0x49, 1, 2, 3, 4], "truncated"),
+        (vec![0x0a, 0x03, 0x49, 1, 2], "truncated"),
+        (vec![0x0a, 0x03, 0x55, 1, 2], "truncated"),
+        (vec![0x0a, 0x05], "truncated"),
+        (vec![0x0b], "unsupported protobuf wire type 3"),
+        (vec![0xff; 11], "varint is too long"),
+        (vec![0x08, 0x01], "JIT instruction without gadget"),
+    ] {
+        let error = scan_header(&bytes, &mut connectors, &mut remote_readouts)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(message), "{bytes:?}: {error}");
+    }
+}
+
+#[test]
+fn library_types_are_read_without_the_program() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("library.deq.jit");
+    let library = with_program(vec![gadget(PREPARE, 1, &[])]);
+    std::fs::write(&path, library.encode_to_vec()).unwrap();
+    let types = read_library_types(&path).unwrap();
+    assert_eq!(types.gadget_types, library.gadget_types);
+    assert_eq!(types.port_types, library.port_types);
+    assert!(types.program.is_empty());
+}
+
+#[test]
+fn summaries_and_errors_are_reported() {
+    let summary = JitSampleSummary {
+        shots: 1,
+        gadgets_per_shot: 2,
+        measurements_per_shot: 3,
+        readouts_per_shot: 4,
+        errors: 5,
+        bytes_written: 6,
+        stored_bytes: 7,
+    };
+    assert_eq!(
+        summary.to_json(8),
+        serde_json::json!({
+            "seed": 8,
+            "shots": 1,
+            "gadgets_per_shot": 2,
+            "measurements_per_shot": 3,
+            "readouts_per_shot": 4,
+            "errors": 5,
+            "bytes_written": 6,
+            "stored_bytes": 7,
+        })
+    );
+    assert_eq!(
+        JitSampleError::from(std::io::Error::other("disk")).to_string(),
+        "I/O error: disk"
+    );
+    let decode = JitSampleError::from(jit::JitLibrary::decode(&[0xff_u8][..]).unwrap_err());
+    assert!(decode.to_string().starts_with("invalid .deq.jit protobuf: "), "{decode}");
+    assert_eq!(JitSampleError::Invalid("bad".into()).to_string(), "bad");
+}
+
+#[cfg(feature = "python_binding")]
+#[test]
+fn python_binding_returns_the_summary_and_its_seed() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("program.deq.jit");
+    std::fs::write(
+        &input,
+        with_program(vec![gadget(PREPARE, 1, &[]), gadget(MEASURE, 2, &[1])]).encode_to_vec(),
+    )
+    .unwrap();
+    let output = directory.path().join("samples.b8");
+    let summary = pyo3::Python::attach(|py| py_sample_jit(py, input.clone(), output.clone(), Some(7), 3, true, 1)).unwrap();
+    let reference = directory.path().join("reference.b8");
+    let options = JitSampleOptions {
+        seed: 7,
+        shots: 3,
+        fixed_gauge: true,
+        threads: 1,
+    };
+    let expected = sample_jit_file(&input, &reference, &options).unwrap().to_json(7);
+    assert_eq!(serde_json::to_value(&summary).unwrap(), expected);
+    assert_eq!(std::fs::read(&output).unwrap(), std::fs::read(&reference).unwrap());
+    let error = pyo3::Python::attach(|py| py_sample_jit(py, directory.path().join("missing"), output, None, 1, false, 0))
+        .unwrap_err();
+    assert!(error.to_string().contains("I/O error"), "{error}");
 }
