@@ -107,8 +107,12 @@ Generate them using your source-installed DEQ Python environment:
 python deq/documents/tutorial/examples/jit-basics/generate_jit_benchmark_fixture.py
 python deq/documents/tutorial/examples/jit-basics/generate_jit_benchmark_fixture.py --check
 RUSTFLAGS="-C target-cpu=native" cargo test -p deq-runtime \
-    --no-default-features --features bench-internals --test jit_benchmark_test
+    --no-default-features --features bench-internals --test jit_benchmark_test \
+    -- --include-ignored
 ```
+
+The fixture-backed test is ignored by default because `--all-features` test runs
+enable `bench-internals` without generating fixtures; `--include-ignored` runs it.
 
 Generation uses the local [lattice-surgery helper](lattice_surgery.py) with
 physical export disabled; it verifies the expanded quantum wiring and remote
