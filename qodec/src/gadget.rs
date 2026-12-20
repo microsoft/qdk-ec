@@ -383,7 +383,11 @@ pub struct GadgetSpec {
 
 fn code_paths<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Vec<String>>, D::Error> {
     use serde::de::Error as _;
-    let paths = Vec::<serde_yaml::Value>::deserialize(deserializer)?;
+    let serde_yaml::Value::Sequence(paths) = serde_yaml::Value::deserialize(deserializer)? else {
+        return Err(D::Error::custom(
+            "gadget `in`/`out` must be a list of code document paths",
+        ));
+    };
     paths
         .into_iter()
         .map(|value| match value {

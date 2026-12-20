@@ -8,6 +8,7 @@
 //! The parser stays at a stable address while borrowing the input text. Owned
 //! events outlive the parser and release their allocations when dropped.
 
+use super::value::{Mapping, Value};
 use crate::{Manifest, Qodec, SourceLocation};
 use std::collections::BTreeMap;
 use std::mem::MaybeUninit;
@@ -191,14 +192,17 @@ fn instruction_marks<'a>(
 impl Collector<'_> {
     fn put(&mut self, path: &str, file: &Path, mark: &Mark) {
         if self.model.resolve(path).is_ok() {
-            self.locations.insert(
-                path.to_owned(),
-                SourceLocation {
-                    path: file.to_owned(),
-                    line: mark.line,
-                },
-            );
+            self.put_resolved(path.to_owned(), file, mark);
         }
+    }
+    fn put_resolved(&mut self, path: String, file: &Path, mark: &Mark) {
+        self.locations.insert(
+            path,
+            SourceLocation {
+                path: file.to_owned(),
+                line: mark.line,
+            },
+        );
     }
     fn json(&mut self, path: &str, file: &Path, mark: &Mark) {
         self.put(path, file, mark);
@@ -223,9 +227,15 @@ impl Collector<'_> {
             let Ok(node) = self.model.resolve(&child_path) else {
                 continue;
             };
-            if matches!(node.value, super::Value::Mapping(_)) {
+            if let Value::Mapping(Mapping::Wires(wires)) = node.value {
+                for (wire, entry) in wires.iter().zip(&child.sequence) {
+                    let mark = entry.mapping.first().map_or(entry, |(_, value)| value);
+                    self.put_resolved(key_path(&child_path, &wire.label), file, mark);
+                }
+                self.put_resolved(child_path, file, child);
+            } else if matches!(node.value, Value::Mapping(_)) {
                 self.json(&child_path, file, child);
-            } else if matches!(node.value, super::Value::Sequence(_)) {
+            } else if matches!(node.value, Value::Sequence(_)) {
                 self.put(&child_path, file, child);
                 for (index, entry) in child.sequence.iter().enumerate() {
                     self.record(&format!("{child_path}[{index}]"), file, entry);
@@ -496,23 +506,6 @@ impl Collector<'_> {
                     self.record(&format!("{path}.{side}[{entry}]"), &code.file, &code.root);
                     if let Some(name) = code.root.field("name").and_then(|name| name.scalar.as_deref()) {
                         self.record(&key_path("codes", name), &code.file, &code.root);
-                    }
-                }
-            }
-        }
-        if let Some(circuit) = document.root.field("circuit") {
-            for side in ["in", "out"] {
-                if let Some(wires) = circuit.field(side) {
-                    let wires_path = format!("{path}.circuit.{side}");
-                    self.put(&wires_path, &document.file, wires);
-                    for entry in &wires.sequence {
-                        if let Some(label) = entry.scalar.as_deref() {
-                            self.put(&key_path(&wires_path, label), &document.file, entry);
-                        } else if let Some((label, value)) = entry.mapping.first()
-                            && let Some(label) = label.scalar.as_deref()
-                        {
-                            self.put(&key_path(&wires_path, label), &document.file, value);
-                        }
                     }
                 }
             }

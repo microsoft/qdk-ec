@@ -82,8 +82,9 @@ checks:
 Here `out[0]` is the C4 code, while `circuit.out` lists four wires.
 You can omit either top-level list independently. If present, it must give
 one path per operand, repeating the path for repeated operands. `[]` means
-zero operands, not "infer this list". Paths are relative to the gadget
-document and must resolve to the same code documents as the layer's bindings.
+zero operands, not "infer this list". `null` is not a list and is rejected.
+Paths are relative to the gadget document and must resolve to the same code
+documents as the layer's bindings.
 They cannot supply a missing binding. Saving a loaded gadget preserves which
 lists were written and updates their paths if the files move.
 

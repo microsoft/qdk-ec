@@ -358,6 +358,34 @@ fn assert_all_save_forms_reject(protocol: &Qodec, expected: &str) {
 }
 
 #[test]
+fn wire_locations_use_resolved_labels_and_authored_lines() {
+    let text = bundle().replace(
+        "  circuit: ../source",
+        "  circuit:
+    source: ../source
+    in:
+      - 0xA
+      - '0xA'
+    out:
+      - result:
+          qubit",
+    );
+    let [_, file] = load_from_text_and_file(&text);
+    let model = file.unwrap();
+    let circuit = model.resolve(r#"layers[0].gadgets["idle"].circuit"#).unwrap();
+    for (path, expected) in [
+        (r#"in["10"]"#, "- 0xA"),
+        (r#"in["0xA"]"#, "- '0xA'"),
+        (r#"out["result"]"#, "qubit"),
+        ("instruction_set.blocks[0].name", "blocks: {qubit: 1}"),
+    ] {
+        let node = circuit.resolve(path).unwrap();
+        let line = node.source_location().unwrap().line();
+        assert_eq!(text.lines().nth(line - 1).unwrap().trim(), expected, "{path}");
+    }
+}
+
+#[test]
 fn empty_wire_labels_round_trip_and_resolve_on_both_sides() {
     let text = bundle().replace(
         "  circuit: ../source",
@@ -451,6 +479,23 @@ fn referenced_artifacts_are_typed_by_context() {
 
 fn bundle() -> &'static str {
     "entry:\n  layers:\n  - instruction_set: definitions/logical.code.yaml\n    codes: {q: code}\n    gadgets: {idle: operations/run.isa.yaml}\n  - instruction_set: definitions/physical\n---\noperations/run.isa.yaml:\n  circuit: ../source\n  checks: ../checks\n  readouts: ../readouts\n---\nsource: |\n  I 0\n---\nchecks: []\n---\nreadouts: []\n---\ncode:\n  name: qubit\n  stabilizers: []\n  x: [X_0]\n  z: [Z_0]\n---\ndefinitions/logical.code.yaml:\n  name: logical\n  blocks: {q: 1}\n  instructions:\n  - mnemonic: idle\n    description: Identity\n    in: [q]\n    out: [q]\n    action: []\n---\ndefinitions/physical:\n  name: physical\n  blocks: {qubit: 1}\n  instructions:\n  - mnemonic: I\n    description: Identity\n    in: [qubit]\n    out: [qubit]\n    action: []\n---\nqodec.yaml: this is an unused entry, not a second manifest\n"
+}
+
+#[test]
+fn bundled_gadget_rejects_null_code_paths_even_for_zero_operands() {
+    let text = bundle().replace("[q]", "[]");
+    for side in ["in", "out"] {
+        let with_paths = |paths: &str| {
+            text.replace(
+                "  circuit: ../source",
+                &format!("  {side}: {paths}\n  circuit: ../source"),
+            )
+        };
+        Qodec::from_bundle_str(&with_paths("[]")).expect("an empty list declares zero operands");
+        for result in load_from_text_and_file(&with_paths("null")) {
+            assert!(matches!(result, Err(LoadError::Yaml { .. })), "gadget {side}: null");
+        }
+    }
 }
 
 #[test]
