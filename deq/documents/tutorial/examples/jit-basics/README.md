@@ -116,7 +116,9 @@ enable `bench-internals` without generating fixtures; `--include-ignored` runs i
 
 Generation uses the local [lattice-surgery helper](lattice_surgery.py) with
 physical export disabled; it verifies the expanded quantum wiring and remote
-conditional-Pauli references.
+conditional-Pauli references. The JIT tools need no decoder-performance files.
+The decoder-performance tools reuse this helper for the same workload, keeping
+decoder execution, timing, and resource monitoring outside the JIT example.
 
 ### Measurement-based syndrome extraction
 
@@ -152,8 +154,8 @@ omitted. Because 3aux extraction consists of measurements, a flipped pairwise
 measurement still corrupts the Pauli frame it determines, so logical errors
 remain possible.
 
-`compile_case` records `use_3aux` and `noise` in its configuration.
-The default remains `False`; the fixed JIT
+`compile_case` records `use_3aux` and `noise` in its configuration, and noiseless latency
+reruns retain that selection. The default remains `False`; the fixed JIT
 benchmark fixtures continue to use the original CNOT-based extraction.
 
 ### Compilation and timing

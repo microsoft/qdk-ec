@@ -11,7 +11,8 @@ readout until it is decoded. Answering that needs three things:
 3. for very long programs, **samples that do not require simulating the whole
    circuit** (`deq sample --fast-dem`).
 
-This chapter takes them in turn.
+This chapter takes them in turn, then lists the metadata keys deq tools read.
+Measured results are in [decoder performance](decoder-performance.md).
 
 ## Scheduling a PROGRAM
 
@@ -46,7 +47,9 @@ in order of completion time, and rejects schedules that overlap on a wire or run
 a gadget before its inputs. A `CONDITIONAL` correction only updates the Pauli
 frame, so the next gadget on its wire may start before the readout that decides
 the correction arrives; it must not finish earlier. Timing does not add noise: idle errors must still be
-written in the gadgets.
+written in the gadgets. The
+[CNOT-ladder workload](decoder-performance.md#the-workload-a-ladder-of-logical-cnots)
+is a complete timed lattice-surgery program.
 
 ## Running a timed simulation
 
@@ -106,7 +109,8 @@ stream, so the samples of a seed do not depend on the thread count. For each
 gadget, it:
 
 - samples which of the gadget's errors occur. Errors linked by the `co` metadata
-  are alternatives of one fault, and the rest are independent;
+  (see [below](#metadata-interpreted-by-deq-tools)) are alternatives of one
+  fault, and the rest are independent;
 - picks each logical readout: the value an `ASSERT_EQ` fixes, or a random bit;
 - solves for measurement values that flip exactly the sampled checks and
   produce those readouts, choosing every remaining free bit at random.
@@ -127,4 +131,29 @@ without changing the detection events or logical outcomes, and shrinks a
 which makes timed runs of wide programs practical. `deq simulate timing`
 streams the program and samples (a file or a FIFO) into
 the decoder on the program's schedule, or as fast as possible with `--untimed`,
-and reports how late each shot's readouts were.
+and reports how late each shot's readouts were. The
+[large-circuit guide](../examples/decoder-performance/README.md#programs-with-millions-of-logical-gates)
+runs this for programs of millions of logical gates.
+
+## Metadata interpreted by deq tools
+
+Decoders never read metadata. The simulators and the sampler read three keys
+that the transpiler writes:
+
+| Key | On | Written from | Read by |
+| --- | --- | --- | --- |
+| `timing` | Gadget instances | `@START` / `@DELAY` | Timed simulators and replays |
+| `assertions` | Gadget instances | `ASSERT_EQ` | `--fast-dem` sampler |
+| `co` | Error rows | `PAULI_CHANNEL_1/2` targets and `E` / `ELSE_CORRELATED_ERROR` chains | `--fast-dem` sampler |
+
+- `timing` holds each gadget's start and duration in nanoseconds, written only
+  from `@START` and `@DELAY`; it is reserved, see
+  [custom metadata](language-basics.md#custom-metadata).
+- `assertions` stores each `ASSERT_EQ` on the gadget producing its last readout,
+  so a streaming sampler can fix that readout when it reaches the gadget.
+- `co` links an error row to the next row of the same fault. Without links,
+  every row is sampled independently, which is exact for `DEPOLARIZE1/2` but
+  not for general Pauli channels or correlated-error chains. `deq annotate`
+  writes the links back as `@METADATA_OVERRIDE(co=...)` on `ERROR` lines, so an
+  annotated source keeps its correlations. Tools that reorder error rows must
+  rewrite or drop the links; dropping them affects only `--fast-dem` sampling.
