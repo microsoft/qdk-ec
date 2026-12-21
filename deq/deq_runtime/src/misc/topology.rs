@@ -21,6 +21,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 
+/// Microseconds idle workers poll before sleeping when each has a CPU of its
+/// own: longer than the gaps between a running program's measurements, so busy
+/// workers never sleep, yet idle workers stop using their CPUs within a second.
+///
+/// Speed only. Too short: workers sleep between measurements and wake late, by
+/// the OS wakeup and CPU idle-state exit latency (up to a millisecond). Too
+/// long: idle workers keep their CPUs busy longer.
+pub const DEDICATED_IDLE_SPIN_US: u64 = 1_000_000;
+
 /// One physical core, represented by its lowest allowed logical CPU.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Core {
@@ -82,22 +91,18 @@ pub fn format_cpus(cpus: &[usize]) -> String {
     let mut sorted = cpus.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
-    let mut parts = Vec::new();
-    let mut index = 0;
-    while index < sorted.len() {
-        let start = sorted[index];
-        while index + 1 < sorted.len() && sorted[index + 1] == sorted[index] + 1 {
-            index += 1;
-        }
-        let end = sorted[index];
-        parts.push(if start == end {
-            start.to_string()
-        } else {
-            format!("{start}-{end}")
-        });
-        index += 1;
-    }
-    parts.join(",")
+    sorted
+        .chunk_by(|previous, next| *next == previous + 1)
+        .map(|run| {
+            let (start, end) = (run[0], run[run.len() - 1]);
+            if start == end {
+                start.to_string()
+            } else {
+                format!("{start}-{end}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 impl Topology {
@@ -112,7 +117,8 @@ impl Topology {
     pub fn detect() -> io::Result<Self> {
         let root = Path::new("/sys/devices/system/cpu");
         let online = parse_cpus(&std::fs::read_to_string(root.join("online"))?)?;
-        let allowed = match cgroup_cpus() {
+        let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let allowed = match cgroup_cpus(&membership, Path::new("/sys/fs/cgroup")) {
             Some(cpus) => online.into_iter().filter(|cpu| cpus.contains(cpu)).collect(),
             None => online,
         };
@@ -232,11 +238,7 @@ impl Topology {
                     name,
                     cpus: format_cpus(&cores.iter().map(|core| core.cpu).collect::<Vec<_>>()),
                     max_initializations: cores.len().min(2),
-                    idle_spin_us: if dedicated {
-                        crate::coordinator::block_coordinator::DEDICATED_IDLE_SPIN_US
-                    } else {
-                        0
-                    },
+                    idle_spin_us: if dedicated { DEDICATED_IDLE_SPIN_US } else { 0 },
                 }
             })
             .collect();
@@ -249,18 +251,18 @@ impl Topology {
     }
 }
 
-/// The effective cgroup v2 cpuset of this process, from its nearest ancestor defining one.
-fn cgroup_cpus() -> Option<BTreeSet<usize>> {
-    let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+/// The effective cgroup v2 cpuset named by `membership` (the contents of
+/// `/proc/self/cgroup`) under the hierarchy `root`, from its nearest ancestor defining one.
+fn cgroup_cpus(membership: &str, root: &Path) -> Option<BTreeSet<usize>> {
     let relative = membership.lines().find_map(|line| line.strip_prefix("0::"))?;
-    let mut directory = Path::new("/sys/fs/cgroup").join(relative.trim_start_matches('/'));
+    let mut directory = root.join(relative.trim_start_matches('/'));
     loop {
         if let Ok(text) = std::fs::read_to_string(directory.join("cpuset.cpus.effective"))
             && let Ok(cpus) = parse_cpus(&text)
         {
             return Some(cpus.into_iter().collect());
         }
-        if directory == Path::new("/sys/fs/cgroup") || !directory.pop() {
+        if directory == root || !directory.pop() {
             return None;
         }
     }
@@ -308,9 +310,7 @@ fn caches(directory: &Path) -> io::Result<(Option<usize>, Option<usize>)> {
         if level == 2 {
             l2 = Some(lowest);
         }
-        if llc.is_none_or(|(previous, _)| level > previous) {
-            llc = Some((level, lowest));
-        }
+        llc = llc.max(Some((level, lowest)));
     }
     Ok((l2, llc.map(|(_, lowest)| lowest)))
 }
@@ -319,34 +319,36 @@ fn caches(directory: &Path) -> io::Result<(Option<usize>, Option<usize>)> {
 ///
 /// # Errors
 /// Fails for CPUs outside the supported mask or when the kernel rejects the set.
-#[cfg(target_os = "linux")]
 pub fn bind_current_thread(cpus: &[usize]) -> io::Result<()> {
-    let size = usize::try_from(libc::CPU_SETSIZE).unwrap_or(0);
-    if cpus.is_empty() || cpus.iter().any(|&cpu| cpu >= size) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "CPU set is empty or exceeds the supported affinity mask",
-        ));
-    }
-    // cpu_set_t is a plain bitset; CPU_SET is only called with in-range indices.
-    let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    let result = unsafe {
-        libc::CPU_ZERO(&mut mask);
-        for &cpu in cpus {
-            libc::CPU_SET(cpu, &mut mask);
+    #[cfg(target_os = "linux")]
+    {
+        let size = usize::try_from(libc::CPU_SETSIZE).unwrap_or(0);
+        if cpus.is_empty() || cpus.iter().any(|&cpu| cpu >= size) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CPU set is empty or exceeds the supported affinity mask",
+            ));
         }
-        libc::sched_setaffinity(0, std::mem::size_of_val(&mask), &raw const mask)
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+        // cpu_set_t is a plain bitset; CPU_SET is only called with in-range indices.
+        let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::CPU_ZERO(&mut mask);
+            for &cpu in cpus {
+                libc::CPU_SET(cpu, &mut mask);
+            }
+            libc::sched_setaffinity(0, std::mem::size_of_val(&mask), &raw const mask)
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn bind_current_thread(_cpus: &[usize]) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "CPU affinity requires Linux"))
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cpus;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "CPU affinity requires Linux"))
+    }
 }
 
 /// The plan for the current process, if its topology can be detected.

@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `deq simulate ler --fast-dem` and `deq simulate timing`.
 - `deq sample --b8` output and gzip-compressed `.deq.jit` files.
 
+### Added
+- Custom loss models can call `LossAnalysisState.conjugate_skip_axis` and
+  `apply_skip_entangling_axis` to track lost qubits like the built-in SKIP
+  envelope.
+
 ### Changed
 - **Breaking (Rust API):** decoders run on a shared `DecoderExecutor`;
   `decoder::thread_pooling` is now `decoder::backend`.
@@ -55,6 +60,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gadget-local qubit index. Exports without simulated loss (`--detectors` or the
   `none` loss model) drop only those targets, keeping Pauli targets and chain
   probabilities.
+- The default `auto` check basis no longer folds dense combinations of
+  redundant stabilizer measurements into time-like and output checks.
+  Gadgets that measure more checks than the code's independent stabilizers,
+  such as high-rate bivariate bicycle codes, could leave checks with dozens of
+  measurements, inflating logical error rates and slowing decoding. The
+  per-check RREF reduction now runs on every check with input-virtual or
+  physical members.
+- Loss decoding no longer re-randomizes a lost qubit after every `H`,
+  `SQRT_X`, or skipped `CX`/`CY` target. The SKIP envelope now tracks the
+  signed Pauli along which the lost qubit's skipped couplings act trivially,
+  and adds a continuation generator only before a coupling that disagrees with
+  it. Equivalent compilations such as `CX d a` and `H a; CZ d a; H a` now give
+  the same envelope, and a check whose ancilla is lost no longer carries
+  spurious hook errors on its later data qubits. Measured lost qubits, `SWAP`,
+  the trapped-ion residual model, and `PROPAGATE` gates keep the envelope sound
+  under this tracking.
 
 ### Fixed
 - Strict-timing deliveries wake on time.

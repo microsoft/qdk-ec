@@ -91,7 +91,7 @@ def test_noisy_samples_match_stim_statistics(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("name", ["samples.b8", "samples.b8.gz"])
 def test_samples_do_not_depend_on_the_thread_count(tmp_path: Path, name: str) -> None:
-    jit_path, _ = compile_program(tmp_path, 0.05, timed=True)
+    jit_path, _ = compile_program(tmp_path, 0.05)
     outputs = []
     for threads in (1, 2, 7):
         output = tmp_path / f"{threads}-{name}"

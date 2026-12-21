@@ -39,13 +39,14 @@
 //! significant bit, padded to a whole byte per shot.
 
 use crate::jit::JitLibrary;
+use crate::misc::program_stream::read_field;
 use crate::{bin, jit, util};
 use hashbrown::HashMap;
 use prost::Message;
 use rand::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 use std::fmt;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 
 /// Metadata key linking an error row to the next mutually exclusive row.
@@ -135,17 +136,12 @@ pub fn sample_jit_file(
     output: impl AsRef<Path>,
     options: &JitSampleOptions,
 ) -> Result<JitSampleSummary> {
-    let threads = if options.threads == 0 {
-        std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
-    } else {
-        options.threads
-    };
-    let mut writer = BitWriter::new(create_sample_file_with_threads(output.as_ref(), threads)?);
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
+        .num_threads(options.threads)
         .thread_name(|index| format!("deq-sample-{index}"))
         .build()
         .map_err(|error| JitSampleError::Invalid(format!("cannot start sampling threads: {error}")))?;
+    let mut writer = BitWriter::new(create_sample_file_with_threads(output.as_ref(), pool.current_num_threads())?);
     let mut summary = JitSampleSummary::default();
     let mut library: Option<SamplerLibrary> = None;
     let ports = PortStore::new();
@@ -156,7 +152,6 @@ pub fn sample_jit_file(
         if library.is_none() {
             library = Some(SamplerLibrary::new(&stream.gadget_types, &stream.port_types)?);
         }
-        ports.clear();
         readouts.clear(summary.readouts_per_shot);
         let state = ShotState {
             library: library.as_ref().unwrap(),
@@ -181,7 +176,7 @@ pub fn sample_jit_file(
 
 /// Gadgets of a shot in flight between dispatch and writing.
 const WINDOW: usize = 1 << 16;
-/// Gadgets ready on dispatch that one task runs.
+/// Gadgets dispatched between handing the ready ones to the workers, as one task.
 const READY_GROUP: usize = 16;
 /// Serialized instructions handed from the reader to the dispatcher at a time.
 const READ_BATCH: usize = 1024;
@@ -278,9 +273,11 @@ impl Schedule<'_> {
         }
     }
 
-    /// Block until gadgets before `position` are written, or the shot fails.
-    fn wait_written(&self, position: u64) -> bool {
+    /// Block until gadgets before `position` are written, or the shot fails,
+    /// calling `before_waiting` whenever they are not written yet.
+    fn wait_written(&self, position: u64, mut before_waiting: impl FnMut()) -> bool {
         while self.written.load(std::sync::atomic::Ordering::Acquire) < position {
+            before_waiting();
             if self.failed() {
                 return false;
             }
@@ -500,11 +497,8 @@ impl Dispatcher {
         } else {
             (position + 1).saturating_sub(WINDOW as u64)
         };
-        if schedule.written.load(std::sync::atomic::Ordering::Acquire) < wait_for {
-            self.flush(schedule, scope);
-            if !schedule.wait_written(wait_for) {
-                return Ok(false);
-            }
+        if !schedule.wait_written(wait_for, || self.flush(schedule, scope)) {
+            return Ok(false);
         }
         let slot = schedule.slot(position);
         {
@@ -538,9 +532,6 @@ impl Dispatcher {
         self.position += 1;
         if slot.pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
             self.ready.push(position);
-            if self.ready.len() >= READY_GROUP {
-                self.flush(schedule, scope);
-            }
         }
         Ok(true)
     }
@@ -566,39 +557,40 @@ fn read_instructions(
     batches: &std::sync::mpsc::SyncSender<Result<Batch>>,
 ) {
     let new_batch = || Batch {
-        data: Vec::with_capacity(READ_BATCH * 256),
+        data: vec![],
         ends: Vec::with_capacity(READ_BATCH),
         headers: Vec::with_capacity(READ_BATCH),
-        connectors: Vec::with_capacity(READ_BATCH * 2),
+        connectors: vec![],
         remote_readouts: vec![],
     };
-    let mut batch = new_batch();
-    loop {
-        match stream.next_instruction() {
-            Ok(Some(bytes)) => {
-                match scan_header(bytes, &mut batch.connectors, &mut batch.remote_readouts) {
-                    Ok(header) => batch.headers.push(header),
-                    Err(error) => {
-                        let _ = batches.send(Err(error));
-                        return;
+    let mut finished = false;
+    while !finished {
+        let mut batch = new_batch();
+        for _ in 0..READ_BATCH {
+            match stream.next_instruction() {
+                Ok(Some(bytes)) => {
+                    match scan_header(bytes, &mut batch.connectors, &mut batch.remote_readouts) {
+                        Ok(header) => batch.headers.push(header),
+                        Err(error) => {
+                            let _ = batches.send(Err(error));
+                            return;
+                        }
                     }
+                    batch.data.extend_from_slice(bytes);
+                    batch.ends.push(batch.data.len());
                 }
-                batch.data.extend_from_slice(bytes);
-                batch.ends.push(batch.data.len());
-                if batch.ends.len() == READ_BATCH && batches.send(Ok(std::mem::replace(&mut batch, new_batch()))).is_err() {
+                Ok(None) => {
+                    finished = true;
+                    break;
+                }
+                Err(error) => {
+                    let _ = batches.send(Err(error));
                     return;
                 }
             }
-            Ok(None) => {
-                if !batch.ends.is_empty() {
-                    let _ = batches.send(Ok(batch));
-                }
-                return;
-            }
-            Err(error) => {
-                let _ = batches.send(Err(error));
-                return;
-            }
+        }
+        if batches.send(Ok(batch)).is_err() {
+            return;
         }
     }
 }
@@ -653,17 +645,20 @@ fn sample_shot<W: Write + Send>(
                                 break;
                             }
                         };
-                        for index in 0..batch.ends.len() {
-                            match dispatcher.dispatch(schedule, scope, &batch, index) {
-                                Ok(true) => {}
-                                Ok(false) => break 'read,
-                                Err(error) => {
-                                    schedule.fail(error);
-                                    break 'read;
+                        let indices: Vec<usize> = (0..batch.ends.len()).collect();
+                        for group in indices.chunks(READY_GROUP) {
+                            for &index in group {
+                                match dispatcher.dispatch(schedule, scope, &batch, index) {
+                                    Ok(true) => {}
+                                    Ok(false) => break 'read,
+                                    Err(error) => {
+                                        schedule.fail(error);
+                                        break 'read;
+                                    }
                                 }
                             }
+                            dispatcher.flush(schedule, scope);
                         }
-                        dispatcher.flush(schedule, scope);
                         queued.store(dispatcher.position, std::sync::atomic::Ordering::Release);
                     }
                     dispatcher.flush(schedule, scope);
@@ -724,12 +719,7 @@ pub fn is_compressed_sample_path(path: &Path) -> bool {
 
 /// The error for gzip input or output in a build without the `simulator` feature.
 #[cfg(not(feature = "simulator"))]
-fn gzip_unsupported() -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "gzip-compressed files require deq-runtime's `simulator` feature",
-    )
-}
+const GZIP_UNSUPPORTED: &str = "gzip-compressed files require deq-runtime's `simulator` feature";
 
 /// Bytes handed to the compression thread at a time.
 #[cfg(feature = "simulator")]
@@ -781,10 +771,7 @@ impl CompressingWriter {
                             let Ok((index, block)) = blocks.lock().unwrap().recv() else {
                                 return Ok(());
                             };
-                            let mut encoder = flate2::write::GzEncoder::new(
-                                Vec::with_capacity(block.len() / 8),
-                                flate2::Compression::new(6),
-                            );
+                            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
                             encoder.write_all(&block)?;
                             if compressed_sender.send((index, encoder.finish()?)).is_err() {
                                 return Err(std::io::Error::other("the sample file writer stopped"));
@@ -857,8 +844,9 @@ impl Write for CompressingWriter {
 
 #[cfg(feature = "simulator")]
 impl Drop for CompressingWriter {
+    /// Compress and write what is buffered, like [`BufWriter`], ignoring errors.
     fn drop(&mut self) {
-        let _ = self.join();
+        let _ = self.flush();
     }
 }
 
@@ -883,7 +871,7 @@ pub fn create_sample_file_with_threads(path: &Path, threads: usize) -> std::io::
         #[cfg(feature = "simulator")]
         return Ok(Box::new(CompressingWriter::new(std::fs::File::create(path)?, threads)?));
         #[cfg(not(feature = "simulator"))]
-        return Err(gzip_unsupported());
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, GZIP_UNSUPPORTED));
     }
     Ok(Box::new(BufWriter::with_capacity(1 << 20, std::fs::File::create(path)?)))
 }
@@ -897,12 +885,11 @@ pub fn create_sample_file_with_threads(path: &Path, threads: usize) -> std::io::
 pub fn open_sample_file(path: &Path) -> std::io::Result<Box<dyn Read + Send>> {
     if is_compressed_sample_path(path) {
         #[cfg(feature = "simulator")]
-        return Ok(Box::new(flate2::read::MultiGzDecoder::new(BufReader::with_capacity(
-            1 << 20,
-            std::fs::File::open(path)?,
-        ))));
+        return Ok(Box::new(flate2::read::MultiGzDecoder::new(
+            std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(path)?),
+        )));
         #[cfg(not(feature = "simulator"))]
-        return Err(gzip_unsupported());
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, GZIP_UNSUPPORTED));
     }
     Ok(Box::new(std::fs::File::open(path)?))
 }
@@ -911,28 +898,15 @@ pub fn open_sample_file(path: &Path) -> std::io::Result<Box<dyn Read + Send>> {
 // Streaming reader
 // ---------------------------------------------------------------------------
 
-/// Open a `.deq.jit` file for sequential reading.
-///
-/// Gzip input, including concatenated members, is decompressed on the fly
-/// with the `simulator` feature. A serialized `JitLibrary` cannot start with
-/// the gzip magic bytes, so plain files are detected unambiguously.
+/// Open a `.deq.jit` file for sequential reading, plain or gzip-compressed
+/// (see [`crate::misc::program_stream::open_library_file`]).
 ///
 /// # Errors
 ///
 /// Returns an error when the file cannot be opened or read, or for gzip input
 /// without the `simulator` feature.
 pub fn open_jit_file(path: impl AsRef<Path>) -> Result<Box<dyn Read + Send>> {
-    let mut file = BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
-    if file.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
-        #[cfg(feature = "simulator")]
-        return Ok(Box::new(BufReader::with_capacity(
-            1 << 20,
-            flate2::bufread::MultiGzDecoder::new(file),
-        )));
-        #[cfg(not(feature = "simulator"))]
-        return Err(gzip_unsupported().into());
-    }
-    Ok(Box::new(file))
+    Ok(crate::misc::program_stream::open_library_file(path)?)
 }
 
 /// Read and decode a whole `.deq.jit` file, plain or gzip-compressed.
@@ -986,7 +960,7 @@ impl<R: Read> JitProgramStream<R> {
             buffer: vec![],
             pending: false,
         };
-        while let Some(field) = stream.read_field()? {
+        while let Some(field) = read_field(&mut stream.reader, &mut stream.buffer)? {
             match field {
                 JitLibrary::GADGET_TYPES_FIELD => stream
                     .gadget_types
@@ -1011,7 +985,7 @@ impl<R: Read> JitProgramStream<R> {
         if std::mem::take(&mut self.pending) {
             return Ok(Some(&self.buffer));
         }
-        while let Some(field) = self.read_field()? {
+        while let Some(field) = read_field(&mut self.reader, &mut self.buffer)? {
             match field {
                 JitLibrary::PROGRAM_FIELD => return Ok(Some(&self.buffer)),
                 JitLibrary::GADGET_TYPES_FIELD | JitLibrary::PORT_TYPES_FIELD => {
@@ -1022,74 +996,10 @@ impl<R: Read> JitProgramStream<R> {
         }
         Ok(None)
     }
-
-    /// Read one top-level field; length-delimited payloads of interest land in `buffer`.
-    fn read_field(&mut self) -> Result<Option<u32>> {
-        read_field(&mut self.reader, &mut self.buffer, |field| {
-            matches!(
-                field,
-                JitLibrary::GADGET_TYPES_FIELD | JitLibrary::PORT_TYPES_FIELD | JitLibrary::PROGRAM_FIELD
-            )
-        })
-    }
-}
-
-/// Read one top-level protobuf field, keeping length-delimited payloads of
-/// `keep` fields in `buffer` and skipping every other payload.
-///
-/// # Errors
-/// Returns an error for truncated input or an unsupported wire type.
-pub(crate) fn read_field(reader: &mut impl Read, buffer: &mut Vec<u8>, keep: impl Fn(u32) -> bool) -> Result<Option<u32>> {
-    let Some(key) = read_varint(reader)? else {
-        return Ok(None);
-    };
-    let field = u32::try_from(key >> 3).map_err(|_| JitSampleError::Invalid("protobuf field number exceeds u32".into()))?;
-    let wire_type = key & 7;
-    match wire_type {
-        0 => {
-            read_varint(reader)?.ok_or_else(truncated)?;
-        }
-        1 => {
-            reader.read_exact(&mut [0; 8])?;
-        }
-        2 => {
-            let length = usize::try_from(read_varint(reader)?.ok_or_else(truncated)?)
-                .map_err(|_| JitSampleError::Invalid("field length exceeds usize".into()))?;
-            if keep(field) {
-                buffer.resize(length, 0);
-                reader.read_exact(buffer)?;
-            } else {
-                let copied = std::io::copy(&mut reader.take(length as u64), &mut std::io::sink())?;
-                if copied != length as u64 {
-                    return Err(truncated());
-                }
-            }
-        }
-        5 => {
-            reader.read_exact(&mut [0; 4])?;
-        }
-        _ => return invalid(format!("unsupported protobuf wire type {wire_type}")),
-    }
-    Ok(Some(field))
 }
 
 fn truncated() -> JitSampleError {
     JitSampleError::Io(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated .deq.jit"))
-}
-
-fn read_varint(reader: &mut impl Read) -> Result<Option<u64>> {
-    let mut value = 0_u64;
-    for shift in (0..64).step_by(7) {
-        let mut byte = [0_u8];
-        if reader.read(&mut byte)? == 0 {
-            return if shift == 0 { Ok(None) } else { Err(truncated()) };
-        }
-        value |= u64::from(byte[0] & 0x7f) << shift;
-        if byte[0] & 0x80 == 0 {
-            return Ok(Some(value));
-        }
-    }
-    invalid("varint is too long")
 }
 
 /// The fields of `deq.jit.JitInstruction` needed for sampling; others are skipped.
@@ -1247,11 +1157,11 @@ impl BitRow {
     fn new(bits: usize) -> Self {
         Self(vec![0; bits.div_ceil(64)])
     }
-    fn flip(&mut self, index: usize) {
-        self.0[index / 64] ^= 1 << (index % 64);
+    fn set(&mut self, index: usize) {
+        self.0[index / 64] |= 1 << (index & 63);
     }
     fn get(&self, index: usize) -> bool {
-        self.0[index / 64] >> (index % 64) & 1 != 0
+        self.0[index / 64] >> (index & 63) & 1 != 0
     }
     fn xor(&mut self, other: &Self) {
         for (word, other) in self.0.iter_mut().zip(&other.0) {
@@ -1278,10 +1188,10 @@ impl SolvePlan {
             .map(|(index, local)| {
                 let mut variables = BitRow::new(measurements);
                 for &column in local {
-                    variables.flip(column as usize);
+                    variables.set(column as usize);
                 }
                 let mut combination = BitRow::new(constraints.len());
-                combination.flip(index);
+                combination.set(index);
                 (variables, combination)
             })
             .collect();
@@ -1669,13 +1579,13 @@ impl PackedBits {
         if len <= 128 {
             let mut words = [0_u64; 2];
             for (index, value) in values.enumerate() {
-                words[index / 64] |= u64::from(value) << (index % 64);
+                words[index / 64] |= u64::from(value) << (index & 63);
             }
             Self::Inline { words, len }
         } else {
             let mut words = vec![0_u64; len.div_ceil(64)];
             for (index, value) in values.enumerate() {
-                words[index / 64] |= u64::from(value) << (index % 64);
+                words[index / 64] |= u64::from(value) << (index & 63);
             }
             Self::Heap { words, len }
         }
@@ -1686,7 +1596,7 @@ impl PackedBits {
             Self::Inline { words, len } => (&words[..], *len),
             Self::Heap { words, len } => (&words[..], *len),
         };
-        values.extend((0..len).map(|index| (words[index / 64] >> (index % 64) & 1) as u8));
+        values.extend((0..len).map(|index| (words[index / 64] >> (index & 63) & 1) as u8));
     }
 }
 
@@ -1724,13 +1634,6 @@ struct PortStore {
 impl PortStore {
     const SHARDS: usize = 64;
 
-    /// Drop ports left over from the previous shot.
-    fn clear(&self) {
-        for shard in &self.shards {
-            shard.lock().unwrap().clear();
-        }
-    }
-
     fn new() -> Self {
         Self {
             shards: (0..Self::SHARDS).map(|_| std::sync::Mutex::default()).collect(),
@@ -1759,8 +1662,9 @@ struct ReadoutStore {
 }
 
 impl ReadoutStore {
-    const SEGMENT_WORDS: usize = 1 << 12;
-    const SEGMENT_BITS: u64 = (Self::SEGMENT_WORDS as u64) * 64;
+    /// Words of a segment, `SEGMENT_BITS / 64`.
+    const SEGMENT_WORDS: usize = 4096;
+    const SEGMENT_BITS: u64 = 262_144;
     const SEGMENTS: usize = 1 << 20;
 
     fn new() -> Self {
@@ -1791,11 +1695,11 @@ impl ReadoutStore {
         if segments <= reserved {
             return Ok(());
         }
-        if segments > Self::SEGMENTS {
+        let Some(added) = self.segments.get(reserved..segments) else {
             return invalid("the program has too many logical readouts");
-        }
+        };
         self.reserved.store(segments, std::sync::atomic::Ordering::Relaxed);
-        for segment in &self.segments[reserved..segments] {
+        for segment in added {
             segment.get_or_init(|| {
                 (0..Self::SEGMENT_WORDS)
                     .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -1813,12 +1717,12 @@ impl ReadoutStore {
     }
 
     fn get(&self, index: u64) -> u8 {
-        (self.word(index).load(std::sync::atomic::Ordering::Relaxed) >> (index % 64) & 1) as u8
+        (self.word(index).load(std::sync::atomic::Ordering::Relaxed) >> (index & 63) & 1) as u8
     }
 
     fn set(&self, index: u64) {
         self.word(index)
-            .fetch_or(1 << (index % 64), std::sync::atomic::Ordering::Relaxed);
+            .fetch_or(1 << (index & 63), std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1958,32 +1862,39 @@ impl ShotState<'_> {
             for event in &plan.events {
                 let total: f64 = event.members.iter().map(|&member| probabilities[member as usize]).sum();
                 let draw = uniform(rng);
-                if draw < total {
-                    let mut cumulative = 0.0;
-                    let chosen = event.members.iter().copied().find(|&member| {
-                        cumulative += probabilities[member as usize];
-                        draw < cumulative
-                    });
-                    fired.push(chosen.unwrap_or(*event.members.last().unwrap()));
+                // A NaN total, from an invalid modifier, never fires.
+                if total <= draw || total.is_nan() {
+                    continue;
                 }
+                let mut cumulative = 0.0;
+                let mut chosen = *event.members.last().unwrap();
+                for &member in &event.members {
+                    cumulative += probabilities[member as usize];
+                    if cumulative <= draw {
+                        continue;
+                    }
+                    chosen = member;
+                    break;
+                }
+                fired.push(chosen);
             }
             return Ok(());
         }
         for (class, events) in &plan.classes {
             let log_complement = self.library.class_log_complements[*class];
-            let count = events.len() as u64;
-            let mut position = geometric(rng, log_complement);
-            while position < count {
-                let event = &plan.events[events[position as usize] as usize];
+            let mut remaining = events.iter();
+            let mut skip = geometric(rng, log_complement);
+            while let Some(&event) = remaining.nth(usize::try_from(skip).unwrap_or(usize::MAX)) {
+                let event = &plan.events[event as usize];
                 let member = if event.members.len() == 1 {
                     event.members[0]
                 } else {
                     let draw = uniform(rng) * event.total;
-                    let chosen = event.cumulative.iter().position(|&cumulative| draw < cumulative);
-                    event.members[chosen.unwrap_or(event.members.len() - 1)]
+                    let chosen = event.cumulative.partition_point(|&cumulative| cumulative <= draw);
+                    event.members.get(chosen).copied().unwrap_or(*event.members.last().unwrap())
                 };
                 fired.push(member);
-                position += 1 + geometric(rng, log_complement);
+                skip = geometric(rng, log_complement);
             }
         }
         Ok(())
@@ -2169,10 +2080,9 @@ impl ShotState<'_> {
         words.clear();
         words.resize(measured.len().div_ceil(64), 0);
         for (word, chunk) in words.iter_mut().zip(measured.chunks(64)) {
-            *word = chunk
-                .iter()
-                .enumerate()
-                .fold(0, |word, (bit, &value)| word | (u64::from(value) << bit));
+            for (bit, &value) in chunk.iter().enumerate() {
+                *word |= u64::from(value) << bit;
+            }
         }
 
         let remote_values: Vec<u8> = job.remote_readouts.iter().map(|&index| self.readouts.get(index)).collect();
@@ -2316,7 +2226,8 @@ struct BitWriter<W: Write> {
 }
 
 impl<W: Write> BitWriter<W> {
-    const BUFFER: usize = 1 << 20;
+    /// One mebibyte.
+    const BUFFER: usize = 1_048_576;
 
     #[inline]
     fn emit(&mut self, bytes: &[u8]) -> Result<()> {
@@ -2345,8 +2256,8 @@ impl<W: Write> BitWriter<W> {
             if self.bits == 0 {
                 self.emit(&word.to_le_bytes())?;
             } else {
-                let out = self.accumulator | word << self.bits;
-                self.emit(&out.to_le_bytes())?;
+                self.accumulator |= word << self.bits;
+                self.emit(&self.accumulator.to_le_bytes())?;
                 self.accumulator = word >> (64 - self.bits);
             }
             self.bytes += 8;

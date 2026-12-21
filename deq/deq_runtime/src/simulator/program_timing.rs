@@ -258,7 +258,7 @@ pub(crate) fn legacy_completions(ranges: &[(usize, usize)], delays: &[DelayBatch
     let mut previous_deadline = Duration::ZERO;
     for batch in delays {
         let deadline = Duration::from_nanos(batch.delay_ns);
-        if batch.cumulative_count < previous_count || batch.cumulative_count > total || deadline < previous_deadline {
+        if batch.cumulative_count < previous_count || deadline < previous_deadline {
             return Err("invalid chronological Stim measurement schedule".into());
         }
         if !ranges.iter().any(|&(start, count)| start + count == batch.cumulative_count) {
@@ -419,6 +419,29 @@ mod tests {
         ] {
             assert!(legacy_completions(&ranges, &delays).is_err());
         }
+    }
+
+    #[test]
+    fn legacy_schedule_assigns_each_measured_gadget_its_batch_deadline() {
+        let batch = |cumulative_count, delay_ms: u64| DelayBatch {
+            cumulative_count,
+            delay_ns: delay_ms * 1_000_000,
+        };
+        let ranges = [(0, 2), (2, 0), (2, 3)];
+        for delays in [
+            vec![batch(2, 100), batch(5, 300)],
+            vec![batch(2, 100), batch(2, 200), batch(5, 300)],
+        ] {
+            assert_eq!(
+                legacy_completions(&ranges, &delays).unwrap(),
+                [Duration::from_millis(100), Duration::ZERO, Duration::from_millis(300)]
+            );
+        }
+        assert_eq!(
+            legacy_completions(&ranges, &[batch(2, 100), batch(5, 100)]).unwrap(),
+            [Duration::from_millis(100), Duration::ZERO, Duration::from_millis(100)]
+        );
+        assert!(legacy_completions(&ranges, &[batch(5, 100), batch(2, 200), batch(5, 300)]).is_err());
     }
 
     #[test]

@@ -64,8 +64,9 @@ fn timed_program_retains_equal_and_empty_completions() {
 
 #[test]
 fn rejects_corrupt_program_timing_and_ids() {
-    let cases: [fn(&mut [bin::Gadget]); 8] = [
+    let cases: [fn(&mut [bin::Gadget]); 9] = [
         |gadgets| gadgets[1].metadata = None,
+        |gadgets| gadgets[2].metadata = timing_metadata(i64::MAX.cast_unsigned(), 1),
         |gadgets| gadgets[1].metadata = timing_metadata(5, 0),
         |gadgets| gadgets[1].metadata = timing_metadata(10, u64::MAX),
         |gadgets| gadgets[1].metadata = timing_metadata(1 << 63, 0),
@@ -78,6 +79,60 @@ fn rejects_corrupt_program_timing_and_ids() {
         let mut gadgets = gadgets();
         invalidate(&mut gadgets);
         assert!(validate(&library(&gadgets, &types())).is_err());
+    }
+    let mut latest = gadgets();
+    latest[2].metadata = timing_metadata(i64::MAX.cast_unsigned(), 0);
+    let timing = validate(&library(&latest, &types())).unwrap().unwrap();
+    assert_eq!(timing.completions[2], Duration::from_nanos(i64::MAX.cast_unsigned()));
+}
+
+#[test]
+fn only_conditional_corrections_release_successors_before_they_complete() {
+    let port = || bin::gadget_type::Port {
+        ptype: 1,
+        ..Default::default()
+    };
+    let types = [
+        bin::GadgetType {
+            gtype: 1,
+            outputs: vec![port()],
+            ..Default::default()
+        },
+        bin::GadgetType {
+            gtype: 2,
+            inputs: vec![port()],
+            measurements: vec![bin::gadget_type::Measurement::default()],
+            ..Default::default()
+        },
+    ];
+    let program = [
+        bin::Gadget {
+            gid: 1,
+            gtype: 1,
+            metadata: timing_metadata(10, 0),
+            ..Default::default()
+        },
+        bin::Gadget {
+            gid: 2,
+            gtype: 2,
+            connectors: vec![bin::gadget::Connector { gid: 1, port: 0 }],
+            metadata: timing_metadata(5, 10),
+            ..Default::default()
+        },
+    ];
+    assert_eq!(
+        validate_gadgets(&program, &types).unwrap_err(),
+        "gadget starts before its input predecessor completes"
+    );
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn registration_leads_convert_seconds_exactly_and_reject_invalid_values() {
+    assert_eq!(duration(0.5), Ok(Duration::from_millis(500)));
+    assert_eq!(duration(0.0), Ok(Duration::ZERO));
+    for invalid in [-1.0, f64::NAN, f64::INFINITY] {
+        assert!(duration(invalid).is_err());
     }
 }
 
@@ -112,6 +167,9 @@ fn validates_connector_and_remote_readout_references() {
         ..Default::default()
     });
     validate(&library(&gadgets, &types)).unwrap();
+    let mut later = gadgets.clone();
+    later[1].metadata = timing_metadata(20, 0);
+    validate(&library(&later, &types)).unwrap();
     for (gid, port) in [(3, 0), (1, 1)] {
         let mut invalid = gadgets.clone();
         invalid[1].connectors[0] = bin::gadget::Connector { gid, port };
@@ -175,6 +233,8 @@ fn invalid_metadata_values_are_not_silently_ignored() {
         Kind::StringValue("1.5".into()),
         Kind::StringValue("\u{0661}".into()),
         Kind::StringValue("9223372036854775808".into()),
+        Kind::StringValue("+1".into()),
+        Kind::StringValue("00000000000000000001".into()),
     ] {
         let mut gadget = bin::Gadget {
             metadata: timing_metadata(0, 0),

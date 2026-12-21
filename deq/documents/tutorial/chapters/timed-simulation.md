@@ -193,10 +193,14 @@ Statements without a record to carry metadata, such as corrections and
 assertions, reject it. Keys must be identifiers; prefix yours with your tool's
 name to avoid the keys below.
 
-The compiler-owned keys `loss_strategy` and `private_gadgets` are protected:
-regular `@METADATA` rejects them on every target, including programmatically
-constructed definitions. Other keys stay flat in the destination metadata;
-they are not moved into a namespace.
+The compiler-owned keys `loss_strategy` and `private_gadgets`, and `co`, which
+links mutually exclusive error rows, are protected: regular `@METADATA` rejects
+them on every target, including programmatically constructed definitions. Other
+keys stay flat in the destination metadata; they are not moved into a namespace.
+
+The gadget-instance key `timing` holds the schedule written from `@START` and
+`@DELAY`. It is reserved for them: a PROGRAM call rejects `timing` from
+`@METADATA` or `@METADATA_OVERRIDE`, including inherited metadata.
 
 Use `@METADATA_OVERRIDE(key=value, ...)` only when intentionally replacing
 compiler-owned data, for example for a custom consumer with configuration the
@@ -241,13 +245,13 @@ that the transpiler writes:
 | `assertions` | Gadget instances | `ASSERT_EQ` | `--fast-dem` sampler |
 | `co` | Error rows | `PAULI_CHANNEL_1/2` targets and `E` / `ELSE_CORRELATED_ERROR` chains | `--fast-dem` sampler |
 
-- `timing` holds each gadget's start and duration in nanoseconds. Set it with
-  `@START` and `@DELAY`, which replace any `timing` given through `@METADATA`.
+- `timing` holds each gadget's start and duration in nanoseconds, written only
+  from `@START` and `@DELAY` (see above).
 - `assertions` stores each `ASSERT_EQ` on the gadget producing its last readout,
   so a streaming sampler can fix that readout when it reaches the gadget.
 - `co` links an error row to the next row of the same fault. Without links,
   every row is sampled independently, which is exact for `DEPOLARIZE1/2` but
   not for general Pauli channels or correlated-error chains. `deq annotate`
-  writes the links back as `@METADATA(co=...)` on `ERROR` lines, so an
+  writes the links back as `@METADATA_OVERRIDE(co=...)` on `ERROR` lines, so an
   annotated source keeps its correlations. Tools that reorder error rows must
   rewrite or drop the links; dropping them affects only `--fast-dem` sampling.

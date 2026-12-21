@@ -10,7 +10,9 @@ import deq.proto.deq_jit_pb2 as jit_pb
 import deq.proto.deq_bin_pb2 as pb
 from deq.compiler.jit_compiler import static_jit_compiler
 from deq.spec.common import bitmatrix_from_sparse
-from deq.transpiler.program_timing import Clock, Schedule, Timing, gadget_timing, has_timing, order_program
+from deq.transpiler.program_timing import (
+    TIMING_METADATA_KEY, Clock, Schedule, gadget_timing, has_timing, order_program,
+)
 from deq.circuit.metadata import COMPILER_METADATA_KEYS, MetadataValue, has_metadata, inherited_decorators, metadata_from
 
 if TYPE_CHECKING:
@@ -731,8 +733,8 @@ def _expand_program_calls(
     gadget_types: dict[str, pb.GadgetType],
     port_types: dict[str, int],
     call_types: dict[str, pb.GadgetType],
+    clock: Clock,
     private_gadgets: set[str] | None = None,
-    clock: Clock | None = None,
     metadata_defaults: dict[str, MetadataValue] | None = None,
 ) -> list[object]:
     """Expand sub-program references in *body*, returning a flat statement list.
@@ -743,6 +745,7 @@ def _expand_program_calls(
     *expanding* tracks the call stack for cycle detection.
     *gadget_types* supplies port counts for positional calls inside sub-programs.
     *call_types* shares declared sub-program interfaces throughout the expansion.
+    *clock* resolves ``START``/``DELAY`` and records each statement's timing.
     """
     from deqagram import (
         ConditionalCorrection,
@@ -764,7 +767,7 @@ def _expand_program_calls(
             from copy import copy
             stmt = copy(stmt)
             stmt.decorators = inherited_decorators(stmt.decorators, inherited)
-        timing = clock.resolve(stmt) if clock is not None else Timing(0)
+        timing = clock.resolve(stmt)
         called_name = (
             stmt.gadget_name if isinstance(stmt, GadgetApplication)
             else stmt.name if isinstance(stmt, Instruction) else None
@@ -792,7 +795,7 @@ def _expand_program_calls(
                 iteration = expand_iteration()
                 for _ in range(stmt.count):
                     result.extend(iteration)
-            if timing is not None and timing.declared_duration:
+            if timing.declared_duration:
                 raise ValueError("REPEAT has no duration; annotate its gadget calls instead")
             continue
 
@@ -819,10 +822,9 @@ def _expand_program_calls(
             caller_indices = [t.index for t in stmt.targets if isinstance(t, QubitTarget)]
 
         if name is None:
-            if clock is not None:
-                from copy import copy
-                stmt = copy(stmt)
-                clock.schedule.statements[id(stmt)] = timing
+            from copy import copy
+            stmt = copy(stmt)
+            clock.schedule.statements[id(stmt)] = timing
             result.append(stmt)
             continue
 
@@ -849,13 +851,11 @@ def _expand_program_calls(
             call_types=call_types,
             private_gadgets=private_gadgets,
             metadata_defaults=inherited | metadata_from(sub_prog.decorators) | own_metadata,
+            # Resolving the call checked that its declared end is within any enclosing deadline.
             clock=Clock(
                 clock.schedule, timing.start,
-                deadline=min(
-                    limit for limit in (clock.deadline, timing.end if timing.declared_duration else None)
-                    if limit is not None
-                ) if clock.deadline is not None or timing.declared_duration else None,
-            ) if clock is not None else None,
+                deadline=timing.end if timing.declared_duration else clock.deadline,
+            ),
         )
         _validate_program_ports(sub_prog, declared_body, call_types, port_types)
         normalized = []
@@ -864,8 +864,7 @@ def _expand_program_calls(
                 _positional_gadget_application(item, gadget_types[item.name], name)
                 if isinstance(item, Instruction) and item.name in gadget_types else item
             )
-            if clock is not None:
-                clock.schedule.statements[id(application)] = clock.schedule.statements[id(item)]
+            clock.schedule.statements[id(application)] = clock.schedule.statements[id(item)]
             normalized.append(application)
         sub_body = normalized
         sub_in, sub_out = list(sub_inputs), list(sub_outputs)
@@ -918,11 +917,10 @@ def _expand_program_calls(
 
         for s in sub_body:
             remapped = _remap_stmt(s, wire_map)
-            if clock is not None:
-                child_timing = clock.schedule.statements[id(s)]
-                if timing.declared_duration and child_timing.end > timing.end:
-                    raise ValueError(f"PROGRAM {name!r} exceeds its invocation duration")
-                clock.schedule.statements[id(remapped)] = child_timing
+            child_timing = clock.schedule.statements[id(s)]
+            if timing.declared_duration and child_timing.end > timing.end:
+                raise ValueError(f"PROGRAM {name!r} exceeds its invocation duration")
+            clock.schedule.statements[id(remapped)] = child_timing
             result.append(remapped)
 
     return result
@@ -1291,6 +1289,12 @@ def compile_program_for_jit(
                 )
             connectors.append(pb.Gadget.Connector(gid=producer.gid, port=producer.port))
 
+        gadget_metadata = metadata_from(stmt.decorators)
+        if TIMING_METADATA_KEY in gadget_metadata:
+            raise ValueError(
+                f"PROGRAM {program_def.name!r}: gadget metadata key "
+                f"{TIMING_METADATA_KEY!r} is reserved for START and DELAY"
+            )
         gid = next_gid
         next_gid += 1
         instructions.append(
@@ -1298,7 +1302,7 @@ def compile_program_for_jit(
                 jit_pb.JitInstruction(
                     gadget=pb.Gadget(
                         gtype=gtype, gid=gid, connectors=connectors,
-                        metadata=metadata_from(stmt.decorators) or None,
+                        metadata=gadget_metadata or None,
                     )
                 ),
                 stmt,

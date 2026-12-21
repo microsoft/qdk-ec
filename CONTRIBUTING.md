@@ -78,10 +78,13 @@ features, and the Python bindings to skip. Results are written to
 `mutants.out/`. `--in-place` reuses your `target/` build, and edits your
 checkout while it runs, then restores it; do not edit files during the run.
 
-CI tests every Rust mutant, split across eight parallel `Rust mutants` jobs:
-shard `k` runs `--shard k/8 --sharding round-robin`, and each shard uploads
-its own report. Add those options to reproduce one shard's run. A mutant that
-makes the tests time out counts as caught; any missed mutant fails the check.
+CI tests every Rust mutant, split across parallel `Rust mutants` jobs. A
+planning job counts the pull request's mutants and starts one shard per 50,
+between 1 and 32 shards, so large diffs finish within the job time limit.
+Shard `k` of `n` runs `--shard k/n --sharding round-robin`, and each shard
+uploads its own report; the planning job's log shows `n`. Add those options
+to reproduce one shard's run. A mutant that makes the tests time out counts as
+caught; any missed mutant fails the check.
 
 Python runs the full package test suite for each mutant it checks and requires
 a 100% score on the scored mutants. pytestmut's diff mode caps each package at

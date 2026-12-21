@@ -58,6 +58,7 @@ from paulimer import OutcomeCompleteSimulation, SparsePauli
 import deq.proto.deq_bin_pb2 as pb
 import deq.proto.deq_jit_pb2 as jit_pb
 import deq.proto.util_pb2 as util_pb
+from deq.circuit.metadata import EXCLUSIVE_LINK_KEY
 from deqagram import (
     CodeDefinition,
     DestabilizerTarget,
@@ -713,9 +714,6 @@ def compute_noise_errors(
         errors.append(error_row)
     link_exclusive_errors(errors, groups)
     return errors
-
-
-EXCLUSIVE_LINK_KEY = "co"
 
 
 def link_exclusive_errors(

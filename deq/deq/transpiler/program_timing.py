@@ -44,7 +44,7 @@ def nanoseconds(value: object) -> int:
     assert isinstance(exponent, int)
     shift = exponent + 9
     if shift < 0:
-        if -shift >= len(digits) or any(digits[shift:]):
+        if any(digits[shift:]):
             raise ValueError("timing must be representable in integer nanoseconds")
         digits = digits[:shift]
         shift = 0
@@ -62,7 +62,7 @@ def nanoseconds(value: object) -> int:
 class Timing:
     start: int
     duration: int = 0
-    declared_duration: bool = False
+    declared_duration: bool = False  # pytestmut: skip[bool.literal] -- only Clock.resolve reads it, and it always passes it explicitly
     deadline: int | None = None
 
     @property
@@ -247,13 +247,13 @@ def order_program(
         gadget = instruction.gadget
         old_gid = gadget.gid
         for connector in gadget.connectors:
-            if mapping[connector.gid] >= mapping[old_gid]:
+            if mapping[connector.gid] >= mapping[old_gid]:  # pytestmut: skip[cmp.boundary] -- a connector never has its own gadget's ID
                 raise ValueError(
                     "completion-time/source-order tie break violates a gadget dependency"
                 )
             connector.gid = mapping[connector.gid]
         for readout in gadget.modifier.remote_conditional_correction.remote_readouts:
-            if mapping[readout.gid] >= mapping[old_gid]:
+            if mapping[readout.gid] >= mapping[old_gid]:  # pytestmut: skip[cmp.boundary] -- a remote readout never has its own gadget's ID
                 raise ValueError(
                     "completion order violates a conditional-readout dependency"
                 )

@@ -130,6 +130,18 @@ pub struct DelayBatch {
     pub delay_ns: u64,
 }
 
+impl DelayBatch {
+    /// Sleep from the time `previous` became available (or the shot start)
+    /// until this batch does.
+    pub async fn wait_after(&self, previous: Option<&Self>) {
+        let delay =
+            std::time::Duration::from_nanos(self.delay_ns.saturating_sub(previous.map_or(0, |batch| batch.delay_ns)));
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+}
+
 /// Run the common simulation loop with the given decoder client.
 ///
 /// # Errors
@@ -853,6 +865,25 @@ pub fn error_set_to_shot_sample(sample: &ErrorSet) -> crate::simulator::ShotSamp
 mod tests {
     use super::*;
     use rand::SeedableRng;
+
+    #[tokio::test]
+    async fn batches_wait_only_for_the_delay_since_the_previous_batch() {
+        let batch = |delay_ms: u64| DelayBatch {
+            cumulative_count: 1,
+            delay_ns: delay_ms * 1_000_000,
+        };
+        let (first, second) = (batch(20), batch(40));
+        let start = std::time::Instant::now();
+        first.wait_after(None).await;
+        assert!(start.elapsed() >= std::time::Duration::from_millis(20));
+        let start = std::time::Instant::now();
+        second.wait_after(Some(&first)).await;
+        assert!(start.elapsed() >= std::time::Duration::from_millis(20));
+        let start = std::time::Instant::now();
+        first.wait_after(Some(&second)).await;
+        second.wait_after(Some(&second)).await;
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
 
     #[tokio::test]
     async fn decode_failures_are_recorded_and_do_not_stop_later_shots() {

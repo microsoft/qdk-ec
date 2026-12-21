@@ -601,6 +601,18 @@ mod tests {
     }
 
     #[test]
+    fn reset_forgets_gadgets_and_prepared_matrices() {
+        let mut tracker = PauliFrameTracker::new();
+        let kind = build_gadget_type(0, 1, 0);
+        tracker.add_gadget(1, &kind, None, &build_port_types(), &[]);
+        let prepared = Arc::clone(&tracker.gadgets[&1].correction_propagation);
+        tracker.reset();
+        assert!(tracker.gadgets.is_empty());
+        tracker.add_gadget(1, &kind, None, &build_port_types(), &[]);
+        assert!(!Arc::ptr_eq(&prepared, &tracker.gadgets[&1].correction_propagation));
+    }
+
+    #[test]
     fn prepared_raw_frames_preserve_physical_corrections_across_word_boundaries() {
         let mut tracker = PauliFrameTracker::new();
         let mut kind = build_gadget_type(0, 1, 0);

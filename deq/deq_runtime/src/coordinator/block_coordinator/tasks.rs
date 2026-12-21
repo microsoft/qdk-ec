@@ -5,7 +5,7 @@
 //! A window that needs the decoder returns a [`PendingDecode`] rather than
 //! waiting for it, so CPU workers never block on a solver.
 
-use super::constants::WINDOW;
+use super::constants::{WINDOW, task};
 use super::frame::FrameType;
 use super::slots::{ResolvedWindow, Slots};
 use super::types::CompiledCheckType;
@@ -77,7 +77,7 @@ pub(super) struct PendingDecode {
 impl PendingDecode {
     /// The window task this decode completes.
     pub(super) fn task(&self) -> usize {
-        3 * self.slot + WINDOW
+        task(self.slot, WINDOW)
     }
 
     pub(super) fn problem(&self) -> blackbox_decoder::LoadedDecodingProblem {
@@ -90,14 +90,38 @@ impl PendingDecode {
     }
 }
 
+#[cfg(test)]
+impl PendingDecode {
+    /// An empty decode of the window task of `slot`, for tests of its callers.
+    pub(super) fn for_slot(slot: usize) -> Self {
+        Self {
+            slot,
+            hypergraph_id: 0,
+            seed: None,
+            syndrome: BitVector::default(),
+            correction: Correction {
+                residual: BitVec::zeros(0),
+                readouts: BitVec::zeros(0),
+                flips: Vec::new(),
+                count: 0,
+                weight: 0.0,
+                required_input: 0,
+            },
+        }
+    }
+}
+
 /// Transpose an 8x8 bit matrix: bit `8 * row + column` moves to `8 * column + row`.
 fn transpose8(mut word: u64) -> u64 {
     let swap = (word ^ (word >> 7)) & 0x00AA_00AA_00AA_00AA;
-    word ^= swap ^ (swap << 7);
+    word ^= swap;
+    word ^= swap << 7;
     let swap = (word ^ (word >> 14)) & 0x0000_CCCC_0000_CCCC;
-    word ^= swap ^ (swap << 14);
+    word ^= swap;
+    word ^= swap << 14;
     let swap = (word ^ (word >> 28)) & 0x0000_0000_F0F0_F0F0;
-    word ^ swap ^ (swap << 28)
+    word ^= swap;
+    word ^ (swap << 28)
 }
 
 /// Run the syndrome tasks of the gadgets in `batch`, up to
@@ -137,8 +161,8 @@ pub(super) fn compute_syndromes(
 ) -> Vec<Syndrome> {
     match bases.len() {
         1 => vec![single_syndrome(kind, bases[0], &raw_byte)],
-        0..=8 => lane_syndromes::<u8>(kind, bases, raw_byte),
-        _ => lane_syndromes::<u16>(kind, bases, raw_byte),
+        0 | 2..=8 => lane_syndromes::<u8>(kind, bases, raw_byte),
+        9.. => lane_syndromes::<u16>(kind, bases, raw_byte),
     }
 }
 
@@ -199,7 +223,7 @@ fn copy_bits(target: &mut [u8], start: usize, count: usize, raw_byte: &impl Fn(u
         } else {
             0
         };
-        *byte = (current << shift) | (next >> (8 - shift));
+        *byte = (u16::from_be_bytes([current, next]) << shift).to_be_bytes()[0];
         current = next;
     }
 }
@@ -218,11 +242,11 @@ fn single_syndrome(kind: &CompiledCheckType, bases: &[usize], raw_byte: &impl Fn
     for (row, (&end, &flipped)) in kind.row_ends.iter().zip(&kind.bias).enumerate() {
         let end = end as usize;
         let value = kind.terms[start..end].iter().fold(u8::from(flipped), |value, &term| {
-            value ^ (local[term as usize / 8] >> (7 - term % 8))
+            value ^ (local[term as usize / 8] >> (7 - (term & 7)))
         });
         start = end;
         if value & 1 != 0 {
-            syndrome.bits[row / 8] |= 0x80 >> (row % 8);
+            syndrome.bits[row / 8] |= 0x80 >> (row & 7);
             syndrome.count += 1;
         }
     }
@@ -274,7 +298,7 @@ fn lane_syndromes<L: Lane>(kind: &CompiledCheckType, bases: &[&[usize]], raw_byt
         let mut value = (value & used).into_u64();
         while value != 0 {
             let syndrome = &mut syndromes[value.trailing_zeros() as usize];
-            syndrome.bits[row / 8] |= 0x80 >> (row % 8);
+            syndrome.bits[row / 8] |= 0x80 >> (row & 7);
             syndrome.count += 1;
             value &= value - 1;
         }
@@ -284,7 +308,7 @@ fn lane_syndromes<L: Lane>(kind: &CompiledCheckType, bases: &[&[usize]], raw_byt
 
 /// Whether a ready window has no active check and inherits no flipped check,
 /// so its decoding problem is trivially solved by no correction.
-fn window_is_quiet(slots: &Slots, resolved: &ResolvedWindow) -> Result<bool, Status> {
+pub(super) fn window_is_quiet(slots: &Slots, resolved: &ResolvedWindow) -> Result<bool, Status> {
     for &slot in &resolved.check_slots {
         let check = slots.gadget(slot)?;
         let quiet = check
@@ -342,7 +366,7 @@ pub(super) fn window(slots: &Slots, slot: usize, seed: Option<u64>) -> Result<Op
         let check = slots.gadget(check_slot)?;
         if let Some(source) = check.syndrome.get() {
             for bit in 0..check.check_plan.kind.row_ends.len() {
-                if source.bits[bit / 8] & (0x80 >> (bit % 8)) != 0 {
+                if source.bits[bit / 8] & (0x80 >> (bit & 7)) != 0 {
                     bit_vector::flip_bit(&mut syndrome, u64::try_from(template.starts[local] + bit).unwrap());
                 }
             }
@@ -524,4 +548,33 @@ pub(super) fn frame(slots: &Slots, slot: usize) -> Result<(), Status> {
         slots.trace_readouts(this.gid, frame, kind.readouts.len());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spans_are_copied_from_only_the_bytes_holding_them() {
+        let raw = [0b1010_0110_u8, 0b1100_1011, 0b0111_0001, 0b1001_1110];
+        let bit = |index: usize| raw[index / 8] & (0x80 >> (index % 8)) != 0;
+        for start in 0..16 {
+            for count in 1..=raw.len() * 8 - start {
+                let last = (start + count - 1) / 8;
+                let mut target = vec![0_u8; count.div_ceil(8)];
+                copy_bits(&mut target, start, count, &|index| {
+                    assert!(index <= last, "bits {start}..{} read byte {index}", start + count);
+                    raw[index]
+                });
+                for offset in 0..count {
+                    assert_eq!(
+                        target[offset / 8] & (0x80 >> (offset % 8)) != 0,
+                        bit(start + offset),
+                        "bits {start}..{}, offset {offset}",
+                        start + count
+                    );
+                }
+            }
+        }
+    }
 }

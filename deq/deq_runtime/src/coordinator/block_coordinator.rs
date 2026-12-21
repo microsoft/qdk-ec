@@ -105,9 +105,15 @@ impl Default for BlockCoordinatorConfig {
 
 /// A readout history for conditional corrections reading up to
 /// [`constants::READOUT_LOOKBACK`] readouts back, while `slots` live gadgets of
-/// up to `readouts` readouts each may record theirs.
-fn readout_history(slots: usize, readouts: usize) -> usize {
-    (constants::READOUT_LOOKBACK + slots.saturating_mul(readouts)).next_power_of_two()
+/// up to `readouts` readouts each may record theirs; `None` beyond
+/// [`constants::MAX_READOUT_HISTORY`] readouts.
+fn readout_history(slots: usize, readouts: usize) -> Option<usize> {
+    let history = constants::READOUT_LOOKBACK
+        .saturating_add(slots.saturating_mul(readouts))
+        .checked_next_power_of_two()?;
+    u64::try_from(history)
+        .is_ok_and(|history| history <= constants::MAX_READOUT_HISTORY)
+        .then_some(history)
 }
 
 pub struct BlockCoordinator {
@@ -246,11 +252,18 @@ impl Coordinator for BlockCoordinator {
         let library = request.into_inner();
         let types = types::LibraryTypes::new(&library).map_err(Status::invalid_argument)?;
         let largest = |count: fn(&bin::GadgetType) -> usize| library.gadget_types.iter().map(count).max().unwrap_or(0);
+        let readouts = largest(|kind| kind.readouts.len());
+        let readout_history = readout_history(self.config.slots, readouts).ok_or_else(|| {
+            Status::invalid_argument(format!(
+                "{} slots of up to {readouts} readouts exceed the readout history limit",
+                self.config.slots
+            ))
+        })?;
         let config = Arc::new(shot::ShotConfig {
             types: Arc::new(types),
             slots: self.config.slots,
             stride: largest(|kind| kind.measurements.len()).div_ceil(8).max(1),
-            readout_history: readout_history(self.config.slots, largest(|kind| kind.readouts.len())),
+            readout_history,
             worker_threads: self.config.worker_threads,
             max_templates: self.config.max_templates,
             owner_cpus: self.owner_cpus.clone(),
@@ -341,7 +354,6 @@ impl Coordinator for BlockCoordinator {
             .as_ref()
             .map_or(0, |shot| u64::try_from(shot.executed()).unwrap());
         Ok(Response::new(coordinator::MemoryStats {
-            automatic_collection: false,
             persistent_decoder: true,
             gadgets: count,
             check_models: count,
@@ -352,5 +364,6 @@ impl Coordinator for BlockCoordinator {
     }
 }
 
-#[cfg(all(test, feature = "mwpm"))]
+#[cfg(test)]
+#[cfg(feature = "mwpm")]
 pub(crate) mod tests;

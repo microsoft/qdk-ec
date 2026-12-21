@@ -53,7 +53,7 @@ EXAMPLES: tuple[tuple[str, str, str, tuple[str, ...], int, int], ...] = (
         "03_cross_gadget.deq",
         "03_cross_gadget.annotated.deq",
         "neutral-atom",
-        ("LOSS(0.1) SE0 SE1 CE0 CE1 OUT0.L0", "LOSS(IN0.L0) CE0 M0"),
+        ("LOSS(0.1) SE0 SE1 OUT0.L0", "LOSS(IN0.L0) CE0 M0"),
         1,
         3,
     ),
@@ -63,7 +63,7 @@ EXAMPLES: tuple[tuple[str, str, str, tuple[str, ...], int, int], ...] = (
         "neutral-atom",
         ("L1  # L0", "L2  # L1", "L3  # L2", "L4  # L3", "M0  # L4"),
         5,
-        15,
+        13,
     ),
     (
         "05_backend_contract.deq",

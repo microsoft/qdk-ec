@@ -154,6 +154,38 @@ class TestAssertEqParity:
         assert f"if ({parity}) != {expected_bit} {{ return true; }}" in script
         assert f"// ASSERT_EQ {terms}" in script
 
+    @pytest.mark.parametrize(
+        "extra,last_rows",
+        [
+            ("", [{"readouts": [1, 2], "value": False}]),
+            (
+                "ASSERT_EQ rec[-3] 1",
+                [{"readouts": [1, 2], "value": False}, {"readouts": [], "value": True}],
+            ),
+        ],
+    )
+    def test_assertions_are_reduced_onto_the_gadgets_completing_them(self, extra, last_rows):
+        from google.protobuf.json_format import MessageToDict
+        from deq.cli.jit import compile_program_for_jit
+
+        library = jit_pb.JitLibrary()
+        gadget = library.gadget_types.add()
+        gadget.base.name = "Read"
+        gadget.base.gtype = 1
+        gadget.base.readouts.add()
+        program = parse(
+            "PROGRAM P { Read() Read() Read()\n"
+            "ASSERT_EQ rec[-3] rec[-2] 1\nASSERT_EQ rec[-2] rec[-1] 0\n"
+            "ASSERT_EQ rec[-3] rec[-1] 1\nASSERT_EQ rec[-1] 1\n"
+            f"{extra} }}"
+        ).definitions[0]
+        instructions, _ = compile_program_for_jit(library, program)
+        assert [MessageToDict(instruction.gadget.metadata) for instruction, _ in instructions] == [
+            {"assertions": [{"readouts": [0], "value": False}]},
+            {"assertions": [{"readouts": [0, 1], "value": True}]},
+            {"assertions": last_rows},
+        ]
+
     @pytest.mark.parametrize("target", ["rec[-0]", "rec[-4]"])
     def test_rejects_out_of_range_readout(self, target):
         with pytest.raises(ValueError, match="out of range"):

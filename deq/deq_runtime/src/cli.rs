@@ -212,3 +212,18 @@ pub fn thread_plan_json() -> std::io::Result<String> {
     });
     Ok(serde_json::to_string_pretty(&document).unwrap())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    #[test]
+    fn thread_plan_lists_the_detected_topology_and_decoder_pools() {
+        let document: serde_json::Value = serde_json::from_str(&super::thread_plan_json().unwrap()).unwrap();
+        assert!(!document["topology"]["cores"].as_array().unwrap().is_empty());
+        assert!(!document["frontend_cpus"].as_str().unwrap().is_empty());
+        assert_eq!(document["environment"]["TOKIO_WORKER_THREADS"], "2");
+        assert!(!document["decoder_config"]["pools"].as_array().unwrap().is_empty());
+        let coordinator = &document["coordinator_config"];
+        assert_eq!(coordinator["cpus"], document["frontend_cpus"]);
+        assert!(coordinator["worker_threads"].as_u64().unwrap() > 0);
+    }
+}

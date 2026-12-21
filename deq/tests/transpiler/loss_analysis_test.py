@@ -193,18 +193,23 @@ def test_paper_data_loss_cnot_circuit_produces_expected_boundaries() -> None:
     assert [_complete_loss_measurements(table, event.event_id) for event in events] == [
         (0,)
     ] * 5
+    # Only couplings along a new axis re-randomize: CX 1 0 (target, X), then
+    # CX 0 2 and CX 0 3 (control, Z), then CX 4 0 (target, X), then M 0.
     assert [_complete_pauli_insertions(table, event.event_id) for event in events] == [
         (
             PauliInsertion(source_boundaries[0], 0),
             PauliInsertion(source_boundaries[1], 0),
+            PauliInsertion(source_boundaries[3], 0),
             PauliInsertion(source_boundaries[4], 0),
         ),
         (
             PauliInsertion(source_boundaries[1], 0),
+            PauliInsertion(source_boundaries[3], 0),
             PauliInsertion(source_boundaries[4], 0),
         ),
         (
             PauliInsertion(source_boundaries[2], 0),
+            PauliInsertion(source_boundaries[3], 0),
             PauliInsertion(source_boundaries[4], 0),
         ),
         (
@@ -216,7 +221,7 @@ def test_paper_data_loss_cnot_circuit_produces_expected_boundaries() -> None:
     assert table.successor_event_ids == ((1,), (2,), (3,), (4,), ())
 
 
-def test_consecutive_cnot_targets_share_the_later_suffix() -> None:
+def test_consecutive_cnot_targets_need_no_continuation() -> None:
     table = _discover("""
         GADGET G {
             LOSS_ERROR(0.1) 0
@@ -230,7 +235,6 @@ def test_consecutive_cnot_targets_share_the_later_suffix() -> None:
 
     assert _complete_pauli_insertions(table, first.event_id) == (
         PauliInsertion(first.source_boundary, 0),
-        PauliInsertion(1, 0),
         PauliInsertion(2, 0),
     )
     assert _complete_pauli_insertions(table, second.event_id) == (
@@ -239,7 +243,7 @@ def test_consecutive_cnot_targets_share_the_later_suffix() -> None:
     )
 
 
-def test_native_cz_and_s_do_not_insert_but_sx_does() -> None:
+def test_single_qubit_cliffords_on_a_lost_qubit_insert_nothing() -> None:
     (event,) = _discover("""
         GADGET G {
             LOSS_ERROR(0.1) 0
@@ -253,26 +257,27 @@ def test_native_cz_and_s_do_not_insert_but_sx_does() -> None:
 
     assert event.local_pauli_insertions == (
         PauliInsertion(0, 0),
-        PauliInsertion(7, 0),
         PauliInsertion(8, 0),
     )
 
 
-def test_neutral_atom_model_moves_loss_through_physical_swap() -> None:
+@pytest.mark.parametrize("lost_qubit", [0, 1])
+def test_neutral_atom_model_moves_loss_through_physical_swap(lost_qubit: int) -> None:
+    other = 1 - lost_qubit
     (event,) = analyze_loss_events(
-        _gadget("""
-            GADGET G {
-                LOSS_ERROR(0.1) 0
+        _gadget(f"""
+            GADGET G {{
+                LOSS_ERROR(0.1) {lost_qubit}
                 SWAP 0 1
                 M 0 1
-            }
+            }}
             """),
         NeutralAtomLossModel(),
     ).graph.events
 
-    assert event.loss_measurements == (1,)
-    assert event.source_pauli_insertions == (PauliInsertion(0, 0),)
-    assert event.continuation_pauli_insertions == (PauliInsertion(1, 1),)
+    assert event.loss_measurements == (other,)
+    assert event.source_pauli_insertions == (PauliInsertion(0, lost_qubit),)
+    assert event.continuation_pauli_insertions == (PauliInsertion(1, other),)
 
 
 def test_overlapping_multi_target_swap() -> None:
@@ -397,6 +402,22 @@ def test_lost_measurement_skips_classically_controlled_pauli(
         insertion.qubit == 0 and insertion.generators == (generator,)
         for insertion in event.continuation_pauli_insertions
     )
+
+
+def test_record_controlled_pauli_rerandomizes_a_lost_target() -> None:
+    # When the record reads 1, the nominal Z flips the lost target from +X to
+    # -X, so the second CX target is not a same-axis match.
+    (event,) = _discover("""
+        GADGET G {
+            LOSS_ERROR(0.1) 0
+            CX 1 0
+            M 2
+            CZ rec[-1] 0
+            CX 3 0
+        }
+        """).events
+
+    assert event.continuation_pauli_insertions == (PauliInsertion(5, 0),)
 
 
 def test_nonlost_measurement_control_adds_no_pauli_insertion() -> None:
@@ -527,7 +548,7 @@ def test_lost_cx_control_adds_no_cx_insertion() -> None:
     )
 
 
-def test_hadamards_add_pauli_boundaries_after_each_gate() -> None:
+def test_hadamards_rotate_the_tracked_axis_without_inserting() -> None:
     (event,) = _discover("""
         GADGET G {
             LOSS_ERROR(0.1) 0
@@ -540,9 +561,244 @@ def test_hadamards_add_pauli_boundaries_after_each_gate() -> None:
 
     assert tuple(insertion.boundary for insertion in event.local_pauli_insertions) == (
         0,
-        1,
         3,
     )
+
+
+@pytest.mark.parametrize(
+    "couplings",
+    [
+        "CX 1 4\nCX 2 4\nCX 3 4",
+        "H 4\nCZ 1 4\nH 4\nH 4\nCZ 2 4\nH 4\nH 4\nCZ 3 4\nH 4",
+        "H 4\nCZ 1 4\nCZ 2 4\nCZ 3 4\nH 4",
+    ],
+)
+def test_equivalent_couplings_to_a_lost_ancilla_add_only_the_herald(
+    couplings: str,
+) -> None:
+    (event,) = _discover(f"""
+        GADGET G {{
+            R 4
+            CX 0 4
+            LOSS_ERROR(0.1) 4
+            {couplings}
+            M 4
+        }}
+        """).events
+
+    assert len(event.continuation_pauli_insertions) == 1
+
+
+def test_coupling_along_a_new_axis_rerandomizes_before_the_gate() -> None:
+    (event,) = _discover("""
+        GADGET G {
+            LOSS_ERROR(0.1) 0
+            CX 0 1
+            CX 2 0
+            CX 3 0
+            CX 0 4
+            M 0
+        }
+        """).events
+
+    assert event.continuation_pauli_insertions == (
+        PauliInsertion(1, 0),
+        PauliInsertion(3, 0),
+        PauliInsertion(4, 0),
+    )
+
+
+@pytest.mark.parametrize(
+    ("gate", "coupling", "rerandomizes"),
+    [
+        ("SQRT_X", "CY 2 0", True),
+        ("SQRT_X_DAG", "CY 2 0", False),
+        ("X", "CZ 0 2", True),
+        ("Z", "CZ 0 2", False),
+    ],
+)
+def test_sign_of_the_tracked_axis_decides_rerandomization(
+    gate: str, coupling: str, rerandomizes: bool
+) -> None:
+    graph = _discover(f"""
+        GADGET G {{
+            LOSS_ERROR(0.1) 0
+            CZ 0 1
+            {gate} 0
+            {coupling}
+        }}
+        """)
+    (event,) = graph.events
+
+    assert len(event.continuation_pauli_insertions) == int(rerandomizes)
+
+
+def test_measured_lost_qubit_is_tracked_along_z() -> None:
+    (event,) = _discover("""
+        GADGET G {
+            LOSS_ERROR(0.1) 0
+            M 0
+            CX 1 0
+            M 0
+        }
+        """).events
+
+    assert event.continuation_pauli_insertions == (
+        PauliInsertion(0, 0),
+        PauliInsertion(1, 0),
+        PauliInsertion(2, 0),
+    )
+
+
+def test_axis_switch_rerandomizes_only_predecessors_on_the_old_axis() -> None:
+    table = _discover("""
+        GADGET G {
+            LOSS_ERROR(0.1) 0
+            CX 1 0
+            LOSS_ERROR(0.1) 0
+            LOSS_ERROR(0.1) 0
+            H 0
+            CX 2 0
+            M 0
+        }
+        """)
+
+    assert [event.continuation_pauli_insertions for event in table.events] == [
+        (PauliInsertion(2, 0),),
+        (),
+        (PauliInsertion(3, 0),),
+    ]
+
+
+def test_swap_moves_the_tracked_axis_with_the_loss() -> None:
+    table = _discover("""
+        GADGET G {
+            LOSS_ERROR(0.1) 0
+            CX 1 0
+            LOSS_ERROR(0.1) 0
+            SWAP 0 2
+            CX 2 3
+            M 2
+        }
+        """)
+
+    assert [event.continuation_pauli_insertions for event in table.events] == [
+        (PauliInsertion(2, 2),),
+        (PauliInsertion(3, 2),),
+    ]
+
+
+def test_swap_of_two_lost_qubits_exchanges_their_axes() -> None:
+    (event,) = _discover("""
+        GADGET G {
+            CORRELATED_ERROR(0.1) L0 L1
+            CX 2 0
+            CX 1 3
+            SWAP 0 1
+            CX 4 1
+            CX 0 5
+            M 0 1
+        }
+        """).events
+
+    assert event.continuation_pauli_insertions == (
+        PauliInsertion(5, 0),
+        PauliInsertion(5, 1),
+    )
+
+
+def test_trapped_ion_cz_tracks_the_lost_operand_along_z() -> None:
+    (event,) = analyze_loss_events(
+        _gadget("""
+            GADGET G {
+                LOSS_ERROR(0.1) 0
+                CZ 0 1
+                H 0
+                CZ 0 2
+            }
+            """),
+        TrappedIonLossModel(),
+    ).graph.events
+
+    assert PauliInsertion(4, 0) in event.continuation_pauli_insertions
+
+
+def test_propagating_controlled_pauli_tracks_the_lost_operand() -> None:
+    (event,) = analyze_loss_events(
+        _gadget("""
+            GADGET G {
+                LOSS_ERROR(0.1) 0
+                M 0
+                H 0
+                CZ 0 1
+            }
+            """),
+        _PropagatingNeutralAtomLossModel(),
+    ).graph.events
+
+    lost = next(branch for branch in event.branches if branch.qubit == 0)
+    assert lost.continuation_pauli_insertions == (
+        PauliInsertion(0, 0),
+        PauliInsertion(2, 0),
+    )
+
+
+def test_propagating_swap_rerandomizes_the_lost_operand() -> None:
+    class PropagatingSwapModel(NeutralAtomLossModel):
+        config = QdkLossConfig(
+            gate_policies=(("cx", GateLossPolicy.SKIP), ("swap", GateLossPolicy.PROPAGATE))
+        )
+
+    (event,) = analyze_loss_events(
+        _gadget("""
+            GADGET G {
+                LOSS_ERROR(0.1) 0
+                CX 0 2
+                SWAP 0 1
+                CX 0 3
+            }
+            """),
+        PropagatingSwapModel(),
+    ).graph.events
+
+    lost = next(branch for branch in event.branches if branch.qubit == 0)
+    assert lost.continuation_pauli_insertions == (PauliInsertion(2, 0),)
+
+
+@pytest.mark.parametrize(("gate", "rerandomizes"), [("SQRT_Y", False), ("SQRT_Y_DAG", True)])
+def test_any_native_single_qubit_clifford_rotates_the_tracked_axis(
+    gate: str, rerandomizes: bool
+) -> None:
+    class NativeSqrtYModel(NeutralAtomLossModel):
+        native_gates = NeutralAtomLossModel.native_gates | {"SQRT_Y", "SQRT_Y_DAG"}
+
+    (event,) = analyze_loss_events(
+        _gadget(f"GADGET G {{ LOSS_ERROR(0.1) 0 CZ 0 1 {gate} 0 CX 2 0 }}"),
+        NativeSqrtYModel(),
+    ).graph.events
+
+    assert len(event.continuation_pauli_insertions) == int(rerandomizes)
+
+
+def test_skip_rejects_non_unitary_single_qubit_gate() -> None:
+    class NativeResetModel(NeutralAtomLossModel):
+        native_gates = NeutralAtomLossModel.native_gates | {"RX"}
+
+    with pytest.raises(UnsupportedLossModelError, match="single-qubit gate RX"):
+        analyze_loss_events(
+            _gadget("GADGET G { LOSS_ERROR(0.1) 0 RX 0 }"), NativeResetModel()
+        )
+
+
+def test_skip_axis_must_be_a_pauli() -> None:
+    class BadAxisModel(NeutralAtomLossModel):
+        def handle_gate(self, gate: LossGate, state: LossAnalysisState) -> None:
+            state.apply_skip_entangling_axis(gate.qubits[0], "W", gate.boundary_before)
+
+    with pytest.raises(ValueError, match="unsupported SKIP axis 'W'"):
+        analyze_loss_events(
+            _gadget("GADGET G { LOSS_ERROR(0.1) 0 H 0 }"), BadAxisModel()
+        )
 
 
 def test_measurement_indices_include_padding_measurements() -> None:
@@ -669,7 +925,7 @@ def test_basis_measure_reset_heralds_then_terminates_loss(
 
 @pytest.mark.parametrize(
     "measurement, expected_boundaries",
-    [("M", (0,)), ("MX", (0, 1, 3)), ("MY", (0, 2, 4))],
+    [("M", (0,)), ("MX", (0, 1)), ("MY", (0, 2))],
 )
 def test_single_qubit_measurement_bases_resolve_loss(
     measurement: str, expected_boundaries: tuple[int, ...]
@@ -742,10 +998,7 @@ def test_loss_at_gadget_end_can_be_unheralded() -> None:
     (event,) = table.events
 
     assert event.loss_measurements == ()
-    assert event.local_pauli_insertions == (
-        PauliInsertion(boundary=0, qubit=0),
-        PauliInsertion(boundary=1, qubit=0),
-    )
+    assert event.local_pauli_insertions == (PauliInsertion(boundary=0, qubit=0),)
 
 
 def test_analysis_result_maps_entering_loss_to_gadget_exit() -> None:

@@ -815,6 +815,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "relay-bp")]
     #[test]
     fn block_coordinator_decoders_default_to_automatic_pools() {
         let validated = |arguments: &[&str]| {

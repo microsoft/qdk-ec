@@ -24,14 +24,9 @@ pub const DEFAULT_MAX_TEMPLATES: usize = 2048;
 pub const DEFAULT_SLOTS: usize = 1 << 16;
 
 /// Microseconds idle workers and the owner poll before sleeping when each has
-/// a CPU of its own (`idle_spin_us` unset): longer than the gaps between a
-/// running program's measurements, so busy workers never sleep, yet an idle
-/// coordinator stops using its CPUs within a second.
-///
-/// Speed only. Too short: workers sleep between measurements and wake late, by
-/// the OS wakeup and CPU idle-state exit latency (up to a millisecond). Too
-/// long: an idle coordinator keeps its CPUs busy longer.
-pub const DEDICATED_IDLE_SPIN_US: u64 = 1_000_000;
+/// a CPU of its own (`idle_spin_us` unset); the same value as dedicated
+/// decoder pools use.
+pub use crate::misc::topology::DEDICATED_IDLE_SPIN_US;
 
 // Limits on accepted programs.
 
@@ -41,6 +36,11 @@ pub const DEDICATED_IDLE_SPIN_US: u64 = 1_000_000;
 /// Too small: a program reading an older readout fails with "... is not among
 /// the last N readouts". Larger: more memory, one bit and one index per readout.
 pub(super) const READOUT_LOOKBACK: usize = 1 << 20;
+
+/// Most readouts a history may hold: 32 GiB of input indices. Larger
+/// configurations (`slots` times the largest gadget's readouts) are rejected
+/// when the library loads instead of being allocated.
+pub(super) const MAX_READOUT_HISTORY: u64 = 1 << 32;
 
 // Tuning: speed only.
 
@@ -83,6 +83,11 @@ pub(super) const PROFILE_ARRIVALS: usize = 1 << 20;
 pub(super) const SYNDROME: usize = 0;
 pub(super) const WINDOW: usize = 1;
 pub(super) const FRAME: usize = 2;
+
+/// Task `kind` of the gadget in slot (or with ID) `gadget`.
+pub(super) const fn task(gadget: usize, kind: usize) -> usize {
+    3 * gadget + kind
+}
 
 /// The measurement address of a check source without a gadget, which no check
 /// reads; never a real address.

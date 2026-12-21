@@ -3,6 +3,7 @@
 import deq_runtime
 import pytest
 
+from deq.compiler.jit_compiler import static_jit_compiler
 from deq.proto import deq_bin_pb2 as pb
 from deq.proto import deq_jit_pb2 as jit_pb
 from deq.transpiler.program_timing import TIMING_METADATA_KEY, Timing, set_gadget_timing
@@ -93,3 +94,23 @@ def test_native_compilation_does_not_interpret_simulator_metadata():
     )
     compiled = pb.Library.FromString(deq_runtime.static_jit_compile(source.SerializeToString()))
     assert compiled.program[0].gadget.metadata == source.program[0].gadget.metadata
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_static_jit_compiler_selects_the_native_export(compact: bool) -> None:
+    source = jit_pb.JitLibrary(
+        gadget_types=[jit_pb.JitGadgetType(
+            base=pb.GadgetType(gtype=1, measurements=[pb.GadgetType.Measurement()]),
+            finished_checks=[jit_pb.JitGadgetType.Check(
+                base=pb.CheckModelType.Check(),
+                measurements=[jit_pb.JitGadgetType.PresentMeasurement(measurement_index=0)],
+            )],
+            errors=[jit_pb.JitGadgetType.Error(
+                base=pb.ErrorModelType.Error(probability=0.1), finished_checks=[0],
+            )],
+        )],
+        program=[jit_pb.JitInstruction(gadget=pb.Gadget(gtype=1, gid=gid)) for gid in (1, 2, 3)],
+    )
+    compiled = static_jit_compiler(source, compact=compact)
+    assert len(compiled.check_model_types) == (1 if compact else 3)
+    assert len(compiled.error_model_types) == (1 if compact else 3)

@@ -130,7 +130,7 @@ pub fn binar_bitvec_to_bit_vector(bit_vec: &binar::BitVec, length: usize) -> Bit
 
 pub(crate) fn bit_vector_to_binar_bitvec(bit_vector: &BitVector) -> binar::BitVec {
     let length = usize::try_from(bit_vector.size).expect("bit vector length exceeds addressable memory");
-    let mut words: Vec<_> = bit_vector.data[..bit_vector_len(bit_vector.size)]
+    let words: Vec<_> = bit_vector.data[..bit_vector_len(bit_vector.size)]
         .chunks(8)
         .map(|chunk| {
             let mut bytes = [0; 8];
@@ -138,11 +138,6 @@ pub(crate) fn bit_vector_to_binar_bitvec(bit_vector: &BitVector) -> binar::BitVe
             u64::from_be_bytes(bytes).reverse_bits()
         })
         .collect();
-    if let Some(last) = words.last_mut()
-        && !length.is_multiple_of(64)
-    {
-        *last &= u64::MAX >> (64 - length % 64);
-    }
     binar::BitVec::from_words(length, &words)
 }
 

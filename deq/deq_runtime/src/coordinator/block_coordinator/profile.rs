@@ -11,14 +11,6 @@
 use super::constants::{FRAME, PROFILE_ARRIVALS, SYNDROME, WINDOW};
 use std::time::{Duration, Instant};
 
-/// Whether the shot records a profile: with `DEQ_TRACE_DIAGNOSTICS=1`.
-pub(super) fn enabled() -> bool {
-    #[cfg(feature = "cli")]
-    return crate::misc::fastrace::system_diagnostics_enabled();
-    #[cfg(not(feature = "cli"))]
-    false
-}
-
 #[derive(Clone, Copy)]
 pub(super) enum Cause {
     Input,
@@ -111,18 +103,23 @@ impl Profile {
         self.released[task / 3][task % 3] = Some((Instant::now(), cause));
     }
 
-    pub fn solved(&mut self, slot: usize, solve: Duration) {
-        self.solve[slot] = Some(solve);
+    /// Record the decoder solve of window `task`.
+    pub fn solved(&mut self, task: usize, solve: Duration) {
+        self.solve[task / 3] = Some(solve);
         self.solves.push(nanoseconds(solve));
     }
 
-    pub fn complete(&mut self, slot: usize, kind: usize) {
-        self.completed[slot][kind] = Some(Instant::now());
+    pub fn complete(&mut self, task: usize) {
+        self.completed[task / 3][task % 3] = Some(Instant::now());
     }
 
-    /// Record the readouts of the gadget in `slot`, whose frame just completed
-    /// and depends on the input of gadget `input`.
-    pub fn readout(&mut self, slot: usize, input: usize) {
+    /// Record the `readouts` readouts of the gadget in `slot`, whose frame just
+    /// completed and depends on the input of gadget `input`; gadgets without
+    /// readouts are not profiled.
+    pub fn readout(&mut self, slot: usize, input: usize, readouts: usize) {
+        if readouts == 0 {
+            return;
+        }
         let Some((_, origin)) = self.arrived[input % PROFILE_ARRIVALS].filter(|&(gid, _)| gid == input) else {
             return;
         };
@@ -145,6 +142,7 @@ impl Profile {
             }
             length += 1;
             let start = released.max(origin);
+            let late = released.saturating_duration_since(origin);
             let part = match kind {
                 SYNDROME => 1,
                 WINDOW if self.solve[slot].is_some() => {
@@ -157,14 +155,14 @@ impl Profile {
             };
             parts[part] += completed - start;
             match cause {
-                Cause::Task(previous) if released > origin => task = previous,
-                Cause::Register if released > origin => {
+                Cause::Task(previous) if !late.is_zero() => task = previous,
+                Cause::Register if !late.is_zero() => {
                     self.registered_starts += 1;
-                    parts[5] += released - origin;
+                    parts[5] += late;
                     break;
                 }
                 _ => {
-                    parts[5] += start - origin;
+                    parts[5] += late;
                     break;
                 }
             }
@@ -176,7 +174,9 @@ impl Profile {
         self.path_lengths.push(length);
     }
 
-    pub fn report(&mut self, most_live: usize) {
+    /// The profile's summary, with `most_live` gadgets live at most.
+    #[must_use]
+    pub fn report(&mut self, most_live: usize) -> String {
         fn summarize(name: &str, samples: &mut [u32], scale: f64) -> String {
             if samples.is_empty() {
                 return format!("{name}: none");
@@ -230,6 +230,136 @@ impl Profile {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
-        eprintln!("{}", lines.join("\n"));
+        lines.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Let the clock advance, so that each recorded event is later than the previous one.
+    fn pause() {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    /// Run `kind`'s task of `slot`, readied by `cause`.
+    fn run(profile: &mut Profile, slot: usize, kind: usize, cause: Cause) -> usize {
+        profile.ready(3 * slot + kind, cause);
+        pause();
+        profile.complete(3 * slot + kind);
+        3 * slot + kind
+    }
+
+    /// The statistics of the summary line starting with `name`.
+    fn statistics(report: &str, name: &str) -> Vec<f64> {
+        let line = report
+            .lines()
+            .find(|line| line.trim_start().starts_with(&format!("{name}:")))
+            .unwrap_or_else(|| panic!("no {name} line in {report}"));
+        line.split_whitespace().filter_map(|word| word.parse().ok()).collect()
+    }
+
+    #[test]
+    fn readouts_are_attributed_along_their_critical_paths() {
+        let mut profile = Profile::new(4);
+        for slot in 0..4 {
+            profile.register(slot);
+        }
+        // A decoded window between the input's syndrome and the readout's frame.
+        profile.arrive(5);
+        pause();
+        let syndrome = run(&mut profile, 2, SYNDROME, Cause::Input);
+        profile.solved(3 * 2 + WINDOW, Duration::from_micros(5));
+        let window = run(&mut profile, 2, WINDOW, Cause::Task(syndrome));
+        run(&mut profile, 2, FRAME, Cause::Task(window));
+        profile.readout(2, 5, 1);
+        // A frame registered only after its input arrived.
+        profile.arrive(6);
+        pause();
+        run(&mut profile, 1, FRAME, Cause::Register);
+        profile.readout(1, 6, 2);
+        // A quiet window, readied by its input.
+        profile.arrive(7);
+        pause();
+        let window = run(&mut profile, 3, WINDOW, Cause::Input);
+        run(&mut profile, 3, FRAME, Cause::Task(window));
+        profile.readout(3, 7, 1);
+        // Gadgets without readouts, readouts of unknown inputs, of unfinished
+        // frames, and of reused slots are skipped.
+        profile.readout(3, 7, 0);
+        profile.readout(3, 8, 1);
+        profile.register(3);
+        profile.readout(3, 7, 1);
+        run(&mut profile, 0, WINDOW, Cause::Input);
+        profile.readout(0, 7, 1);
+
+        let mut started = Instant::now();
+        pause();
+        profile.phase(0, &mut started);
+        profile.pass(true, started);
+        profile.pass(false, started);
+        profile.pass(true, started);
+        let report = profile.report(9);
+        assert!(report.starts_with("[block profile] 3 readout gadgets"), "{report}");
+        assert!(report.contains("(1 paths started at registration)"), "{report}");
+        assert_eq!(statistics(&report, "tasks on the path"), [2.0, 2.0, 3.0, 3.0, 3.0]);
+        let decodes = statistics(&report, "decoder calls on the path");
+        assert_eq!(decodes[1..], [0.0, 1.0, 1.0, 1.0]);
+        assert!((decodes[0] - 1.0 / 3.0).abs() < 0.1);
+        assert_eq!(statistics(&report, "all decoder solves"), [5.0; 5]);
+        assert!(report.contains("(1 calls)"), "{report}");
+        assert_eq!(statistics(&report, "path decoder solves")[1..], [0.0, 5.0, 5.0, 5.0]);
+        // Each part a single path's task contributes to holds at least that task's pause.
+        let pause = 2e3;
+        for part in ["syndrome tasks", "quiet window tasks", "decoded window tasks"] {
+            let values = statistics(&report, part);
+            assert_eq!(values[1], 0.0, "{part}");
+            assert!(values[4] >= pause, "{part}: {report}");
+        }
+        assert!(statistics(&report, "frame tasks")[1] >= pause);
+        assert!(statistics(&report, "before the path (registration or earlier input)")[1] >= pause);
+        assert!(statistics(&report, "total")[1] >= 2.0 * pause);
+        assert!(report.contains("over 2 passes"), "{report}");
+        assert!(report.contains("at most 9 gadgets live"), "{report}");
+        assert!(!report.contains("decodes 0ns"), "{report}");
+    }
+
+    #[test]
+    fn paths_start_at_the_input_when_their_tasks_were_readied_before_it() {
+        let mut profile = Profile::new(2);
+        for slot in 0..2 {
+            profile.register(slot);
+        }
+        // A frame registered before its input arrived.
+        profile.ready(3 + FRAME, Cause::Register);
+        pause();
+        profile.arrive(5);
+        pause();
+        profile.complete(3 + FRAME);
+        profile.readout(1, 5, 1);
+        // A frame readied before its input arrived by a window that finished after it.
+        profile.ready(FRAME, Cause::Task(WINDOW));
+        pause();
+        profile.arrive(6);
+        pause();
+        run(&mut profile, 0, WINDOW, Cause::Input);
+        profile.complete(FRAME);
+        profile.readout(0, 6, 1);
+
+        let report = profile.report(2);
+        assert!(report.starts_with("[block profile] 2 readout gadgets"), "{report}");
+        assert!(report.contains("(0 paths started at registration)"), "{report}");
+        assert_eq!(statistics(&report, "tasks on the path"), [1.0; 5]);
+    }
+
+    #[test]
+    fn empty_profiles_report_no_samples() {
+        let report = Profile::new(1).report(0);
+        assert!(report.starts_with("[block profile] 0 readout gadgets"), "{report}");
+        for name in PARTS {
+            assert!(report.contains(&format!("{name}: none")), "{report}");
+        }
+        assert!(report.contains("all decoder solves: none (0 calls)"), "{report}");
     }
 }

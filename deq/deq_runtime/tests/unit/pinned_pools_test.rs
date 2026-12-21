@@ -8,6 +8,33 @@ fn cpu_lists_reject_ambiguous_or_unbounded_ranges() {
     }
 }
 
+#[test]
+fn initialization_capacity_must_fit_the_pool() {
+    for (cpus, max_initializations) in [("0", 0), ("0-1", 3)] {
+        let configuration = DecoderPoolConfig {
+            name: String::new(),
+            cpus: cpus.into(),
+            max_initializations,
+            idle_spin_us: 0,
+        };
+        let error = validate_pools(&[configuration]).err().unwrap();
+        assert!(error.to_string().contains("initialization capacity"), "{error}");
+    }
+}
+
+#[test]
+fn pool_configurations_omit_a_zero_idle_spin_and_default_to_one_initialization() {
+    let parsed: DecoderPoolConfig = serde_json::from_value(serde_json::json!({"cpus": "1-2"})).unwrap();
+    assert_eq!(parsed.max_initializations, 1);
+    let serialized = serde_json::to_value(&parsed).unwrap();
+    assert!(serialized.get("idle_spin_us").is_none());
+    let spinning = DecoderPoolConfig {
+        idle_spin_us: 5,
+        ..parsed
+    };
+    assert_eq!(serde_json::to_value(&spinning).unwrap()["idle_spin_us"], 5);
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn allowed_cpus() -> Vec<usize> {
     // The test reads its inherited mask and never changes the test-runner affinity.
@@ -206,4 +233,212 @@ async fn eviction_waits_for_a_reserved_cache_hit_before_removing_state() {
         })
         .unwrap();
     completed.await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn one_worker() -> (PinnedPools, usize) {
+    let cpu = allowed_cpus()[0];
+    let pools = PinnedPools::new(&[DecoderPoolConfig {
+        name: "test".into(),
+        cpus: cpu.to_string(),
+        max_initializations: 1,
+        idle_spin_us: 0,
+    }])
+    .unwrap();
+    (pools, cpu)
+}
+
+#[cfg(target_os = "linux")]
+fn naive_job(
+    decoder: u64,
+    source: Arc<SharedDecodingHypergraph>,
+    retired: bool,
+    in_flight: &tokio::sync::watch::Sender<usize>,
+) -> SolveJob {
+    SolveJob {
+        decoder,
+        graph: GraphRef {
+            source,
+            retired: Arc::new(AtomicBool::new(retired)),
+            loaded: false,
+        },
+        backend: Arc::new(crate::decoder::backend::InstanceBackend::<
+            crate::decoder::naive_decoder::NaiveDecoderInstance,
+        >::new(serde_json::json!({}))),
+        name: "test",
+        reset: false,
+        in_flight: InFlight::new(in_flight),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn shared_graph() -> Arc<SharedDecodingHypergraph> {
+    Arc::new(SharedDecodingHypergraph::new(
+        crate::decoder::blackbox_decoder::DecodingHypergraph::default(),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn worker_caches(pools: &PinnedPools, key: CacheKey) -> bool {
+    pools.workers[0].state.cached.read().unwrap().contains(&key)
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn solvers_outlive_requests_only_for_registered_and_shared_graphs() {
+    let (pools, cpu) = one_worker();
+    let (in_flight, _) = tokio::sync::watch::channel(0);
+    let run = |decoder, source, retired| pools.run(naive_job(decoder, source, retired, &in_flight), |_, _| Ok(()));
+    let key = |decoder, source: &Arc<SharedDecodingHypergraph>| CacheKey {
+        decoder,
+        graph: source.identity(),
+    };
+
+    let held = shared_graph();
+    let lease = pools.reserve(key(1, &held)).await;
+    assert_eq!(lease.identity(), (0, 0, cpu));
+    drop(lease);
+    run(1, Arc::clone(&held), false).await.unwrap();
+    assert!(worker_caches(&pools, key(1, &held)));
+    run(1, Arc::clone(&held), true).await.unwrap();
+    assert!(!worker_caches(&pools, key(1, &held)));
+
+    let abandoned = shared_graph();
+    run(2, Arc::clone(&abandoned), false).await.unwrap();
+    assert!(worker_caches(&pools, key(2, &abandoned)));
+    let abandoned_key = key(2, &abandoned);
+    drop(abandoned);
+    let unheld = shared_graph();
+    let unheld_key = key(3, &unheld);
+    run(3, unheld, false).await.unwrap();
+    assert!(!worker_caches(&pools, unheld_key));
+    assert!(
+        !worker_caches(&pools, abandoned_key),
+        "a new graph purges solvers of dropped graphs"
+    );
+
+    let retired = shared_graph();
+    run(4, Arc::clone(&retired), true).await.unwrap();
+    assert!(!worker_caches(&pools, key(4, &retired)));
+}
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_pool_reuses_live_prepared_setups_while_preparing_other_graphs() {
+    struct Prepared;
+    impl PreparedSolver for Prepared {
+        fn instantiate(&self) -> Box<dyn Solver> {
+            Box::new(crate::decoder::naive_decoder::NaiveDecoderInstance)
+        }
+    }
+    let (pools, _) = one_worker();
+    let first = CacheKey { decoder: 1, graph: 1 };
+    let dead = CacheKey { decoder: 1, graph: 3 };
+    let lease = pools.reserve(first).await;
+    let prepared = lease.prepared(first, || Ok(Arc::new(Prepared))).unwrap();
+    drop(lease.prepared(dead, || Ok(Arc::new(Prepared))).unwrap());
+    let other = lease
+        .prepared(CacheKey { decoder: 1, graph: 2 }, || Ok(Arc::new(Prepared)))
+        .unwrap();
+    assert!(!pools.domains[0].prepared.lock().unwrap().contains_key(&dead));
+    let reused = lease
+        .prepared(first, || Err(DecodeError::Backend("rebuilt a live setup".into())))
+        .unwrap();
+    assert!(Arc::ptr_eq(&prepared, &reused));
+    drop(other);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn evicting_one_decoder_keeps_the_solvers_of_others() {
+    let (pools, _) = one_worker();
+    let (in_flight, _) = tokio::sync::watch::channel(0);
+    let source = shared_graph();
+    let keys = [1, 2].map(|decoder| CacheKey {
+        decoder,
+        graph: source.identity(),
+    });
+    for key in keys {
+        pools
+            .run(naive_job(key.decoder, Arc::clone(&source), false, &in_flight), |_, _| Ok(()))
+            .await
+            .unwrap();
+        assert!(worker_caches(&pools, key));
+    }
+    assert!(keys.iter().all(|&key| worker_caches(&pools, key)));
+    pools.evict(1, None).await.unwrap();
+    assert!(!worker_caches(&pools, keys[0]));
+    assert!(worker_caches(&pools, keys[1]));
+    let lease = pools.reserve(keys[1]).await;
+    let (done, completed) = oneshot::channel();
+    lease
+        .submit(move |cache, _lease| {
+            done.send((cache.contains_key(&keys[0]), cache.contains_key(&keys[1])))
+                .unwrap();
+        })
+        .unwrap();
+    assert_eq!(completed.await.unwrap(), (false, true));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn eviction_hides_selected_solvers_from_routing_while_their_worker_is_busy() {
+    let (pools, _) = one_worker();
+    let lease = pools.reserve(CacheKey { decoder: 9, graph: 9 }).await;
+    let first = CacheKey { decoder: 1, graph: 1 };
+    let second = CacheKey { decoder: 1, graph: 2 };
+    let other = CacheKey { decoder: 2, graph: 1 };
+    for key in [first, second, other] {
+        lease.cache_inserted(key);
+    }
+    assert!(pools.enqueue_eviction(3, None).unwrap().is_empty());
+    let active = pools.enqueue_eviction(9, None).unwrap();
+    assert_eq!(active.len(), 1);
+    let selected = pools.enqueue_eviction(1, Some(&Arc::new(HashSet::from([1])))).unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(
+        [first, second, other].map(|key| worker_caches(&pools, key)),
+        [false, true, true]
+    );
+    let all = pools.enqueue_eviction(1, None).unwrap();
+    assert_eq!(
+        [first, second, other].map(|key| worker_caches(&pools, key)),
+        [false, false, true]
+    );
+    drop(lease);
+    for completion in selected.into_iter().chain(all).chain(active) {
+        completion.await.unwrap();
+    }
+    assert!(worker_caches(&pools, other));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn numa_nodes_match_the_sysfs_node_cpu_lists() {
+    let cpu = allowed_cpus()[0];
+    let listed = std::fs::read_dir("/sys/devices/system/node").ok().and_then(|entries| {
+        entries.filter_map(Result::ok).find_map(|entry| {
+            let node = entry.file_name().to_str()?.strip_prefix("node")?.parse::<usize>().ok()?;
+            let cpus = std::fs::read_to_string(entry.path().join("cpulist")).ok()?;
+            parse_cpus(cpus.trim()).ok()?.contains(&cpu).then_some(node)
+        })
+    });
+    assert_eq!(numa_node(cpu).unwrap(), listed);
+    assert!(numa_node(usize::MAX).is_err());
+}
+
+#[test]
+fn reservations_rank_pools_by_their_busy_fraction() {
+    assert_eq!(scaled_load(1, 2, 5), 2);
+    assert_eq!(scaled_load(0, 3, 5), 0);
+    assert!(scaled_load(1, 3, 5) < scaled_load(1, 2, 5));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn workers_may_run_only_on_their_cpu() {
+    let (pools, cpu) = one_worker();
+    let lease = pools.reserve(CacheKey { decoder: 1, graph: 1 }).await;
+    let (done, mask) = oneshot::channel();
+    lease.submit(move |_, _lease| done.send(allowed_cpus()).unwrap()).unwrap();
+    assert_eq!(mask.await.unwrap(), vec![cpu]);
 }

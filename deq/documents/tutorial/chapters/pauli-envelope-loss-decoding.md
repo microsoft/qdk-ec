@@ -187,9 +187,10 @@ ERROR(0.0) R0          # E0
 ```
 
 `L0` can start with probability `0.1`, and `M0` is its loss-resolving
-measurement. The source envelope and the continuation envelope after `H` both
-project onto the same visible effect, flipping readout `R0`; the pre-measurement
-continuation insertion has that footprint too. They therefore reuse error row
+measurement. `H` on the lost qubit adds no generator; it only changes which
+skipped couplings would be trivial. The source envelope and the
+pre-measurement continuation insertion both project onto the same visible
+effect, flipping readout `R0`. They therefore reuse error row
 `E0`. This is safe footprint deduplication: errors with identical check,
 readout, and output-residual effects are statically indistinguishable to the
 decoder.
@@ -261,6 +262,19 @@ remains on qubit 0, so `M0` is the only loss herald. No partner-only error row i
 needed. Both built-in models are effective gate-level approximations; a
 hardware-backed model should be derived from the device's actual decomposition,
 pulse ordering, and loss-detection timing.
+
+A skipped controlled-Pauli gate is exactly the nominal gate whenever the lost
+operand is the +1 eigenstate of the gate's local Pauli on it: $Z$ for a control
+or either `CZ` operand, $X$ for a `CX` target, and $Y$ for a `CY` target. The
+source generators already make the lost qubit uniformly random, so for each loss
+branch the analyzer tracks the signed Pauli whose +1 eigenstate the lost qubit
+is taken to be. Single-qubit Cliffords on the lost qubit only conjugate that
+Pauli. A later coupling that agrees with it needs no new generator; one that
+does not, including a sign flip, adds a fresh continuation insertion just before
+that coupling. A lost `M` also adds one before the measurement and leaves the
+qubit tracked along $Z$. As a result, a lost ancilla `a` gains only its
+measurement's continuation insertion whether its check is compiled as `CX d a`,
+`H a; CZ d a; H a`, or `H a; CZ^w; H a`.
 
 [Trapped-ion annotation excerpt](../examples/pauli-envelope-loss/02_platform_cz.trapped_ion.annotated.deq#L3-L18)
 <!-- deq-highlight-begin: ../examples/pauli-envelope-loss/02_platform_cz.trapped_ion.annotated.deq#L3-L18 -->
@@ -440,7 +454,7 @@ GADGET Start {
     R 0
     @SIMULATE_ONLY
     LOSS_ERROR(0.1) 0
-    LOSS(0.1) SE0 SE1 CE0 CE1 OUT0.L0  # L0
+    LOSS(0.1) SE0 SE1 OUT0.L0  # L0
     H 0
     OUTPUT Qubit 0
     PROPAGATE OUT0.LZ0 FROM
@@ -570,11 +584,11 @@ GADGET FourCx {
     CX 0 2
     @SIMULATE_ONLY
     LOSS_ERROR(0.1) 0
-    LOSS(0.1) SE2 SE3 L3  # L2
+    LOSS(0.1) SE2 SE3 CE2 CE4 L3  # L2
     CX 0 3
     @SIMULATE_ONLY
     LOSS_ERROR(0.1) 0
-    LOSS(0.1) SE2 SE4 CE4 CE5 L4  # L3
+    LOSS(0.1) SE2 SE4 L4  # L3
     CX 4 0
     @SIMULATE_ONLY
     LOSS_ERROR(0.1) 0
@@ -601,8 +615,14 @@ patterns:
 - `Lk` says the same atom could instead have first disappeared at the next
   candidate site.
 
+The continuation insertions sit where the lost qubit's coupling axis changes:
+`CX 1 0` and `CX 4 0` use it as a target, `CX 0 2` and `CX 0 3` as a control.
+`L2` owns the insertion before `CX 4 0`, so `L0`, `L1`, and `L2` all inherit it.
+`L0` alone owns the one before `CX 0 2`: `L1`'s own source generators already
+randomize the qubit there. Both insertions share footprint `E2`.
+
 For this five-qubit circuit, the offline transpiler projects the generator basis
-into 15 distinct output-residual footprints. That is still a generator basis,
+into 13 distinct output-residual footprints. That is still a generator basis,
 not an enumeration of its exponentially many products. The structured backend
 also retains the child chain and direct herald identities, allowing a loss-aware
 decoder to distinguish causally conflicting starts from independent branches.

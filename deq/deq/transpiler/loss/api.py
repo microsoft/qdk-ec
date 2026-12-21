@@ -199,6 +199,33 @@ class LossAnalysisState(Protocol):
 
         ...
 
+    def conjugate_skip_axis(self, qubit: int, gate_name: str) -> None:
+        """Conjugate the SKIP axis tracked on ``qubit`` by a 1-qubit Clifford.
+
+        A lost qubit's single-qubit gates cannot reach a survivor, so they add
+        no Paulis; they only map the signed Pauli stabilizing the lost qubit,
+        along which later skipped couplings act trivially. ``gate_name`` is a
+        canonical Stim name; every unitary single-qubit Stim gate is supported.
+        """
+
+        ...
+
+    def apply_skip_entangling_axis(
+        self, qubit: int, axis: str, boundary: int
+    ) -> None:
+        """Record a skipped coupling that acts on lost ``qubit`` along ``axis``.
+
+        A skipped controlled-Pauli gate leaves its partner unchanged when the
+        lost qubit is the +1 eigenstate of the gate's local Pauli on that qubit:
+        ``Z`` for a control, ``X`` for a ``CX`` target, ``Y`` for a ``CY``
+        target, and ``Z`` for either ``CZ`` operand. Consecutive couplings that
+        agree with the tracked signed Pauli need no Paulis. Any other coupling
+        inserts Pauli generators on ``qubit`` at ``boundary``, which should
+        precede the coupling. ``axis`` must be ``X``, ``Y``, or ``Z``.
+        """
+
+        ...
+
 
 @runtime_checkable
 class LossModel(Protocol):

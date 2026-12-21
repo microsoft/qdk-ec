@@ -428,6 +428,23 @@ def test_timing_annotations_cannot_be_silently_ignored(source):
         compile_timed(source)
 
 
+TIMING_VALUE = '{"start_ns": "0", "duration_ns": "0"}'
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"PROGRAM Main {{ @METADATA(timing={TIMING_VALUE}) Prepare 0 Read 0 }}",
+        f"PROGRAM Main {{ @METADATA_OVERRIDE(timing={TIMING_VALUE}) Prepare 0 @START(at=1) Read 0 }}",
+        f"PROGRAM Main {{ @METADATA(timing={TIMING_VALUE}) REPEAT 2 {{ Prepare 0 Read 0 }} }}",
+        f"@METADATA(timing={TIMING_VALUE}) PROGRAM Sub {{ Prepare 0 Read 0 }} PROGRAM Main {{ Sub() }}",
+    ],
+)
+def test_user_metadata_cannot_supply_the_simulator_schedule(source):
+    with pytest.raises(ValueError, match="'timing' is reserved for START and DELAY"):
+        compile_timed(source)
+
+
 def test_explicit_zero_subprogram_envelope_is_not_unspecified():
     with pytest.raises(ValueError, match="invocation duration"):
         compile_timed("""
@@ -533,3 +550,100 @@ PROGRAM Main {
     for span in simulators:
         events = {event.name: event.timestamp_unix_ns for event in span.events}
         assert events["process_result"] - events["start_decoding"] >= 80_000_000
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["GADGET Bad { @DELAY(1) R 0 }", "GADGET Bad { REPEAT 2 { @DELAY(1) R 0 } }"],
+)
+def test_gadget_bodies_reject_timing_at_any_depth(source):
+    with pytest.raises(SyntaxError, match="only supported inside PROGRAM blocks"):
+        parse(source)
+
+
+def test_repeat_blocks_cannot_declare_a_duration():
+    with pytest.raises(ValueError, match="REPEAT has no duration"):
+        compile_timed("PROGRAM Main { @START(at=0,duration=0.001) REPEAT 2 { Prepare 0 Read 0 } }")
+
+
+@pytest.mark.parametrize("call", ["Inner()", "Outer()"])
+def test_subprogram_statements_are_bounded_by_the_enclosing_envelope(call):
+    with pytest.raises(ValueError, match="operation exceeds its enclosing invocation duration"):
+        compile_timed(f"""
+PROGRAM Inner {{ @START(at=0.002) Prepare 0 Read 0 }}
+PROGRAM Outer {{ Inner() }}
+PROGRAM Main {{ @START(at=0,duration=0.001) {call} }}
+""")
+
+
+def test_unknown_gadgets_in_subprograms_are_reported():
+    with pytest.raises(ValueError, match="unknown gadget 'Missing'"):
+        compile_timed("PROGRAM Sub { Missing 0 } PROGRAM Main { Sub() }")
+
+
+def test_whole_second_delays_render_exactly():
+    _, _, text = compile_timed("PROGRAM Main { @START(at=1) Prepare 0 Read 0 }")
+    assert [line for line in text.splitlines() if line.startswith("#!delay")] == [
+        "#!delay 1.000000000",
+    ]
+
+
+@pytest.mark.parametrize(
+    "annotation", ["@DELAY(seconds=0.001)", "@DELAY(0.001, 0.002)"],
+)
+def test_delay_takes_exactly_one_positional_duration(annotation):
+    with pytest.raises(ValueError, match="one positional duration"):
+        compile_timed(f"PROGRAM Main {{ {annotation} Prepare 0 Read 0 }}")
+
+
+def test_nanosecond_conversion_limits():
+    from decimal import Decimal
+    from deq.transpiler.program_timing import MAX_TIME_NS
+
+    assert nanoseconds(Decimal("9223372036.854775807")) == MAX_TIME_NS
+    assert nanoseconds(Decimal("1.0e-9")) == 1
+    for seconds in ("9223372036.854775808", "1e10", "1e100"):
+        with pytest.raises(ValueError, match="supported time range|representable"):
+            nanoseconds(Decimal(seconds))
+    for seconds in ("1e10", "1e100"):
+        with pytest.raises(ValueError, match="supported time range"):
+            nanoseconds(Decimal(seconds))
+
+
+def test_simulator_metadata_accepts_the_largest_time():
+    from deq.proto.deq_bin_pb2 import Gadget
+    from deq.transpiler.program_timing import MAX_TIME_NS
+
+    gadget = Gadget(metadata={TIMING_METADATA_KEY: {"start_ns": str(MAX_TIME_NS)}})
+    assert gadget_timing(gadget) == Timing(MAX_TIME_NS)
+    with pytest.raises(ValueError, match="63-bit"):
+        gadget_timing(Gadget(metadata={TIMING_METADATA_KEY: {"start_ns": "0" * 19 + "1"}}))
+
+
+def test_a_correction_with_ready_inputs_does_not_delay_its_successor():
+    library, _, _ = compile_timed("""
+PROGRAM Main {
+    @START(at=0) Prepare 0
+    Prepare 1
+    Read 1
+    CONDITIONAL rec[-1] X0 0
+    Idle 0
+    Read 0
+}
+""")
+    assert {start for start, _ in times(library)} == {0}
+
+
+def test_a_correction_releases_its_successor_only_when_its_input_is_ready():
+    with pytest.raises(ValueError, match="before predecessor"):
+        compile_timed("""
+PROGRAM Main {
+    Prepare 0
+    Prepare 1
+    @START(at=0,duration=0.002) Idle 0
+    @START(at=0,duration=0.001) Read 1
+    CONDITIONAL rec[-1] X0 0
+    @START(at=0.001,duration=0.002) Idle 0
+    @START(at=0.003) Read 0
+}
+""")

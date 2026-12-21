@@ -33,7 +33,7 @@ jobs:
           persist-credentials: false
       
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: ${{ matrix.toolchain }}
 
@@ -132,20 +132,23 @@ jobs:
           cargo test --package deq-runtime --all-features --profile ci-test
 
   # Mutation tests split each workspace's mutants of the PR diff across shards
-  # that run in parallel, so large diffs keep full coverage within the job
-  # time limit. HEAD^1 is the base branch commit this PR merge commit was built
-  # from. A shard without mutants stops after listing them.
-  rust-mutants:
-    name: Rust mutants - shard ${{ matrix.shard }}
+  # that run in parallel. The planning job sizes the matrix at one shard per
+  # MUTANTS_PER_SHARD mutants, so large diffs keep full coverage within the job
+  # time limit and small ones use few runners. HEAD^1 is the base branch commit
+  # this PR merge commit was built from. A shard without mutants stops after
+  # listing them.
+  rust-mutants-plan:
+    name: Plan Rust mutants
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     env:
-      RUSTFLAGS: -C target-cpu=x86-64-v3
-      SHARD: ${{ matrix.shard }}/8
+      # Each mutant takes about three minutes to build and test, plus up to
+      # 33 seconds more when it times out; 50 fit well within six hours.
+      MUTANTS_PER_SHARD: 50
+      MAX_SHARDS: 32
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+      shards: ${{ steps.plan.outputs.shards }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -153,12 +156,54 @@ jobs:
           fetch-depth: 2
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
 
       - name: Install cargo-mutants
         uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-mutants@27.1.0
+
+      - name: Size the shard matrix
+        id: plan
+        shell: bash
+        run: |
+          git diff HEAD^1 HEAD > "$RUNNER_TEMP/workspace.diff"
+          git -C qodec diff --relative HEAD^1 HEAD > "$RUNNER_TEMP/qodec.diff"
+          workspace=$(cargo mutants --workspace --in-diff "$RUNNER_TEMP/workspace.diff" --list | wc -l)
+          qodec=$(cd qodec && cargo mutants --workspace --in-diff "$RUNNER_TEMP/qodec.diff" --list | wc -l)
+          count=$(( (workspace + qodec + MUTANTS_PER_SHARD - 1) / MUTANTS_PER_SHARD ))
+          count=$(( count < 1 ? 1 : count > MAX_SHARDS ? MAX_SHARDS : count ))
+          echo "$workspace workspace and $qodec qodec mutants in $count shards"
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo "shards=[$(seq -s , 0 $(( count - 1 )))]" >> "$GITHUB_OUTPUT"
+
+  rust-mutants:
+    name: Rust mutants - shard ${{ matrix.shard }}
+    needs: rust-mutants-plan
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.rust-mutants-plan.outputs.shards) }}
+    env:
+      RUSTFLAGS: -C target-cpu=x86-64-v3
+      SHARD: ${{ matrix.shard }}/${{ needs.rust-mutants-plan.outputs.count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-mutants@27.1.0
 
@@ -297,7 +342,7 @@ jobs:
         run: git fetch --no-tags --depth=1 origin "$GITHUB_BASE_REF:refs/remotes/origin/$GITHUB_BASE_REF"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
 
@@ -467,7 +512,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
           components: clippy, rustfmt
@@ -539,7 +584,7 @@ jobs:
         run: git fetch --no-tags --depth=1 origin "$GITHUB_BASE_REF:refs/remotes/origin/$GITHUB_BASE_REF"
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           components: clippy, rustfmt, llvm-tools-preview
           toolchain: stable
@@ -637,7 +682,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # v1
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: stable
 
