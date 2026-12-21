@@ -2,6 +2,7 @@
 
 import gzip
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ deq_runtime = pytest.importorskip("deq_runtime")
 
 import deq.cli.sample as sample_cli
 from deq.circuit.parser import parse_file
+from deq.cli.simulate import simulate__timing
 from deq.cli.jit import _annotate_stim_with_detectors, _stim_path_for, jit_compile_program_to_file
 from deq.cli.util import parse_bits
 from deq.transpiler.jit_library_builder import build_jit_library
@@ -21,9 +23,23 @@ from deq.transpiler.jit_library_builder import build_jit_library
 REP_DEQ = Path(__file__).resolve().parents[1] / "circuit" / "repetition_code" / "repetition_code_d3.deq"
 
 
-def compile_program(directory: Path, probability: float) -> tuple[str, stim.Circuit]:
+TIMED_MEMORY = """PROGRAM MemoryExperiment {
+    @START(at=0.001,duration=0.001)
+    PrepareZ 0
+    @START(at=0.002,duration=0.001)
+    FTSyndrome 0
+    @START(at=0.003,duration=0.001)
+    MeasureZ 0
+    ASSERT_EQ rec[-1] 0
+}"""
+
+
+def compile_program(directory: Path, probability: float, *, timed: bool = False) -> tuple[str, stim.Circuit]:
     source = directory / "circuit.deq"
     text = REP_DEQ.read_text().replace("X_ERROR(0.05)", f"X_ERROR({probability})")
+    if timed:
+        untimed_memory = text[text.index("PROGRAM MemoryExperiment {"):]
+        text = text.replace(untimed_memory[: untimed_memory.index("}") + 1], TIMED_MEMORY)
     source.write_text(text)
     merged = parse_file(str(source))
     library = build_jit_library(merged)
@@ -177,3 +193,40 @@ def test_b8_output_of_stim_input_matches_printed_samples(tmp_path: Path) -> None
 def test_sample_rejects_inapplicable_options(files: tuple[str, ...], options: dict, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         sample_cli.sample(*files, **options)
+
+
+def decode_with_simulate_timing(capsys, jit_path: str, samples: Path, decoder: str) -> tuple[int, int]:
+    simulate__timing(jit_path, str(samples), decoder=decoder)
+    printed = capsys.readouterr().out
+    assert printed.count("[stream] shot") == 40
+    shots = re.search(r"Shots:\s+(\d+)", printed)
+    errors = re.search(r"Logical errors:\s+(\d+)", printed)
+    assert shots and errors, printed
+    return int(shots.group(1)), int(errors.group(1))
+
+
+def test_simulate_timing_decodes_every_shot_in_the_file(tmp_path: Path, capsys) -> None:
+    jit_path, _ = compile_program(tmp_path, 0.05, timed=True)
+    samples = tmp_path / "samples.b8"
+    deq_runtime.sample_jit(jit_path, samples, seed=4, shots=40)
+    mwpm_shots, mwpm_errors = decode_with_simulate_timing(capsys, jit_path, samples, "mwpm")
+    naive_shots, naive_errors = decode_with_simulate_timing(capsys, jit_path, samples, "naive")
+    assert mwpm_shots == naive_shots == 40
+    assert mwpm_errors < naive_errors
+    compressed = tmp_path / "samples.b8.gz"
+    compressed.write_bytes(gzip.compress(samples.read_bytes()))
+    assert decode_with_simulate_timing(capsys, jit_path, compressed, "mwpm") == (40, mwpm_errors)
+    with pytest.raises(ValueError, match="holds 40 shots, fewer than the requested 41"):
+        simulate__timing(jit_path, str(samples), shots=41)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"untimed": True, "registration_lead_seconds": 0.1}, "timed delivery"),
+        ({"shots": -1}, "non-negative"),
+    ],
+)
+def test_simulate_timing_rejects_inapplicable_options(options: dict, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        simulate__timing("circuit.deq.jit", **{"samples": "s.b8", **options})

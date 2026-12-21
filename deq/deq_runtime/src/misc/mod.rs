@@ -5,6 +5,7 @@ pub mod deadline;
 pub mod fastrace;
 pub(crate) mod frame_matrix;
 pub mod index;
+pub mod log_histogram;
 #[cfg(feature = "cli")]
 pub mod parser;
 pub mod pauli_frame_symbolic_propagator;
@@ -16,6 +17,7 @@ pub mod program_stream;
 #[cfg(feature = "python")]
 pub mod python;
 pub mod relative_program;
+pub mod sample_stream;
 pub mod sync;
 pub mod topology;
 pub mod union_find;

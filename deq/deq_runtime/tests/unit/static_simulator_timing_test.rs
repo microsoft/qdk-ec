@@ -565,3 +565,71 @@ fn registration_leads_need_strict_timing_and_a_valid_duration() {
     unset.registration_lead_seconds = None;
     assert!(unset.validate_registration_timing().is_ok());
 }
+
+#[test]
+fn replay_schedule_windows_must_be_powers_of_two() {
+    let config = |window: usize| -> StaticSimulatorConfig {
+        serde_json::from_value(serde_json::json!({
+            "samples_filepath": "samples.b8",
+            "strict_timing": true,
+            "schedule_window": window,
+        }))
+        .unwrap()
+    };
+    assert!(config(1 << 28).validate_replay().is_ok());
+    assert_eq!(
+        config(3 << 20).validate_replay(),
+        Err("schedule_window must be a power of two")
+    );
+    let default: StaticSimulatorConfig =
+        serde_json::from_value(serde_json::json!({"samples_filepath": "samples.b8", "strict_timing": true})).unwrap();
+    assert_eq!(default.schedule_window, 1 << 20);
+}
+
+#[test]
+fn replay_settings_need_samples_and_strict_timing() {
+    let validate = |config: serde_json::Value| {
+        serde_json::from_value::<StaticSimulatorConfig>(config)
+            .unwrap()
+            .validate_replay()
+    };
+    let replay = serde_json::json!({"samples_filepath": "samples.b8", "strict_timing": true});
+    let with = |key: &str, value: serde_json::Value| {
+        let mut config = replay.clone();
+        config[key] = value;
+        config
+    };
+    assert_eq!(
+        validate(with("latency_series_readouts", 0.into())),
+        Err("latency_series_readouts must be positive")
+    );
+    assert_eq!(
+        validate(with("filepath", "circuit.stim".into())),
+        Err("set either filepath or samples_filepath, not both")
+    );
+    assert_eq!(
+        validate(with("strict_timing", false.into())),
+        Err("samples_filepath replays at the program's timing and requires strict_timing")
+    );
+    assert_eq!(
+        validate(with("registration_lead_seconds", (-1.0).into())),
+        Err("registration_lead_seconds must be finite and nonnegative")
+    );
+    #[cfg(feature = "python")]
+    assert_eq!(
+        validate(with("python_sampler", serde_json::json!({"sampler": "@b8_sampler"}))),
+        Err("set either python_sampler or samples_filepath, not both")
+    );
+    for (key, value) in [
+        ("warmup_shots", serde_json::json!(1)),
+        ("output", serde_json::json!("summary.json")),
+        ("latency_series", serde_json::json!("series.jsonl")),
+    ] {
+        assert!(validate(with(key, value.clone())).is_ok());
+        assert_eq!(
+            validate(serde_json::json!({"filepath": "circuit.stim", key: value})),
+            Err("warmup_shots, output, and latency_series require samples_filepath")
+        );
+    }
+    assert!(validate(serde_json::json!({"filepath": "circuit.stim"})).is_ok());
+}

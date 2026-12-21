@@ -16,7 +16,9 @@ pub enum SimulatorType {
     /// do not run simulator
     None,
     /// a monolithic simulator that samples from a discrete distribution and run
-    /// the logical error rate and decoding time evaluation
+    /// the logical error rate and decoding time evaluation, or replays offline
+    /// `b8` samples of a static program too large for memory
+    /// (`samples_filepath`)
     Static,
     /// a simulator that uses the JIT controller to execute programs before sampling
     JitStatic,
@@ -143,6 +145,7 @@ pub enum DynSimulator {
 }
 
 impl DynSimulator {
+    /// Run the simulation through `controller`, then signal `shutdown_signal`.
     #[cfg(feature = "cli")]
     pub async fn start(
         self,

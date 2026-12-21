@@ -47,6 +47,17 @@ from deq.transpiler.loss.api import QdkLossConfig
 _SIMULATION_COMPLETE = "Simulation Complete"
 
 
+def _compile_static_binary(jit_path: str, bin_path: str, *, compact: bool) -> None:
+    from deq.compiler.jit_compiler import static_jit_compiler
+    from deq.proto.deq_jit_pb2 import JitLibrary
+
+    with open(jit_path, "rb") as source:
+        library = JitLibrary.FromString(source.read())
+    compiled = static_jit_compiler(library, compact=compact)
+    with open(bin_path, "wb") as output:
+        output.write(compiled.SerializeToString())
+
+
 def _parse_server_output(text: str) -> dict[str, int | float]:
     """Extract statistics from the Rust server's summary output."""
     result: dict[str, int | float] = {}
@@ -151,6 +162,33 @@ class _LerResult:
             else 0.0
         )
 
+    def add_batch(self, batch_result: dict[str, int | float]) -> None:
+        batch_shots = int(batch_result.get("shots", 0))
+        self.shots += batch_shots
+        self.logical_errors += int(batch_result.get("logical_errors", 0))
+        self.failed_shots += int(batch_result.get("failed_shots", 0))
+        self.retries += int(batch_result.get("retries", 0))
+        self.decode_time_total += float(batch_result.get("decode_time_per_shot", 0.0)) * batch_shots
+
+
+def _print_ler_report(result: _LerResult, trace_path: str | None = None) -> None:
+    print("\n=== Simulation Results ===")
+    print(f"  Shots:          {result.shots}")
+    print(f"  Logical errors: {result.logical_errors}")
+    print(f"  Failed shots:   {result.failed_shots}")
+    if result.retries > 0:
+        total = result.retries + result.shots
+        pct = 100.0 * result.retries / max(total, 1)
+        print(f"  Retries:        {result.retries} ({pct:.2f}%)")
+    if result.shots > 0:
+        if result.retained_shots:
+            print(f"  Error rate:     {result.error_rate:.6e}")
+        else:
+            print("  Error rate:     unavailable (no successful shots)")
+        print(f"  Avg decode:     {result.decode_time_total / result.shots:.6e} s/shot")
+    if trace_path is not None:
+        print(f"  Simulator trace: {trace_path}")
+
 
 @arguably.command
 def simulate__ler(
@@ -199,6 +237,11 @@ def simulate__ler(
     registration_lead_seconds: float | None = None,
     #: Maximum wall time per native simulation batch, in seconds.
     timeout: float = DEFAULT_TIMEOUT,
+    #: Sample each batch from the program's JIT error model with the parallel
+    #: ``deq sample --fast-dem`` sampler instead of Stim. Needs a timed PROGRAM
+    #: and the static or jit-static simulator; ``ASSERT_EQ`` values serve as the
+    #: noiseless reference, so they must be correct.
+    fast_dem: bool = False,
 ) -> None:
     """
     Run logical error rate simulation from .deq files.
@@ -256,12 +299,12 @@ def simulate__ler(
     """
     import tempfile
     import shutil
-    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+    from multiprocessing import get_context
     from tqdm import tqdm
 
     from deq.transpiler.jit_library_builder import build_jit_library
     from deq.transpiler.loss import create_loss_model
-    from deq.compiler.jit_compiler import static_jit_compiler
     from deq.cli.jit import compile_program_for_jit, iter_program_stim
     from deq.transpiler.jit_transpiler import flatten_body
     from deq.transpiler.jit_annotate import expand_compose_circuit
@@ -276,6 +319,8 @@ def simulate__ler(
         raise ValueError("timeout must be positive and finite")
     if strict_timing and simulator not in ("static", "jit-static"):
         raise ValueError("timed simulation currently supports static and jit-static")
+    if fast_dem and (simulator not in ("static", "jit-static") or stim is not None):
+        raise ValueError("--fast-dem samples for the static or jit-static simulator without --stim")
     if trace is not None and (jobs != 1 or batch_size < shots):
         raise ValueError("--trace requires --jobs 1 and --batch-size at least --shots")
     if registration_lead_seconds is not None and (
@@ -356,6 +401,7 @@ def simulate__ler(
                 jobs=jobs,
                 loss_model=selected_loss_model,
             )
+        del jit_library.program[:]
 
         # Compile program into JIT instructions
         print("Compiling program...")
@@ -404,7 +450,15 @@ def simulate__ler(
             )
         gtype_to_name = {gt.base.gtype: gt.base.name for gt in jit_library.gadget_types}
         stim_path = os.path.join(out, f"{program}.stim")
-        if stim is not None:
+        assert_path = None
+        if fast_dem:
+            # The sampler needs no circuit; the assertions judge each shot instead.
+            stim_path = ""
+            assert_path = os.path.join(out, f"{program}.rhai")
+            with open(assert_path, "w", encoding="utf-8") as f:
+                f.write(_rhai_assertion_script(assertions, program_def))
+            print(f"  Assertions: {assert_path}")
+        elif stim is not None:
             # User-provided stim file overrides the auto-generated one
             shutil.copy(stim, stim_path)
             print(f"  Stim circuit (override): {stim_path} (from {stim})")
@@ -427,9 +481,12 @@ def simulate__ler(
         if simulator != "jit-static":
             # The block coordinator prepares one decoder per gadget type, so it
             # needs the compact library's deduplicated types.
-            deq_bin = static_jit_compiler(jit_library, compact=coordinator == "block")
-            with open(bin_path, "wb") as f:
-                f.write(deq_bin.SerializeToString())
+            compact = strict_timing or coordinator == "block"
+            # Reclaim the native compiler's allocator arenas before starting sampling.
+            with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as compiler:
+                compiler.submit(
+                    _compile_static_binary, jit_path, bin_path, compact=compact
+                ).result()
             print(f"  Static binary: {bin_path}")
 
         # --- Stage 3: Run deq_runtime ---
@@ -495,6 +552,7 @@ def simulate__ler(
                     trace=trace,
                     registration_lead_seconds=registration_lead_seconds,
                     timeout=timeout,
+                    fast_dem_assertions=assert_path,
                 )
                 futures[fut] = (this_batch, batch_trace_output, batch_id)
                 if next_seed is not None:
@@ -518,14 +576,7 @@ def simulate__ler(
                             f"batch {batch_id} did not produce its simulator trace"
                         )
 
-                    batch_shots = int(batch_result.get("shots", 0))
-                    batch_errors = int(batch_result.get("logical_errors", 0))
-                    result.shots += batch_shots
-                    result.logical_errors += batch_errors
-                    result.failed_shots += int(batch_result.get("failed_shots", 0))
-                    result.retries += int(batch_result.get("retries", 0))
-                    dt = float(batch_result.get("decode_time_per_shot", 0.0))
-                    result.decode_time_total += dt * batch_shots
+                    result.add_batch(batch_result)
 
                     pbar.n = min(result.logical_errors, errors)
                     rate_str = (
@@ -552,26 +603,7 @@ def simulate__ler(
                 result.shots,
             )
 
-        # --- Report ---
-        print("\n=== Simulation Results ===")
-        print(f"  Shots:          {result.shots}")
-        print(f"  Logical errors: {result.logical_errors}")
-        print(f"  Failed shots:   {result.failed_shots}")
-        if result.retries > 0:
-            total = result.retries + result.shots
-            pct = 100.0 * result.retries / max(total, 1)
-            print(f"  Retries:        {result.retries} ({pct:.2f}%)")
-        if result.shots > 0:
-            if result.retained_shots:
-                print(f"  Error rate:     {result.error_rate:.6e}")
-            else:
-                print("  Error rate:     unavailable (no successful shots)")
-            avg_time = (
-                result.decode_time_total / result.shots if result.shots > 0 else 0.0
-            )
-            print(f"  Avg decode:     {avg_time:.6e} s/shot")
-        if merged_trace_path is not None:
-            print(f"  Simulator trace: {merged_trace_path}")
+        _print_ler_report(result, merged_trace_path)
     finally:
         if simulator_trace_output is not None:
             for batch_id in range(next_batch_id):
@@ -607,6 +639,95 @@ def _resolve_jit_loss_config(jit_library, requested_name: str | None):
     return stored_config
 
 
+@arguably.command
+def simulate__timing(
+    jit: str,
+    samples: str,
+    *,
+    shots: int = 0,
+    decoder: str = "mwpm",
+    decoder_config: str | None = None,
+    coordinator: str = "window",
+    coordinator_config: str | None = None,
+    untimed: bool = False,
+    registration_lead_seconds: float | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    debug_dir: str | None = None,
+) -> None:
+    """
+    Decode a fixed set of offline samples in real time and report lateness.
+
+    Unlike ``simulate ler``, which samples as many shots as needed to reach
+    a number of logical errors, this decodes exactly the shots in
+    ``samples``, written beforehand by ``deq sample --fast-dem``. The
+    runtime simulator only replays them: one runtime process streams the
+    program embedded in ``jit`` and the samples from disk, registering
+    gadgets ``--registration-lead-seconds`` early and delivering each at its
+    PROGRAM completion time, so neither has to fit in memory. Each shot
+    reports how late its decoded batches were relative to their scheduled
+    completion. A shot is a logical error when a decoded readout parity
+    differs from its ``ASSERT_EQ`` value stored in the library.
+
+    Example::
+
+        deq sample circuit.deq.jit --fast-dem --b8 samples.b8 --shots 10 --seed 1
+        deq simulate timing circuit.deq.jit samples.b8 \\
+            --registration-lead-seconds 0.14 --decoder-config '{"parallel": 24}'
+
+    Args:
+        jit: .deq.jit library with an embedded, timed program.
+        samples: Stim b8 file (or FIFO) from ``deq sample --fast-dem`` for
+            this library; a ``.gz`` name is decompressed.
+        shots: number of shots to decode; 0 decodes every shot in the file.
+        decoder: decoder to use.
+        decoder_config: JSON decoder configuration.
+        coordinator: coordinator type.
+        coordinator_config: JSON coordinator configuration.
+        untimed: deliver each gadget as soon as it is read instead of at its
+            PROGRAM completion time.
+        registration_lead_seconds: register gadgets this many seconds
+            before their completion.
+        timeout: maximum wall time of the runtime process, in seconds.
+        debug_dir: directory for the runtime log; a temporary one by default.
+    """
+    import tempfile
+
+    if shots < 0:
+        raise ValueError("shots must be non-negative")
+    if registration_lead_seconds is not None and untimed:
+        raise ValueError("registration lead requires timed delivery")
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = debug_dir or temporary
+        os.makedirs(directory, exist_ok=True)
+        log = os.path.join(directory, "runtime_output.txt")
+        if os.path.exists(log):
+            os.remove(log)
+        batch_result = _run_batch(
+            "", "", jit, shots, 0, decoder, decoder_config, coordinator,
+            coordinator_config, None, directory, simulator="jit-static",
+            strict_timing=not untimed,
+            registration_lead_seconds=registration_lead_seconds,
+            timeout=timeout, samples_path=samples,
+        )
+        with open(log, encoding="utf-8") as file:
+            for line in file:
+                if line.startswith("[stream]"):
+                    print(line.rstrip())
+    result = _LerResult()
+    result.add_batch(batch_result)
+    _print_ler_report(result)
+    if result.shots < shots:
+        raise ValueError(f"{samples} holds {result.shots} shots, fewer than the requested {shots}")
+
+
+def _rhai_assertion_script(assertions: list[tuple[list[int], bool, str]], program_def: object) -> str:
+    """The ``ASSERT_EQ`` checks as a standalone Rhai script, as Stim files embed them."""
+    from deq.cli.jit import _render_rhai_assertion_block
+
+    block = _render_rhai_assertion_block(assertions, program_def).splitlines()[1:]
+    return "\n".join(line.removeprefix("# ").removeprefix("#") for line in block) + "\n"
+
+
 def _run_batch(
     bin_path: str,
     stim_path: str,
@@ -628,8 +749,17 @@ def _run_batch(
     strict_timing: bool = False,
     trace: str | None = None,
     registration_lead_seconds: float | None = None,
+    samples_path: str | None = None,
+    fast_dem_assertions: str | None = None,
 ) -> dict[str, int | float]:
-    """Spawn one deq_runtime server process for a batch of shots."""
+    """Spawn one deq_runtime server process for a batch of shots.
+
+    With ``samples_path``, the jit-static simulator streams the program and
+    the samples written by ``deq sample --fast-dem`` instead of sampling ``stim_path``.
+    With ``fast_dem_assertions``, the batch is first sampled from ``jit_path``
+    by the parallel fast-DEM sampler, and the simulator replays those shots,
+    judging them by the assertion script at that path.
+    """
     coordinator_config = _configure_loss_imputation(
         coordinator,
         coordinator_config,
@@ -648,6 +778,25 @@ def _run_batch(
         simulator_config["seed"] = seed
     if simulator_trace_output is not None:
         simulator_config["simulator_trace_output"] = simulator_trace_output
+    fast_dem_samples = None
+    if fast_dem_assertions is not None:
+        import tempfile
+
+        import deq_runtime
+
+        descriptor, fast_dem_samples = tempfile.mkstemp(suffix=".b8", dir=os.path.dirname(jit_path))
+        os.close(descriptor)
+        deq_runtime.sample_jit(jit_path, fast_dem_samples, seed=seed, shots=batch_size)
+        del simulator_config["filepath"]
+        simulator_config["python_sampler"] = {"sampler": "@b8_sampler", "py_config": {"path": fast_dem_samples}}
+        simulator_config["logical_assert_filepath"] = fast_dem_assertions
+        if simulator == "static":
+            simulator_config["program_filepath"] = bin_path
+    if samples_path is not None:
+        if simulator != "jit-static":
+            raise ValueError("streamed samples require the jit-static simulator")
+        del simulator_config["filepath"]
+        simulator_config["samples_filepath"] = samples_path
     if simulator == "jit-static":
         simulator_config["jit_library_filepath"] = jit_path
         controller_name = "jit"
@@ -700,13 +849,17 @@ def _run_batch(
     runtime_env = os.environ.copy()
     runtime_env.setdefault("TOKIO_WORKER_THREADS", str(DEFAULT_TOKIO_WORKER_THREADS))
     runtime_env.setdefault("RAYON_NUM_THREADS", str(DEFAULT_RAYON_NUM_THREADS))
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        env=runtime_env,
-    )
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=runtime_env,
+        )
+    finally:
+        if fast_dem_samples is not None:
+            os.remove(fast_dem_samples)
     combined = proc.stdout + proc.stderr
 
     if debug_dir is not None:

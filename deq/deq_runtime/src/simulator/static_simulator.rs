@@ -13,12 +13,36 @@ use structdoc::StructDoc;
 #[cfg(feature = "cli")]
 use tokio::sync::oneshot::Sender;
 
+/// Readout latency over time while replaying samples (`latency_series`).
+#[cfg(feature = "cli")]
+mod latency_series;
+/// Replaying offline samples of a static program too large for memory (`samples_filepath`).
+#[cfg(feature = "cli")]
+mod replay;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "cli", derive(StructDoc))]
 #[serde(deny_unknown_fields)]
 pub struct StaticSimulatorConfig {
-    /// the filepath to a Stim circuit file
+    /// the filepath to a Stim circuit file; unused with `samples_filepath`
+    #[serde(default)]
     pub filepath: String,
+    /// Stim `b8` measurements of consecutive shots (a file or FIFO; a `.gz`
+    /// name is decompressed), for example from `deq sample --fast-dem --b8`.
+    /// When set, the shots are replayed instead of sampled, streaming the
+    /// program through the local static controller, and logical errors are
+    /// judged by the program's `ASSERT_EQ` metadata; requires `strict_timing`.
+    #[serde(default)]
+    pub samples_filepath: Option<String>,
+    /// Python sampling from typed PROGRAM metadata instead of a Stim file.
+    #[cfg(feature = "python")]
+    #[serde(default)]
+    pub python_sampler: Option<super::python_sampler::PythonSamplerConfig>,
+    /// Timed static library (`.deq.bin`) supplying the measurement count and
+    /// schedule: required by the Python sampler, and replayed with
+    /// `samples_filepath` instead of the static controller's `filepath`.
+    #[serde(default)]
+    pub program_filepath: Option<String>,
     /// In strict timing, execute each gadget this many seconds before its
     /// scheduled completion, as the JIT simulator's option of the same name
     /// registers it; unset or 0 executes it with its measurements. Needs the
@@ -26,9 +50,52 @@ pub struct StaticSimulatorConfig {
     /// about two blocks ahead, such as 0.14 for d=7 rounds of 10 ms.
     #[serde(default)]
     pub registration_lead_seconds: Option<f64>,
+    /// With `samples_filepath`, leading shots excluded from the aggregate latency.
+    #[serde(default)]
+    pub warmup_shots: usize,
+    /// With `samples_filepath`, CPUs of the replay threads: `"inherit"` or a
+    /// CPU list, on which the readout thread spins. With three or more CPUs,
+    /// the delivery and readout threads, which the measured latency depends
+    /// on, each get one of their own and spin there, and the program and
+    /// sample readers share the rest.
+    #[serde(default = "default_cpus")]
+    pub cpus: String,
+    /// With `samples_filepath`, file receiving the aggregate JSON summary,
+    /// whose latency distributions record their statistics and every nonempty
+    /// bucket as `[smallest_ns, largest_ns, count]`; each bucket spans at most
+    /// 6.25% of its latencies.
+    #[serde(default)]
+    pub output: Option<String>,
+    /// With `samples_filepath`, file receiving the `from_latest_input` latency
+    /// distribution of every `latency_series_readouts` consecutive readouts as
+    /// a JSON line, as in `output`, with its shot, the shot's readouts so far,
+    /// and the time since the shot began.
+    #[serde(default)]
+    pub latency_series: Option<String>,
+    /// Readouts summarized by each `latency_series` line.
+    #[serde(default = "default_latency_series_readouts")]
+    pub latency_series_readouts: u64,
+    /// With `samples_filepath`, recent gadgets whose completion times are kept
+    /// (a power of two), to time each readout from the latest input it depended
+    /// on: a shot fails once the coordinator falls this many gadgets behind.
+    /// Each costs 8 bytes, allocated up front.
+    #[serde(default = "default_schedule_window")]
+    pub schedule_window: usize,
     /// common simulation configuration
     #[serde(flatten)]
     pub common: CommonSimulatorConfig,
+}
+
+fn default_cpus() -> String {
+    "inherit".into()
+}
+
+fn default_latency_series_readouts() -> u64 {
+    1_000_000
+}
+
+fn default_schedule_window() -> usize {
+    1 << 20
 }
 
 impl StaticSimulatorConfig {
@@ -41,6 +108,35 @@ impl StaticSimulatorConfig {
             if std::time::Duration::try_from_secs_f64(lead).is_err() {
                 return Err("registration_lead_seconds must be finite and nonnegative");
             }
+        }
+        Ok(())
+    }
+
+    /// Check the registration lead, that replay settings come with
+    /// `samples_filepath`, and that replay settings are consistent.
+    fn validate_replay(&self) -> Result<(), &'static str> {
+        self.validate_registration_timing()?;
+        if self.latency_series_readouts == 0 {
+            return Err("latency_series_readouts must be positive");
+        }
+        if !self.schedule_window.is_power_of_two() {
+            return Err("schedule_window must be a power of two");
+        }
+        if self.samples_filepath.is_none() {
+            if self.output.is_some() || self.warmup_shots != 0 || self.latency_series.is_some() {
+                return Err("warmup_shots, output, and latency_series require samples_filepath");
+            }
+            return Ok(());
+        }
+        if !self.filepath.is_empty() {
+            return Err("set either filepath or samples_filepath, not both");
+        }
+        #[cfg(feature = "python")]
+        if self.python_sampler.is_some() {
+            return Err("set either python_sampler or samples_filepath, not both");
+        }
+        if !self.common.strict_timing {
+            return Err("samples_filepath replays at the program's timing and requires strict_timing");
         }
         Ok(())
     }
@@ -59,12 +155,60 @@ pub struct StaticSimulator {
 impl StaticSimulator {
     pub fn new(config: serde_json::Value) -> Self {
         let config: StaticSimulatorConfig = serde_json::from_value(config).unwrap();
-        config
-            .validate_registration_timing()
-            .expect("invalid static registration timing");
+        config.validate_replay().expect("invalid static sample replay");
         let seed: u64 = config.common.seed.unwrap_or_else(|| rand::rng().next_u64());
-        let (sampler, delay_schedule, embedded_rhai_script) =
-            load_stim_circuit(&config.filepath, seed, config.common.skip_shots, config.common.strict_timing);
+        if config.samples_filepath.is_some() {
+            return Self {
+                config,
+                rng: DeterministicRng::seed_from_u64(seed),
+                sampler: Box::new(crate::simulator::common::StreamedSamples),
+                delay_schedule: vec![],
+                embedded_rhai_script: None,
+            };
+        }
+        #[cfg(feature = "python")]
+        let python_sampling = config.python_sampler.as_ref().map(|sampler| {
+            assert!(
+                config.filepath.is_empty(),
+                "Python PROGRAM sampling cannot also specify a Stim filepath"
+            );
+            assert!(
+                config.common.logical_assert_filepath.is_some(),
+                "Python PROGRAM sampling requires logical assertions"
+            );
+            let path = config
+                .program_filepath
+                .as_ref()
+                .expect("Python PROGRAM sampling requires program_filepath");
+            let data = std::fs::read(path).expect("failed to read the sampling program");
+            let library: crate::bin::Library = prost::Message::decode(data.as_slice()).expect("invalid sampling program");
+            let timing = super::program_timing::validate_static(&library)
+                .expect("invalid sampling program timing")
+                .expect("Python PROGRAM sampling requires typed timing metadata");
+            super::python_sampler::from_timed_program(sampler, seed, config.common.skip_shots, timing)
+        });
+        #[cfg(feature = "python")]
+        assert!(
+            config.python_sampler.is_some() || config.program_filepath.is_none(),
+            "program_filepath requires python_sampler or samples_filepath"
+        );
+        #[cfg(not(feature = "python"))]
+        assert!(
+            config.program_filepath.is_none(),
+            "program_filepath requires samples_filepath"
+        );
+        #[cfg(not(feature = "python"))]
+        let python_sampling = None;
+        #[cfg_attr(
+            not(feature = "python"),
+            allow(
+                clippy::unnecessary_literal_unwrap,
+                reason = "only Python sampling replaces the Stim circuit"
+            )
+        )]
+        let (sampler, delay_schedule, embedded_rhai_script) = python_sampling.unwrap_or_else(|| {
+            load_stim_circuit(&config.filepath, seed, config.common.skip_shots, config.common.strict_timing)
+        });
         Self {
             config,
             rng: DeterministicRng::seed_from_u64(seed),
@@ -80,17 +224,49 @@ impl StaticSimulator {
     /// timed batches through their gadget boundaries.
     ///
     /// # Panics
-    /// Panics if the static controller cannot be reached.
+    /// Panics if the static controller cannot be reached, or for Python
+    /// PROGRAM sampling without the local controller.
     #[cfg(feature = "cli")]
     pub async fn start(
         mut self,
         controller: crate::controller::ControllerClient,
         shutdown: Sender<()>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        if let Some(samples) = &self.config.samples_filepath {
+            let config = &self.config;
+            let replay = replay::ReplayConfig {
+                program: config.program_filepath.as_ref().map(std::path::PathBuf::from),
+                samples: samples.into(),
+                shots: config.common.shots,
+                errors: config.common.errors,
+                warmup_shots: config.warmup_shots,
+                lead: config
+                    .registration_lead_seconds
+                    .map_or(Ok(Duration::ZERO), super::program_timing::duration)
+                    .expect("invalid registration lead"),
+                cpus: match config.cpus.as_str() {
+                    "inherit" => None,
+                    list => Some(crate::misc::topology::parse_cpus(list).expect("invalid replay CPU list")),
+                },
+                output: config.output.as_ref().map(std::path::PathBuf::from),
+                latency_series: config
+                    .latency_series
+                    .as_ref()
+                    .map(|path| (std::path::PathBuf::from(path), config.latency_series_readouts)),
+                schedule_window: config.schedule_window,
+            };
+            replay::run(replay, controller, shutdown).await;
+            return Ok(());
+        }
         let client = controller
             .static_controller()
             .await
             .expect("cannot reach the static controller");
+        #[cfg(feature = "python")]
+        assert!(
+            self.config.python_sampler.is_none() || client.local().is_some(),
+            "Python PROGRAM sampling requires the local static controller"
+        );
         let rhai_engine = crate::simulator::rhai_assert::RhaiAssertEngine::build(
             &self.config.filepath,
             self.embedded_rhai_script.as_deref(),
@@ -310,10 +486,19 @@ impl DecoderClient for StaticDecoderClient {
             let batch = &self.schedule[index];
             let end = batch.cumulative_count;
             let boundary = batch.completed_gadgets;
+            let mut delivery = crate::decoder::worker_trace::WorkerTrace::root(
+                "input_delivery",
+                crate::misc::fastrace::system_diagnostics_enabled(),
+            );
+            delivery.property("scheduled_offset_ns", || batch.completion.as_nanos().to_string());
+            delivery.property("completed_gadgets", || format!("{boundary:?}"));
+            delivery.property("measurement_count", || (previous..end).len().to_string());
             timer
                 .wait_until(origin.checked_add(batch.completion).ok_or("completion deadline overflow")?)
                 .await?;
+            delivery.event("timer_ready");
             readouts = self.deliver(sample, previous, end, boundary).await?;
+            delivery.event("submitted");
             previous = end;
         }
         self.last_latency_secs = origin.elapsed().saturating_sub(previous_completion).as_secs_f64();

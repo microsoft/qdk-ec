@@ -71,7 +71,8 @@ pub struct ServerConfigs {
         help = simulator::SimulatorType::config_help()
     )]
     pub simulator_config: serde_json::Value,
-    /// Reach the controller through gRPC rather than using in-process calls.
+    /// Let the simulator reach the controller through its gRPC service instead
+    /// of in process; timed boundaries and streamed readouts then are unavailable
     #[clap(long, default_value_t = false)]
     pub simulator_use_remote_client: bool,
     #[clap(long)]

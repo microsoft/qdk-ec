@@ -3,11 +3,13 @@
 A logical-error-rate simulation asks whether the decoder is *correct*. A speed
 evaluation also asks whether its answers arrive *in time*: the hardware produces
 measurements at a fixed pace, and the program cannot continue past a logical
-readout until it is decoded. Answering that needs two things:
+readout until it is decoded. Answering that needs three things:
 
 1. a **schedule** saying when each gadget runs (`@START` and `@DELAY`);
 2. a simulator that **delivers measurements on that schedule** and times the
-   readouts (`--strict-timing`).
+   readouts (`--strict-timing`);
+3. for very long programs, **samples that do not require simulating the whole
+   circuit** (`deq sample --fast-dem`).
 
 This chapter takes them in turn.
 
@@ -82,3 +84,47 @@ about each gadget that long before its measurements arrive, as a controller that
 knows its program would, so it can prepare its windows in advance. Add
 `--trace timing.pb` to record every readout's latency. Without
 `--strict-timing`, the program is decoded as fast as possible.
+
+## Sampling programs too large for Stim
+
+`deq simulate ler` samples with Stim, which first simulates the whole circuit to
+find a noiseless reference. Beyond a few thousand logical gates, that no longer
+fits in time or memory. `deq sample --fast-dem` samples directly from the
+`.deq.jit` program instead:
+
+```sh
+deq transpile timed.deq --out timed.deq.jit --program Timed
+deq sample timed.deq.jit --fast-dem --b8 samples.b8 --shots 20 --seed 1
+deq simulate timing timed.deq.jit samples.b8 --registration-lead-seconds 0.002
+```
+
+The sampler reads the program one gadget at a time and writes its measurements
+as soon as they are known, so its memory does not grow with the program's
+length. It samples gadgets on every CPU as soon as their inputs are ready
+(`--jobs` sets the number of threads); each gadget draws from its own random
+stream, so the samples of a seed do not depend on the thread count. For each
+gadget, it:
+
+- samples which of the gadget's errors occur. Errors linked by the `co` metadata
+  are alternatives of one fault, and the rest are independent;
+- picks each logical readout: the value an `ASSERT_EQ` fixes, or a random bit;
+- solves for measurement values that flip exactly the sampled checks and
+  produce those readouts, choosing every remaining free bit at random.
+
+> **Limitation: the noiseless reference comes from the `ASSERT_EQ` statements,
+> not from a simulation.** A wrong assertion produces samples that no circuit
+> can produce, and the decoder then reports logical errors that do not exist.
+> Check the assertions of a small instance with `deq simulate ler` first.
+> Loss models are ignored.
+
+The output is Stim's `b8` format, gzip-compressed if its name ends in `.gz`.
+Random free bits make samples incompressible; `--fixed-gauge` sets them to 0
+without changing the detection events or logical outcomes, and shrinks a
+10-million-CNOT shot from 40 GB to 1.5 GB. The sampler is also available as
+`deq_runtime.sample_jit` in Python and `deq-runtime-cli sample-jit`.
+
+`deq simulate ler --fast-dem` samples each batch this way instead of with Stim,
+which makes timed runs of wide programs practical. `deq simulate timing`
+streams the program and samples (a file or a FIFO) into
+the decoder on the program's schedule, or as fast as possible with `--untimed`,
+and reports how late each shot's readouts were.
