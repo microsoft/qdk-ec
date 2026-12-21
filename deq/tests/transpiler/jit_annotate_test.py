@@ -37,6 +37,23 @@ PROGRAM Main {
     assert repeated == original
 
 
+def test_annotation_preserves_program_correction_decorators():
+    source = parse("""
+PROGRAM Main {
+    REPEAT 2 {
+        @CUSTOM(label="virtual")
+        VIRTUAL X0 0
+        @CUSTOM(label="conditional")
+        CONDITIONAL rec[-1] X0 0
+    }
+}
+""")
+    annotated = parse(annotate(source))
+    original = source.definitions[0].body[0].body
+    repeated = annotated.definitions[0].body[0].body
+    assert repeated == original
+
+
 def test_noisy_measurement_feedback_matches_explicit_pauli_fault() -> None:
     source = parse_file(str(REPO_ROOT / "tests/circuit/fixtures/measurement_feedback.deq"))
     annotated = annotate(source)

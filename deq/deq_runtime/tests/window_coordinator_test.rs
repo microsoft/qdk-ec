@@ -1276,6 +1276,10 @@ async fn reset_waits_for_in_flight_window_decode() {
         }
         tokio::task::yield_now().await;
     }
+    let cancellation = coord.cancellation.read().await.clone();
+    tokio::time::timeout(DEADLOCK_WATCHDOG, cancellation.cancelled())
+        .await
+        .expect("reset must cancel the old execution epoch");
     assert!(!resetting.is_finished());
 
     let execute_error = Coordinator::execute(coord.as_ref(), Request::new(bin::Instruction::default()))

@@ -95,9 +95,10 @@ def check_outputs(library, compiled):
     assert annotations(gadgets[-1])["tools_instance"] is None
 
 
-def test_metadata_survives_nested_calls_repeats_and_composition():
+@pytest.mark.parametrize("compact", [False, True])
+def test_metadata_survives_nested_calls_repeats_and_composition(compact):
     artifacts = transpile_program(parse(SOURCE), "Main")
-    check_outputs(artifacts.library, static_jit_compiler(artifacts.library))
+    check_outputs(artifacts.library, static_jit_compiler(artifacts.library, compact=compact))
 
 
 def test_override_decorator_is_supported_on_all_metadata_targets():
@@ -371,7 +372,8 @@ GADGET G {
     with pytest.raises(ValueError, match="annotated CHECK was transformed or removed"):
         build_jit_library(source, jobs=1, loss_model=NoLossModel())
 
-def test_static_export_preserves_distinct_error_annotations():
+@pytest.mark.parametrize("compact,error_model_types", [(False, 4), (True, 2)])
+def test_static_export_preserves_distinct_error_annotations(compact, error_model_types):
     artifacts = transpile_program(parse('''
 @CHECKS("manual", verify=0)
 GADGET A { R 0 M 0 CHECK M0 @METADATA(label="a") ERROR(0.1) C0 }
@@ -379,8 +381,8 @@ GADGET A { R 0 M 0 CHECK M0 @METADATA(label="a") ERROR(0.1) C0 }
 GADGET B { R 0 M 0 CHECK M0 @METADATA(label="b") ERROR(0.1) C0 }
 PROGRAM Main { REPEAT 2 { A() B() } }
 '''), "Main")
-    compiled = static_jit_compiler(artifacts.library)
-    assert len(compiled.error_model_types) == 4
+    compiled = static_jit_compiler(artifacts.library, compact=compact)
+    assert len(compiled.error_model_types) == error_model_types
     labels = {model.etype: annotations(model.errors[0])["label"] for model in compiled.error_model_types}
     assert [
         labels[item.error_model.etype] for item in compiled.program

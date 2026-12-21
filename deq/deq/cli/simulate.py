@@ -336,6 +336,11 @@ def simulate__ler(
                 "gap decoder configuration must not contain 'parallel'; "
                 "set the shared thread pool size in --decoder-config"
             )
+        if "pools" in gap_config:
+            raise ValueError(
+                "gap decoder configuration must not contain 'pools'; "
+                "configure shared pools in --decoder-config"
+            )
     simulation_loss_config = (
         QdkLossConfig.from_json(simulation_loss_model)
         if simulation_loss_model is not None
@@ -724,7 +729,7 @@ def _rhai_assertion_script(assertions: list[tuple[list[int], bool, str]], progra
     """The ``ASSERT_EQ`` checks as a standalone Rhai script, as Stim files embed them."""
     from deq.cli.jit import _render_rhai_assertion_block
 
-    block = _render_rhai_assertion_block(assertions, program_def).splitlines()[1:]
+    block = _render_rhai_assertion_block(assertions, program_def, include_measurements=False).splitlines()[1:]
     return "\n".join(line.removeprefix("# ").removeprefix("#") for line in block) + "\n"
 
 
