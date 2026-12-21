@@ -306,8 +306,25 @@ def start_annotation(start_ns: int, duration_ns: int = 0) -> str:
 
 
 NOISE_MODELS = ("circuit", "measurement")
-CIRCUITS = ("brickwall", "ladder")
-PROGRAM_NAMES = {"brickwall": "Brickwall", "ladder": "Ladder"}
+CIRCUITS = ("brickwall", "ladder", "random")
+PROGRAM_NAMES = {"brickwall": "Brickwall", "ladder": "Ladder", "random": "Random"}
+
+
+@dataclass(frozen=True)
+class RandomLayers:
+    """How ``random_program`` draws its layers.
+
+    The layers repeat with a period of ``period`` layers, each drawn from its
+    own random stream, so that ``generate_large_jit.py`` can extend a compiled
+    template to any depth. ``pair_probability`` is the chance that a wire
+    starts an MZZ or MXX merge with its right neighbour; an unpaired wire is
+    measured and prepared again with ``reset_probability``, and otherwise idles
+    for a block.
+    """
+
+    period: int = 1000
+    pair_probability: float = 0.8
+    reset_probability: float = 0.1
 
 
 def surgery_library(
@@ -320,10 +337,11 @@ def surgery_library(
     ``noise="circuit"`` applies ``probability`` to resets, gates, idles, and
     measurements; ``noise="measurement"`` keeps only measurement flips.
     ``circuit="ladder"`` adds ``RX1_MZZ`` and ``MXX_MZ0``, which prepare and
-    measure the CNOT ancilla inside the merges, and a two-block ``CNOT``.
+    measure the CNOT ancilla inside the merges, and a two-block ``CNOT``;
+    ``circuit="random"`` adds neither, and no ``CNOT``.
 
-    ``feedforward=False`` (ladder only) drops the CNOT's classical feedforward,
-    its ``CONDITIONAL`` Pauli corrections. With them, each XX readout of a
+    ``feedforward=False`` (ladder and random only) drops the classical
+    feedforward, the ``CONDITIONAL`` Pauli corrections of the CNOT and merges. With them, each XX readout of a
     ladder layer waits for the next CNOT's XX readout, whose correction it
     reads, so one slow readout stalls every CNOT before it along the ladder.
     Every correction is a Pauli and the circuit is Clifford, so a client can
@@ -333,8 +351,8 @@ def surgery_library(
     correction of a T gate by teleportation, changes later operations and must
     be applied in the middle of the circuit.
     """
-    if not feedforward and circuit != "ladder":
-        raise ValueError("only the ladder circuit can drop its feedforward")
+    if not feedforward and circuit == "brickwall":
+        raise ValueError("only the ladder and random circuits can drop their feedforward")
     if distance < 3 or distance % 2 != 1:
         raise ValueError("distance must be odd and at least 3")
     if not 0 <= probability < 0.5:
@@ -518,7 +536,7 @@ def surgery_library(
                     f"{code_name}Begin 0 1",
                     *([f"{code_name}Round 0"] * (distance - 1)),
                     f"{code_name}End 0 1",
-                    f"CONDITIONAL rec[-1] {correcting_pauli}0 1",
+                    *([f"CONDITIONAL rec[-1] {correcting_pauli}0 1"] if feedforward else []),
                 ],
                 2,
                 2,
@@ -588,6 +606,8 @@ def surgery_library(
 
     block_ns = block_duration_ns(distance, block_seconds)
     round_ns = block_ns // distance
+    if circuit == "random":
+        return "\n\n".join(parts) + "\n"
     if circuit == "ladder":
         corrections = (
             """
@@ -766,6 +786,68 @@ def ladder_program(
     return "PROGRAM Ladder {\n" + "\n".join(body) + "\n}\n"
 
 
+def random_program(
+    width: int, layers: int, basis: str, seed: int, wire_stride: int = 1,
+    *, distance: int = 7, block_seconds: float | None = None, random_layers: RandomLayers = RandomLayers(),
+) -> str:
+    """Write ``layers`` random one-block layers of MZZ and MXX merges on ``width`` wires without ancillas.
+
+    Every wire is prepared in ``Prepare{basis}0`` and finally measured in
+    ``basis``. Each layer scans the wires from left to right: a wire starts a
+    merge of a random basis with its right neighbour with probability
+    ``pair_probability``; an unpaired wire is otherwise measured in a random
+    basis for one round and prepared again in that basis in the rest of the
+    block with probability ``reset_probability``, or idles for a block. Layer
+    ``i`` draws from the random stream ``(seed, i % period)``, so the layers
+    repeat with a period of ``period``.
+
+    The ``ASSERT_EQ`` values are those of the branch in which every random
+    outcome is 0, the branch that ``sample-jit --fixed-gauge`` samples: there,
+    every stabilizer the measurements fix has sign +1, so a final readout that
+    the circuit determines is 0. A layer's gadgets are emitted alternately from
+    left to right, every other slot first, so that a block-coordinator window
+    waits for at most the windows of its two neighbours (see ``ladder_program``).
+    """
+    if width < 1 or layers < 1 or basis not in ("X", "Z") or wire_stride < 1 or random_layers.period < 1:
+        raise ValueError("require width >= 1, layers >= 1, basis X or Z, wire_stride >= 1, and period >= 1")
+    block_ns = block_duration_ns(distance, block_seconds)
+    round_ns = block_ns // distance
+    body = [
+        f"    {start_annotation(0, block_ns)}\n    Prepare{basis}0 {wire * wire_stride}" for wire in range(width)
+    ]
+    for layer in range(layers):
+        rng = random.Random(f"{seed}:{layer % random_layers.period}")
+        start = (layer + 1) * block_ns
+        slots = []
+        wire = 0
+        while wire < width:
+            if wire + 1 < width and rng.random() < random_layers.pair_probability:
+                merge = rng.choice("XZ")
+                slots.append([
+                    f"    {start_annotation(start, block_ns)}\n"
+                    f"    M{merge}{merge} {wire * wire_stride} {(wire + 1) * wire_stride}"
+                ])
+                wire += 2
+                continue
+            if rng.random() < random_layers.reset_probability:
+                reset_basis = rng.choice("XZ")
+                slots.append([
+                    f"    {start_annotation(start, round_ns)}\n    Measure{reset_basis} {wire * wire_stride}",
+                    f"    {start_annotation(start + round_ns, block_ns - round_ns)}\n"
+                    f"    Prepare{reset_basis}0 {wire * wire_stride}",
+                ])
+            else:
+                slots.append([f"    {start_annotation(start, block_ns)}\n    Syndrome {wire * wire_stride}"])
+            wire += 1
+        body.extend(statement for slot in [*slots[0::2], *slots[1::2]] for statement in slot)
+    final_start = (layers + 1) * block_ns
+    body.extend(
+        f"    {start_annotation(final_start, round_ns)}\n    Measure{basis} {wire * wire_stride}" for wire in range(width)
+    )
+    body.extend(f"    ASSERT_EQ rec[-{width - wire}] 0" for wire in range(width))
+    return "PROGRAM Random {\n" + "\n".join(body) + "\n}\n"
+
+
 def circuit_source(
     distance: int,
     probability: float,
@@ -780,8 +862,10 @@ def circuit_source(
     noise: str = "circuit",
     circuit: str = "brickwall",
     feedforward: bool = True,
+    random_layers: RandomLayers = RandomLayers(),
 ) -> str:
-    program = ladder_program if circuit == "ladder" else brickwall_program
+    program = {"ladder": ladder_program, "brickwall": brickwall_program, "random": random_program}[circuit]
+    options = {"ladder": {"feedforward": feedforward}, "random": {"random_layers": random_layers}}.get(circuit, {})
     return (
         surgery_library(
             distance, probability, block_seconds, use_3aux=use_3aux, noise=noise,
@@ -790,8 +874,7 @@ def circuit_source(
         + "\n"
         + program(
             width, layers, basis, seed, wire_stride, distance=distance,
-            block_seconds=block_seconds,
-            **({"feedforward": feedforward} if circuit == "ladder" else {}),
+            block_seconds=block_seconds, **options,
         )
     )
 
@@ -818,6 +901,7 @@ def compile_case(
     noise: str = "circuit",
     circuit: str = "brickwall",
     feedforward: bool = True,
+    random_layers: RandomLayers = RandomLayers(),
 ) -> dict:
     directory.mkdir(parents=True, exist_ok=True)
     if not export_physical and (directory / "circuit.stim").exists():
@@ -828,6 +912,7 @@ def compile_case(
     source = circuit_source(
         distance, probability, width, layers, basis, seed, block_seconds=block_seconds,
         use_3aux=use_3aux, noise=noise, circuit=circuit, feedforward=feedforward,
+        random_layers=random_layers,
     )
     program_name = PROGRAM_NAMES[circuit]
     _write_case_artifact(directory / "circuit.deq", source.encode(), max_file_bytes)
@@ -899,7 +984,8 @@ def compile_case(
         "seed": seed,
         "circuit": circuit,
         "feedforward": feedforward,
-        "blocks_per_layer": 2 if circuit == "ladder" else 3,
+        **({"random_layers": vars(random_layers)} if circuit == "random" else {}),
+        "blocks_per_layer": {"ladder": 2, "brickwall": 3, "random": 1}[circuit],
         "block_ns": block_ns,
         "ancilla_preparation_rounds": 0 if circuit == "ladder" else 1,
         "epochs": epochs,
@@ -922,6 +1008,10 @@ def compile_case(
         "input_kind": "physical_stim_sampling" if export_physical else "metadata_only",
         "cnot_count": sum(
             by_type[instruction.gadget.gtype].name in ("MZZ", "RX1_MZZ")
+            for instruction, _ in compiled
+        ) if circuit != "random" else 0,
+        "merge_count": sum(
+            by_type[instruction.gadget.gtype].name in ("MZZ", "MXX", "RX1_MZZ", "MXX_MZ0")
             for instruction, _ in compiled
         ),
     }

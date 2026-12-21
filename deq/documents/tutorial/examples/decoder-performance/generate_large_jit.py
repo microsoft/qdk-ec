@@ -1,16 +1,18 @@
-"""Extend a compiled CNOT-ladder ``.deq.jit`` to many layers without recompiling.
+"""Extend a compiled CNOT-ladder or random ``.deq.jit`` to many layers without recompiling.
 
 Compiling a PROGRAM in Python costs memory and time per gadget, which rules out
 programs with hundreds of millions of gadgets. Every ladder layer is the same,
 and the timed compiler orders gadgets by completion time, so its compiled
-program repeats with a period of one layer (``2 * block_ns``).
+program repeats with a period of one layer (``2 * block_ns``). The random
+circuit (``--circuit random``, see ``lattice_surgery.random_program``) repeats
+with a period of ``--period-layers`` one-block layers instead.
 This tool compiles a small template, splits its program by completion time
 into a prefix, one period, and a suffix, and writes the prefix, ``copies``
 shifted periods, and the shifted suffix. Gadget IDs, connectors, remote
 conditional-correction sources, timing, and assertion readouts are remapped,
 and the asserted final bits are recomputed for the new depth. The result is
-the program that compiling ``TEMPLATE_LAYERS + copies - 1`` layers would
-produce; the tests check this equality on small widths.
+the program that compiling ``template_layers(period) + (copies - 1) * period``
+layers would produce; the tests check this equality on small widths.
 
 The output is streamed: copies are encoded in worker processes and appended
 in order, so memory does not grow with the program length. By default each
@@ -42,12 +44,13 @@ sys.path.insert(0, str(HERE.parent / "jit-basics"))
 import deq.proto.deq_bin_pb2 as bin_pb
 import deq.proto.deq_jit_pb2 as jit_pb
 from deq.transpiler.program_timing import gadget_timing
-from lattice_surgery import NOISE_MODELS, compile_case
+from lattice_surgery import NOISE_MODELS, RandomLayers, compile_case
 
 TEMPLATE_LAYERS = 8
 PERIOD_LAYERS = 1
 CUT_LAYERS = 3
-BLOCKS_PER_LAYER = 2
+SUFFIX_LAYERS = TEMPLATE_LAYERS - CUT_LAYERS - PERIOD_LAYERS
+MERGES = ("MZZ", "MXX", "RX1_MZZ", "MXX_MZ0")
 PROGRAM_FIELD_KEY = b"\x2a"
 STATIC_PROGRAM_FIELD_KEY = b"\x32"
 EXTERNAL_CHECK_MODEL = 2**64 - 3
@@ -73,6 +76,11 @@ def _entry(instruction: jit_pb.JitInstruction) -> bytes:
 def _static_entry(instruction: bin_pb.Instruction) -> bytes:
     payload = instruction.SerializeToString()
     return STATIC_PROGRAM_FIELD_KEY + _varint(len(payload)) + payload
+
+
+def template_layers(period_layers: int = PERIOD_LAYERS) -> int:
+    """Layers of the template of a program repeating every ``period_layers`` layers."""
+    return CUT_LAYERS + period_layers + SUFFIX_LAYERS
 
 
 def final_bits(width: int, layers: int, basis: str, seed: int) -> list[int]:
@@ -102,6 +110,7 @@ class Template:
     period_readouts: int
     readout_start: list[int]
     final_wire: dict[int, int]
+    period_layers: int
 
     @property
     def period(self) -> int:
@@ -139,11 +148,13 @@ class Template:
 def load_template(directory: Path) -> Template:
     library = jit_pb.JitLibrary.FromString((directory / "circuit.deq.jit").read_bytes())
     configuration = json.loads((directory / "configuration.json").read_text())
-    if configuration["layers"] != TEMPLATE_LAYERS:
-        raise ValueError(f"template must have {TEMPLATE_LAYERS} layers")
+    period_layers = configuration.get("random_layers", {}).get("period", PERIOD_LAYERS)
+    if configuration["layers"] != template_layers(period_layers):
+        raise ValueError(f"template must have {template_layers(period_layers)} layers")
     block_ns = configuration["block_ns"]
-    shift_ns = BLOCKS_PER_LAYER * PERIOD_LAYERS * block_ns
-    cut_ns = (BLOCKS_PER_LAYER * CUT_LAYERS + 1) * block_ns
+    blocks_per_layer = configuration["blocks_per_layer"]
+    shift_ns = blocks_per_layer * period_layers * block_ns
+    cut_ns = (blocks_per_layer * CUT_LAYERS + 1) * block_ns
     timings = [gadget_timing(instruction.gadget) for instruction in library.program]
     if any(timing is None for timing in timings):
         raise ValueError("template gadgets need timing metadata")
@@ -206,7 +217,8 @@ def load_template(directory: Path) -> Template:
             raise ValueError(f"unexpected ladder assertion {source!r}")
         final_wire[readouts[0]] = width - int(match[1])
     return Template(
-        library, configuration, prefix, suffix, shift_ns, sigma, tau, period_readouts, readout_start, final_wire
+        library, configuration, prefix, suffix, shift_ns, sigma, tau, period_readouts, readout_start, final_wire,
+        period_layers,
     )
 
 
@@ -415,7 +427,7 @@ def write_program(
     compress: bool = True,
     static: bool = False,
 ) -> dict:
-    """Write the ladder program with ``layers >= TEMPLATE_LAYERS`` layers.
+    """Write the template's program with ``layers`` layers: its own, plus a whole number of periods.
 
     With ``compress``, the file is a multi-member gzip stream of the serialized library.
     With ``static``, it is the compact static ``deq.bin`` library instead, with each
@@ -425,8 +437,18 @@ def write_program(
         raise ValueError(f"layers must be at least {TEMPLATE_LAYERS}")
     template = load_template(template_directory)
     configuration = template.configuration
-    copies = 1 + (layers - TEMPLATE_LAYERS) // PERIOD_LAYERS
-    bits = final_bits(configuration["width"], layers, configuration["basis"], configuration["seed"])
+    minimum = template_layers(template.period_layers)
+    if layers < minimum:
+        raise ValueError(f"layers must be at least {minimum}")
+    if (layers - minimum) % template.period_layers:
+        raise ValueError(f"layers must be {minimum} plus a multiple of {template.period_layers}")
+    copies = 1 + (layers - minimum) // template.period_layers
+    random_circuit = configuration["circuit"] == "random"
+    bits = (
+        [0] * configuration["width"]
+        if random_circuit
+        else final_bits(configuration["width"], layers, configuration["basis"], configuration["seed"])
+    )
     header = jit_pb.JitLibrary()
     header.CopyFrom(template.library)
     del header.program[:]
@@ -479,16 +501,19 @@ def write_program(
         append(_pack(suffix + footer.SerializeToString(), compress))
     os.replace(temporary, output)
     readouts_per_gadget = {
-        gadget_type.base.gtype: (len(gadget_type.base.measurements), len(gadget_type.base.readouts))
+        gadget_type.base.gtype: (
+            len(gadget_type.base.measurements), len(gadget_type.base.readouts), gadget_type.base.name in MERGES
+        )
         for gadget_type in template.library.gadget_types
     }
     def totals(positions):
-        measurements = readouts = 0
+        measurements = readouts = merges = 0
         for position in positions:
             count = readouts_per_gadget[template.library.program[position].gadget.gtype]
             measurements += count[0]
             readouts += count[1]
-        return measurements, readouts
+            merges += count[2]
+        return measurements, readouts, merges
     prefix_totals = totals(range(template.prefix))
     period_totals = totals(range(template.prefix, template.suffix))
     suffix_totals = totals(range(template.suffix, len(template.library.program)))
@@ -498,8 +523,11 @@ def write_program(
         **{key: configuration[key] for key in ("distance", "probability", "width", "basis", "seed", "block_ns")},
         "use_3aux": configuration.get("use_3aux", False),
         "noise": configuration.get("noise", "circuit"),
+        "circuit": configuration["circuit"],
         "layers": layers,
-        "cnots": (width - 1) * layers,
+        "blocks_per_layer": configuration["blocks_per_layer"],
+        **({} if random_circuit else {"cnots": (width - 1) * layers}),
+        "merges": prefix_totals[2] + copies * period_totals[2] + suffix_totals[2],
         "gadgets": gadgets,
         "measurements": prefix_totals[0] + copies * period_totals[0] + suffix_totals[0],
         "readouts": prefix_totals[1] + copies * period_totals[1] + suffix_totals[1],
@@ -528,6 +556,11 @@ def main() -> None:
         "--noise", choices=NOISE_MODELS, default="circuit",
         help="circuit: every operation is noisy; measurement: only measurement flips",
     )
+    parser.add_argument("--circuit", choices=("ladder", "random"), default="ladder")
+    defaults = RandomLayers()
+    parser.add_argument("--period-layers", type=int, default=defaults.period, help="random circuit: layers per period")
+    parser.add_argument("--pair-probability", type=float, default=defaults.pair_probability, help="random circuit")
+    parser.add_argument("--reset-probability", type=float, default=defaults.reset_probability, help="random circuit")
     parser.add_argument(
         "--no-feedforward", dest="feedforward", action="store_false",
         help="drop the CNOT's Pauli corrections, so that no readout waits for another; "
@@ -543,6 +576,7 @@ def main() -> None:
     )
     arguments = parser.parse_args()
     template = arguments.directory / "template"
+    random_layers = RandomLayers(arguments.period_layers, arguments.pair_probability, arguments.reset_probability)
     requested = {
         "distance": arguments.distance,
         "probability": arguments.probability,
@@ -552,8 +586,9 @@ def main() -> None:
         "block_ns": round(arguments.block_seconds * 1e9),
         "use_3aux": arguments.use_3aux,
         "noise": arguments.noise,
-        "circuit": "ladder",
+        "circuit": arguments.circuit,
         "feedforward": arguments.feedforward,
+        **({"random_layers": vars(random_layers)} if arguments.circuit == "random" else {}),
     }
     if (template / "configuration.json").exists():
         existing = json.loads((template / "configuration.json").read_text())
@@ -570,15 +605,16 @@ def main() -> None:
             distance=arguments.distance,
             probability=arguments.probability,
             width=arguments.width,
-            layers=TEMPLATE_LAYERS,
+            layers=template_layers(random_layers.period if arguments.circuit == "random" else PERIOD_LAYERS),
             basis=arguments.basis,
             seed=arguments.seed,
             export_physical=False,
             block_seconds=arguments.block_seconds,
             use_3aux=arguments.use_3aux,
             noise=arguments.noise,
-            circuit="ladder",
+            circuit=arguments.circuit,
             feedforward=arguments.feedforward,
+            random_layers=random_layers,
         )
     compress = not arguments.uncompressed
     output = arguments.directory / ("circuit.deq.jit.gz" if compress else "circuit.deq.jit")

@@ -38,6 +38,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decided; it must still finish after it.
 - Monolithic decoding reuses error-model hashes across shots. In a 100-round
   distance-5 surface-code benchmark, MWPM decoded 1,000 shots ~6× faster.
+- The `block` coordinator keys decoder templates by what a window's hypergraph
+  depends on: check counts, its own error type and placement, and the
+  hyperedges neighbouring error models add, whatever their types. Error models
+  of gadgets outside the window, such as its successors' other predecessors,
+  committed or not, only open a boundary on the checks their errors touch.
+  One period of a random 256-wide merge circuit needs 100 templates instead of
+  17,347.
 - The Rust `python_binding` feature no longer enables PyO3's deprecated
   `extension-module` feature; maturin builds extension modules without it.
   The runtime now builds and tests with `--all-features`.

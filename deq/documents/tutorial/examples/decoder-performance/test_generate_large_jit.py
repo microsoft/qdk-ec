@@ -80,3 +80,32 @@ def test_static_periodic_extension_equals_direct_static_compilation(
         generated_triples, generated = _static_triples(generated_library)
         assert generated_triples == expected_triples
         assert generated == expected
+
+
+def test_random_periodic_extension_equals_direct_compilation(tmp_path: Path) -> None:
+    import deq.proto.deq_bin_pb2 as bin_pb
+    from deq.compiler.jit_compiler import static_jit_compiler
+    from generate_large_jit import template_layers
+    from lattice_surgery import RandomLayers
+
+    random_layers = RandomLayers(period=3, pair_probability=0.6, reset_probability=0.4)
+    settings = {
+        **SETTINGS, "circuit": "random", "use_3aux": True, "noise": "measurement", "feedforward": False,
+        "random_layers": random_layers,
+    }
+    template = tmp_path / "template"
+    compile_case(template, width=5, layers=template_layers(random_layers.period), **settings)
+    layers = template_layers(random_layers.period) + 2 * random_layers.period
+    direct = tmp_path / "direct"
+    configuration = compile_case(direct, width=5, layers=layers, **settings)
+    expected = jit_pb.JitLibrary.FromString((direct / "circuit.deq.jit").read_bytes())
+    summary = write_program(template, layers, tmp_path / "generated.deq.jit", jobs=2, compress=False)
+    generated = jit_pb.JitLibrary.FromString((tmp_path / "generated.deq.jit").read_bytes())
+    assert list(generated.program) == list(expected.program)
+    assert summary["merges"] == configuration["merge_count"]
+    expected_triples, _ = _static_triples(static_jit_compiler(expected, compact=True))
+    write_program(template, layers, tmp_path / "generated.deq.bin.gz", jobs=2, static=True)
+    generated_static = bin_pb.Library.FromString(gzip.decompress((tmp_path / "generated.deq.bin.gz").read_bytes()))
+    assert _static_triples(generated_static)[0] == expected_triples
+    with pytest.raises(ValueError, match="multiple of 3"):
+        write_program(template, layers + 1, tmp_path / "uneven.deq.jit", jobs=1, compress=False)

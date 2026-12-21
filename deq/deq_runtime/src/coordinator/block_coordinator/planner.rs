@@ -23,8 +23,8 @@
 use super::constants::{FRAME, READOUT_LOOKBACK, SYNDROME, WINDOW};
 use super::frame::FrameType;
 use super::plans::{
-    CheckPlan, ErrorPattern, ErrorPlan, FrameInput, GadgetPlan, RemoteReadout, Template, TemplateCache, WindowKey,
-    WindowPlan,
+    CheckPlan, ErrorPattern, ErrorPlan, FrameInput, GadgetPlan, Placement, RemoteReadout, Template, TemplateCache,
+    WindowKey, WindowPlan,
 };
 use super::types::{LibraryTypes, PortLayout};
 use crate::bin;
@@ -691,6 +691,74 @@ impl Planner {
         })
     }
 
+    /// The template of `gid`'s window, which reads `read_checks` touched by
+    /// `owners`, and the last input it waits for.
+    fn window_template(
+        &self,
+        gid: usize,
+        read_checks: &[usize],
+        owners: &[usize],
+    ) -> Result<(Arc<Template>, usize), String> {
+        let record = self.record(gid)?;
+        let own = record.error.as_ref().ok_or("error model missing")?;
+        let mut check_counts = Vec::with_capacity(read_checks.len());
+        let mut starts = Vec::with_capacity(read_checks.len());
+        let mut vertices = 0;
+        let mut last_input = gid;
+        for &cid in read_checks {
+            let plan = self.record(cid)?.check_plan.as_ref().ok_or("check plan missing")?;
+            let count = self.types.check_types[&plan.kind.id].checks.len();
+            check_counts.push(count);
+            starts.push(vertices);
+            vertices += count;
+            last_input = last_input.max(plan.last_input);
+        }
+        // Checks not yet known lie beyond every read check and are projected away.
+        let place = |remote: &RemoteCheck| match *remote {
+            RemoteCheck::Known(cid, bias) => read_checks.binary_search(&cid).ok().map(|index| (index, bias)),
+            RemoteCheck::Absent | RemoteCheck::Waiting(_) => None,
+        };
+        let mut templates = self.templates.lock().unwrap();
+        let mut projected = Vec::new();
+        for &owner in owners.iter().filter(|&&owner| owner != gid) {
+            let touches_own = record.touched_by.contains(&owner);
+            // Earlier error models touching its own checks were committed.
+            if owner < gid && touches_own {
+                continue;
+            }
+            // Error models of gadgets outside the window, such as its successors' other
+            // predecessors, committed or not, only open a boundary of the checks it reads,
+            // so windows do not depend on their types or order.
+            let boundary = !touches_own && read_checks.binary_search(&owner).is_err();
+            let owner_error = self.record(owner)?.error.as_ref().ok_or("owner error model missing")?;
+            let placement = Placement {
+                etype: owner_error.kind.etype,
+                local: read_checks.binary_search(&owner).ok().map(|index| starts[index]),
+                remotes: owner_error
+                    .remotes
+                    .iter()
+                    .map(|remote| place(remote).map(|(index, bias)| starts[index] + bias))
+                    .collect(),
+                boundary,
+            };
+            projected.push(templates.contribution(placement, &self.types.error_types, self.max_templates)?);
+        }
+        projected.sort_unstable();
+        let key = WindowKey {
+            checks: check_counts,
+            owned: ErrorPattern {
+                etype: own.kind.etype,
+                local: read_checks.binary_search(&gid).ok(),
+                remotes: own.remotes.iter().map(place).collect(),
+            },
+            projected,
+        };
+        Ok((
+            templates.template(key, &self.types.error_types, self.max_templates)?,
+            last_input,
+        ))
+    }
+
     fn plan_window(&self, gid: usize) -> Result<WindowEntry, String> {
         let record = self.record(gid)?;
         let error = Arc::clone(record.error_plan.as_ref().ok_or("error plan missing")?);
@@ -706,48 +774,7 @@ impl Planner {
             owners.sort_unstable();
             owners.dedup();
             let predecessors: Vec<_> = owners.iter().copied().filter(|&owner| owner < gid).collect();
-            let mut patterns = Vec::new();
-            for &owner in owners.iter().filter(|&&owner| owner >= gid) {
-                let owner_error = self.record(owner)?.error.as_ref().ok_or("owner error model missing")?;
-                patterns.push(ErrorPattern {
-                    etype: owner_error.kind.etype,
-                    local: read_checks.binary_search(&owner).ok(),
-                    // Checks not yet known lie beyond every read check and are projected away.
-                    remotes: owner_error
-                        .remotes
-                        .iter()
-                        .map(|remote| match *remote {
-                            RemoteCheck::Known(cid, bias) => read_checks.binary_search(&cid).ok().map(|index| (index, bias)),
-                            RemoteCheck::Absent | RemoteCheck::Waiting(_) => None,
-                        })
-                        .collect(),
-                    owned: owner == gid,
-                });
-            }
-            let mut check_ids = Vec::with_capacity(read_checks.len());
-            let mut last_input = gid;
-            for &cid in &read_checks {
-                let plan = self.record(cid)?.check_plan.as_ref().ok_or("check plan missing")?;
-                check_ids.push(plan.kind.id);
-                last_input = last_input.max(plan.last_input);
-            }
-            let key = WindowKey {
-                checks: check_ids,
-                errors: patterns,
-            };
-            let template = {
-                let mut templates = self.templates.lock().unwrap();
-                if let Some(template) = templates.get(&key) {
-                    Arc::clone(template)
-                } else {
-                    if templates.len() == self.max_templates {
-                        return Err("block decoder template limit exceeded".into());
-                    }
-                    let template = Arc::new(Template::build(&key, &self.types.check_types, &self.types.error_types));
-                    templates.insert(key, Arc::clone(&template));
-                    template
-                }
-            };
+            let (template, last_input) = self.window_template(gid, &read_checks, &owners)?;
             Some(WindowPlan {
                 template,
                 checks: read_checks,
