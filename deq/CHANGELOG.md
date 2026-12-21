@@ -70,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   real-time studies. The `benchmark` extra installs their dependencies.
 
 ### Changed
+- Monolithic decoding reuses error-model hashes across shots. In a 100-round
+  distance-5 surface-code benchmark, MWPM decoded 1,000 shots ~6× faster.
 - **Breaking:** static programs need non-zero instruction IDs, with gadget IDs
   in program order, and static libraries must be in execution order (gadget,
   check model, error model); recompile `.deq.bin` files.
@@ -183,8 +185,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   symplectic system sparsely, the Heisenberg walk applies whole instructions,
   `merge` resolves checks and effects through precomputed tables, and program
   expansion and merging pause cyclic garbage collection while they build.
-- Monolithic decoding reuses error-model hashes across shots. In a 100-round
-  distance-5 surface-code benchmark, MWPM decoded 1,000 shots ~6× faster.
 - Simulation avoids redundant compilation and process copies.
 - JIT error templates and decoder graph preparation are reused while mutable
   solver instances stay independent. The decoder plugin C ABI is unchanged.
@@ -204,7 +204,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - JIT-static simulation publishes inputs on a connection separate from pending
   readout requests, so those requests cannot block it.
 - Spawned simulator panics give a nonzero CLI exit after tracing is flushed.
-- Linux native-wheel builds normalize Zig compiler target options.
 
 ## [0.7.0] - 2026-11-09
 
