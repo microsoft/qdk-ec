@@ -135,6 +135,23 @@ def test_ler_batches_accumulate_and_missing_counts_add_nothing() -> None:
     assert result.decode_time_total == 2.5
 
 
+def test_simulate_rejects_gap_locality_pools_before_compilation(tmp_path):
+    with pytest.raises(ValueError, match="pools.*--decoder-config"):
+        simulate__ler(
+            str(tmp_path / "not_compiled.deq"),
+            program="TestProgram",
+            gap_decoder_config='{"pools":[{"cpus":"0"}]}',
+        )
+
+
+def test_fast_dem_assertion_script_does_not_request_measurements():
+    from deq.cli.simulate import _rhai_assertion_script
+
+    script = _rhai_assertion_script([([0], True, "ASSERT_EQ rec[-1] 1")], object())
+    assert script.splitlines()[1] == "fn is_logical_error(shot, readouts) {"
+    assert "if (readouts[0]) != true { return true; }" in script
+
+
 @pytest.mark.parametrize(
     "options, message",
     [

@@ -15,7 +15,7 @@ deq_runtime = pytest.importorskip("deq_runtime")
 
 import deq.cli.sample as sample_cli
 from deq.circuit.parser import parse_file
-from deq.cli.simulate import simulate__timing
+from deq.cli.simulate import simulate__ler, simulate__timing
 from deq.cli.jit import _annotate_stim_with_detectors, _stim_path_for, jit_compile_program_to_file
 from deq.cli.util import parse_bits
 from deq.transpiler.jit_library_builder import build_jit_library
@@ -346,6 +346,21 @@ def test_simulate_timing_decodes_every_shot_in_the_file(tmp_path: Path, capsys) 
     assert decode_with_simulate_timing(capsys, jit_path, compressed, "mwpm") == (40, mwpm_errors)
     with pytest.raises(ValueError, match="holds 40 shots, fewer than the requested 41"):
         simulate__timing(jit_path, str(samples), shots=41)
+
+
+@pytest.mark.parametrize("probability", [0, 0.05])
+def test_fast_dem_ler_evaluates_readout_only_assertions(tmp_path: Path, capsys, probability: float) -> None:
+    compile_program(tmp_path, probability, timed=True)
+    simulate__ler(
+        str(tmp_path / "circuit.deq"), program="MemoryExperiment", fast_dem=True, decoder="naive",
+        shots=40, errors=100, batch_size=40, jobs=1, seed=4, loss_model="none",
+    )
+    printed = capsys.readouterr().out
+    shots = re.search(r"Shots:\s+(\d+)", printed)
+    errors = re.search(r"Logical errors:\s+(\d+)", printed)
+    assert shots and errors, printed
+    assert int(shots.group(1)) == 40
+    assert (int(errors.group(1)) > 0) == (probability > 0)
 
 
 @pytest.mark.parametrize(

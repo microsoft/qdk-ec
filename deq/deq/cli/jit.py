@@ -1836,6 +1836,8 @@ def _program_assert_source_lines(
 def _render_rhai_assertion_block(
     assertions: list[tuple[list[int], bool, str]],
     program_def: object,
+    *,
+    include_measurements: bool = True,
 ) -> str:
     """Render ``ASSERT_EQ`` statements as an embedded ``#!rhai`` block.
 
@@ -1844,16 +1846,19 @@ def _render_rhai_assertion_block(
     equal the expected parity, otherwise the shot is flagged as a logical error.
     Each check is annotated with the source file and line number of the
     originating ``ASSERT_EQ`` statement to aid debugging. The function
-    returns ``true`` on the first failed check.
+    returns ``true`` on the first failed check. With
+    ``include_measurements=False`` it takes only ``(shot, readouts)``, so the
+    simulator skips converting each shot's physical measurements.
     """
     src_lines = _program_assert_source_lines(program_def, len(assertions))
     source_file = getattr(program_def, "source_file", None)
     file_label = os.path.basename(source_file) if source_file else None
 
+    arguments = "shot, readouts, measurements" if include_measurements else "shot, readouts"
     lines = [
         "#!rhai",
         "# // Auto-generated from PROGRAM assertion statements.",
-        "# fn is_logical_error(shot, readouts, measurements) {",
+        f"# fn is_logical_error({arguments}) {{",
     ]
     for (readout_indices, expected, source), line_no in zip(assertions, src_lines):
         expected_str = "true" if expected else "false"

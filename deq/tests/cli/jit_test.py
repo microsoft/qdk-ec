@@ -67,6 +67,52 @@ def test_wire_remapping_preserves_correction_decorators(statement):
     assert remapped.decorators == original.decorators
 
 
+def test_program_definition_validation_does_not_repeat_for_every_call(monkeypatch):
+    from collections import Counter
+    from deq.circuit import body_validation
+    from deq.cli.jit import compile_program_for_jit
+
+    visits = Counter()
+    validate = body_validation.validate_definitions
+
+    def counted(definitions):
+        visits.update(definition.name for definition in definitions)
+        validate(definitions)
+
+    monkeypatch.setattr(body_validation, "validate_definitions", counted)
+    work = []
+    for repetitions in (1, 64):
+        source = parse(
+            "PROGRAM Sub { Read() }\nPROGRAM Root {\n"
+            + "Sub()\n" * repetitions + "}"
+        )
+        programs = {definition.name: definition for definition in source.definitions}
+        library = jit_pb.JitLibrary()
+        gadget = library.gadget_types.add().base
+        gadget.name, gadget.gtype = "Read", 1
+        gadget.readouts.add()
+        before = visits["Root"]
+        instructions, _ = compile_program_for_jit(library, programs["Root"], programs)
+        work.append(visits["Root"] - before)
+        assert len(instructions) == repetitions
+    assert work[1] <= work[0] + 1
+
+
+def test_cached_call_signatures_still_validate_unused_definitions():
+    from deq.cli.jit import compile_program_for_jit
+
+    source = parse(
+        "PROGRAM Root { Read() }\n"
+        "PROGRAM Unused { INPUT Missing 0 OUTPUT Missing 0 }"
+    )
+    programs = {definition.name: definition for definition in source.definitions}
+    library = jit_pb.JitLibrary()
+    gadget = library.gadget_types.add().base
+    gadget.name, gadget.gtype = "Read", 1
+    with pytest.raises(ValueError, match="unknown port code"):
+        compile_program_for_jit(library, programs["Root"], programs)
+
+
 class TestAssertEqParity:
     @staticmethod
     def compile(terms: str):
@@ -107,6 +153,17 @@ class TestAssertEqParity:
         expected_bit = "true" if expected else "false"
         assert f"if ({parity}) != {expected_bit} {{ return true; }}" in script
         assert f"// ASSERT_EQ {terms}" in script
+
+    def test_rhai_signature_includes_measurements_only_when_requested(self):
+        from deq.cli.jit import _render_rhai_assertion_block
+
+        assertions, program = self.compile("rec[-1] 0")
+        assert "# fn is_logical_error(shot, readouts, measurements) {" in _render_rhai_assertion_block(
+            assertions, program
+        )
+        assert "# fn is_logical_error(shot, readouts) {" in _render_rhai_assertion_block(
+            assertions, program, include_measurements=False
+        )
 
     @pytest.mark.parametrize(
         "extra,last_rows",
