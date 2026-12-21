@@ -34,19 +34,23 @@ TIMED_MEMORY = """PROGRAM MemoryExperiment {
 }"""
 
 
-def compile_program(directory: Path, probability: float, *, timed: bool = False) -> tuple[str, stim.Circuit]:
+def compile_source(directory: Path, text: str, program: str) -> tuple[str, stim.Circuit]:
     source = directory / "circuit.deq"
-    text = REP_DEQ.read_text().replace("X_ERROR(0.05)", f"X_ERROR({probability})")
-    if timed:
-        untimed_memory = text[text.index("PROGRAM MemoryExperiment {"):]
-        text = text.replace(untimed_memory[: untimed_memory.index("}") + 1], TIMED_MEMORY)
     source.write_text(text)
     merged = parse_file(str(source))
     library = build_jit_library(merged)
     jit_path = str(directory / "circuit.deq.jit")
-    assertions = jit_compile_program_to_file(library, merged, jit_path, program="MemoryExperiment")
+    assertions = jit_compile_program_to_file(library, merged, jit_path, program=program)
     _annotate_stim_with_detectors(library, _stim_path_for(jit_path), assertions)
     return jit_path, stim.Circuit.from_file(_stim_path_for(jit_path))
+
+
+def compile_program(directory: Path, probability: float, *, timed: bool = False) -> tuple[str, stim.Circuit]:
+    text = REP_DEQ.read_text().replace("X_ERROR(0.05)", f"X_ERROR({probability})")
+    if timed:
+        untimed_memory = text[text.index("PROGRAM MemoryExperiment {"):]
+        text = text.replace(untimed_memory[: untimed_memory.index("}") + 1], TIMED_MEMORY)
+    return compile_source(directory, text, "MemoryExperiment")
 
 
 def detection_events(
@@ -70,6 +74,15 @@ def test_noiseless_samples_satisfy_every_check_and_assertion(tmp_path: Path) -> 
     assert not observables.any()
 
 
+def assert_rates_match(actual: np.ndarray, expected: np.ndarray, label: str = "") -> None:
+    """Assert that each column's rate in two equally sized boolean samples agrees within 5 binomial sigmas."""
+    trials = len(actual)
+    rate, expected_rate = actual.mean(axis=0), expected.mean(axis=0)
+    pooled = (rate + expected_rate) / 2
+    scale = np.sqrt(np.maximum(pooled * (1 - pooled), 1e-4) * 2 / trials)
+    assert np.all(np.abs(rate - expected_rate) < 5 * scale), f"{label}: sampled {rate}, Stim {expected_rate}"
+
+
 def test_noisy_samples_match_stim_statistics(tmp_path: Path) -> None:
     jit_path, circuit = compile_program(tmp_path, 0.05)
     shots = 20_000
@@ -79,14 +92,129 @@ def test_noisy_samples_match_stim_statistics(tmp_path: Path) -> None:
     expected_detectors, expected_observables = circuit.compile_detector_sampler(seed=7).sample(
         shots, separate_observables=True
     )
-    for actual, expected in ((detectors, expected_detectors), (observables, expected_observables)):
-        rate, expected_rate = actual.mean(axis=0), expected.mean(axis=0)
-        pooled = (rate + expected_rate) / 2
-        scale = np.sqrt(np.maximum(pooled * (1 - pooled), 1e-4) * 2 / shots)
-        assert np.all(np.abs(rate - expected_rate) < 5 * scale)
+    assert_rates_match(detectors, expected_detectors)
+    assert_rates_match(observables, expected_observables)
     pairs = detectors[:, :-1] & detectors[:, 1:]
     expected_pairs = expected_detectors[:, :-1] & expected_detectors[:, 1:]
     assert abs(pairs.mean() - expected_pairs.mean()) < 5 * np.sqrt(expected_pairs.mean() / (shots * pairs.shape[1]))
+
+
+BELL_PAIRS = 7
+PAULI_CHANNEL_2_PROBABILITIES = ", ".join(f"{0.01 + 0.004 * index:g}" for index in range(1, 16))
+CORRELATED_CHANNELS = {
+    "PAULI_CHANNEL_1": ((0,), False),
+    "PAULI_CHANNEL_2": ((1, 2), False),
+    "DEPOLARIZE2": ((3, 4), False),
+    "DEPOLARIZE1": ((5,), False),
+    "CORRELATED_ERROR_CHAIN": ((6,), True),
+}
+"""The Bell pairs each channel acts on, and whether it also flips the copy's logical qubit."""
+# 64 copies in one gadget give 64,000 trials per channel from 1,000 shots.
+CORRELATED_COPIES = 64
+CORRELATED_SHOTS = 1_000
+
+
+def correlated_noise(offset: int) -> list[str]:
+    """Noise on one copy of the Bell pairs, whose ZZ and XX checks reveal the X and Z parts of an error.
+
+    Every alternative of a channel flips a different set of checks, so sampling the alternatives
+    independently instead of exclusively changes the joint check statistics.
+    """
+    pair = [offset + 2 * index for index in range(BELL_PAIRS)]
+    logical = offset + 2 * BELL_PAIRS
+    return [
+        f"PAULI_CHANNEL_1(0.1, 0.15, 0.2) {pair[0]}",
+        f"PAULI_CHANNEL_2({PAULI_CHANNEL_2_PROBABILITIES}) {pair[1]} {pair[2]}",
+        f"DEPOLARIZE2(0.3) {pair[3]} {pair[4]}",
+        f"DEPOLARIZE1(0.3) {pair[5]}",
+        f"E(0.1) X{pair[6]} X{logical}",
+        f"ELSE_CORRELATED_ERROR(0.2) Z{pair[6]}",
+        f"ELSE_CORRELATED_ERROR(0.25) X{logical}",
+    ]
+
+
+def compile_correlated_noise(directory: Path, copies: int) -> tuple[str, stim.Circuit]:
+    """Compile one gadget holding independent copies of every channel, so each shot samples many faults."""
+    offsets = [copy * (2 * BELL_PAIRS + 1) for copy in range(copies)]
+    pairs = [offset + 2 * index for offset in offsets for index in range(BELL_PAIRS)]
+    logicals = [offset + 2 * BELL_PAIRS for offset in offsets]
+
+    def join(values) -> str:
+        return " ".join(map(str, values))
+
+    body = [
+        f"RX {join(pairs)}",
+        f"R {join(pair + 1 for pair in pairs)} {join(logicals)}",
+        f"CX {join(qubit for pair in pairs for qubit in (pair, pair + 1))}",
+        *(line for offset in offsets for line in correlated_noise(offset)),
+        "MPP " + " ".join(f"Z{pair}*Z{pair + 1} X{pair}*X{pair + 1}" for pair in pairs),
+        f"M {join(logicals)}",
+        *(f"READOUT rec[{copy - copies}]" for copy in range(copies)),
+    ]
+    assertions = [f"ASSERT_EQ rec[{copy - copies}] 0" for copy in range(copies)]
+    program = ["PROGRAM CorrelatedNoiseExperiment {", "CorrelatedNoise ()", *assertions, "}"]
+    text = "\n".join(["GADGET CorrelatedNoise {", *body, "}", *program])
+    return compile_source(directory, text, "CorrelatedNoiseExperiment")
+
+
+def detector_measurements(circuit: stim.Circuit) -> list[int]:
+    """The measurement that each single-measurement detector of ``circuit`` reads."""
+    measured, found = 0, []
+    for instruction in circuit.flattened():
+        if instruction.name == "DETECTOR":
+            [target] = instruction.targets_copy()
+            found.append(measured + target.value)
+        else:
+            measured += instruction.num_measurements
+    return found
+
+
+def channel_outcomes(
+    circuit: stim.Circuit, copies: int, detectors: np.ndarray, observables: np.ndarray
+) -> dict[str, np.ndarray]:
+    """Each channel's check and logical flips, with one row per shot and copy."""
+    column = {measurement: detector for detector, measurement in enumerate(detector_measurements(circuit))}
+    outcomes = {}
+    for name, (pairs, flips_logical) in CORRELATED_CHANNELS.items():
+        per_copy = []
+        for copy in range(copies):
+            checks = [column[2 * (copy * BELL_PAIRS + pair) + basis] for pair in pairs for basis in (0, 1)]
+            flips = [detectors[:, checks]]
+            if flips_logical:
+                flips.append(observables[:, [copy]])
+            per_copy.append(np.concatenate(flips, axis=1))
+        outcomes[name] = np.concatenate(per_copy)
+    return outcomes
+
+
+def flip_patterns(outcomes: np.ndarray) -> np.ndarray:
+    """One-hot encoding of each row's joint flip pattern."""
+    index = outcomes.astype(np.int64) @ (1 << np.arange(outcomes.shape[1]))
+    return np.eye(1 << outcomes.shape[1], dtype=bool)[index]
+
+
+@pytest.fixture(scope="module")
+def correlated_samples(tmp_path_factory) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    directory = tmp_path_factory.mktemp("correlated")
+    jit_path, circuit = compile_correlated_noise(directory, CORRELATED_COPIES)
+    sampled = detection_events(directory, jit_path, circuit, CORRELATED_SHOTS, seed=13)
+    expected = circuit.compile_detector_sampler(seed=13).sample(CORRELATED_SHOTS, separate_observables=True)
+    return (
+        channel_outcomes(circuit, CORRELATED_COPIES, *sampled),
+        channel_outcomes(circuit, CORRELATED_COPIES, *expected),
+    )
+
+
+@pytest.mark.parametrize("channel", CORRELATED_CHANNELS)
+def test_correlated_noise_matches_stim_statistics(correlated_samples, channel: str) -> None:
+    """Exclusive alternatives keep their Stim probabilities: marginal flip rates, every joint flip
+    pattern's rate, and the patterns Stim never produces (alternatives firing together) agree."""
+    sampled, expected = (samples[channel] for samples in correlated_samples)
+    assert_rates_match(sampled, expected, f"{channel} flip rates")
+    sampled_patterns, expected_patterns = flip_patterns(sampled), flip_patterns(expected)
+    assert_rates_match(sampled_patterns, expected_patterns, f"{channel} joint flip patterns")
+    impossible = ~expected_patterns.any(axis=0)
+    assert not sampled_patterns[:, impossible].any(), f"{channel} fired exclusive alternatives together"
 
 
 @pytest.mark.parametrize("name", ["samples.b8", "samples.b8.gz"])
