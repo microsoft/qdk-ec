@@ -39,7 +39,7 @@ from deqagram import (
     RepeatBlock,
     ProgramDefinition,
 )
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import (
     ANNOTATION_INSTRUCTIONS,
     instruction_num_measurements,
     validate_non_clifford_instruction,

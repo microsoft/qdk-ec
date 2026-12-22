@@ -121,6 +121,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Rust `python_binding` feature no longer enables PyO3's deprecated
   `extension-module` feature; maturin builds extension modules without it.
   The runtime now builds and tests with `--all-features`.
+- The transpiler's circuit modules moved into `deq.transpiler.circuits`:
+  `stim_constants` is now `circuits.metadata`, `circuit_lowering` is
+  `circuits.lowering`, and `fault_propagation` is `circuits.faults`.
 
 ### Fixed
 - Program Stim export maps `E`/`ELSE_CORRELATED_ERROR` loss targets (`L<q>`)

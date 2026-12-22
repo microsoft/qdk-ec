@@ -16,12 +16,12 @@ from deqagram import (
     InputPort,
     OutputPort,
 )
-from deq.transpiler.circuit_lowering import DecomposedBody
+from deq.transpiler.circuits.lowering import DecomposedBody
 from deq.transpiler.jit_transpiler import (
     PortColumnLayout,
     select_stabilizer_generators,
 )
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import (
     format_pauli_string,
     pauli_product_to_stim,
     pauli_string_to_sparse,
