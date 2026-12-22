@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 
-import stim
 from paulimer import FramePropagator, SparsePauli, UnitaryOpcode
 
 import deq.proto.deq_bin_pb2 as bin_pb
@@ -16,26 +15,26 @@ from deqagram import (
     InputPort,
     OutputPort,
 )
-from deq.transpiler.circuits.lowering import DecomposedBody
+from deq.transpiler.circuits.lowering import DecomposedBody, resolve_record_outcome
 from deq.transpiler.jit_transpiler import (
     PortColumnLayout,
     select_stabilizer_generators,
 )
 from deq.transpiler.circuits.metadata import (
-    format_pauli_string,
-    pauli_product_to_stim,
-    pauli_string_to_sparse,
+    format_sparse_pauli,
+    pauli_product_as_sparse,
 )
+from deq.transpiler.circuits.gates import PrimitiveInstruction
 
 
 def build_port_paulis(
     ports: Sequence[InputPort | OutputPort],
     codes: dict[str, CodeDefinition],
     num_qubits: int,
-) -> tuple[list[stim.PauliString], list[stim.PauliString]]:
+) -> tuple[list[SparsePauli], list[SparsePauli]]:
     """Build output-stabilizer and frame-column Paulis for concatenated ports."""
-    output_stabilizer_paulis: list[stim.PauliString] = []
-    frame_column_paulis: list[stim.PauliString] = []
+    output_stabilizer_paulis: list[SparsePauli] = []
+    frame_column_paulis: list[SparsePauli] = []
     for port in ports:
         code = codes[port.code_name]
         local_to_global = {
@@ -44,25 +43,25 @@ def build_port_paulis(
         }
         for stabilizer in code.stabilizers:
             output_stabilizer_paulis.append(
-                pauli_product_to_stim(
+                pauli_product_as_sparse(
                     stabilizer, num_qubits, local_to_global
                 )
             )
         for logical in code.logicals:
             frame_column_paulis.append(
-                pauli_product_to_stim(
+                pauli_product_as_sparse(
                     logical.x_operator, num_qubits, local_to_global
                 )
             )
             frame_column_paulis.append(
-                pauli_product_to_stim(
+                pauli_product_as_sparse(
                     logical.z_operator, num_qubits, local_to_global
                 )
             )
         selected = select_stabilizer_generators(code)
         for generator_index in selected.generator_indices:
             frame_column_paulis.append(
-                pauli_product_to_stim(
+                pauli_product_as_sparse(
                     code.stabilizers[generator_index],
                     num_qubits,
                     local_to_global,
@@ -191,7 +190,7 @@ def _measure_with_record_flips(
 
 def _apply_instruction(
     propagator: FramePropagator,
-    instruction: stim.CircuitInstruction,
+    instruction: PrimitiveInstruction,
     real_measurement_outcomes: list[int],
     measurement_fault_columns: dict[int, int],
 ) -> None:
@@ -207,11 +206,12 @@ def _apply_instruction(
             for index in range(0, len(targets), 2):
                 control, target = targets[index], targets[index + 1]
                 if control.is_measurement_record_target:
-                    record_index = len(real_measurement_outcomes) + control.value
-                    assert 0 <= record_index < len(real_measurement_outcomes)
+                    outcome = resolve_record_outcome(
+                        real_measurement_outcomes, control.value
+                    )
                     propagator.apply_conditional_pauli(
                         SparsePauli.x(target.value),
-                        [real_measurement_outcomes[record_index]],
+                        [outcome],
                     )
                 else:
                     propagator.apply_unitary(
@@ -237,10 +237,10 @@ def _apply_instruction(
 
 
 def propagate_pauli_mechanisms(
-    mechanisms: Sequence[tuple[int, stim.PauliString]],
+    mechanisms: Sequence[tuple[int, SparsePauli]],
     body: DecomposedBody,
-    output_stabilizer_paulis: Sequence[stim.PauliString],
-    frame_column_paulis: Sequence[stim.PauliString],
+    output_stabilizer_paulis: Sequence[SparsePauli],
+    frame_column_paulis: Sequence[SparsePauli],
     *,
     measurement_flips: Sequence[int] = (),
 ) -> list[MechanismFlips]:
@@ -275,9 +275,7 @@ def propagate_pauli_mechanisms(
     def inject_at(boundary: int) -> None:
         nonlocal injected
         for shot in shots_by_start.get(boundary, ()):
-            propagator.inject_pauli(
-                shot, pauli_string_to_sparse(mechanisms[shot][1])
-            )
+            propagator.inject_pauli(shot, mechanisms[shot][1])
             injected += 1
 
     real_measurement_outcomes: list[int] = []
@@ -290,12 +288,10 @@ def propagate_pauli_mechanisms(
     assert injected == len(mechanisms), "each Pauli mechanism must be injected exactly once"
 
     output_stabilizer_outcomes = [
-        propagator.measure(pauli_string_to_sparse(pauli))
-        for pauli in output_stabilizer_paulis
+        propagator.measure(pauli) for pauli in output_stabilizer_paulis
     ]
     frame_column_outcomes = [
-        propagator.measure(pauli_string_to_sparse(pauli))
-        for pauli in frame_column_paulis
+        propagator.measure(pauli) for pauli in frame_column_paulis
     ]
     roles_by_outcome: dict[int, list[tuple[int, int]]] = {}
     for role, outcomes in enumerate(
@@ -324,7 +320,7 @@ def propagate_pauli_mechanisms(
 def build_error_row_from_flips(
     *,
     site_name: str,
-    site_pauli: stim.PauliString,
+    site_pauli: SparsePauli,
     probability: float,
     flips: MechanismFlips,
     context: ErrorProjectionContext,
@@ -374,7 +370,7 @@ def build_error_row_from_flips(
 
     return jit_pb.JitGadgetType.Error(
         base=bin_pb.ErrorModelType.Error(
-            tag=f"{site_name} {format_pauli_string(site_pauli)}",
+            tag=f"{site_name} {format_sparse_pauli(site_pauli)}",
             residual=sorted(residual),
             readout_flips=readout_flips,
             probability=probability,

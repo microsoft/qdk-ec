@@ -53,11 +53,10 @@ in :func:`compute_implicit_readout_propagation`.
 See :data:`ObservableColumn`.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Literal, Sequence, cast
 
-import stim
-from binar import BitMatrix, rank, vstack
+from binar import BitMatrix, BitVector, EchelonForm, rank, vstack
 
 # ---------------------------------------------------------------------------
 # Semantic type aliases
@@ -113,7 +112,7 @@ def observable_of_column(column: ObservableColumn) -> int:
     return column // COLUMNS_PER_OBSERVABLE
 
 
-from paulimer import OutcomeCompleteSimulation, PauliGroup, SparsePauli, UnitaryOpcode
+from paulimer import OutcomeCompleteSimulation, PauliGroup, SparsePauli
 
 from deqagram import (
     CheckStatement,
@@ -132,29 +131,19 @@ from deqagram import (
 )
 from deq.transpiler.circuits.lowering import (
     DecomposedBody as DecomposedBody,
+    apply_decomposed_instructions,
     build_decomposed_body as build_decomposed_body,
     flatten_body as flatten_body,
     is_decode_only as is_decode_only,
     is_simulation_only as is_simulation_only,
     max_qubit_index as max_qubit_index,
 )
-from deq.transpiler.circuits.metadata import pauli_product_to_stim
+from deq.transpiler.circuits.metadata import pauli_product_as_sparse
 
 
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
-
-
-@dataclass
-class _BuildState:
-    """Mutable state threaded through the simulation-building walk."""
-
-    sim: OutcomeCompleteSimulation
-    real_measurements: list[int] = field(default_factory=list)
-    #: Tracks which real_measurements are inverted (``M !q``).
-    #: Indexed in parallel with real_measurements.
-    real_measurement_inverted: list[bool] = field(default_factory=list)
 
 
 def _pauli_product_to_sparse(
@@ -338,14 +327,14 @@ class SelectedGenerators:
         is that stabilizer.  A generator's list holds only its own
         position; a redundant stabilizer's list may hold several.
     destabilizer_paulis:
-        One ``stim.PauliString`` per selected generator.
+        One sparse Pauli per selected generator.
         ``destabilizer_paulis[j]`` anticommutes with generator ``j``
         and commutes with all other generators and all logicals.
     """
 
     generator_indices: list[int]
     decomposition: list[list[int]]
-    destabilizer_paulis: list[stim.PauliString]
+    destabilizer_paulis: list[SparsePauli]
 
 
 def select_stabilizer_generators(
@@ -361,9 +350,8 @@ def select_stabilizer_generators(
     This ensures selected generators are always user-declared operators
     — never linear combinations — making debugging straightforward.
 
-    The destabilizers are computed via ``stim.Tableau.from_stabilizers``:
-    the X output at index ``j`` (within the stabilizer indices) is the
-    destabilizer of generator ``j``.
+    Destabilizers are computed by solving their defining symplectic
+    commutation constraints over GF(2).
 
     Parameters
     ----------
@@ -433,37 +421,49 @@ def select_stabilizer_generators(
         indices, _phase = fact
         decomposition.append(sorted(indices))
 
-    # Compute destabilizers via stim.Tableau.from_stabilizers.
-    gen_stim = [
-        pauli_product_to_stim(code.stabilizers[i], n) for i in generator_indices
+    # Each destabilizer D_i anticommutes with generator S_i and commutes with
+    # every other generator and every logical operator: one GF(2) linear
+    # system per generator over the symplectic inner products.
+    logical_x_sparse = [
+        pauli_product_as_sparse(logical.x_operator, n) for logical in code.logicals
     ]
-    logical_x_stim = [pauli_product_to_stim(lg.x_operator, n) for lg in code.logicals]
-    logical_z_stim = [pauli_product_to_stim(lg.z_operator, n) for lg in code.logicals]
+    logical_z_sparse = [
+        pauli_product_as_sparse(logical.z_operator, n) for logical in code.logicals
+    ]
+    constraints = gen_sparse + logical_x_sparse + logical_z_sparse
+    constraint_rows: list[list[bool]] = []
+    for pauli in constraints:
+        constraint_row = [False] * (2 * n)
+        for qubit in pauli.support:
+            character = pauli[qubit]
+            constraint_row[qubit] = character in {"Z", "Y"}
+            constraint_row[n + qubit] = character in {"X", "Y"}
+        constraint_rows.append(constraint_row)
+    constraint_form = EchelonForm(
+        BitMatrix(constraint_rows) if constraint_rows else BitMatrix.zeros(0, 2 * n)
+    )
 
-    # Tableau.from_stabilizers builds a full n-qubit tableau from
-    # commuting Pauli operators.  For a standard [[n,k]] code we
-    # provide exactly n operators (n-k generators + k logical Z).
-    # For a subsystem code we have fewer than n-k stabilizers in total;
-    # allow_underconstrained lets stim fill the gauge degrees of
-    # freedom automatically.
-    all_z_ops = gen_stim + logical_z_stim
-
-    tableau = stim.Tableau.from_stabilizers(all_z_ops, allow_underconstrained=True)
-
-    # Compute destabilizers D_i such that:
-    #   {D_i, S_i} ≠ 0, [D_i, S_j] = 0 (j≠i), [D_i, LX_j] = 0, [D_i, LZ_j] = 0
-    # Start from the tableau destabilizer D_i (commutes with S_j, LZ_j but
-    # may anticommute with LX_j). Fix by multiplying by products of LZ:
-    #   If {D_i, LX_j} ≠ 0 then D_i → D_i * LZ_j
-    # This works because: LZ_j anticommutes with LX_j (fixes it),
-    # LZ_j commutes with LX_m for m≠j, LZ_j commutes with all S_k.
-    fixed_destabilizers: list[stim.PauliString] = []
-    for i in range(num_generators):
-        d = tableau.x_output(i)
-        for j, lx in enumerate(logical_x_stim):
-            if not d.commutes(lx):
-                d = d * logical_z_stim[j]
-        fixed_destabilizers.append(d)
+    fixed_destabilizers: list[SparsePauli] = []
+    for generator_index in range(num_generators):
+        rhs = [False] * len(constraints)
+        rhs[generator_index] = True
+        solution = constraint_form.solve(BitVector(rhs))
+        if solution is None:
+            raise ValueError(
+                f"stabilizer {generator_indices[generator_index]} of code "
+                f"{code.name!r} has no logical-commuting destabilizer"
+            )
+        characters: dict[int, str] = {}
+        for qubit in range(n):
+            x_bit = solution[qubit]
+            z_bit = solution[n + qubit]
+            if x_bit and z_bit:
+                characters[qubit] = "Y"
+            elif x_bit:
+                characters[qubit] = "X"
+            elif z_bit:
+                characters[qubit] = "Z"
+        fixed_destabilizers.append(SparsePauli(cast(dict, characters)))
 
     result = SelectedGenerators(
         generator_indices=generator_indices,
@@ -628,60 +628,6 @@ class PortColumnLayout:
                 if x_bit:
                     parts.append(_label("Z", oi))
         return parts
-
-
-def _apply_decomposed_instructions(
-    state: _BuildState,
-    instructions: Sequence[stim.CircuitInstruction],
-) -> None:
-    """Run the shared Clifford analysis instructions through Paulimer."""
-    for inst in instructions:
-        name = inst.name
-        targets = inst.targets_copy()
-        if name == "H":
-            for t in targets:
-                state.sim.apply_unitary(UnitaryOpcode.Hadamard, [t.value])
-        elif name == "S":
-            for t in targets:
-                state.sim.apply_unitary(UnitaryOpcode.SqrtZ, [t.value])
-        elif name == "CX":
-            for i in range(0, len(targets), 2):
-                ctrl = targets[i]
-                tgt = targets[i + 1]
-                if ctrl.is_measurement_record_target:
-                    # Classically-controlled X: CX rec[-k] qubit
-                    rec_idx = len(state.real_measurements) + ctrl.value
-                    outcome = state.real_measurements[rec_idx]
-                    state.sim.apply_conditional_pauli(
-                        SparsePauli.x(tgt.value), [outcome], parity=True
-                    )
-                else:
-                    state.sim.apply_unitary(
-                        UnitaryOpcode.ControlledX,
-                        [ctrl.value, tgt.value],
-                    )
-        elif name == "M":
-            for t in targets:
-                outcome = state.sim.measure(SparsePauli.z(t.value))
-                state.real_measurements.append(outcome)
-                state.real_measurement_inverted.append(t.is_inverted_result_target)
-        elif name == "R":
-            for t in targets:
-                outcome = state.sim.measure(SparsePauli.z(t.value))
-                state.sim.apply_conditional_pauli(
-                    SparsePauli.x(t.value), [outcome], parity=True
-                )
-        elif name == "MPAD":
-            for t in targets:
-                outcome = state.sim.measure(SparsePauli.identity())
-                state.real_measurements.append(outcome)
-                state.real_measurement_inverted.append(bool(t.value))
-        else:
-            raise ValueError(
-                f"Unexpected instruction '{name}' in decomposed circuit. "
-                f"stim.Circuit.decomposed() should only produce "
-                f"{{H, S, CX, M, R, MPAD}}."
-            )
 
 
 # ---------------------------------------------------------------------------
@@ -898,7 +844,6 @@ def derive_checks_auto(
     body = list(gadget.body)
     decomposed = build_decomposed_body(flatten_body(body))
     sim = OutcomeCompleteSimulation(decomposed.qubit_count)
-    state = _BuildState(sim=sim)
 
     # The check structure of a gadget describes measurement correlations
     # that hold regardless of the input logical state. Paulimer starts
@@ -931,7 +876,7 @@ def derive_checks_auto(
                     )
                 )
 
-    _apply_decomposed_instructions(state, decomposed.instructions)
+    outcomes = apply_decomposed_instructions(sim, decomposed.instructions)
 
     output_virtual_outcomes: list[int] = []
     for stmt in body:
@@ -949,14 +894,9 @@ def derive_checks_auto(
                 )
 
     sim_outcomes: list[int] = (
-        input_virtual_outcomes + state.real_measurements + output_virtual_outcomes
-    )
-    # Build the inversion mask: False for input-virtual and output-virtual,
-    # True/False for real measurements depending on whether M !q was used.
-    inversions: list[bool] = (
-        [False] * len(input_virtual_outcomes)
-        + state.real_measurement_inverted
-        + [False] * len(output_virtual_outcomes)
+        input_virtual_outcomes
+        + list(outcomes.measurement_outcomes)
+        + output_virtual_outcomes
     )
     total_measurements = len(sim_outcomes)
     if total_measurements == 0:
@@ -976,8 +916,7 @@ def derive_checks_auto(
     aug_rows: list[list[int]] = []
     for row, sim_idx in enumerate(sim_outcomes):
         aug_row = outcome_rows[sim_idx] + [n_random + row]
-        # XOR the paulimer shift with the inversion flag from M !q
-        if outcome_shift[sim_idx] ^ inversions[row]:
+        if outcome_shift[sim_idx]:
             aug_row.append(shift_col)
         aug_rows.append(aug_row)
     aug = BitMatrix.from_sparse_rows(aug_rows, total_measurements, shift_col + 1)

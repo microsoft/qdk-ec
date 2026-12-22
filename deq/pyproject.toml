@@ -76,6 +76,9 @@ test = [
 [project.scripts]
 deq = "deq.cli:run"
 
+[tool.setuptools]
+license-files = ["ThirdPartyNotices.txt"]
+
 [tool.setuptools.packages.find]
 include = ["deq*"]
 exclude = ["deq_runtime*"]

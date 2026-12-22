@@ -13,7 +13,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Sequence
 
-import stim
+from paulimer import SparsePauli
 
 import deq.proto.deq_bin_pb2 as bin_pb
 import deq.proto.deq_jit_pb2 as jit_pb
@@ -33,7 +33,7 @@ from deq.transpiler.circuits.faults import (
 from deq.transpiler.loss.analysis import analyze_loss_events
 from deq.transpiler.loss.api import LossModel
 from deq.transpiler.loss.syntax import PhysicalPortLayout
-from deq.transpiler.circuits.metadata import single_pauli_to_stim
+from deq.transpiler.circuits.metadata import single_pauli_as_sparse
 
 
 @dataclass(frozen=True)
@@ -119,7 +119,7 @@ def transpile_inferred_loss_model(
 
     # Collect one projection mechanism per (event, kind, generator).
     specs: list[tuple[int, str, str]] = []
-    mechanisms: list[tuple[int, stim.PauliString]] = []
+    mechanisms: list[tuple[int, SparsePauli]] = []
     for event in table.events:
         for kind, insertions in (
             ("source", event.source_pauli_insertions),
@@ -131,7 +131,7 @@ def transpile_inferred_loss_model(
                     mechanisms.append(
                         (
                             insertion.boundary,
-                            single_pauli_to_stim(
+                            single_pauli_as_sparse(
                                 generator, insertion.qubit, num_qubits
                             ),
                         )

@@ -133,6 +133,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The transpiler's circuit modules moved into `deq.transpiler.circuits`:
   `stim_constants` is now `circuits.metadata`, `circuit_lowering` is
   `circuits.lowering`, and `fault_propagation` is `circuits.faults`.
+- The transpiler no longer imports Stim at runtime: gate metadata, ideal
+  `H`/`S`/`CX`/`M`/`R` decompositions, and measurement counts come from a
+  built-in gate registry synchronized with Stim 1.16.0, including for
+  `deq transpile --detectors`. `ThirdPartyNotices.txt`, shipped as a license
+  file, attributes the Stim-derived tables. Stim is still a dependency.
+  Annotated `CODE` blocks may list different, equally valid destabilizers.
 
 ### Fixed
 - Program Stim export maps `E`/`ELSE_CORRELATED_ERROR` loss targets (`L<q>`)
@@ -167,6 +173,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `park_timeout`, which Windows rounds up to its ~15.6 ms timer
   resolution. A three-gadget program took ~37 ms per shot on Windows and now
   takes ~0.6 ms.
+- Check discovery and logical-correction analysis apply the sign of `M !q` and
+  `MPAD 1` to later `rec[-k]` feedback, as Stim does; they previously fed back
+  the unsigned outcome. Feedback without a preceding measurement raises
+  `ValueError` instead of an `IndexError` or reading an unrelated outcome.
 
 ## [0.8.0] - 2026-11-18
 

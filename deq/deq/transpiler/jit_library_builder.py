@@ -87,7 +87,6 @@ from deq.transpiler.loss.api import LossModel
 from deq.transpiler.loss.model_neutral_atom import NeutralAtomLossModel
 from deq.transpiler.loss.model_none import NoLossModel
 from deq.transpiler.loss.syntax import transpile_declared_loss_model
-import stim
 
 from deq.spec.common import bitmatrix_from_sparse
 from deq.transpiler.code_validation import validate_code
@@ -97,8 +96,8 @@ from deq.transpiler.circuits.metadata import (
     NON_CLIFFORD_INSTRUCTIONS,
     is_loss_instruction,
     instruction_num_measurements,
-    split_mpp_targets,
 )
+from deq.transpiler.circuits.gates import GateData, gate_data, split_pauli_targets
 
 
 @dataclass(frozen=True)
@@ -181,14 +180,15 @@ def _measurement_tags_of(inst: Instruction) -> list[str]:
         # ``LOSS_ERROR`` (and other QDK-style passthrough extensions) are
         # unknown to upstream Stim; they produce no measurement bits.
         return []
-    gate = stim.gate_data(name)
+    gate = gate_data(name)
+    assert isinstance(gate, GateData)
     if not gate.produces_measurements:
         return []
     if gate.takes_pauli_targets:
         # MPP / SPP — one measurement per Pauli-product group.
         # The first PauliTarget in a group may be inverted (``!``).
         tags: list[str] = []
-        for group in split_mpp_targets(list(inst.targets)):
+        for group in split_pauli_targets(inst.targets, instruction_name=inst.name):
             prefix = "!" if group[0].inverted else ""
             paulis = "*".join(f"{pt.pauli}{pt.index}" for pt in group)
             tags.append(f"{name} {prefix}{paulis}")

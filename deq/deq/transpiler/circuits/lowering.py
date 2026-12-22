@@ -1,6 +1,7 @@
 """Shared circuit preparation for decoder analyses.
 
-This module owns body views, Clifford lowering, and source-boundary mappings.
+This module owns body views, Clifford lowering, source-boundary mappings, and
+ideal primitive application to recorded circuits and outcome simulations.
 It does not depend on check discovery, logical-flow analysis, or fault
 propagation. Physical simulation uses the unlowered simulation view.
 """
@@ -9,7 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from math import remainder
 
-import stim
+from paulimer import Circuit, OutcomeCompleteSimulation, SparsePauli, UnitaryOpcode
 
 from deqagram import (
     CheckStatement,
@@ -41,6 +42,7 @@ from deq.transpiler.circuits.metadata import (
     non_clifford_pauli_products,
     validate_non_clifford_instruction,
 )
+from deq.transpiler.circuits.gates import PrimitiveInstruction, decompose_instruction
 
 _KNOWN_INSTRUCTION_DECORATORS = frozenset({"SIMULATE_ONLY", "DECODE_ONLY"}) | METADATA_DECORATORS
 
@@ -166,7 +168,7 @@ def _u3_dephasing_axes(arguments: Sequence[float]) -> tuple[str, ...]:
 
 def non_clifford_dephasing_circuit(
     instruction: Instruction, auxiliary_qubit: int
-) -> stim.Circuit:
+) -> list[PrimitiveInstruction]:
     """Lower a non-Clifford gate to a conservative channel without record bits.
 
     Each Pauli rotation uses one fresh |+> auxiliary controlling the entire
@@ -181,22 +183,26 @@ def non_clifford_dephasing_circuit(
     shared by check, flow, and fault analysis, never physical simulation output.
     """
     validate_non_clifford_instruction(instruction)
-    circuit = stim.Circuit()
+    instructions: list[PrimitiveInstruction] = []
+
+    def append_gate(name: str, qubits: Sequence[int]) -> None:
+        instructions.extend(
+            decompose_instruction(
+                Instruction(name=name, targets=[QubitTarget(qubit) for qubit in qubits])
+            )
+        )
 
     def dephase(terms: Sequence[tuple[int, str]]) -> None:
-        circuit.append("RX", [auxiliary_qubit])
+        append_gate("RX", [auxiliary_qubit])
         for qubit, axis in terms:
-            circuit.append("C" + axis, [auxiliary_qubit, qubit])
-        circuit.append("R", [auxiliary_qubit])
+            append_gate("C" + axis, [auxiliary_qubit, qubit])
+        append_gate("R", [auxiliary_qubit])
 
     name = instruction.name.upper()
     if name in NON_CLIFFORD_PRODUCT_GATES:
         for product in non_clifford_pauli_products(instruction):
-            dephase([
-                (qubit, "IXYZ"[product[qubit]])
-                for qubit in range(len(product)) if product[qubit]
-            ])
-        return circuit
+            dephase([(qubit, product[qubit]) for qubit in product.support])
+        return instructions
     qubits = [target.index for target in instruction.targets if isinstance(target, QubitTarget)]
     if name in NON_CLIFFORD_AXES:
         for qubit in qubits:
@@ -216,23 +222,23 @@ def non_clifford_dephasing_circuit(
         for offset in range(0, len(qubits), 2):
             control, target = qubits[offset:offset + 2]
             dephase([(target, "Y")])
-            circuit.append("CX", [control, target])
+            append_gate("CX", [control, target])
             dephase([(target, "Y")])
     elif name in {"CCX", "CCZ"}:
         for offset in range(0, len(qubits), 3):
             first, second, target = qubits[offset:offset + 3]
             if name == "CCX":
-                circuit.append("H", [target])
+                append_gate("H", [target])
             for support in (
                 [first], [second], [target], [first, second],
                 [first, target], [second, target], [first, second, target],
             ):
                 dephase([(qubit, "Z") for qubit in support])
             if name == "CCX":
-                circuit.append("H", [target])
+                append_gate("H", [target])
     else:
         raise ValueError(f"No conservative lowering defined for {name}")
-    return circuit
+    return instructions
 
 
 @dataclass(frozen=True)
@@ -243,11 +249,95 @@ class DecomposedBody:
     analysis-only auxiliary qubit, even when no primitive touches a port qubit.
     """
 
-    instructions: tuple[stim.CircuitInstruction, ...]
+    instructions: tuple[PrimitiveInstruction, ...]
     measurement_start_at: tuple[int, ...]
     total_measurements: int
     body_start_at: tuple[int, ...]
     qubit_count: int
+
+
+@dataclass(frozen=True)
+class CircuitOutcomes:
+    """Backend outcome IDs, separating source measurements from reset internals.
+
+    Measurement-record offsets address only ``measurement_outcomes``. Backend
+    IDs may also include pre-existing virtual outcomes and hidden reset outcomes.
+    """
+
+    measurement_outcomes: tuple[int, ...]
+    reset_outcomes: tuple[int, ...]
+
+
+def resolve_record_outcome(outcomes: Sequence[int], offset: int) -> int:
+    """Resolve a negative record offset without admitting hidden backend outcomes."""
+    index = len(outcomes) + offset
+    if not 0 <= index < len(outcomes):
+        raise ValueError(
+            f"measurement reference rec[{offset}] has no preceding outcome "
+            f"({len(outcomes)} available)"
+        )
+    return outcomes[index]
+
+
+def apply_decomposed_instructions(
+    circuit: Circuit | OutcomeCompleteSimulation,
+    instructions: Sequence[PrimitiveInstruction],
+) -> CircuitOutcomes:
+    """Apply ideal primitives with signed measurements and hidden reset outcomes.
+
+    The backend may already contain input preparation or virtual measurements.
+    Resets measure Z and conditionally apply X; their outcomes never enter the
+    source measurement record. Record offsets are local to this instruction
+    sequence. Measurement signs are applied before feedback.
+    Fault injection and frame-only resets belong to the separate fault walker.
+    """
+    measurements: list[int] = []
+    resets: list[int] = []
+    for instruction in instructions:
+        targets = instruction.targets
+        match instruction.name:
+            case "H":
+                for target in targets:
+                    circuit.apply_unitary(UnitaryOpcode.Hadamard, [target.value])
+            case "S":
+                for target in targets:
+                    circuit.apply_unitary(UnitaryOpcode.SqrtZ, [target.value])
+            case "CX":
+                for index in range(0, len(targets), 2):
+                    control, target = targets[index], targets[index + 1]
+                    if control.is_measurement_record_target:
+                        outcome = resolve_record_outcome(measurements, control.value)
+                        circuit.apply_conditional_pauli(
+                            SparsePauli.x(target.value), [outcome]
+                        )
+                    else:
+                        circuit.apply_unitary(
+                            UnitaryOpcode.ControlledX, [control.value, target.value]
+                        )
+            case "M":
+                for target in targets:
+                    observable = SparsePauli.z(target.value)
+                    if target.is_inverted_result_target:
+                        observable = -observable
+                    measurements.append(circuit.measure(observable))
+            case "R":
+                for target in targets:
+                    outcome = circuit.measure(SparsePauli.z(target.value))
+                    resets.append(outcome)
+                    circuit.apply_conditional_pauli(
+                        SparsePauli.x(target.value), [outcome]
+                    )
+            case "MPAD":
+                for target in targets:
+                    observable = SparsePauli.identity()
+                    if target.value:
+                        observable = -observable
+                    measurements.append(circuit.measure(observable))
+            case other:
+                raise ValueError(
+                    f"ideal circuit construction encountered unexpected primitive {other}"
+                )
+    return CircuitOutcomes(tuple(measurements), tuple(resets))
 
 
 def build_decomposed_body(
@@ -264,7 +354,7 @@ def build_decomposed_body(
     not merge. Metadata and noise map to the next gate boundary. Call
     :func:`flatten_body` first to expand repeats and select the decode view.
     """
-    instructions: list[stim.CircuitInstruction] = []
+    instructions: list[PrimitiveInstruction] = []
     gate_body_indices: list[int] = []
     gate_starts: list[int] = []
     auxiliary_qubit = max_qubit_index(list(flat_body)) + 1
@@ -289,16 +379,16 @@ def build_decomposed_body(
         gate_starts.append(len(instructions))
         if name in NON_CLIFFORD_INSTRUCTIONS:
             qubit_count = auxiliary_qubit + 1
-            circuit = non_clifford_dephasing_circuit(statement, auxiliary_qubit)
+            lowered = non_clifford_dephasing_circuit(statement, auxiliary_qubit)
         else:
-            circuit = stim.Circuit(
-                str(Instruction(
+            lowered = decompose_instruction(
+                Instruction(
                     name=statement.name,
                     arguments=statement.arguments,
                     targets=statement.targets,
-                ))
+                )
             )
-        instructions.extend(circuit.decomposed())
+        instructions.extend(lowered)
 
     measurement_starts: list[int] = []
     measurement_count = 0
