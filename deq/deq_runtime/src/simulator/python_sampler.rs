@@ -45,7 +45,7 @@ use crate::simulator::common::{ErrorSet, Sampler};
 use crate::util::BitVector;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyTuple};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 #[cfg(feature = "cli")]
@@ -126,6 +126,18 @@ pub struct PythonSampler {
 enum PythonShot {
     Text(String),
     Packed(Vec<u8>),
+    PackedWithLoss(Vec<u8>, Vec<u8>),
+}
+
+fn unpack_packed_bytes(bytes: &[u8], num_measurements: usize, label: &str) -> PyResult<Vec<u8>> {
+    if bytes.len() != num_measurements.div_ceil(8) {
+        return Err(PyValueError::new_err(format!("{label} has the wrong byte count")));
+    }
+    let remainder = num_measurements % 8;
+    if remainder != 0 && bytes.last().is_some_and(|byte| byte >> remainder != 0) {
+        return Err(PyValueError::new_err(format!("{label} has nonzero padding bits")));
+    }
+    Ok(bytes.iter().map(|byte| byte.reverse_bits()).collect())
 }
 
 impl PythonSampler {
@@ -186,15 +198,29 @@ impl PythonSampler {
             let inst = guard.bind(py);
             let py_result = inst.call_method0("sample")?;
             if let Ok(bytes) = py_result.cast::<PyBytes>() {
-                let bytes = bytes.as_bytes();
-                if bytes.len() != self.num_measurements.div_ceil(8) {
-                    return Err(PyValueError::new_err("packed sample has the wrong byte count"));
+                Ok(PythonShot::Packed(unpack_packed_bytes(
+                    bytes.as_bytes(),
+                    self.num_measurements,
+                    "packed sample",
+                )?))
+            } else if let Ok(tuple) = py_result.cast::<PyTuple>() {
+                if tuple.len() != 2 {
+                    return Err(PyValueError::new_err(
+                        "packed sample tuple must have length 2: (measurements, loss_mask)",
+                    ));
                 }
-                let remainder = self.num_measurements % 8;
-                if remainder != 0 && bytes.last().is_some_and(|byte| byte >> remainder != 0) {
-                    return Err(PyValueError::new_err("packed sample has nonzero padding bits"));
-                }
-                Ok(PythonShot::Packed(bytes.iter().map(|byte| byte.reverse_bits()).collect()))
+                let meas = tuple.get_item(0)?;
+                let loss = tuple.get_item(1)?;
+                let meas_bytes = meas
+                    .cast::<PyBytes>()
+                    .map_err(|_| PyValueError::new_err("packed sample measurements must be bytes"))?;
+                let loss_bytes = loss
+                    .cast::<PyBytes>()
+                    .map_err(|_| PyValueError::new_err("packed sample loss_mask must be bytes"))?;
+                Ok(PythonShot::PackedWithLoss(
+                    unpack_packed_bytes(meas_bytes.as_bytes(), self.num_measurements, "packed sample")?,
+                    unpack_packed_bytes(loss_bytes.as_bytes(), self.num_measurements, "packed loss_mask")?,
+                ))
             } else {
                 py_result.extract::<String>().map(PythonShot::Text)
             }
@@ -215,6 +241,14 @@ impl Sampler for PythonSampler {
                         data,
                     },
                     loss_mask: None,
+                };
+            }
+            PythonShot::PackedWithLoss(data, loss_data) => {
+                let size = u64::try_from(self.num_measurements).expect("measurement count fits uint64");
+                return ErrorSet {
+                    errors: vec![],
+                    measurements: BitVector { size, data },
+                    loss_mask: Some(BitVector { size, data: loss_data }),
                 };
             }
         };

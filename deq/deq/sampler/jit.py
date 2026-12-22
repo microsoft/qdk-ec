@@ -20,7 +20,8 @@ class JitCompiledSampler:
     run: errors are drawn from the gadgets' JIT error rows, measurements are
     solved from the sampled check flips, and logical readouts take the values
     fixed by the program's ``ASSERT_EQ`` statements (uniform random otherwise).
-    The sampler does not model loss, so its shots carry no loss mask.
+    Losses of a program compiled with a loss model are sampled too: a lost
+    measurement reads 0 and is set in the shot's loss mask.
 
     With ``fixed_gauge``, measurements and readouts left free by the checks and
     assertions are 0 instead of random. ``threads`` sets the sampling and
@@ -56,37 +57,49 @@ class JitCompiledSampler:
     def sample(self, shots: int) -> list[ShotSample]:
         with tempfile.TemporaryDirectory() as directory:
             samples_path = os.path.join(directory, "samples.b8")
-            summary = self.sample_to_file(samples_path, shots)
+            loss_path = os.path.join(directory, "loss.b8")
+            summary = self.sample_to_file(samples_path, shots, loss_path=loss_path)
             with open(samples_path, "rb") as source:
                 data = source.read()
+            with open(loss_path, "rb") as source:
+                loss_data = source.read()
         measurement_count = summary["measurements_per_shot"]
         width = (measurement_count + 7) // 8
-        if len(data) != width * summary["shots"]:
+        if not len(data) == len(loss_data) == width * summary["shots"]:
             raise RuntimeError(
                 "jit sample file does not match the reported shot dimensions"
             )
-        return [
-            ShotSample(
-                outcomes=BitVector(
-                    size=measurement_count,
-                    data=data[index * width : (index + 1) * width].translate(
-                        _B8_BIT_REVERSE
-                    ),
-                )
+
+        def bits(source: bytes, index: int) -> BitVector:
+            shot = source[index * width : (index + 1) * width]
+            return BitVector(
+                size=measurement_count, data=shot.translate(_B8_BIT_REVERSE)
             )
-            for index in range(summary["shots"])
-        ]
+
+        samples = []
+        for index in range(summary["shots"]):
+            sample = ShotSample(outcomes=bits(data, index))
+            loss_mask = bits(loss_data, index)
+            if any(loss_mask.data):
+                sample.loss_mask.CopyFrom(loss_mask)
+            samples.append(sample)
+        return samples
 
     def sample_to_file(
-        self, path: str | os.PathLike[str], shots: int
+        self,
+        path: str | os.PathLike[str],
+        shots: int,
+        *,
+        loss_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, int]:
         """Stream ``shots`` shots to ``path`` in Stim's ``b8`` format.
 
         A ``path`` ending in ``.gz`` is gzip-compressed while it is written. The
         shots are not held in memory, so this suits programs and shot counts
-        far larger than RAM. Consumes one batch seed, like ``sample``. Returns
-        the runtime's summary, including ``seed``, ``shots`` and
-        ``measurements_per_shot``.
+        far larger than RAM. ``loss_path`` receives the loss mask in the same
+        format. Consumes one batch seed, like ``sample``. Returns
+        the runtime's summary, including ``seed``, ``shots``,
+        ``measurements_per_shot`` and ``loss_measurements``.
         """
         batch_seed = (
             (self._base_seed + self._batch_index) & _SEED_MASK
@@ -101,4 +114,5 @@ class JitCompiledSampler:
             shots=shots,
             fixed_gauge=self._fixed_gauge,
             threads=self._threads,
+            loss_output=loss_path,
         )

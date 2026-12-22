@@ -220,6 +220,7 @@ def sample_jit(
     shots: int = 1,
     fixed_gauge: bool = False,
     threads: int = 0,
+    loss_output: Optional[str | os.PathLike[str]] = None,
 ) -> dict[str, int]:
     """Stream physical measurement samples of a ``.deq.jit`` program to a file.
 
@@ -227,7 +228,11 @@ def sample_jit(
     does not grow with the program. ``jit_path`` may be gzip-compressed. Errors are drawn from the gadgets' JIT
     error rows (rows linked by ``metadata["co"]`` are mutually exclusive), errors that
     invert ``@CLIFFORD_PROXY`` rotations add outcomes from the exact native law, and
-    measurement values are solved from the sampled check flips. Logical
+    measurement values are solved from the sampled check flips. When gadgets
+    carry a ``loss_model``, physical qubit losses are propagated across ports
+    and their Pauli-envelope error generators are sampled uniformly over GF(2).
+    Lost measurements are written as ``0``; ``loss_output`` receives the loss mask,
+    also in ``b8`` format. Logical
     readouts take the values fixed by the program's ``ASSERT_EQ`` statements
     and are uniform random otherwise, so an incorrect assertion produces
     unphysical samples. The output uses Stim's ``b8`` format: measurements in
@@ -235,7 +240,8 @@ def sample_jit(
 
     With ``fixed_gauge``, measurements and readouts left free by the checks
     and assertions are 0 instead of random; the sampled errors of a seed are
-    unchanged. An ``output_path`` ending in ``.gz`` is gzip-compressed.
+    unchanged. An ``output_path`` (or ``loss_output``) ending in ``.gz`` is
+    gzip-compressed.
 
     Gadgets are sampled on ``threads`` threads (0 uses every available CPU)
     as soon as their inputs are ready; each gadget draws from its own random
@@ -243,7 +249,9 @@ def sample_jit(
 
     Returns ``seed``, ``shots``, ``gadgets_per_shot``,
     ``measurements_per_shot``, ``readouts_per_shot``, ``errors`` (sampled
-    error events over all shots), ``bytes_written`` (uncompressed), and
+    error events over all shots), ``losses`` (originated physical qubit-loss
+    events), ``loss_measurements`` (heralded lost measurements),
+    ``bytes_written`` (uncompressed), and
     ``stored_bytes`` (the output file's size).
     """
     ...
@@ -276,7 +284,15 @@ class JitSamplerSession:
 
         Returns its id, its measurements packed as in :func:`sample_jit`, and the number of attempts.
         With ``max_attempts``, a gadget without input ports is attempted until its finished checks all
-        pass, and ``ValueError`` is raised if none of the attempts succeeds.
+        pass, and ``ValueError`` is raised if none of the attempts succeeds. A gadget with a loss
+        model cannot be post-selected.
+        """
+        ...
+
+    def loss_mask(self) -> bytes:
+        """Which measurements of the last applied gadget were lost, packed like its measurements.
+
+        A lost measurement reads 0. Lost qubits stay lost in later gadgets until they are reset.
         """
         ...
 
@@ -296,7 +312,7 @@ def sample_survivors(
     unfinished check of an output port, and no measurements are synthesized, which makes it
     far cheaper than an attempt of :func:`sample_jit`. The errors are the same, including the
     exact native outcomes of ``@CLIFFORD_PROXY`` rotations. Only the gadget and port types of
-    ``jit_path`` are read; it needs no program.
+    ``jit_path`` are read; it needs no program. A gadget with a loss model is rejected.
 
     Returns ``(readout_flips, residual, count)`` for each combination that occurs, where
     ``residual`` lists the flipped output observables. Results do not depend on ``threads``

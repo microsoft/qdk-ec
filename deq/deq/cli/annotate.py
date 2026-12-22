@@ -40,7 +40,7 @@ def annotate(
 
     By default, the annotated output is verified by transpiling both the
     original and annotated files, stripping debug tags, and asserting
-    byte-equality of the serialized JIT libraries.  This is exact
+    equality of the JIT libraries.  This is exact
     because explicit ``PROPAGATE`` statements emitted by annotate pin
     every output logical row of cp/pc to the representative the
     original transpile chose, and intra-check measurement order /
@@ -104,11 +104,11 @@ def annotate(
     anno_lib = build_jit_library(parse_deq(rendered), loss_model=selected_loss_model)
     orig_stripped, _ = strip_jit_library(orig_lib)
     anno_stripped, _ = strip_jit_library(anno_lib)
-    if orig_stripped.SerializeToString() == anno_stripped.SerializeToString():
+    if orig_stripped == anno_stripped:
         print("Verification passed.", file=sys.stderr)
     else:
         print(
-            "ERROR: annotated output is not byte-equivalent to original"
+            "ERROR: annotated output is not equivalent to original"
             " after tag stripping.",
             file=sys.stderr,
         )

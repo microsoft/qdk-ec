@@ -403,6 +403,9 @@ def sample(
     #: write the samples to this file in Stim's b8 format instead of printing
     #: hex strings; a .gz name gzip-compresses it
     b8: str | None = None,
+    #: with --simulator jit and --b8, also write which measurements were lost to
+    #: this file in Stim's b8 format (a .gz name gzip-compresses it)
+    loss_b8: str | None = None,
     #: with --simulator jit, set measurements and readouts left free by the
     #: checks and assertions to 0 instead of random bits
     fixed_gauge: bool = False,
@@ -445,7 +448,11 @@ def sample(
       significant bit, each shot padded to a whole byte) and prints a JSON
       summary instead of hex strings. A ``PATH`` ending in ``.gz`` is
       gzip-compressed while it is written. Loss-bearing shots are rejected
-      because ``b8`` cannot carry loss flags; use hex output to preserve them.
+      because ``b8`` cannot carry loss flags; use hex output to preserve them,
+      or ``--loss-b8`` with ``--simulator jit``.
+    - ``--loss-b8 PATH`` (with ``--simulator jit --b8``) writes which
+      measurements were lost, in the same format. Lost measurements are 0 in
+      the ``--b8`` file.
     - ``--simulator jit`` samples from the gadgets' JIT error rows instead
       of simulating the circuit (``deq.sampler.JitCompiledSampler``). Each
       gadget's measurements are solved from the sampled check flips, so the
@@ -489,6 +496,8 @@ def sample(
     simulator = _resolve_simulator(simulator, fast_dem=fast_dem)
     if fixed_gauge and simulator is not Simulator.jit:
         raise ValueError("--fixed-gauge requires --simulator jit")
+    if loss_b8 is not None and (simulator is not Simulator.jit or b8 is None):
+        raise ValueError("--loss-b8 requires --simulator jit and --b8")
 
     if simulator is Simulator.jit:
         return _sample_jit(
@@ -507,6 +516,7 @@ def sample(
             skip_mako_warning=skip_mako_warning,
             loss_model=loss_model,
             b8=b8,
+            loss_b8=loss_b8,
             fixed_gauge=fixed_gauge,
         )
 
@@ -620,6 +630,7 @@ def _sample_jit(
     skip_mako_warning: bool,
     loss_model: str | None,
     b8: str | None,
+    loss_b8: str | None,
     fixed_gauge: bool,
 ) -> list[str] | list[tuple[str, str]]:
     if noiseless:
@@ -647,6 +658,7 @@ def _sample_jit(
             interpret=interpret,
             verbose=verbose,
             b8=b8,
+            loss_b8=loss_b8,
             fixed_gauge=fixed_gauge,
             jobs=jobs,
         )
@@ -673,6 +685,7 @@ def _sample_jit(
             interpret=interpret,
             verbose=verbose,
             b8=b8,
+            loss_b8=loss_b8,
             fixed_gauge=fixed_gauge,
             jobs=jobs,
         )
@@ -686,12 +699,18 @@ def _sample_jit_library(
     interpret: bool,
     verbose: bool,
     b8: str | None,
+    loss_b8: str | None,
     fixed_gauge: bool,
     jobs: int,
 ) -> list[str] | list[tuple[str, str]]:
     sampler = JitCompiledSampler(jit_path, seed, fixed_gauge=fixed_gauge, threads=jobs)
     if b8 is not None:
-        print(json.dumps(sampler.sample_to_file(b8, shots)))
+        summary = sampler.sample_to_file(b8, shots, loss_path=loss_b8)
+        if loss_b8 is None and summary["loss_measurements"]:
+            raise ValueError(
+                "--b8 cannot represent measurement loss; add --loss-b8 to write the loss mask"
+            )
+        print(json.dumps(summary))
         return []
 
     return _print_samples(

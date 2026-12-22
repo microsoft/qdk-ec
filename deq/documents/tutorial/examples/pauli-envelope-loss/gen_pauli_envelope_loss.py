@@ -4,7 +4,7 @@ Run from the repository's ``deq/`` directory with::
 
     python documents/tutorial/examples/pauli-envelope-loss/gen_pauli_envelope_loss.py
 
-In addition to ``deq annotate``'s byte-equivalent round-trip check, this script
+In addition to ``deq annotate``'s round-trip check, this script
 asserts the metadata fragments explained by the chapter. Do not edit generated
 ``*.annotated.deq`` files by hand.
 """

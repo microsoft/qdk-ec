@@ -12,8 +12,12 @@ from google.protobuf.struct_pb2 import Struct
 MetadataValue = Union[None, bool, str, int, float, list["MetadataValue"], dict[str, "MetadataValue"]]
 METADATA_DECORATORS = frozenset({"METADATA", "METADATA_OVERRIDE"})
 COMPILER_METADATA_KEYS = frozenset({"loss_strategy", "private_gadgets"})
-#: Links an error row to the next mutually exclusive alternative of the same fault.
+#: Links an error row or a loss to the next mutually exclusive alternative of the same fault.
 EXCLUSIVE_LINK_KEY = "co"
+#: Names the error row that happens together with a loss, in a branch such as ``E(p) L0 X1``.
+EXCLUSIVE_COMPANION_PAULI_KEY = "co_pauli"
+#: Lists the ``source_errors`` of a loss that only its companion Pauli contributes.
+EXCLUSIVE_SKIP_SOURCES_KEY = "co_skip"
 #: Lists the ``@CLIFFORD_PROXY`` rotations that an error row inverts.
 INVERTED_ROTATIONS_KEY = "inverted_rotations"
 #: Gadget data from which ``sample_jit`` draws the native outcomes of inverted rotations.
@@ -21,7 +25,8 @@ PROXY_ROTATIONS_KEY = "proxy_rotations"
 PROXY_OUTPUT_KEY = "proxy_output"
 #: Keys that regular ``@METADATA`` rejects; annotation renders them with ``@METADATA_OVERRIDE``.
 PROTECTED_METADATA_KEYS = COMPILER_METADATA_KEYS | {
-    EXCLUSIVE_LINK_KEY, INVERTED_ROTATIONS_KEY, PROXY_ROTATIONS_KEY, PROXY_OUTPUT_KEY,
+    EXCLUSIVE_LINK_KEY, EXCLUSIVE_COMPANION_PAULI_KEY, EXCLUSIVE_SKIP_SOURCES_KEY,
+    INVERTED_ROTATIONS_KEY, PROXY_ROTATIONS_KEY, PROXY_OUTPUT_KEY,
 }
 _UNQUOTED_INTEGER_ERROR = "@METADATA integers beyond 2**53 must be quoted to preserve precision"
 

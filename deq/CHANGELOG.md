@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `deq sample --simulator jit`, `deq simulate ler --fast-dem`,
+  `deq_runtime.sample_jit` and `deq_runtime.JitSamplerSession` sample qubit loss
+  from the gadgets' loss models. `--loss-b8` (`loss_output`) writes the loss mask,
+  and `JitSamplerSession.loss_mask()` returns that of the last gadget. Branches
+  of one correlated channel that combine losses and Paulis stay exclusive,
+  through the compiler-owned metadata keys `co`, `co_pauli` and `co_skip`, also
+  after `COMPOSE`.
 - Custom loss models can call `LossAnalysisState.conjugate_skip_axis` and
   `apply_skip_entangling_axis` to track lost qubits like the built-in SKIP
   envelope.
@@ -213,7 +220,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the writer and dispatcher threads now wake each other instead of polling
   with `park_timeout`, which Windows rounds up to its ~15.6 ms timer
   resolution. A three-gadget program took ~37 ms per shot on Windows and now
-  takes ~0.6 ms.
+  takes ~0.6 ms. The threads wake once per batch of gadgets, because waking
+  for each one slowed long programs by about 30% (2.4x on one CPU).
 - Check discovery and logical-correction analysis apply the sign of `M !q` and
   `MPAD 1` to later `rec[-k]` feedback, as Stim does; they previously fed back
   the unsigned outcome. Feedback without a preceding measurement raises

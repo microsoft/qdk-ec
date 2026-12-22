@@ -156,6 +156,7 @@ fn a_session_samples_what_a_written_program_does() {
         shots: 50,
         fixed_gauge: false,
         threads: 1,
+        loss_output: None,
     };
     sample_jit_file(&program, &samples, &options).unwrap();
     let mut session = JitSamplerSession::new(&written, 0).unwrap();
@@ -203,4 +204,70 @@ fn mistakes_are_reported() {
     duplicated.gadget_types[1].base.as_mut().unwrap().name = "Prepare".into();
     let error = JitSamplerSession::new(&duplicated, 1).err().unwrap().to_string();
     assert!(error.contains("several gadget types are named Prepare"), "{error}");
+}
+
+/// [`library`], where Prepare may lose the qubit it outputs and a lost qubit is lost everywhere.
+fn lossy_library(probability: f64) -> jit::JitLibrary {
+    let mut library = library(0.0, 0.0);
+    library.port_types[0].base.as_mut().unwrap().n = 1;
+    let follow = |outputs: Vec<u64>| bin::gadget_type::LossModel {
+        input_losses: vec![bin::gadget_type::loss_model::InputLoss {
+            child_output_qubits: outputs,
+            loss_measurements: vec![0],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let prepare = bin::gadget_type::LossModel {
+        losses: vec![bin::gadget_type::loss_model::Loss {
+            probability,
+            child_output_qubits: vec![0],
+            loss_measurements: vec![1],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for (gadget, model) in library
+        .gadget_types
+        .iter_mut()
+        .zip([prepare, follow(vec![0]), follow(vec![])])
+    {
+        gadget.base.as_mut().unwrap().loss_model = Some(model);
+    }
+    library
+}
+
+#[test]
+fn losses_follow_their_qubit_into_later_gadgets() {
+    let mut session = JitSamplerSession::new(&lossy_library(0.5), 1).unwrap();
+    let mut lost = 0;
+    for seed in 0..400 {
+        session.restart(seed);
+        let prepared = session.apply("Prepare", &[], None).unwrap();
+        let is_lost = prepared.loss_words[0] != 0;
+        assert_eq!(prepared.loss_words, [u64::from(is_lost) << 1]);
+        let idle = session.apply("Idle", &[(1, 0)], None).unwrap();
+        assert_eq!(idle.loss_words, [u64::from(is_lost)]);
+        assert_eq!(idle.words[0] & idle.loss_words[0], 0);
+        let measured = session.apply("Measure", &[(2, 0)], None).unwrap();
+        assert_eq!(measured.loss_words, [u64::from(is_lost)]);
+        lost += u64::from(is_lost);
+    }
+    assert!((150..250).contains(&lost), "{lost}");
+}
+
+#[test]
+fn gadgets_with_a_loss_model_cannot_be_post_selected() {
+    let library = lossy_library(0.5);
+    let mut session = JitSamplerSession::new(&library, 1).unwrap();
+    let error = session.apply("Prepare", &[], Some(10)).err().unwrap().to_string();
+    assert!(
+        error.contains("a gadget with a loss model cannot be post-selected"),
+        "{error}"
+    );
+    let error = crate::jit::sampler::survivors::sample_survivors(&library, "Prepare", 10, 1, 1)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("has a loss model"), "{error}");
 }

@@ -52,6 +52,9 @@ pub fn sample_survivors(
     let Some(plan) = types.values().find(|plan| plan.name == gadget) else {
         return invalid(format!("no gadget named {gadget}"));
     };
+    if plan.loss.is_some() {
+        return invalid(format!("gadget {gadget} has a loss model and cannot be post-selected"));
+    }
     if !plan.input_virtual_offsets.is_empty() {
         return invalid(format!(
             "gadget {gadget} has input ports, so its attempts are not independent"

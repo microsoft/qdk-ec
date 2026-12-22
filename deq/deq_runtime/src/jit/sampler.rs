@@ -27,8 +27,12 @@
 //! asserted logical values. The noiseless reference comes from the assertions,
 //! not from a stabilizer simulation, so an incorrect `ASSERT_EQ` produces
 //! samples that no physical circuit could produce; verify assertions on small
-//! instances with a Stim-based simulation first. Loss models and readout-mask
-//! semantics are ignored.
+//! instances with a Stim-based simulation first. Readout-mask semantics are ignored.
+//!
+//! In a gadget with a loss model, step 1 also samples qubit losses. Losses follow the model's DAG
+//! and the output ports into later gadgets. Every Pauli generator that a loss activates is applied
+//! with probability 1/2, which samples the loss's Pauli envelope uniformly. The measurements that
+//! the loss reaches are set in the loss mask and written as 0.
 //!
 //! Gadgets are sampled in parallel as soon as their input ports, and the
 //! readouts their assertions or remote corrections read, are available. Each
@@ -55,8 +59,12 @@ mod clifford_proxy;
 pub mod session;
 pub mod survivors;
 
-/// Metadata key linking an error row to the next mutually exclusive row.
+/// Metadata key linking an error or loss row to the next mutually exclusive alternative.
 pub const EXCLUSIVE_LINK_KEY: &str = "co";
+/// Loss metadata key identifying the deterministic companion Pauli error row of a mixed correlated branch.
+pub const EXCLUSIVE_COMPANION_PAULI_KEY: &str = "co_pauli";
+/// Loss metadata key listing companion-only `source_errors` excluded from stochastic Pauli-envelope draws.
+pub const EXCLUSIVE_SKIP_SOURCES_KEY: &str = "co_skip";
 /// Gadget metadata key holding the reduced `ASSERT_EQ` rows completed by the gadget.
 pub const ASSERTIONS_KEY: &str = "assertions";
 
@@ -110,6 +118,9 @@ pub struct JitSampleOptions {
     /// Sampling and compression threads; 0 uses every available CPU. The
     /// samples do not depend on it.
     pub threads: usize,
+    /// Optional Stim `b8` file (or `.gz`) receiving the heralded `loss_mask`
+    /// bitstream (1 where a measurement was heralded lost, 0 otherwise).
+    pub loss_output: Option<std::path::PathBuf>,
 }
 
 /// Counts reported after sampling.
@@ -119,8 +130,12 @@ pub struct JitSampleSummary {
     pub gadgets_per_shot: u64,
     pub measurements_per_shot: u64,
     pub readouts_per_shot: u64,
-    /// Total sampled error events over all shots.
+    /// Total sampled error events over all shots (including Pauli-envelope loss generators).
     pub errors: u64,
+    /// Total originated physical qubit-loss events over all shots.
+    pub losses: u64,
+    /// Total heralded lost physical measurements over all shots.
+    pub loss_measurements: u64,
     /// Uncompressed sample bytes.
     pub bytes_written: u64,
     /// Bytes in the output file (compressed size for `.gz`; 0 for a FIFO).
@@ -148,6 +163,11 @@ pub fn sample_jit_file(
         .build()
         .map_err(|error| JitSampleError::Invalid(format!("cannot start sampling threads: {error}")))?;
     let mut writer = BitWriter::new(create_sample_file_with_threads(output.as_ref(), pool.current_num_threads())?);
+    let mut loss_writer = options
+        .loss_output
+        .as_deref()
+        .map(|path| create_sample_file_with_threads(path, pool.current_num_threads()).map(BitWriter::new))
+        .transpose()?;
     let mut summary = JitSampleSummary::default();
     let mut library: Option<SamplerLibrary> = None;
     let ports = PortStore::new();
@@ -163,25 +183,39 @@ pub fn sample_jit_file(
             library: library.as_ref().unwrap(),
             shot_seed: shot_seed(options.seed, shot),
             fixed_gauge: options.fixed_gauge,
+            emit_loss_mask: loss_writer.is_some(),
             ports: &ports,
             readouts: &readouts,
             errors: std::sync::atomic::AtomicU64::new(0),
+            losses: std::sync::atomic::AtomicU64::new(0),
+            loss_measurements: std::sync::atomic::AtomicU64::new(0),
         };
-        let counts = sample_shot(&pool, &state, &slots, stream, &mut writer)?;
+        let counts = sample_shot(&pool, &state, &slots, stream, &mut writer, loss_writer.as_mut())?;
         writer.pad_to_byte()?;
+        if let Some(lw) = loss_writer.as_mut() {
+            lw.pad_to_byte()?;
+        }
         summary.gadgets_per_shot = counts.gadgets;
         summary.measurements_per_shot = counts.measurements;
         summary.readouts_per_shot = counts.readouts;
         summary.errors += state.errors.load(std::sync::atomic::Ordering::Relaxed);
+        summary.losses += state.losses.load(std::sync::atomic::Ordering::Relaxed);
+        summary.loss_measurements += state.loss_measurements.load(std::sync::atomic::Ordering::Relaxed);
         summary.shots += 1;
     }
     summary.bytes_written = writer.finish()?;
+    if let Some(lw) = loss_writer {
+        lw.finish()?;
+    }
     summary.stored_bytes = std::fs::metadata(output.as_ref()).map_or(0, |metadata| metadata.len());
     Ok(summary)
 }
 
 /// Gadgets of a shot in flight between dispatch and writing.
 const WINDOW: usize = 1 << 16;
+/// Gadgets that the writer and the dispatcher let accumulate before waking up, because a thread
+/// wake-up costs about as much as sampling a gadget.
+const WAKE_BATCH: u64 = 16;
 /// Gadgets dispatched between handing the ready ones to the workers, as one task.
 const READY_GROUP: usize = 16;
 /// Serialized instructions handed from the reader to the dispatcher at a time.
@@ -205,6 +239,8 @@ struct SlotState {
     queued: bool,
     /// Packed measurements once done, until written.
     words: Vec<u64>,
+    /// Packed heralded loss mask once done, until written (populated when `emit_loss_mask`).
+    loss_words: Vec<u64>,
     bits: usize,
     ready: bool,
 }
@@ -222,12 +258,14 @@ struct Schedule<'a> {
     slots: &'a [Slot],
     /// Gadgets before this position are written.
     written: std::sync::atomic::AtomicU64,
-    /// The `written` position the dispatcher is parked for.
+    /// The `written` position the dispatcher waits for, or `u64::MAX`.
     awaited: std::sync::atomic::AtomicU64,
+    /// The gadget whose completion unparks the writer.
+    needed: std::sync::atomic::AtomicU64,
     failed: std::sync::atomic::AtomicBool,
     error: std::sync::Mutex<Option<JitSampleError>>,
-    /// The thread writing measurements in program order, unparked when the
-    /// gadget it waits for is ready, the shot fails or dispatching finishes.
+    /// The thread writing measurements in program order, unparked when `needed` is ready, the
+    /// dispatcher starts to wait, the shot fails or dispatching finishes.
     writer: std::thread::Thread,
 }
 
@@ -266,12 +304,13 @@ impl Schedule<'_> {
                     state.job = job;
                     state.words.clear();
                     state.words.extend_from_slice(&scratch.words);
-                    state.bits = bits;
-                    state.ready = true;
-                    state.done = true;
-                    if self.written.load(std::sync::atomic::Ordering::Acquire) == position {
-                        self.writer.unpark();
+                    if self.state.emit_loss_mask {
+                        state.loss_words.clear();
+                        state.loss_words.extend_from_slice(&scratch.loss_words);
                     }
+                    state.bits = bits;
+                    state.done = true;
+                    self.mark_ready(&mut state, position);
                     for &dependent in &state.dependents {
                         self.release(scope, dependent);
                     }
@@ -288,6 +327,40 @@ impl Schedule<'_> {
         }
     }
 
+    /// Let the writer take gadget `position`, whose locked slot is `state`.
+    fn mark_ready(&self, state: &mut SlotState, position: u64) {
+        state.ready = true;
+        if self.needed.load(std::sync::atomic::Ordering::SeqCst) == position {
+            self.writer.unpark();
+        }
+    }
+
+    fn is_ready(&self, position: u64) -> bool {
+        let state = self.slot(position).state.lock().unwrap();
+        state.position == position && state.ready
+    }
+
+    /// Park the writer, whose next gadget is `next`, until a batch of gadgets is worth writing or
+    /// `stop` holds. The next gadget need not be ready on return.
+    ///
+    /// The batch never extends to a gadget whose dispatch waits for this writer. Storing `needed`
+    /// before locking the slot in [`Schedule::is_ready`] ensures that either this thread sees the
+    /// gadget ready or the worker in [`Schedule::mark_ready`] sees that it is needed.
+    fn wait_ready(&self, next: u64, stop: impl Fn() -> bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        while !stop() {
+            let awaited = self.awaited.load(SeqCst);
+            let last = (next + WAKE_BATCH).min(awaited).saturating_sub(1).max(next);
+            // The last gadget may finish before an earlier one.
+            let needed = if self.is_ready(last) { next } else { last };
+            self.needed.store(needed, SeqCst);
+            if self.is_ready(needed) {
+                return;
+            }
+            std::thread::park();
+        }
+    }
+
     /// Block the dispatcher until gadgets before `position` are written, or
     /// the shot fails, calling `before_waiting` whenever they are not written yet.
     ///
@@ -297,7 +370,12 @@ impl Schedule<'_> {
     /// the writer sees the wait and unparks it.
     fn wait_written(&self, position: u64, mut before_waiting: impl FnMut()) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
+        if self.written.load(SeqCst) >= position {
+            return true;
+        }
         self.awaited.store(position, SeqCst);
+        // The writer may be waiting for a gadget that follows `position`.
+        self.writer.unpark();
         while self.written.load(SeqCst) < position {
             before_waiting();
             if self.failed() {
@@ -305,6 +383,7 @@ impl Schedule<'_> {
             }
             std::thread::park();
         }
+        self.awaited.store(u64::MAX, SeqCst);
         true
     }
 
@@ -524,10 +603,13 @@ impl Dispatcher {
         }
         schedule.state.readouts.reserve(self.readouts)?;
         // Assertions read earlier readouts: wait for every earlier gadget.
+        let oldest = (position + 1).saturating_sub(WINDOW as u64);
         let wait_for = if header.asserts {
             position
+        } else if schedule.written.load(std::sync::atomic::Ordering::Acquire) < oldest {
+            oldest + WAKE_BATCH
         } else {
-            (position + 1).saturating_sub(WINDOW as u64)
+            oldest
         };
         if !schedule.wait_written(wait_for, || self.flush(schedule, scope)) {
             return Ok(false);
@@ -637,12 +719,14 @@ fn sample_shot<W: Write + Send>(
     slots: &[Slot],
     stream: JitProgramStream<Box<dyn Read + Send>>,
     writer: &mut BitWriter<W>,
+    mut loss_writer: Option<&mut BitWriter<W>>,
 ) -> Result<ShotCounts> {
     let schedule = Schedule {
         state,
         slots,
         written: std::sync::atomic::AtomicU64::new(0),
         awaited: std::sync::atomic::AtomicU64::new(u64::MAX),
+        needed: std::sync::atomic::AtomicU64::new(0),
         failed: std::sync::atomic::AtomicBool::new(false),
         error: std::sync::Mutex::new(None),
         writer: std::thread::current(),
@@ -710,7 +794,14 @@ fn sample_shot<W: Write + Send>(
                 let mut slot = schedule.slot(next).state.lock().unwrap();
                 if slot.position == next && slot.ready {
                     slot.ready = false;
-                    Some(writer.write_words(&slot.words, slot.bits).map(|()| slot.bits))
+                    let result = writer.write_words(&slot.words, slot.bits).and_then(|()| {
+                        if let Some(lw) = loss_writer.as_deref_mut() {
+                            lw.write_words(&slot.loss_words, slot.bits)
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    Some(result.map(|()| slot.bits))
                 } else {
                     None
                 }
@@ -731,12 +822,11 @@ fn sample_shot<W: Write + Send>(
             if schedule.failed() {
                 break;
             }
-            if finished.load(std::sync::atomic::Ordering::Acquire)
-                && next == queued.load(std::sync::atomic::Ordering::Acquire)
-            {
+            let finished = || finished.load(std::sync::atomic::Ordering::Acquire);
+            if finished() && next == queued.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
-            std::thread::park();
+            schedule.wait_ready(next, || finished() || schedule.failed());
         }
         dispatcher.unpark();
         counts.gadgets = next;
@@ -1291,6 +1381,138 @@ impl SolvePlan {
     }
 }
 
+struct LossNodePlan {
+    probability: f64,
+    source_errors: Vec<u32>,
+    continuation_errors: Vec<u32>,
+    child_losses: Vec<u32>,
+    child_output_qubits: Vec<u32>,
+    loss_measurements: Vec<u32>,
+}
+
+struct InputLossPlan {
+    continuation_errors: Vec<u32>,
+    child_losses: Vec<u32>,
+    child_output_qubits: Vec<u32>,
+    loss_measurements: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LossEventMember {
+    Error(u32),
+    Loss { loss_index: u32, co_pauli: Option<u32> },
+}
+
+/// One loss-bearing fault: an independent loss node, a mixed Pauli+loss branch,
+/// or a mutually exclusive chain spanning loss nodes and/or Pauli error rows.
+#[derive(Clone, Debug)]
+struct LossEvent {
+    members: Vec<LossEventMember>,
+    cumulative: Vec<f64>,
+    total: f64,
+}
+
+struct LossPlan {
+    nodes: Vec<LossNodePlan>,
+    inputs: Vec<InputLossPlan>,
+    events: Vec<LossEvent>,
+    /// Whether any `LossEvent` contains a `LossEventMember::Error` branch.
+    has_pauli_members: bool,
+    /// `(global probability class, loss event indices)` pairs.
+    classes: Vec<(usize, Vec<u32>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChainNode {
+    Error(usize),
+    Loss(usize),
+}
+
+impl fmt::Display for ChainNode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Error(index) => write!(formatter, "error {index}"),
+            Self::Loss(index) => write!(formatter, "loss {index}"),
+        }
+    }
+}
+
+fn parse_metadata_index(
+    value: &prost_types::Value,
+    limit: usize,
+    description: &str,
+    context: &impl Fn(String) -> JitSampleError,
+) -> Result<usize> {
+    let Some(prost_types::value::Kind::NumberValue(number)) = value.kind else {
+        return Err(context(format!("{description} must be a non-negative integer")));
+    };
+    if number.fract() != 0.0 || number < 0.0 || number >= limit as f64 {
+        return Err(context(format!("{description} out of range 0..{limit}")));
+    }
+    Ok(number as usize)
+}
+
+fn parse_co_link(
+    metadata: Option<&prost_types::Struct>,
+    source: ChainNode,
+    num_errors: usize,
+    num_losses: usize,
+    context: &impl Fn(String) -> JitSampleError,
+) -> Result<Option<ChainNode>> {
+    let Some(link) = metadata.and_then(|m| m.fields.get(EXCLUSIVE_LINK_KEY)) else {
+        return Ok(None);
+    };
+    let (ChainNode::Error(src_idx) | ChainNode::Loss(src_idx)) = source;
+    let target = match &link.kind {
+        Some(prost_types::value::Kind::NumberValue(number)) => {
+            let limit = match source {
+                ChainNode::Error(_) => num_errors,
+                ChainNode::Loss(_) => num_losses,
+            };
+            if number.fract() != 0.0 || *number <= src_idx as f64 || *number >= limit as f64 {
+                return Err(context(format!("{source} must link forward to an existing entry")));
+            }
+            let target = *number as usize;
+            match source {
+                ChainNode::Error(_) => ChainNode::Error(target),
+                ChainNode::Loss(_) => ChainNode::Loss(target),
+            }
+        }
+        Some(prost_types::value::Kind::StringValue(text)) => {
+            let mut chars = text.chars();
+            let prefix = chars.next();
+            let rest = chars.as_str();
+            let parsed = rest
+                .parse::<usize>()
+                .ok()
+                .filter(|_| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+            match (prefix, parsed) {
+                (Some('E'), Some(target)) if target < num_errors => {
+                    if matches!(source, ChainNode::Error(i) if target <= i) {
+                        return Err(context(format!("{source} must link forward")));
+                    }
+                    ChainNode::Error(target)
+                }
+                (Some('L'), Some(target)) if target < num_losses => {
+                    if matches!(source, ChainNode::Loss(i) if target <= i) {
+                        return Err(context(format!("{source} must link forward")));
+                    }
+                    ChainNode::Loss(target)
+                }
+                _ => {
+                    return Err(context(format!("{source} has an invalid \"co\" link {text:?}")));
+                }
+            }
+        }
+        _ => {
+            return Err(context(format!(
+                "{source} has a \"co\" link that is neither a number nor a string"
+            )));
+        }
+    };
+    Ok(Some(target))
+}
+
 struct TypePlan {
     name: String,
     num_measurements: usize,
@@ -1298,9 +1520,12 @@ struct TypePlan {
     input_virtual_offsets: Vec<usize>,
     num_input_virtual: usize,
     num_input_observables: usize,
+    num_input_qubits: usize,
     output_virtual: Vec<usize>,
     output_observables: Vec<usize>,
+    output_qubits: Vec<usize>,
     num_output_observables: usize,
+    num_output_qubits: usize,
     finished: Vec<CheckTerms>,
     /// `naturally_flipped` of each finished check, the base of its right-hand side.
     finished_constants: Vec<u8>,
@@ -1318,17 +1543,22 @@ struct TypePlan {
     events: Vec<Event>,
     /// `(global class, events)` pairs.
     classes: Vec<(usize, Vec<u32>)>,
+    /// Optional compiled Pauli-envelope loss model for approximate loss sampling.
+    loss: Option<LossPlan>,
 }
 
 struct SamplerLibrary {
     types: HashMap<u64, TypePlan>,
     /// `ln(1 - p)` for each probability class.
     class_log_complements: Vec<f64>,
+    /// Whether any gadget type in the library carries a `LossModel`.
+    has_loss: bool,
 }
 
 struct PortShape {
     stabilizers: usize,
     observables: usize,
+    qubits: usize,
 }
 
 impl SamplerLibrary {
@@ -1345,6 +1575,8 @@ impl SamplerLibrary {
                     PortShape {
                         stabilizers: port.stabilizers.len(),
                         observables: base.observables.len(),
+                        qubits: usize::try_from(base.n)
+                            .map_err(|_| JitSampleError::Invalid("port qubit count exceeds usize".into()))?,
                     },
                 ))
             })
@@ -1352,6 +1584,7 @@ impl SamplerLibrary {
         let mut classes: HashMap<u64, usize> = HashMap::new();
         let mut class_log_complements = vec![];
         let mut types = HashMap::new();
+        let mut has_loss = false;
         for gadget_type in gadget_types {
             let mut plan = TypePlan::new(gadget_type, &ports)?;
             let mut by_class: HashMap<usize, Vec<u32>> = HashMap::new();
@@ -1364,6 +1597,19 @@ impl SamplerLibrary {
             }
             plan.classes = by_class.into_iter().collect();
             plan.classes.sort_unstable_by_key(|(class, _)| *class);
+            if let Some(loss_plan) = plan.loss.as_mut() {
+                has_loss = true;
+                let mut loss_by_class: HashMap<usize, Vec<u32>> = HashMap::new();
+                for (index, event) in loss_plan.events.iter().enumerate() {
+                    let class = *classes.entry(event.total.to_bits()).or_insert_with(|| {
+                        class_log_complements.push((-event.total).ln_1p());
+                        class_log_complements.len() - 1
+                    });
+                    loss_by_class.entry(class).or_default().push(index as u32);
+                }
+                loss_plan.classes = loss_by_class.into_iter().collect();
+                loss_plan.classes.sort_unstable_by_key(|(class, _)| *class);
+            }
             let gtype = gadget_type.base.as_ref().unwrap().gtype;
             if types.insert(gtype, plan).is_some() {
                 return invalid(format!("duplicate gadget type {gtype}"));
@@ -1372,6 +1618,7 @@ impl SamplerLibrary {
         Ok(Self {
             types,
             class_log_complements,
+            has_loss,
         })
     }
 }
@@ -1390,21 +1637,25 @@ impl TypePlan {
                 .ok_or_else(|| context(format!("unknown port type {}", port.ptype)))
         };
         let mut input_virtual_offsets = vec![];
-        let (mut num_input_virtual, mut num_input_observables) = (0, 0);
+        let (mut num_input_virtual, mut num_input_observables, mut num_input_qubits) = (0, 0, 0);
         for port in &base.inputs {
             let port = shape(port)?;
             input_virtual_offsets.push(num_input_virtual);
             num_input_virtual += port.stabilizers;
             num_input_observables += port.observables;
+            num_input_qubits += port.qubits;
         }
         let mut output_virtual = vec![];
         let mut output_observables = vec![];
+        let mut output_qubits = vec![];
         for port in &base.outputs {
             let port = shape(port)?;
             output_virtual.push(port.stabilizers);
             output_observables.push(port.observables);
+            output_qubits.push(port.qubits);
         }
         let num_output_observables: usize = output_observables.iter().sum();
+        let num_output_qubits: usize = output_qubits.iter().sum();
         let num_measurements = base.measurements.len();
         let num_readouts = base.readouts.len();
         let terms = |check: &jit::jit_gadget_type::Check| -> Result<CheckTerms> {
@@ -1478,6 +1729,7 @@ impl TypePlan {
             "physical_correction",
         )?;
 
+        let num_losses = base.loss_model.as_ref().map_or(0, |model| model.losses.len());
         let is_in_range = |effect: &ErrorEffect| {
             let below = |indices: &[u32], count: usize| indices.iter().all(|&index| (index as usize) < count);
             below(&effect.finished, finished.len())
@@ -1488,8 +1740,9 @@ impl TypePlan {
         let clifford_proxy = clifford_proxy::CliffordProxy::parse(gadget_type, is_in_range).map_err(&context)?;
         let mut errors = vec![];
         let mut error_probabilities = vec![];
-        let mut next = vec![None; gadget_type.errors.len()];
-        let mut is_linked_target = vec![false; gadget_type.errors.len()];
+        let mut next_error: Vec<Option<ChainNode>> = vec![None; gadget_type.errors.len()];
+        let mut linked_error = vec![false; gadget_type.errors.len()];
+        let mut linked_loss = vec![false; num_losses];
         for (index, error) in gadget_type.errors.iter().enumerate() {
             let error_base = error.base.as_ref();
             let effect = ErrorEffect {
@@ -1513,47 +1766,226 @@ impl TypePlan {
                 return Err(context(format!("error {index} has probability {probability} outside [0, 1]")));
             }
             error_probabilities.push(probability);
-            if let Some(link) = error_base
-                .and_then(|base| base.metadata.as_ref())
-                .and_then(|metadata| metadata.fields.get(EXCLUSIVE_LINK_KEY))
-            {
-                let Some(prost_types::value::Kind::NumberValue(target)) = link.kind else {
-                    return Err(context(format!("error {index} has a non-numeric \"co\" link")));
+            if let Some(target) = parse_co_link(
+                error_base.and_then(|base| base.metadata.as_ref()),
+                ChainNode::Error(index),
+                gadget_type.errors.len(),
+                num_losses,
+                &context,
+            )? {
+                let already = match target {
+                    ChainNode::Error(t) => std::mem::replace(&mut linked_error[t], true),
+                    ChainNode::Loss(t) => std::mem::replace(&mut linked_loss[t], true),
                 };
-                if target.fract() != 0.0 || target <= index as f64 || target >= gadget_type.errors.len() as f64 {
-                    return Err(context(format!("error {index} must link forward to an existing error")));
+                if already {
+                    return Err(context(format!("{target} is linked from more than one entry")));
                 }
-                let target = target as usize;
-                if std::mem::replace(&mut is_linked_target[target], true) {
-                    return Err(context(format!("error {target} is linked from more than one error")));
-                }
-                next[index] = Some(target);
+                next_error[index] = Some(target);
             }
         }
+
+        let mut next_loss: Vec<Option<ChainNode>> = vec![None; num_losses];
+        let mut loss_companion: Vec<Option<u32>> = vec![None; num_losses];
+        let mut claimed_by_loss = vec![false; errors.len()];
+        let mut loss = if let Some(loss_model) = base.loss_model.as_ref() {
+            let num_nodes = loss_model.losses.len();
+            if loss_model.input_losses.len() > num_input_qubits {
+                return Err(context(format!(
+                    "loss model has {} input_losses for {num_input_qubits} input qubits",
+                    loss_model.input_losses.len()
+                )));
+            }
+            let checked = |indices: &[u64], limit: usize, what: &str| -> Result<Vec<u32>> {
+                indices
+                    .iter()
+                    .map(|&value| {
+                        let value =
+                            usize::try_from(value).map_err(|_| context(format!("{what} index {value} exceeds usize")))?;
+                        if value >= limit {
+                            return Err(context(format!("{what} index {value} out of range 0..{limit}")));
+                        }
+                        Ok(value as u32)
+                    })
+                    .collect()
+            };
+            let mut nodes = Vec::with_capacity(num_nodes);
+            for (k, node) in loss_model.losses.iter().enumerate() {
+                if !(0.0..=1.0).contains(&node.probability) {
+                    return Err(context(format!(
+                        "loss node {k} has probability {} outside [0, 1]",
+                        node.probability
+                    )));
+                }
+                let child_losses = checked(&node.child_losses, num_nodes, "child_loss")?;
+                if child_losses.iter().any(|&child| (child as usize) <= k) {
+                    return Err(context(format!("loss node {k} has non-forward child_loss")));
+                }
+                let metadata = node.metadata.as_ref();
+                if let Some(target) = parse_co_link(metadata, ChainNode::Loss(k), errors.len(), num_nodes, &context)? {
+                    let already = match target {
+                        ChainNode::Error(t) => std::mem::replace(&mut linked_error[t], true),
+                        ChainNode::Loss(t) => std::mem::replace(&mut linked_loss[t], true),
+                    };
+                    if already {
+                        return Err(context(format!("{target} is linked from more than one entry")));
+                    }
+                    next_loss[k] = Some(target);
+                }
+                if let Some(pauli_value) = metadata.and_then(|m| m.fields.get(EXCLUSIVE_COMPANION_PAULI_KEY)) {
+                    let pauli_index =
+                        parse_metadata_index(pauli_value, errors.len(), &format!("loss node {k} \"co_pauli\""), &context)?;
+                    if std::mem::replace(&mut claimed_by_loss[pauli_index], true) {
+                        return Err(context(format!(
+                            "error {pauli_index} is claimed as \"co_pauli\" by more than one loss node"
+                        )));
+                    }
+                    loss_companion[k] = Some(pauli_index as u32);
+                }
+                let mut skip_sources = Vec::new();
+                if let Some(skip_value) = metadata.and_then(|m| m.fields.get(EXCLUSIVE_SKIP_SOURCES_KEY)) {
+                    let Some(prost_types::value::Kind::ListValue(list)) = &skip_value.kind else {
+                        return Err(context(format!("loss node {k} \"co_skip\" must be a list")));
+                    };
+                    for item in &list.values {
+                        let skip_index =
+                            parse_metadata_index(item, errors.len(), &format!("loss node {k} \"co_skip\" entry"), &context)?;
+                        skip_sources.push(skip_index as u32);
+                    }
+                }
+                let mut source_errors = checked(&node.source_errors, errors.len(), "source_error")?;
+                if !skip_sources.is_empty() {
+                    source_errors.retain(|index| !skip_sources.contains(index));
+                }
+                nodes.push(LossNodePlan {
+                    probability: node.probability,
+                    source_errors,
+                    continuation_errors: checked(&node.continuation_errors, errors.len(), "continuation_error")?,
+                    child_losses,
+                    child_output_qubits: checked(&node.child_output_qubits, num_output_qubits, "child_output_qubit")?,
+                    loss_measurements: checked(&node.loss_measurements, num_measurements, "loss_measurement")?,
+                });
+            }
+            let mut inputs = Vec::with_capacity(loss_model.input_losses.len());
+            for input_loss in &loss_model.input_losses {
+                inputs.push(InputLossPlan {
+                    continuation_errors: checked(&input_loss.continuation_errors, errors.len(), "input continuation_error")?,
+                    child_losses: checked(&input_loss.child_losses, num_nodes, "input child_loss")?,
+                    child_output_qubits: checked(
+                        &input_loss.child_output_qubits,
+                        num_output_qubits,
+                        "input child_output_qubit",
+                    )?,
+                    loss_measurements: checked(&input_loss.loss_measurements, num_measurements, "input loss_measurement")?,
+                });
+            }
+            Some(LossPlan {
+                nodes,
+                inputs,
+                events: vec![],
+                has_pauli_members: false,
+                classes: vec![],
+            })
+        } else {
+            None
+        };
+
+        for (index, &claimed) in claimed_by_loss.iter().enumerate() {
+            if claimed && (linked_error[index] || next_error[index].is_some()) {
+                return Err(context(format!(
+                    "error {index} cannot both be \"co_pauli\" and participate in a \"co\" chain"
+                )));
+            }
+        }
+
         let mut events = vec![];
-        for head in (0..errors.len()).filter(|&index| !is_linked_target[index]) {
-            let mut members = vec![];
-            let mut cumulative = vec![];
+        let mut loss_events = vec![];
+        let mut loss_has_pauli_members = false;
+        let mut visited_error = claimed_by_loss.clone();
+        let mut visited_loss = vec![false; num_losses];
+        let heads = (0..errors.len())
+            .filter(|&index| !claimed_by_loss[index] && !linked_error[index])
+            .map(ChainNode::Error)
+            .chain((0..num_losses).filter(|&index| !linked_loss[index]).map(ChainNode::Loss));
+        for head in heads {
+            let mut chain = vec![];
+            let mut has_loss_node = false;
             let mut total = 0.0;
             let mut current = Some(head);
-            while let Some(index) = current {
-                total += error_probabilities[index];
-                members.push(index as u32);
-                cumulative.push(total);
-                current = next[index];
+            while let Some(node) = current {
+                match node {
+                    ChainNode::Error(index) => {
+                        if std::mem::replace(&mut visited_error[index], true) {
+                            return Err(context(format!("exclusive chain containing error {index} has a cycle")));
+                        }
+                        total += error_probabilities[index];
+                        chain.push((node, total));
+                        current = next_error[index];
+                    }
+                    ChainNode::Loss(index) => {
+                        if std::mem::replace(&mut visited_loss[index], true) {
+                            return Err(context(format!("exclusive chain containing loss {index} has a cycle")));
+                        }
+                        has_loss_node = true;
+                        total += loss.as_ref().unwrap().nodes[index].probability;
+                        chain.push((node, total));
+                        current = next_loss[index];
+                    }
+                }
             }
             if total > 1.0 + 1e-9 {
                 return Err(context(format!(
-                    "exclusive errors starting at {head} have total probability {total}"
+                    "exclusive chain starting at {head} has total probability {total}"
                 )));
             }
-            if total > 0.0 {
+            if total <= 0.0 {
+                continue;
+            }
+            let total = total.min(1.0);
+            if has_loss_node {
+                let mut members = Vec::with_capacity(chain.len());
+                let mut cumulative = Vec::with_capacity(chain.len());
+                for (node, cum) in chain {
+                    match node {
+                        ChainNode::Error(index) => {
+                            loss_has_pauli_members = true;
+                            members.push(LossEventMember::Error(index as u32));
+                        }
+                        ChainNode::Loss(index) => {
+                            members.push(LossEventMember::Loss {
+                                loss_index: index as u32,
+                                co_pauli: loss_companion[index],
+                            });
+                        }
+                    }
+                    cumulative.push(cum);
+                }
+                loss_events.push(LossEvent {
+                    members,
+                    cumulative,
+                    total,
+                });
+            } else {
+                let members = chain
+                    .iter()
+                    .map(|&(node, _)| match node {
+                        ChainNode::Error(index) => index as u32,
+                        ChainNode::Loss(_) => unreachable!(),
+                    })
+                    .collect();
+                let cumulative = chain.into_iter().map(|(_, cum)| cum).collect();
                 events.push(Event {
                     members,
                     cumulative,
-                    total: total.min(1.0),
+                    total,
                 });
             }
+        }
+        if visited_error.iter().any(|&v| !v) || visited_loss.iter().any(|&v| !v) {
+            return Err(context("exclusive \"co\" links contain a cycle".into()));
+        }
+        if let Some(loss_plan) = loss.as_mut() {
+            loss_plan.events = loss_events;
+            loss_plan.has_pauli_members = loss_has_pauli_members;
         }
         let finished_constants = finished.iter().map(|check| check.flipped).collect();
         let finished_inputs = finished
@@ -1568,9 +2000,12 @@ impl TypePlan {
             input_virtual_offsets,
             num_input_virtual,
             num_input_observables,
+            num_input_qubits,
             output_virtual,
             output_observables,
+            output_qubits,
             num_output_observables,
+            num_output_qubits,
             finished,
             finished_constants,
             finished_inputs,
@@ -1585,6 +2020,7 @@ impl TypePlan {
             error_probabilities,
             events,
             classes: vec![],
+            loss,
         })
     }
 }
@@ -1604,6 +2040,8 @@ fn toggle_term(terms: &mut Vec<u32>, index: u32) {
 struct PortState {
     virtual_values: PackedBits,
     observables: PackedBits,
+    /// Present when the library has a loss model; boxed to keep the common case small.
+    lost_qubits: Option<Box<PackedBits>>,
 }
 
 /// 0/1 values packed into bits, inline when short, so that handing a port
@@ -1819,11 +2257,18 @@ struct Scratch {
     residual_flips: Vec<u8>,
     input_virtual: Vec<u8>,
     input_observables: Vec<u8>,
+    input_lost: Vec<u8>,
+    output_lost: Vec<u8>,
+    loss_source: Vec<u8>,
+    loss_cont: Vec<u8>,
+    loss_mask: Vec<u8>,
+    loss_generators: Vec<u32>,
     readout_values_local: Vec<u8>,
     right_hand_side: Vec<u8>,
     measured: Vec<u8>,
     fired: Vec<u32>,
     words: Vec<u64>,
+    loss_words: Vec<u64>,
 }
 
 thread_local! {
@@ -1883,9 +2328,28 @@ struct ShotState<'a> {
     library: &'a SamplerLibrary,
     shot_seed: u64,
     fixed_gauge: bool,
+    emit_loss_mask: bool,
     ports: &'a PortStore,
     readouts: &'a ReadoutStore,
     errors: std::sync::atomic::AtomicU64,
+    losses: std::sync::atomic::AtomicU64,
+    loss_measurements: std::sync::atomic::AtomicU64,
+}
+
+fn modified_error_probabilities(plan: &TypePlan, modifier: &bin::ProbabilityModifier) -> Result<Vec<f64>> {
+    let mut probabilities = plan.error_probabilities.clone();
+    if !modifier.probabilities.is_empty() {
+        if modifier.probabilities.len() != probabilities.len() {
+            return invalid(format!("probability modifier for {} has the wrong length", plan.name));
+        }
+        probabilities.clone_from(&modifier.probabilities);
+    }
+    for (&index, &probability) in modifier.sparse_indices.iter().zip(&modifier.sparse_probabilities) {
+        *probabilities
+            .get_mut(index as usize)
+            .ok_or_else(|| JitSampleError::Invalid("sparse probability index out of range".into()))? = probability;
+    }
+    Ok(probabilities)
 }
 
 impl ShotState<'_> {
@@ -1898,18 +2362,7 @@ impl ShotState<'_> {
     ) -> Result<()> {
         fired.clear();
         if let Some(modifier) = modifier {
-            let mut probabilities = plan.error_probabilities.clone();
-            if !modifier.probabilities.is_empty() {
-                if modifier.probabilities.len() != probabilities.len() {
-                    return invalid(format!("probability modifier for {} has the wrong length", plan.name));
-                }
-                probabilities.clone_from(&modifier.probabilities);
-            }
-            for (&index, &probability) in modifier.sparse_indices.iter().zip(&modifier.sparse_probabilities) {
-                *probabilities
-                    .get_mut(index as usize)
-                    .ok_or_else(|| JitSampleError::Invalid("sparse probability index out of range".into()))? = probability;
-            }
+            let probabilities = modified_error_probabilities(plan, modifier)?;
             for event in &plan.events {
                 let total: f64 = event.members.iter().map(|&member| probabilities[member as usize]).sum();
                 let draw = uniform(rng);
@@ -1949,6 +2402,144 @@ impl ShotState<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Propagate incoming physical qubit losses, sample fresh loss and
+    /// correlated Pauli+loss events via probability-class geometric skips, and
+    /// sample activated Pauli-envelope generators uniformly over GF(2) into
+    /// `fired`.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    fn sample_losses(
+        &self,
+        plan: &TypePlan,
+        modifier: Option<&bin::ProbabilityModifier>,
+        seed: u64,
+        input_lost: &[u8],
+        output_lost: &mut Vec<u8>,
+        loss_source: &mut Vec<u8>,
+        loss_cont: &mut Vec<u8>,
+        loss_mask: &mut Vec<u8>,
+        loss_generators: &mut Vec<u32>,
+        fired: &mut Vec<u32>,
+    ) -> Result<(u64, u64)> {
+        reset(output_lost, plan.num_output_qubits);
+        reset(loss_mask, plan.num_measurements);
+        let Some(loss_plan) = plan.loss.as_ref() else {
+            return Ok((0, 0));
+        };
+        let mut loss_rng = Xoshiro256PlusPlus::seed_from_u64(mix(seed ^ 0x1055_1055_1055_1055));
+        reset(loss_source, loss_plan.nodes.len());
+        reset(loss_cont, loss_plan.nodes.len());
+        loss_generators.clear();
+
+        // 1. Entering losses on input physical qubits.
+        for (slot, inp) in loss_plan.inputs.iter().enumerate() {
+            if slot < input_lost.len() && input_lost[slot] != 0 {
+                loss_generators.extend_from_slice(&inp.continuation_errors);
+                for &m in &inp.loss_measurements {
+                    loss_mask[m as usize] = 1;
+                }
+                for &q in &inp.child_output_qubits {
+                    output_lost[q as usize] = 1;
+                }
+                for &child in &inp.child_losses {
+                    loss_cont[child as usize] = 1;
+                }
+            }
+        }
+
+        // 2. Fresh loss and correlated Pauli+loss events.
+        let mut activate = |member: LossEventMember| match member {
+            LossEventMember::Error(error_index) => fired.push(error_index),
+            LossEventMember::Loss { loss_index, co_pauli } => {
+                loss_source[loss_index as usize] = 1;
+                if let Some(error_index) = co_pauli {
+                    fired.push(error_index);
+                }
+            }
+        };
+        if let Some(modifier) = modifier.filter(|_| loss_plan.has_pauli_members) {
+            let probabilities = modified_error_probabilities(plan, modifier)?;
+            let member_prob = |member: LossEventMember| match member {
+                LossEventMember::Error(index) => probabilities[index as usize],
+                LossEventMember::Loss { loss_index, .. } => loss_plan.nodes[loss_index as usize].probability,
+            };
+            for event in &loss_plan.events {
+                let total: f64 = event.members.iter().copied().map(member_prob).sum();
+                let draw = uniform(&mut loss_rng);
+                if draw < total {
+                    let mut cumulative = 0.0;
+                    let chosen = event.members.iter().copied().find(|&member| {
+                        cumulative += member_prob(member);
+                        draw < cumulative
+                    });
+                    activate(chosen.unwrap_or(*event.members.last().unwrap()));
+                }
+            }
+        } else {
+            for (class, events) in &loss_plan.classes {
+                let log_complement = self.library.class_log_complements[*class];
+                let count = events.len() as u64;
+                let mut position = geometric(&mut loss_rng, log_complement);
+                while position < count {
+                    let event = &loss_plan.events[events[position as usize] as usize];
+                    let member = if event.members.len() == 1 {
+                        event.members[0]
+                    } else {
+                        let draw = uniform(&mut loss_rng) * event.total;
+                        let chosen = event.cumulative.iter().position(|&cumulative| draw < cumulative);
+                        event.members[chosen.unwrap_or(event.members.len() - 1)]
+                    };
+                    activate(member);
+                    position += 1 + geometric(&mut loss_rng, log_complement);
+                }
+            }
+        }
+
+        // 3. Topological propagation (proto guarantees child > k).
+        let mut originated = 0_u64;
+        for (k, node) in loss_plan.nodes.iter().enumerate() {
+            let cont = loss_cont[k] != 0;
+            let fresh = !cont && loss_source[k] != 0;
+            if fresh {
+                originated += 1;
+                loss_generators.extend_from_slice(&node.source_errors);
+            }
+            if fresh || cont {
+                loss_generators.extend_from_slice(&node.continuation_errors);
+                for &m in &node.loss_measurements {
+                    loss_mask[m as usize] = 1;
+                }
+                for &q in &node.child_output_qubits {
+                    output_lost[q as usize] = 1;
+                }
+                for &child in &node.child_losses {
+                    loss_cont[child as usize] = 1;
+                }
+            }
+        }
+
+        // 4. Sample uniformly from the GF(2) span of activated Pauli-envelope generators.
+        if !loss_generators.is_empty() {
+            loss_generators.sort_unstable();
+            loss_generators.dedup();
+            let mut coin_word = 0_u64;
+            let mut coin_rem = 0_u32;
+            for &error_index in loss_generators.iter() {
+                if coin_rem == 0 {
+                    coin_word = loss_rng.next_u64();
+                    coin_rem = 64;
+                }
+                if coin_word & 1 != 0 {
+                    fired.push(error_index);
+                }
+                coin_word >>= 1;
+                coin_rem -= 1;
+            }
+        }
+
+        let heralded = loss_mask.iter().map(|&bit| u64::from(bit)).sum();
+        Ok((originated, heralded))
     }
 
     /// Sample a serialized gadget instruction; see [`Self::sample`].
@@ -1996,15 +2587,23 @@ impl ShotState<'_> {
             residual_flips,
             input_virtual,
             input_observables,
+            input_lost,
+            output_lost,
+            loss_source,
+            loss_cont,
+            loss_mask,
+            loss_generators,
             readout_values_local,
             right_hand_side,
             measured,
             fired,
             words,
+            loss_words,
         } = scratch;
 
         input_virtual.clear();
         input_observables.clear();
+        input_lost.clear();
         for connector in &gadget.connectors {
             let state = self.ports.take((connector.gid, connector.port)).ok_or_else(|| {
                 fail(format!(
@@ -2014,8 +2613,14 @@ impl ShotState<'_> {
             })?;
             state.virtual_values.unpack_into(input_virtual);
             state.observables.unpack_into(input_observables);
+            if let Some(lost_qubits) = &state.lost_qubits {
+                lost_qubits.unpack_into(input_lost);
+            }
         }
-        if input_virtual.len() != plan.num_input_virtual || input_observables.len() != plan.num_input_observables {
+        if input_virtual.len() != plan.num_input_virtual
+            || input_observables.len() != plan.num_input_observables
+            || (library.has_loss && input_lost.len() != plan.num_input_qubits)
+        {
             return Err(fail("connected port types differ from the gadget's input ports".into()));
         }
         input_observables.push(1);
@@ -2023,11 +2628,33 @@ impl ShotState<'_> {
         if max_attempts.is_some() && plan.num_input_virtual > 0 {
             return Err(fail("a gadget with input ports cannot be attempted repeatedly".into()));
         }
+        if max_attempts.is_some() && plan.loss.is_some() {
+            return Err(fail("a gadget with a loss model cannot be post-selected".into()));
+        }
         let finished_count = plan.finished.len();
+        let mut has_heralded_loss = false;
         let mut attempts = 0;
         loop {
             attempts += 1;
             self.sample_errors(plan, instruction.probability_modifier.as_ref(), &mut rng, fired)?;
+            if library.has_loss {
+                let (originated, heralded) = self.sample_losses(
+                    plan,
+                    instruction.probability_modifier.as_ref(),
+                    seed,
+                    input_lost,
+                    output_lost,
+                    loss_source,
+                    loss_cont,
+                    loss_mask,
+                    loss_generators,
+                    fired,
+                )?;
+                self.losses.fetch_add(originated, std::sync::atomic::Ordering::Relaxed);
+                self.loss_measurements
+                    .fetch_add(heralded, std::sync::atomic::Ordering::Relaxed);
+                has_heralded_loss = heralded > 0;
+            }
             if !fired.is_empty() {
                 self.errors
                     .fetch_add(fired.len() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -2164,12 +2791,27 @@ impl ShotState<'_> {
             };
             measured[measurement] = value;
         }
-        words.clear();
-        words.resize(measured.len().div_ceil(64), 0);
-        for (word, chunk) in words.iter_mut().zip(measured.chunks(64)) {
-            for (bit, &value) in chunk.iter().enumerate() {
-                *word |= u64::from(value) << bit;
+        let pack = |bits: &[u8], words: &mut Vec<u64>| {
+            words.clear();
+            words.resize(bits.len().div_ceil(64), 0);
+            for (word, chunk) in words.iter_mut().zip(bits.chunks(64)) {
+                for (bit, &value) in chunk.iter().enumerate() {
+                    *word |= u64::from(value) << bit;
+                }
             }
+        };
+        pack(measured, words);
+        if has_heralded_loss {
+            // Report 0 for lost measurements, like QDK's placeholder, but keep `measured` intact for
+            // the outgoing virtual checks and physical corrections below.
+            pack(loss_mask, loss_words);
+            words
+                .iter_mut()
+                .zip(loss_words.iter())
+                .for_each(|(word, lost)| *word &= !lost);
+        } else if self.emit_loss_mask {
+            loss_words.clear();
+            loss_words.resize(words.len(), 0);
         }
 
         let remote_values: Vec<u8> = job.remote_readouts.iter().map(|&index| self.readouts.get(index)).collect();
@@ -2188,7 +2830,13 @@ impl ShotState<'_> {
 
         let mut virtual_start = 0;
         let mut observable_start = 0;
-        for (port, (&stabilizers, &observable_count)) in plan.output_virtual.iter().zip(&plan.output_observables).enumerate()
+        let mut qubit_start = 0;
+        for (port, ((&stabilizers, &observable_count), &qubit_count)) in plan
+            .output_virtual
+            .iter()
+            .zip(&plan.output_observables)
+            .zip(&plan.output_qubits)
+            .enumerate()
         {
             let virtual_values = PackedBits::pack((virtual_start..virtual_start + stabilizers).map(|index| {
                 let check = &plan.unfinished[index];
@@ -2208,15 +2856,21 @@ impl ShotState<'_> {
                         .map_or(0, |matrix| matrix.row_parity(row, &remote_values))
                     ^ residual_flips[row]
             }));
+            let lost_qubits = library.has_loss.then(|| {
+                let lost = &output_lost[qubit_start..qubit_start + qubit_count];
+                Box::new(PackedBits::pack(lost.iter().copied()))
+            });
             self.ports.insert(
                 (gid, port as u64),
                 PortState {
                     virtual_values,
                     observables,
+                    lost_qubits,
                 },
             );
             virtual_start += stabilizers;
             observable_start += observable_count;
+            qubit_start += qubit_count;
         }
         Ok(Sampled {
             measurements: plan.num_measurements,
@@ -2405,6 +3059,8 @@ impl JitSampleSummary {
             "measurements_per_shot": self.measurements_per_shot,
             "readouts_per_shot": self.readouts_per_shot,
             "errors": self.errors,
+            "losses": self.losses,
+            "loss_measurements": self.loss_measurements,
             "bytes_written": self.bytes_written,
             "stored_bytes": self.stored_bytes,
         })
@@ -2416,7 +3072,8 @@ impl JitSampleSummary {
 /// Returns a dict with the seed and the counts in [`JitSampleSummary`].
 #[cfg(feature = "python_binding")]
 #[pyo3::pyfunction]
-#[pyo3(name = "sample_jit", signature = (jit_path, output_path, *, seed = None, shots = 1, fixed_gauge = false, threads = 0))]
+#[pyo3(name = "sample_jit", signature = (jit_path, output_path, *, seed = None, shots = 1, fixed_gauge = false, threads = 0, loss_output = None))]
+#[allow(clippy::too_many_arguments)]
 pub fn py_sample_jit(
     py: pyo3::Python<'_>,
     jit_path: std::path::PathBuf,
@@ -2425,6 +3082,7 @@ pub fn py_sample_jit(
     shots: u64,
     fixed_gauge: bool,
     threads: usize,
+    loss_output: Option<std::path::PathBuf>,
 ) -> pyo3::PyResult<std::collections::BTreeMap<&'static str, u64>> {
     let seed = seed.unwrap_or_else(|| rand::rng().next_u64());
     let options = JitSampleOptions {
@@ -2432,6 +3090,7 @@ pub fn py_sample_jit(
         shots,
         fixed_gauge,
         threads,
+        loss_output,
     };
     let summary = py
         .detach(|| sample_jit_file(&jit_path, &output_path, &options))
@@ -2443,6 +3102,8 @@ pub fn py_sample_jit(
         ("measurements_per_shot", summary.measurements_per_shot),
         ("readouts_per_shot", summary.readouts_per_shot),
         ("errors", summary.errors),
+        ("losses", summary.losses),
+        ("loss_measurements", summary.loss_measurements),
         ("bytes_written", summary.bytes_written),
         ("stored_bytes", summary.stored_bytes),
     ]

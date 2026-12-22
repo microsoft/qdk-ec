@@ -32,6 +32,9 @@ pub struct Applied<'a> {
     pub measurements: usize,
     /// The measurements, 64 per word with the first in the least significant bit.
     pub words: &'a [u64],
+    /// Which measurements were lost, packed the same way; empty if no gadget type has a loss model.
+    /// Lost measurements read 0 in `words`.
+    pub loss_words: &'a [u64],
 }
 
 impl JitSamplerSession {
@@ -103,9 +106,12 @@ impl JitSamplerSession {
             library: &self.library,
             shot_seed: self.seed,
             fixed_gauge: false,
+            emit_loss_mask: self.library.has_loss,
             ports: &self.ports,
             readouts: &self.readouts,
             errors: std::sync::atomic::AtomicU64::new(0),
+            losses: std::sync::atomic::AtomicU64::new(0),
+            loss_measurements: std::sync::atomic::AtomicU64::new(0),
         };
         let sampled = shot.sample(&instruction, &job, max_attempts, &mut self.scratch)?;
         Ok(Applied {
@@ -113,6 +119,7 @@ impl JitSamplerSession {
             attempts: sampled.attempts,
             measurements: sampled.measurements,
             words: &self.scratch.words,
+            loss_words: &self.scratch.loss_words,
         })
     }
 }
@@ -120,7 +127,11 @@ impl JitSamplerSession {
 /// Python class `JitSamplerSession`.
 #[cfg(feature = "python_binding")]
 #[pyo3::pyclass(name = "JitSamplerSession", unsendable)]
-pub struct PyJitSamplerSession(JitSamplerSession);
+pub struct PyJitSamplerSession {
+    session: JitSamplerSession,
+    /// Bytes of the last applied gadget's packed measurements.
+    width: usize,
+}
 
 #[cfg(feature = "python_binding")]
 #[pyo3::pymethods]
@@ -130,13 +141,14 @@ impl PyJitSamplerSession {
     fn py_new(jit_path: std::path::PathBuf, seed: Option<u64>) -> pyo3::PyResult<Self> {
         let library = super::read_library_types(jit_path).map_err(value_error)?;
         JitSamplerSession::new(&library, seed_or_random(seed))
-            .map(Self)
+            .map(|session| Self { session, width: 0 })
             .map_err(value_error)
     }
 
     #[pyo3(signature = (*, seed = None))]
     fn restart(&mut self, seed: Option<u64>) {
-        self.0.restart(seed_or_random(seed));
+        self.session.restart(seed_or_random(seed));
+        self.width = 0;
     }
 
     #[pyo3(signature = (gadget, inputs = vec![], *, max_attempts = None))]
@@ -147,11 +159,25 @@ impl PyJitSamplerSession {
         inputs: Vec<(u64, u64)>,
         max_attempts: Option<u64>,
     ) -> pyo3::PyResult<(u64, std::borrow::Cow<'_, [u8]>, u64)> {
-        let applied = self.0.apply(gadget, &inputs, max_attempts).map_err(value_error)?;
-        let bytes = applied.words.iter().flat_map(|word| word.to_le_bytes());
-        let measurements: Vec<u8> = bytes.take(applied.measurements.div_ceil(8)).collect();
-        Ok((applied.gid, measurements.into(), applied.attempts))
+        self.width = 0;
+        let applied = self.session.apply(gadget, &inputs, max_attempts).map_err(value_error)?;
+        let width = applied.measurements.div_ceil(8);
+        let measurements = packed_bytes(applied.words, width);
+        let result = (applied.gid, measurements.into(), applied.attempts);
+        self.width = width;
+        Ok(result)
     }
+
+    fn loss_mask(&self) -> std::borrow::Cow<'_, [u8]> {
+        let mut mask = packed_bytes(&self.session.scratch.loss_words, self.width);
+        mask.resize(self.width, 0);
+        mask.into()
+    }
+}
+
+#[cfg(feature = "python_binding")]
+fn packed_bytes(words: &[u64], width: usize) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_le_bytes()).take(width).collect()
 }
 
 #[cfg(feature = "python_binding")]

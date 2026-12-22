@@ -111,6 +111,9 @@ gadget, it:
 - samples which of the gadget's errors occur. Errors linked by the `co` metadata
   (see [below](#metadata-interpreted-by-deq-tools)) are alternatives of one
   fault, and the rest are independent;
+- if it was compiled with a `--loss-model`, samples which qubits are lost,
+  follows each loss into later gadgets, and applies a uniformly random element
+  of the loss's [Pauli envelope](pauli-envelope-loss-decoding.md);
 - picks each logical readout: the value an `ASSERT_EQ` fixes, or a random bit;
 - solves for measurement values that flip exactly the sampled checks and
   produce those readouts, choosing every remaining free bit at random.
@@ -119,9 +122,10 @@ gadget, it:
 > not from a simulation.** A wrong assertion produces samples that no circuit
 > can produce, and the decoder then reports logical errors that do not exist.
 > Check the assertions of a small instance with `deq simulate ler` first.
-> Loss models are ignored.
 
 The output is Stim's `b8` format, gzip-compressed if its name ends in `.gz`.
+Lost measurements are written as 0, and `--loss-b8` writes which ones were lost
+to a second `b8` file. Without it, a run that loses measurements fails.
 Random free bits make samples incompressible; `--fixed-gauge` sets them to 0
 without changing the detection events or logical outcomes, and shrinks a
 10-million-CNOT shot from 40 GB to 1.5 GB. The sampler is also available in
@@ -129,9 +133,9 @@ Python as `deq.sampler.JitCompiledSampler` and `deq_runtime.sample_jit`, and as
 `deq-runtime-cli sample-jit`. The former spelling `deq sample --fast-dem` is a
 deprecated alias of `--simulator jit`.
 
-`deq simulate ler --fast-dem` samples each batch this way instead of with Stim,
-which makes timed runs of wide programs practical. `deq simulate timing`
-streams the program and samples (a file or a FIFO) into
+`deq simulate ler --fast-dem` samples each batch this way, losses included,
+instead of with Stim, which makes timed runs of wide programs practical.
+`deq simulate timing` streams the program and samples (a file or a FIFO) into
 the decoder on the program's schedule, or as fast as possible with `--untimed`,
 and reports how late each shot's readouts were. The
 [large-circuit guide](../examples/decoder-performance/README.md#programs-with-millions-of-logical-gates)
@@ -146,7 +150,8 @@ that the transpiler writes:
 | --- | --- | --- | --- |
 | `timing` | Gadget instances | `@START` / `@DELAY` | Timed simulators and replays |
 | `assertions` | Gadget instances | `ASSERT_EQ` | JIT sampler |
-| `co` | Error rows | `PAULI_CHANNEL_1/2` targets and `E` / `ELSE_CORRELATED_ERROR` chains | JIT sampler |
+| `co` | Error rows and losses | `PAULI_CHANNEL_1/2` targets and `E` / `ELSE_CORRELATED_ERROR` chains | JIT sampler |
+| `co_pauli`, `co_skip` | Losses | Correlated branches that combine losses and Paulis, such as `E(p) L0 X1` | JIT sampler |
 | `inverted_rotations` | Error rows | Errors that invert `@CLIFFORD_PROXY` rotations | JIT sampler |
 | `proxy_rotations`, `proxy_output` | Gadget types | `@CLIFFORD_PROXY` | JIT sampler |
 
@@ -155,11 +160,15 @@ that the transpiler writes:
   [custom metadata](language-basics.md#custom-metadata).
 - `assertions` stores each `ASSERT_EQ` on the gadget producing its last readout,
   so a streaming sampler can fix that readout when it reaches the gadget.
-- `co` links an error row to the next row of the same fault. Without links,
-  every row is sampled independently, which is exact for `DEPOLARIZE1/2` but
-  not for general Pauli channels or correlated-error chains. `deq annotate`
-  writes the links back as `@METADATA_OVERRIDE(co=...)` on `ERROR` lines, so an
-  annotated source keeps its correlations. Tools that reorder error rows must
-  rewrite or drop the links; dropping them affects only JIT sampling.
+- `co` links an error row or loss to the next alternative of the same fault: an
+  index into the same list, or `"E<k>"` / `"L<k>"` for an error row or loss when
+  the fault has both. Without links, each is sampled independently, which is
+  exact for `DEPOLARIZE1/2` but not for general Pauli channels or
+  correlated-error chains. `deq annotate` writes the links back as
+  `@METADATA_OVERRIDE(co=...)` on `ERROR` and `LOSS` lines, so an annotated source
+  keeps its correlations. Tools that reorder rows must rewrite or drop the links;
+  dropping them affects only JIT sampling.
+- `co_pauli` names the error row that happens together with a loss, and `co_skip`
+  lists the rows of the loss's `source_errors` that exist only because of it.
 - `inverted_rotations`, `proxy_rotations`, and `proxy_output` let the sampler draw
   [native T-gate outcomes](non-clifford-gates.md#can-deq-keep-checks-that-need-the-exact-angle).

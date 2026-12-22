@@ -1251,7 +1251,7 @@ def merge(
         pc_set, rows=num_output_obs, cols=num_measurements
     )
 
-    loss_model = _merge_loss_models(
+    loss_model, fresh_loss_index_by_key = _merge_loss_models(
         program=program,
         merge_gids=gid_set,
         ordered_gids=ordered_gids,
@@ -1259,6 +1259,14 @@ def merge(
         output_ports=output_ports,
         measurement_map=measurement_map,
         error_map=error_map,
+    )
+    _remap_exclusive_metadata(
+        program=program,
+        merge_gids=gid_set,
+        merged_errors=merged_errors,
+        error_map=error_map,
+        loss_model=loss_model,
+        fresh_loss_index_by_key=fresh_loss_index_by_key,
     )
     output_physical_qubit_count = sum(
         program.port_types[port.ptype].n for port in output_ports
@@ -1310,7 +1318,7 @@ def _merge_loss_models(
     output_ports: list[_MergeOutputPort],
     measurement_map: "Bijection[MeasurementIndex]",
     error_map: "Bijection[ErrorIndex]",
-) -> pb.GadgetType.LossModel | None:
+) -> tuple[pb.GadgetType.LossModel | None, dict[tuple[int, int], int]]:
     """Compose static loss DAGs while quotienting internal port boundaries.
 
     Loss generators address the first error model attached to each gadget, as
@@ -1330,7 +1338,7 @@ def _merge_loss_models(
         if gadget_type.HasField("loss_model"):
             loss_models[gid] = gadget_type.loss_model
     if not loss_models:
-        return None
+        return None, {}
 
     primary_eid_by_gid: dict[int, int] = {}
     for eid in _eids_in_instantiation_order(program):
@@ -1525,7 +1533,165 @@ def _merge_loss_models(
                 )
             )
 
-    return pb.GadgetType.LossModel(losses=losses, input_losses=input_losses)
+    return (
+        pb.GadgetType.LossModel(losses=losses, input_losses=input_losses),
+        fresh_index_by_key,
+    )
+
+
+def _parse_local_co_link(
+    metadata: Struct | None, source_kind: str
+) -> tuple[str, int] | None:
+    """Decode one local ``metadata["co"]`` link into ``(kind, index)``."""
+    if metadata is None or "co" not in metadata.fields:
+        return None
+    field = metadata.fields["co"]
+    which = field.WhichOneof("kind")
+    if which == "number_value":
+        value = field.number_value
+        if value >= 0 and value.is_integer():
+            return (source_kind, int(value))
+        return None
+    if which == "string_value":
+        text = field.string_value
+        if len(text) >= 2 and text[0] in ("E", "L") and text[1:].isdigit():
+            return (text[0], int(text[1:]))
+    return None
+
+
+def _remap_exclusive_metadata(
+    *,
+    program: ExpandedProgram,
+    merge_gids: frozenset[int],
+    merged_errors: list[MergedError],
+    error_map: "Bijection[ErrorIndex]",
+    loss_model: pb.GadgetType.LossModel | None,
+    fresh_loss_index_by_key: dict[tuple[int, int], int],
+) -> None:
+    """Remap ``co`` / ``co_pauli`` / ``co_skip`` indices after gadget merge."""
+    primary_eid_by_gid: dict[int, int] = {}
+    for eid in _eids_in_instantiation_order(program):
+        gid = program.check_models[program.error_models[eid].cid].gid
+        if gid not in merge_gids:
+            continue
+        is_primary = gid not in primary_eid_by_gid
+        if is_primary:
+            primary_eid_by_gid[gid] = eid
+
+        error_model_type = program.modified_error_model_types[eid]
+        local_err_to_global: dict[int, int] = {}
+        local_err_next: dict[int, tuple[str, int]] = {}
+        for local_index, error in enumerate(error_model_type.errors):
+            global_ei = error_map.atob.get(
+                ErrorIndex(eid=eid, error_index=local_index)
+            )
+            if global_ei is not None:
+                local_err_to_global[local_index] = global_ei.error_index
+            if error.HasField("metadata"):
+                target = _parse_local_co_link(error.metadata, "E")
+                if target is not None:
+                    local_err_next[local_index] = target
+
+        local_loss_to_global: dict[int, int] = {}
+        local_loss_next: dict[int, tuple[str, int]] = {}
+        gadget_type = program.modified_gadget_types[gid]
+        if is_primary and loss_model is not None and gadget_type.HasField("loss_model"):
+            for local_index, loss in enumerate(gadget_type.loss_model.losses):
+                global_loss = fresh_loss_index_by_key.get((gid, local_index))
+                if global_loss is not None:
+                    local_loss_to_global[local_index] = global_loss
+                if loss.HasField("metadata"):
+                    target = _parse_local_co_link(loss.metadata, "L")
+                    if target is not None:
+                        local_loss_next[local_index] = target
+
+        def next_surviving(
+            start_kind: str, start_index: int
+        ) -> tuple[str, int] | None:
+            current = (
+                local_err_next.get(start_index)
+                if start_kind == "E"
+                else local_loss_next.get(start_index)
+            )
+            visited: set[tuple[str, int]] = {(start_kind, start_index)}
+            while current is not None and current not in visited:
+                visited.add(current)
+                kind, index = current
+                if kind == "E":
+                    if index in local_err_to_global:
+                        return ("E", local_err_to_global[index])
+                    current = local_err_next.get(index)
+                else:
+                    if index in local_loss_to_global:
+                        return ("L", local_loss_to_global[index])
+                    current = local_loss_next.get(index)
+            return None
+
+        for local_index, global_index in local_err_to_global.items():
+            existing = merged_errors[global_index].metadata
+            if existing is None or "co" not in existing.fields:
+                continue
+            meta = Struct()
+            meta.CopyFrom(existing)
+            target = next_surviving("E", local_index)
+            if target is None:
+                del meta.fields["co"]
+            elif target[0] == "E":
+                meta["co"] = target[1]
+            else:
+                meta["co"] = f"L{target[1]}"
+            merged_errors[global_index].metadata = meta if meta.fields else None
+
+        if loss_model is None or not local_loss_to_global:
+            continue
+        for local_index, global_index in local_loss_to_global.items():
+            loss_pb = loss_model.losses[global_index]
+            if not loss_pb.HasField("metadata"):
+                continue
+            fields = loss_pb.metadata.fields
+            if not any(key in fields for key in ("co", "co_pauli", "co_skip")):
+                continue
+            meta = Struct()
+            meta.CopyFrom(loss_pb.metadata)
+            if "co" in meta.fields:
+                target = next_surviving("L", local_index)
+                if target is None:
+                    del meta.fields["co"]
+                elif target[0] == "L":
+                    meta["co"] = target[1]
+                else:
+                    meta["co"] = f"E{target[1]}"
+            if "co_pauli" in meta.fields:
+                pauli_field = meta.fields["co_pauli"]
+                if (
+                    pauli_field.WhichOneof("kind") == "number_value"
+                    and pauli_field.number_value >= 0
+                    and pauli_field.number_value.is_integer()
+                    and int(pauli_field.number_value) in local_err_to_global
+                ):
+                    meta["co_pauli"] = local_err_to_global[int(pauli_field.number_value)]
+                else:
+                    del meta.fields["co_pauli"]
+            if "co_skip" in meta.fields:
+                skip_field = meta.fields["co_skip"]
+                remapped: set[int] = set()
+                if skip_field.WhichOneof("kind") == "list_value":
+                    for item in skip_field.list_value.values:
+                        if (
+                            item.WhichOneof("kind") == "number_value"
+                            and item.number_value >= 0
+                            and item.number_value.is_integer()
+                            and int(item.number_value) in local_err_to_global
+                        ):
+                            remapped.add(local_err_to_global[int(item.number_value)])
+                if remapped:
+                    meta["co_skip"] = sorted(remapped)
+                else:
+                    del meta.fields["co_skip"]
+            if meta.fields:
+                loss_pb.metadata.CopyFrom(meta)
+            else:
+                loss_pb.ClearField("metadata")
 
 
 def _classify_merge_ports(
