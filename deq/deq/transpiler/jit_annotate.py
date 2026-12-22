@@ -93,6 +93,7 @@ from deq.transpiler.stim_constants import (
     NOISY_MEASUREMENT_INSTRUCTIONS,
     instruction_num_measurements,
 )
+from deq.circuit.parser import DefinitionIndex
 
 
 def annotate(qfile: DeqFile, *, loss_model: LossModel | None = None) -> str:
@@ -112,17 +113,12 @@ def annotate(qfile: DeqFile, *, loss_model: LossModel | None = None) -> str:
     Existing visibility decorators are preserved by intent, and measurement
     counts must remain equal between the two views.
     """
-    codes: dict[str, CodeDefinition] = {
-        d.name: d for d in qfile.definitions if isinstance(d, CodeDefinition)
-    }
+    definitions = DefinitionIndex.from_file(qfile)
+    codes = definitions.codes
     for code in codes.values():
         validate_code(code)
-    gadget_defs: dict[str, GadgetDefinition] = {
-        d.name: d for d in qfile.definitions if isinstance(d, GadgetDefinition)
-    }
-    compose_defs: dict[str, ComposeDefinition] = {
-        d.name: d for d in qfile.definitions if isinstance(d, ComposeDefinition)
-    }
+    gadget_defs = definitions.gadgets
+    compose_defs = definitions.composes
 
     # Always build the JIT library to get stable gtype/ptype assignments
     # and to render COMPOSE definitions as GADGET blocks.

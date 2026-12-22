@@ -4,7 +4,7 @@ import arguably
 import deq.proto.deq_bin_pb2 as pb
 from deq.spec.canonical import CanonicalForm, canonicalize
 from deq.spec.common import MeasurementIndex, CheckIndex, ReadoutIndex
-from deq.cli.util import parse_bits, bits_to_hex, bits_to_str
+from deq.misc import parse_bits, bits_to_hex, bits_to_str
 
 
 def _build_gadget_groups(
