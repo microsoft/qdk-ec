@@ -261,6 +261,8 @@ def propagate_pauli_mechanisms(
     )
     shots_by_start: dict[int, list[int]] = {}
     for shot, (start, _pauli) in enumerate(mechanisms):
+        if not 0 <= start <= len(body.instructions):
+            raise ValueError("Pauli fault boundary is outside the lowered body")
         shots_by_start.setdefault(start, []).append(shot)
     measurement_fault_columns: dict[int, int] = {}
     for fault_column, real_index in enumerate(measurement_flips, start=len(mechanisms)):
