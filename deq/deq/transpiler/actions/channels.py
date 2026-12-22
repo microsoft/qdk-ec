@@ -136,7 +136,7 @@ def analyze_instrument(
             )
         )
     action = _split_relations(
-        corrected_flows, input_count, output_count, body.total_measurements, 0
+        corrected_flows, input_count, output_count, body.total_measurements, 0  # pytestmut: skip[num.shift] -- only the instrument's flows are used; gadget_action reports location counts
     )
     flows = (
         *action.mapping_flows,

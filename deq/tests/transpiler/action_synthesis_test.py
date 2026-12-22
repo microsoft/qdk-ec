@@ -254,6 +254,14 @@ def test_non_symplectic_map_is_rejected_before_native_tableau_construction():
         _unitary(action, 1, 1)
 
 
+def test_zero_logical_qubits_give_the_empty_unitary():
+    from deq.transpiler.actions.synthesis import _unitary
+    from deq.transpiler.actions.analysis import LogicalAction
+
+    action = LogicalAction((), (), (), (), 0)
+    assert _unitary(action, 0, 0) == CliffordUnitary.identity(0)
+
+
 @pytest.mark.parametrize("basis,inverted", [("X", False), ("Y", False), ("Z", True)])
 @pytest.mark.parametrize("retained", [False, True])
 def test_simple_measurements_emit_short_mpp(basis, inverted, retained):

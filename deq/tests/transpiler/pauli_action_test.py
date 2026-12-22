@@ -468,11 +468,26 @@ def test_composition_omits_child_virtual_and_compose_correction():
     assert action.mapping[SparsePauli.x(0)] == SparsePauli.x(0)
 
 
+def test_non_clifford_compose_correction_is_omitted_not_missing():
+    with pytest.warns(UserWarning, match="compose T correction is omitted"):
+        action = _analyze(QUBIT + """
+            GADGET Child { INPUT Q 0 OUTPUT Q 0 }
+            COMPOSE G { INPUT Q 0 Child 0 T 0 OUTPUT Q 0 }
+        """)
+    assert action.mapping == _mapping([("X0", "X0"), ("Z0", "Z0")])
+
+
+def test_location_count_counts_cx_pairs_and_skips_padding():
+    action = _analyze(QUBIT + "GADGET G { INPUT Q 0 R 1 CX 0 1 1 0 M 1 MPAD 1 OUTPUT Q 0 }")
+    assert action.location_count == 4
+
+
 @pytest.mark.parametrize(
     "body,message",
     [
         ("COMPOSE G { INPUT Q 0 G 0 OUTPUT Q 0 }", "circular COMPOSE"),
         ("COMPOSE G { INPUT Q 0 Missing IN(0) OUT(0) OUTPUT Q 0 }", "missing gadget"),
+        ("COMPOSE G { INPUT Q 0 Missing 0 OUTPUT Q 0 }", "missing gadget"),
         (
             "GADGET Child { INPUT Missing 0 } COMPOSE G { INPUT Q 0 Child 0 }",
             "undefined CODE",

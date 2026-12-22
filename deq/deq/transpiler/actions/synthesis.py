@@ -146,7 +146,7 @@ def _dependencies(
                         visit(definitions[name])
 
             walk(current.body)
-        visiting.remove(current.name)
+        visiting.remove(current.name)  # pytestmut: skip[stmt.call_remove] -- visited is checked first, so a finished name never reaches the visiting check
         visited.add(current.name)
         ordered.append(current)
 

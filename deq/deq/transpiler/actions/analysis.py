@@ -407,7 +407,7 @@ def _analyze(
         input_coordinates[z_column] = SparsePauli.z(logical)
     output_coordinates = [
         operator
-        for logical in range(len(output_basis) // 2)
+        for logical in range(len(output_basis) // 2)  # pytestmut: skip[arith.mul_div] -- coordinates are indexed by output column, so surplus entries are never read
         for operator in (SparsePauli.x(logical), SparsePauli.z(logical))
     ]
     output_pairs = [(index, index + 1) for index in range(0, len(output_basis), 2)]

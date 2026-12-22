@@ -19,6 +19,7 @@ from deqagram import (
 )
 from deq.circuit.parser import parse
 from deq.transpiler.actions.analysis import compose_action, gadget_action
+from deq.transpiler.actions.synthesis import synthesize_action_circuit
 from deq.transpiler.code_validation import (
     MissingDefinitionError,
     _pauli_products_commute,
@@ -244,11 +245,12 @@ def test_compiler_and_inspector_share_sanity_checks(source, message):
         lambda: build_jit_library(document, loss_model=NoLossModel()),
         lambda: build_jit_program(document),
         lambda: gadget_action(gadget, codes),
+        lambda: synthesize_action_circuit(gadget, codes, {gadget.name: gadget}, {}),
     ):
         with pytest.raises(ValueError, match=message) as error:
             build()
         diagnostics.append(str(error.value))
-    assert diagnostics[0] == diagnostics[1] == diagnostics[2]
+    assert len(set(diagnostics)) == 1
 
 
 @pytest.mark.parametrize(
@@ -298,16 +300,18 @@ def test_gadget_ports_need_disjoint_physical_labels(ports, message):
 def test_input_and_output_ports_may_share_nonnegative_labels():
     _, definitions = _definitions(
         "CODE Q [[1,1]] { LOGICAL X0 Z0 } "
-        "GADGET G { INPUT Q 0 INPUT Q 1 OUTPUT Q 1 OUTPUT Q 0 }"
+        "CODE P [[2,1]] { LOGICAL X0 Z0 } "
+        "GADGET G { INPUT Q 0 INPUT P 1 2 OUTPUT Q 0 OUTPUT P 2 1 }"
     )
     gadget = definitions[GadgetDefinition]["G"]
     codes = definitions[CodeDefinition]
     validate_gadget_ports(gadget, codes)
     for ports in (gadget.input_ports, gadget.output_ports):
-        ports[1].qubit_indices[0] = -1
+        label = ports[1].qubit_indices[1]
+        ports[1].qubit_indices[1] = -1
         with pytest.raises(ValueError, match="labels must be nonnegative"):
             validate_gadget_ports(gadget, codes)
-        ports[1].qubit_indices[0] = 2
+        ports[1].qubit_indices[1] = label
     validate_gadget_ports(gadget, codes)
 
 

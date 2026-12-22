@@ -521,7 +521,7 @@ def test_simulation_view_cannot_infer_fair_readout_from_uninitialized_ancilla():
         }
     """)
     code, gadget = document.definitions
-    with pytest.raises(ValueError, match="uninitialized ancillary"):
+    with pytest.raises(ValueError, match="^the output/readout channel depends on unspecified"):
         synthesize_action_circuit(gadget, {code.name: code}, {gadget.name: gadget}, {})
 
 

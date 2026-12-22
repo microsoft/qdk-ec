@@ -1109,9 +1109,8 @@ def bind_composed_readouts(
 ) -> None:
     """Bind resolved readout equations in place, retaining order and decorators.
 
-    Supply the merged equations for ACTION synthesis or the final compiled
-    equations for annotation. These include inherited frame terms absent from
-    the inlined source declarations.
+    Supply the merged equations for ACTION synthesis. These include inherited
+    frame terms absent from the inlined source declarations.
     """
     from deq.transpiler.jit_noise_builder import resolved_readout_statements
 
