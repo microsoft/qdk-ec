@@ -10,12 +10,7 @@ from pathlib import Path
 from deqagram import DeqFile
 from google.protobuf.json_format import MessageToDict
 import deq.proto.deq_bin_pb2 as pb
-from deq.misc import (
-    bits_to_hex as bits_to_hex,
-    bits_to_str as bits_to_str,
-    hex_to_bits as hex_to_bits,
-    parse_bits as parse_bits,
-)
+from deq.misc import bits_to_hex, bits_to_str, hex_to_bits, parse_bits
 
 # pylint: disable=no-member
 #   no-member: protobuf generated classes do not have members detected by pylint
