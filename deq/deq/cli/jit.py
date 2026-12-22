@@ -76,18 +76,16 @@ def transpile(
     a teleportation), and exposing those would make Stim reject the circuit
     as having non-deterministic observables.
     """
-    from deq.circuit.parser import render_and_parse_files
+    from deq.cli.util import load_deq_files
     from deq.transpiler.jit_library_builder import build_jit_library
     from deq.transpiler.loss import create_loss_model
-    from deq.circuit.mako_support import parse_mako_vars
-
-    if not deq_files:
-        raise ValueError("at least one .deq file is required")
 
     if detectors and program is None:
         raise ValueError("--detectors requires --program")
 
-    mako_vars = parse_mako_vars(mako) if mako else None
+    merged = load_deq_files(
+        deq_files, mako=mako, skip_mako_warning=skip_mako_warning
+    )
 
     if plugin:
         from deq.transpiler.check_plugins import register_plugin_file
@@ -95,10 +93,6 @@ def transpile(
         for p in plugin:
             name = register_plugin_file(p)
             print(f"Registered check plugin: {name!r} from {p}")
-
-    merged = render_and_parse_files(
-        list(deq_files), mako_defs=mako_vars, skip_mako_warning=skip_mako_warning
-    )
 
     jit_library = build_jit_library(
         merged,

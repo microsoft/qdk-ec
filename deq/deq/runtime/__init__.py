@@ -56,6 +56,7 @@ from deq.proto import deq_bin_pb2 as _bin_pb
 from deq.proto import deq_jit_pb2 as _jit_pb
 from deq.proto import simulator_pb2 as _sim_pb
 from deq.proto import util_pb2 as _util_pb
+from deq.misc import split_bit_vector as _split_bit_vector
 
 # Re-export raw Rust pyclasses for callers that want to bypass the wrapper.
 RawRuntime = deq_runtime.Runtime
@@ -83,37 +84,6 @@ def _normalize_config(value: _ConfigLike) -> Optional[str]:
     if value is None or isinstance(value, str):
         return value
     return json.dumps(value)
-
-
-def _split_bit_vector(
-    bit_vector: _util_pb.BitVector,
-    partition: List[int],
-) -> List[_util_pb.BitVector]:
-    """Slice a ``BitVector`` into chunks sized by ``partition``.
-
-    Matches the runtime's MSB-first packing — bit ``i`` of the input lives
-    in byte ``i // 8`` at bit position ``7 - (i % 8)`` — so each returned
-    chunk is byte-identical to the per-gadget ``BitVector``s the
-    coordinator's ``decode`` expects.
-    """
-    total = sum(partition)
-    if total != bit_vector.size:
-        raise ValueError(
-            f"BitVector size {bit_vector.size} does not match partition "
-            f"sum {total}; check that the BitVector came from this sampler"
-        )
-    data = bit_vector.data
-    chunks: List[_util_pb.BitVector] = []
-    offset = 0
-    for count in partition:
-        chunk_bytes = bytearray((count + 7) // 8)
-        for i in range(count):
-            source_index = offset + i
-            if (data[source_index >> 3] >> (7 - (source_index & 7))) & 1:
-                chunk_bytes[i >> 3] |= 1 << (7 - (i & 7))
-        chunks.append(_util_pb.BitVector(size=count, data=bytes(chunk_bytes)))
-        offset += count
-    return chunks
 
 
 # ── Coordinator wrapper ─────────────────────────────────────────────────────

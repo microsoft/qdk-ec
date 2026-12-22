@@ -1,6 +1,7 @@
 """Public API for parsing DEQ files."""
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import deqagram
@@ -21,6 +22,42 @@ _DEFINITION_KINDS: tuple[tuple[type[Definition], str], ...] = (
     (ComposeDefinition, "COMPOSE"),
     (ProgramDefinition, "PROGRAM"),
 )
+
+
+@dataclass(frozen=True)
+class DefinitionIndex:
+    """Definitions grouped by kind; semantic validation remains with consumers."""
+
+    codes: dict[str, CodeDefinition]
+    gadgets: dict[str, GadgetDefinition]
+    composes: dict[str, ComposeDefinition]
+    programs: dict[str, ProgramDefinition]
+
+    @classmethod
+    def from_file(cls, document: DeqFile) -> "DefinitionIndex":
+        _check_no_duplicate_definition_names(document.definitions)
+        return cls(
+            codes={
+                item.name: item
+                for item in document.definitions
+                if isinstance(item, CodeDefinition)
+            },
+            gadgets={
+                item.name: item
+                for item in document.definitions
+                if isinstance(item, GadgetDefinition)
+            },
+            composes={
+                item.name: item
+                for item in document.definitions
+                if isinstance(item, ComposeDefinition)
+            },
+            programs={
+                item.name: item
+                for item in document.definitions
+                if isinstance(item, ProgramDefinition)
+            },
+        )
 
 
 def _format_definition_location(defn: Definition) -> str:
