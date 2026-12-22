@@ -149,6 +149,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Strict-timing deliveries wake on time: async waits wake up to 500 µs early
   and yield until the deadline instead of waking at it and arriving late.
 - Simulator initialization and reset failures exit with a nonzero status.
+- `sample_jit`, and with it `--fast-dem` sampling and LER, no longer waits on
+  timer ticks between gadgets:
+  the writer and dispatcher threads now wake each other instead of polling
+  with `park_timeout`, which Windows rounds up to its ~15.6 ms timer
+  resolution. A three-gadget program took ~37 ms per shot on Windows and now
+  takes ~0.6 ms.
 
 ## [0.8.0] - 2026-11-18
 
