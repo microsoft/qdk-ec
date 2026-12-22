@@ -398,24 +398,32 @@ GADGET MeasureZNoisy {
 
 # Red half of f:steanestyleec: teleport through verified |00> and decode the old
 # block's X-basis outcomes into a logical Z-frame update.
-@REPROPAGATE
 COMPOSE ec_round_z {
     INPUT FireIce 0
     PrepareZeroVerified 1
     NoisyTransversalCNOT 0 1
     MeasureXNoisy 0
     OUTPUT FireIce 1
+} ACTION {
+    INPUT FireIce 0 1
+    RX 2 3
+    M 2 3
+    OUTPUT FireIce 0 1
 }
 
 # Blue half of f:steanestyleec: teleport through verified |++> and decode the old
 # block's Z-basis outcomes into a logical X-frame update.
-@REPROPAGATE
 COMPOSE ec_round_x {
     INPUT FireIce 0
     PreparePlusVerified 1
     NoisyTransversalCNOT 1 0
     MeasureZNoisy 0
     OUTPUT FireIce 1
+} ACTION {
+    INPUT FireIce 0 1
+    RX 2 3
+    M 2 3
+    OUTPUT FireIce 0 1
 }
 
 PROGRAM SteaneMemory {

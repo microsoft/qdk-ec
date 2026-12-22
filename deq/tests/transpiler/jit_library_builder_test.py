@@ -1419,7 +1419,7 @@ def test_compose_rejects_non_gtype_decorator() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with pytest.raises(
-            ValueError, match="only @GTYPE, @REPROPAGATE, @PRIVATE, @METADATA and @METADATA_OVERRIDE are supported"
+            ValueError, match="only @GTYPE, @PRIVATE, @METADATA and @METADATA_OVERRIDE are supported"
         ):
             build_jit_library(parse(source))
 
@@ -1517,9 +1517,23 @@ def test_unrecognized_compose_decorator_raises() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with pytest.raises(
-            ValueError, match="only @GTYPE, @REPROPAGATE, @PRIVATE, @METADATA and @METADATA_OVERRIDE are supported"
+            ValueError, match="only @GTYPE, @PRIVATE, @METADATA and @METADATA_OVERRIDE are supported"
         ):
             build_jit_library(parse(source))
+
+
+def test_supported_compose_decorators_do_not_warn() -> None:
+    source = """
+    CODE C [[1,1]] { LOGICAL X0 Z0 }
+    GADGET Prep { R 0\n OUTPUT C 0 }
+    @GTYPE(7)
+    @PRIVATE
+    @METADATA(note="kept")
+    COMPOSE Foo { Prep 0\n OUTPUT C 0 }
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        build_jit_library(parse(source))
 
 
 # ---------------------------------------------------------------------------

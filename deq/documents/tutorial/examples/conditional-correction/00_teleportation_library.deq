@@ -9,7 +9,7 @@
 #
 # On top of those primitives this library adds the *chapter-specific*
 # Bell-pair building blocks (``PrepareBell`` / ``MeasureBell``) that
-# the three teleport variants (`01_teleport_repropagate.deq`,
+# the three teleport variants (`01_teleport_action.deq`,
 # `02_teleport_compose_conditional.deq`,
 # `03_teleport_program_conditional.deq`) all invoke.
 
@@ -32,6 +32,12 @@ COMPOSE PrepareBell {
     TransversalCNOT 0 1
     OUTPUT SurfaceCode 0
     OUTPUT SurfaceCode 1
+} ACTION {
+    RX 0
+    R 1
+    CX 0 1
+    OUTPUT SurfaceCode 0
+    OUTPUT SurfaceCode 1
 }
 
 # ``MeasureBell``: destructive logical Bell-basis measurement.
@@ -48,4 +54,10 @@ COMPOSE MeasureBell {
     TransversalCNOT 0 1
     MeasureX 0
     MeasureZ 1
+} ACTION {
+    INPUT SurfaceCode 0
+    INPUT SurfaceCode 1
+    CX 0 1
+    MX 0
+    M 1
 }

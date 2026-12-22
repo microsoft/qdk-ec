@@ -28,7 +28,6 @@ from deqagram import (
     ComposeDefinition,
     ComposeStatement,
     ConditionalCorrection,
-    ConditionalStatement,
     ErrorStatement,
     GadgetApplication,
     GadgetDefinition,
@@ -71,8 +70,8 @@ def validate_compose(
 ) -> None:
     """Validate a ``COMPOSE`` definition or raise ``ValueError``.
 
-    Rejects decorators other than ``@GTYPE``, ``@REPROPAGATE``, ``@PRIVATE``,
-    ``@METADATA``, and ``@METADATA_OVERRIDE``,
+    Rejects decorators other than ``@GTYPE``, ``@PRIVATE``, ``@METADATA``,
+    and ``@METADATA_OVERRIDE``,
     raw Stim instructions, forward references, and unsupported statement
     types.  Also checks that each gadget/compose application has a
     target count consistent with the sub-definition's port counts.
@@ -81,30 +80,23 @@ def validate_compose(
     declared* gadget/compose names visible to ``compose``. Names declared
     later in the file are not visible.
     """
+    if any(decorator.name == "REPROPAGATE" for decorator in compose.decorators):
+        raise ValueError(
+            f"COMPOSE {compose.name!r}: @REPROPAGATE was removed in 0.9; "
+            "append ACTION { ... } to declare the composite logical operation, "
+            "including all child readouts in their existing order"
+        )
     unsupported = [
-        d for d in compose.decorators if d.name not in {"GTYPE", "REPROPAGATE", "PRIVATE"} | METADATA_DECORATORS
+        d for d in compose.decorators if d.name not in {"GTYPE", "PRIVATE"} | METADATA_DECORATORS
     ]
     if unsupported:
         names = ", ".join(d.name for d in unsupported)
         raise ValueError(
-            f"COMPOSE {compose.name!r}: only @GTYPE, @REPROPAGATE, @PRIVATE, @METADATA and @METADATA_OVERRIDE are "
+            f"COMPOSE {compose.name!r}: only @GTYPE, @PRIVATE, @METADATA and @METADATA_OVERRIDE are "
             f"supported on COMPOSE definitions (got @{names})"
         )
 
     is_private(compose.decorators)
-    for deco in compose.decorators:
-        if deco.name == "REPROPAGATE" and deco.arguments:
-            raise ValueError(
-                f"COMPOSE {compose.name!r}: @REPROPAGATE takes no arguments "
-                f"(got {deco.arguments!r})"
-            )
-    if compose.action is not None and has_repropagate(compose):
-        raise ValueError(
-            f"COMPOSE {compose.name!r}: @REPROPAGATE cannot be combined with ACTION; "
-            "remove @REPROPAGATE, since the ACTION already derives the composite "
-            "frames from the inlined circuit"
-        )
-
     declared_names = set(gadget_definitions) | set(compose_definitions)
 
     def _lookup(name: str) -> GadgetDefinition | ComposeDefinition:
@@ -148,21 +140,6 @@ def validate_compose(
             )
 
     _check_body(compose.body, "")
-
-    if has_repropagate(compose):
-        contracted = _first_descendant(
-            compose,
-            gadget_definitions,
-            compose_definitions,
-            lambda definition: definition.action is not None,
-        )
-        if contracted is not None:
-            raise ValueError(
-                f"COMPOSE {compose.name!r}: @REPROPAGATE cannot inline {contracted}, "
-                "which declares ACTION; @REPROPAGATE ignores child contracts and their "
-                f"READOUT AUTO equations, so replace @REPROPAGATE with an ACTION on "
-                f"COMPOSE {compose.name!r}"
-            )
 
 
 def _format_compose_loc(compose: ComposeDefinition) -> str:
@@ -609,9 +586,7 @@ def _validate_compose_no_dangling_outputs(
 # These helpers inline a COMPOSE body into a flat
 # (input_ports, circuit, output_ports) triple as if it were a single
 # GADGET.  They are used by the annotate tool (to render a COMPOSE
-# as an inlined GADGET block), by the @REPROPAGATE compose path
-# (to recompute propagation matrices from circuit flow), and by
-# COMPOSE ACTION synthesis.
+# as an inlined GADGET block) and by COMPOSE ACTION synthesis.
 
 
 def _flatten_compose_apps_with_bindings(
@@ -1006,83 +981,6 @@ def _rebase_preselect(
 
 
 # ===================================================================
-# @REPROPAGATE: inline-circuit compose builder
-# ===================================================================
-
-
-def has_repropagate(compose: ComposeDefinition) -> bool:
-    """Return ``True`` if *compose* carries an ``@REPROPAGATE`` decorator."""
-    return any(d.name == "REPROPAGATE" for d in compose.decorators)
-
-
-def _reject_conditionals_under_repropagate(
-    compose: ComposeDefinition,
-    gadget_definitions: Mapping[str, GadgetDefinition],
-    compose_definitions: Mapping[str, ComposeDefinition],
-) -> None:
-    """Raise :class:`ValueError` if *compose* (or any reachable
-    sub-COMPOSE / sub-GADGET) carries a CONDITIONAL frame correction.
-
-    ``@REPROPAGATE`` recomputes propagation matrices from circuit flow
-    on the inlined body.  Any ``CONDITIONAL rec[-k]`` (COMPOSE-level
-    :class:`ConditionalCorrection`) or ``CONDITIONAL R<j>`` (GADGET-
-    level :class:`ConditionalStatement`) is a readout-conditioned frame
-    flip that lives in ``logical_correction`` — mixing it with
-    circuit-flow re-derivation has unclear semantics: the CONDITIONAL's
-    frame flip cannot be reconstructed from the flat inlined body's
-    Heisenberg propagation alone.
-
-    Rather than silently drop or fragile-inject those contributions,
-    reject the combination up front and direct the user to the plain
-    COMPOSE + CONDITIONAL idiom (where the correction is preserved
-    verbatim in the merged ``logical_correction`` and evaluated at
-    runtime via ``residual ^= lc · readouts``).
-    """
-    visited: set[str] = set()
-
-    def _reject_in_gadget(gadget: GadgetDefinition) -> None:
-        for stmt in flatten_body(list(gadget.body)):
-            if isinstance(stmt, ConditionalStatement):
-                raise ValueError(
-                    f"COMPOSE {compose.name!r} @REPROPAGATE: sub-GADGET "
-                    f"{gadget.name!r} contains a CONDITIONAL frame "
-                    f"correction, which @REPROPAGATE cannot re-derive "
-                    f"from circuit flow. Either drop @REPROPAGATE and "
-                    f"rely on merge-based composition, or move the "
-                    f"CONDITIONAL out of {gadget.name!r} into a plain "
-                    f"(non-@REPROPAGATE) COMPOSE that wraps it."
-                )
-
-    def _reject_in_compose(sub: ComposeDefinition, is_root: bool) -> None:
-        if sub.name in visited:
-            return
-        visited.add(sub.name)
-        for stmt in flatten_body(list(sub.body)):
-            if isinstance(stmt, ConditionalCorrection):
-                where = "its own body" if is_root else f"sub-COMPOSE {sub.name!r}"
-                raise ValueError(
-                    f"COMPOSE {compose.name!r} @REPROPAGATE: {where} "
-                    f"contains a CONDITIONAL frame correction, which "
-                    f"@REPROPAGATE cannot re-derive from circuit flow. "
-                    f"Either drop @REPROPAGATE and rely on merge-based "
-                    f"composition, or restructure to keep CONDITIONAL "
-                    f"statements outside any @REPROPAGATE compose."
-                )
-            if isinstance(stmt, GadgetApplication):
-                name = stmt.gadget_name
-            elif isinstance(stmt, Instruction):
-                name = stmt.name
-            else:
-                continue
-            if name in gadget_definitions:
-                _reject_in_gadget(gadget_definitions[name])
-            elif name in compose_definitions:
-                _reject_in_compose(compose_definitions[name], is_root=False)
-
-    _reject_in_compose(compose, is_root=True)
-
-
-# ===================================================================
 # Composite ACTION: whole-circuit synthesis with merged checks and readouts
 # ===================================================================
 
@@ -1150,13 +1048,6 @@ def compose_to_synthetic_gadget(
     ``@PRIVATE`` and ``@METADATA`` are preserved, as is the COMPOSE ACTION;
     callers re-attach ``@GTYPE`` / ``@CHECKS`` as needed.
 
-    Used by the ``@REPROPAGATE`` build/annotate path (see
-    :func:`_build_repropagated_compose`), which requires the body to be
-    free of any CONDITIONAL frame correction.
-    :func:`_reject_conditionals_under_repropagate` runs first at the
-    ``@REPROPAGATE`` dispatch site to enforce that invariant, so no
-    ``ConditionalStatement`` reconstruction is needed here.
-
     An outer ACTION is authoritative for the composite channel. Child frame
     choices are not pinned during whole-circuit synthesis. Physical operations,
     preselection and the complete ordered readout stream remain in the body.
@@ -1222,82 +1113,6 @@ def bind_composed_readouts(
         )
 
 
-def _build_repropagated_compose(
-    compose: ComposeDefinition,
-    *,
-    gtype: int,
-    gadget_definitions: Mapping[str, GadgetDefinition],
-    compose_definitions: Mapping[str, ComposeDefinition],
-    jit_gadget_artifacts_by_name: Mapping[str, "JitGadgetArtifacts"],
-    codes: Mapping[str, CodeDefinition],
-    ptype_of_code: Mapping[str, int],
-    port_types: list[jit_pb.JitPortType],
-    library_has_loss: bool,
-    loss_model: "LossModel",
-) -> "JitGadgetArtifacts":
-    """Build a JitGadgetType for an ``@REPROPAGATE`` COMPOSE.
-
-    Routes the COMPOSE through *both* pipelines and combines them:
-
-    * The merge() / Rust JIT compiler pipeline produces the
-      *structural* output: measurements, finished/unfinished checks,
-      and readouts.  These reflect the sub-gadget composition
-      (e.g. round-to-round comparison checks across repeated syndrome
-      extraction) and must be preserved — otherwise users who add
-      ``@REPROPAGATE`` silently lose the check basis their sub-gadgets
-      define.
-    * The flat-circuit pipeline (inlining the body into a synthetic
-      :class:`GadgetDefinition` and running
-    :func:`_build_jit_gadget_type`) produces the *propagation*
-      output: ``correction_propagation``, ``physical_correction``,
-      ``logical_correction``, and the noise-derived ``ERROR`` rows.
-      These come from circuit-flow analysis on the inlined body and
-      cover conditional logical corrections that matrix composition
-      cannot represent (the teleportation case).
-
-    The merge-derived check basis is fed into ``_build_jit_gadget_type``
-    via its ``check_override`` parameter so the propagation/error
-    derivation references the *same* check indices the merge pipeline
-    produces.  This keeps everything self-consistent.
-
-    Note: a deferred import is used to avoid a circular dependency
-    between this module and ``jit_library_builder``.
-    """
-    from deq.transpiler.jit_library_builder import (  # local import: cycle
-        _build_jit_gadget_type,
-    )
-
-    _reject_conditionals_under_repropagate(
-        compose, gadget_definitions, compose_definitions
-    )
-
-    merge_artifacts = _build_merge_compose(
-        compose,
-        gtype=gtype,
-        gadget_definitions=gadget_definitions,
-        compose_definitions=compose_definitions,
-        jit_gadget_artifacts_by_name=jit_gadget_artifacts_by_name,
-        codes=codes,
-        ptype_of_code=ptype_of_code,
-        port_types=port_types,
-        library_has_loss=library_has_loss,
-    )
-    merge_jt = merge_artifacts.jit_type
-    synthetic = compose_to_synthetic_gadget(
-        compose, gadget_definitions, compose_definitions, codes
-    )
-    finished, unfinished = _check_basis_from_jit_gadget_type(merge_jt, synthetic, codes)
-    return _build_jit_gadget_type(
-        synthetic,
-        gtype,
-        dict(ptype_of_code),
-        dict(codes),
-        library_has_loss=library_has_loss,
-        loss_model=loss_model,
-        check_override=(finished, unfinished),
-    )
-
-
 def _build_action_compose(
     compose: ComposeDefinition,
     *,
@@ -1313,9 +1128,12 @@ def _build_action_compose(
 ) -> "JitGadgetArtifacts":
     """Build a JitGadgetType satisfying a composite ACTION.
 
-    Like :func:`_build_repropagated_compose`, the merge() pipeline supplies the
-    measurements, check basis and readouts, and the inlined circuit supplies the
-    propagation matrices and ERROR rows against that check basis. The merged
+    The merge() pipeline supplies the measurements, check basis and readouts,
+    so a composite contract keeps the checks its sub-gadgets define (for
+    example round-to-round comparisons across repeated syndrome extraction).
+    The inlined circuit supplies the propagation matrices and ERROR rows
+    against that check basis, passed to ``_build_jit_gadget_type`` through
+    its ``check_override`` parameter. The merged
     readout equations are bound into the inlined body first, so
     ``READOUT AUTO`` and inherited frame terms survive, and the outer ACTION
     then fixes the composite frames (see
@@ -1447,19 +1265,6 @@ def transpile_compose_jit_gadget_type(
     )
     if compose.action is not None:
         return _build_action_compose(
-            compose,
-            gtype=gtype,
-            gadget_definitions=gadget_definitions,
-            compose_definitions=compose_definitions,
-            jit_gadget_artifacts_by_name=jit_gadget_artifacts_by_name,
-            codes=codes,
-            ptype_of_code=ptype_of_code,
-            port_types=port_types,
-            library_has_loss=library_has_loss,
-            loss_model=loss_model,
-        )
-    if has_repropagate(compose):
-        return _build_repropagated_compose(
             compose,
             gtype=gtype,
             gadget_definitions=gadget_definitions,
@@ -1769,9 +1574,9 @@ def _build_merge_compose(
         source_body: list[GadgetStatement] | None = None
         if source_name in gadget_definitions:
             source_body = flatten_body(list(gadget_definitions[source_name].body))
-        elif source_name in compose_definitions and (
-            has_repropagate(compose_definitions[source_name])
-            or compose_definitions[source_name].action is not None
+        elif (
+            source_name in compose_definitions
+            and compose_definitions[source_name].action is not None
         ):
             synthetic = compose_to_synthetic_gadget(
                 compose_definitions[source_name],

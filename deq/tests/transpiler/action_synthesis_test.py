@@ -254,16 +254,6 @@ def test_inconsistent_child_action_prevents_emission():
         _synthesize(document)
 
 
-def test_repropagated_composition_gets_an_action():
-    document = parse(QUBIT + """
-        GADGET Identity { INPUT Q 0 OUTPUT Q 0 }
-        @REPROPAGATE COMPOSE G { INPUT Q 0 Identity 0 OUTPUT Q 0 }
-    """)
-    definition, _, circuit = _synthesize(document)
-    assert [decorator.name for decorator in definition.decorators] == ["REPROPAGATE"]
-    assert [str(statement) for statement in circuit] == ["INPUT Q 0", "OUTPUT Q 0"]
-
-
 def test_emitted_action_is_compiled_with_its_dependencies(monkeypatch):
     from deq.transpiler.actions import synthesis
 

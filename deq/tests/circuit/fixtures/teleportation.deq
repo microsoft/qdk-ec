@@ -2,7 +2,7 @@
 # This usually involves composing multiple gadgets to perform a single gadget.
 # However, the default COMPOSE mode doesn't work here for two reasons:
 # 1. The composed gadget can infer conditional logical correction because it has the full circuit picture, while the current COMPOSE block only run JIT compiler without knowing those conditional corrections.
-#    There should be a decorator like "@REPROPAGATE" on the COMPOSE block to allow the composed gadget to recalculate the propagation matrices from the circuit instead of using matrix composition.
+#    ACTION declares the identity channel and the retained random readout.
 # 2. Related to the first issue, the errors in the composed gadget can have different correction frames (it depends on the concrete propagation matrices). The annotator retains physical noise as @SIMULATE_ONLY while emitting canonical ERROR statements for decoding.
 
 # code layout
@@ -36,13 +36,17 @@ GADGET MeasureX {
     READOUT M0 M2
 }
 
-@REPROPAGATE
 COMPOSE Teleporatation {
     INPUT Code 0
     PrepareZero 1
     CNOT 0 1
     MeasureX 0
     OUTPUT Code 1
+} ACTION {
+    INPUT Code 0
+    RX 1
+    M 1
+    OUTPUT Code 0
 }
 
 COMPOSE Teleporatation2 {
