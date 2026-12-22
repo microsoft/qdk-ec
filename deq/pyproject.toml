@@ -34,7 +34,6 @@ dependencies = [
     "deqagram==0.9.0.dev3",
     "deq-runtime==0.9.0.dev3",
     "mako",
-    "stim",
     "networkx",
     "binar>=0.1.7,<0.2",
     "paulimer>=0.2.8,<0.3",
@@ -72,6 +71,7 @@ test = [
     "pylint",
     "types-tqdm",
 ]
+stim = ["stim>=1.16,<1.17"]
 
 [project.scripts]
 deq = "deq.cli:run"

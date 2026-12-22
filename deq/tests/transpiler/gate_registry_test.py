@@ -1,12 +1,14 @@
-"""Stim-free tests for the internal gate registry."""
+"""Stim-free tests for the internal gate registry and QDK backend."""
 
 from __future__ import annotations
 
+import builtins
 import subprocess
 import sys
 
 import pytest
 
+from deq.sampler import QdkCompiledSampler, StimCompiledSampler
 from deq.transpiler.circuits.metadata import (
     circuit_num_measurements,
     format_sparse_pauli,
@@ -166,6 +168,12 @@ def test_pauli_helpers_follow_the_last_term_and_format_signs() -> None:
         format_sparse_pauli(anti_hermitian)
 
 
+@pytest.mark.parametrize("name", sorted(GATE_DATA))
+def test_qdk_sampler_compiles_every_registered_gate(name: str) -> None:
+    sampler = QdkCompiledSampler(_representative_circuit(name), seed=97)
+    assert len(sampler.sample(1)) == 1
+
+
 @pytest.mark.parametrize(
     "name",
     sorted(GATE_DATA.keys() - {"HERALDED_ERASE", "HERALDED_PAULI_CHANNEL_1", "MPAD"}),
@@ -176,7 +184,7 @@ def test_qdk_1_32_compiles_supported_gates_natively(name: str) -> None:
     qdk.stim.compile(_representative_circuit(name), None)
 
 
-def test_transpiler_works_when_stim_is_unavailable() -> None:
+def test_core_deq_works_when_stim_is_unavailable() -> None:
     script = r'''
 import builtins
 original_import = builtins.__import__
@@ -186,8 +194,10 @@ def blocked(name, *args, **kwargs):
     return original_import(name, *args, **kwargs)
 builtins.__import__ = blocked
 
+import deq.cli
 import deq.noise
 from deq.circuit.parser import parse
+from deq.cli.sample import _sample_stim_text
 from deq.transpiler.jit_annotate import annotate
 from deq.transpiler.jit_library_builder import build_jit_library
 
@@ -199,5 +209,19 @@ GADGET Measure { INPUT C 0 MPP X0 M 0 }
 library = build_jit_library(parse(source))
 assert len(library.gadget_types) == 2
 assert "GADGET G" in annotate(parse(source))
+assert len(_sample_stim_text("H 0\nM 0", 4, 7)) == 4
 '''
     subprocess.run([sys.executable, "-c", script], check=True)
+
+
+def test_explicit_stim_backend_import_is_lazy(monkeypatch) -> None:
+    original_import = builtins.__import__
+
+    def blocked(name, *args, **kwargs):
+        if name == "stim":
+            raise ImportError("blocked")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", blocked)
+    with pytest.raises(RuntimeError, match=r"pip install 'deq\[stim\]'"):
+        StimCompiledSampler("M 0", seed=1)

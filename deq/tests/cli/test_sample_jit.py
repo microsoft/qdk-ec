@@ -306,6 +306,34 @@ def test_b8_output_of_stim_input_matches_printed_samples(tmp_path: Path) -> None
     assert gzip.decompress(compressed.read_bytes()) == output.read_bytes()
 
 
+def test_fast_dem_and_qdk_b8_do_not_require_python_stim(tmp_path: Path) -> None:
+    jit_path, circuit = compile_program(tmp_path, 0)
+    circuit_path = tmp_path / "padding.stim"
+    circuit_path.write_text("MPAD 1 0 1\n", encoding="utf-8")
+    output = tmp_path / "padding.b8"
+    script = """
+import builtins
+import sys
+original_import = builtins.__import__
+def blocked(name, *args, **kwargs):
+    if name == "stim" or name.startswith("stim."):
+        raise ImportError("stim intentionally unavailable")
+    return original_import(name, *args, **kwargs)
+builtins.__import__ = blocked
+from deq.cli.sample import sample
+from deq.misc import parse_bits
+records = sample(sys.argv[1], fast_dem=True, shots=2, seed=3, jobs=1)
+assert len(records) == 2
+assert all(len(parse_bits(record, int(sys.argv[2]))) == int(sys.argv[2]) for record in records)
+sample(sys.argv[3], shots=2, seed=3, b8=sys.argv[4])
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, jit_path, str(circuit.num_measurements), str(circuit_path), str(output)],
+        check=True, capture_output=True, text=True,
+    )
+    assert output.read_bytes() == b"\x05\x05"
+
+
 @pytest.mark.parametrize(
     ("files", "options", "message"),
     [

@@ -80,6 +80,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values other than zero/one and negative widths.
 - `deq.cli.util.load_deq_files` and `deq.circuit.parser.DefinitionIndex` share
   `.deq` loading (Mako, import deduplication) and definition lookup across commands.
+- `deq.sampler` compiles Stim-format circuits with the QDK or optional Stim
+  backend and returns `ShotSample`s whose `loss_mask` flags lost measurements.
+  `deq.misc.split_sample` and `deq.runtime.Sampler.split_sample` build
+  per-gadget decoder requests that keep both outcome and loss bits.
+- `deq interpret` accepts a loss mask, as a second measurement field or
+  `--loss-mask`, and prints `?` for checks and readouts that depend on a lost
+  measurement.
 
 ### Changed
 - Monolithic decoding reuses error-model hashes across shots. In a 100-round
@@ -143,8 +150,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `H`/`S`/`CX`/`M`/`R` decompositions, and measurement counts come from a
   built-in gate registry synchronized with Stim 1.16.0, including for
   `deq transpile --detectors`. `ThirdPartyNotices.txt`, shipped as a license
-  file, attributes the Stim-derived tables. Stim is still a dependency.
+  file, attributes the Stim-derived tables.
   Annotated `CODE` blocks may list different, equally valid destabilizers.
+- **Breaking:** `deq sample` defaults to the QDK simulator, and Stim is no
+  longer a dependency of `deq`; install `deq[stim]` for `--simulator stim` and
+  Stim-based tests. For `.deq` input, QDK applies the compiled loss model's gate
+  policies, as `deq simulate ler` does. Shots with lost measurements print a
+  second hex field, the loss mask; `--b8` rejects them, and a `SELECT`
+  requirement on a lost measurement is not satisfied.
 
 ### Fixed
 - Program Stim export maps `E`/`ELSE_CORRELATED_ERROR` loss targets (`L<q>`)
