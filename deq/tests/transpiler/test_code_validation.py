@@ -8,7 +8,10 @@ from the JIT transpiler that give no hint at the offending CODE,
 operator, or GADGET.
 """
 
+import dataclasses
+
 import pytest
+from paulimer import SparsePauli
 
 from deqagram import (
     CodeDefinition,
@@ -223,6 +226,10 @@ def _definitions(source):
             "out of range",
         ),
         (
+            "CODE Q [[1,1]] { LOGICAL X0*Z0 Z0 } GADGET G { INPUT Q 0 OUTPUT Q 0 }",
+            "duplicate physical index 0 in LOGICAL X0",
+        ),
+        (
             "CODE Q [[2,1]] { LOGICAL X0 Z0 STABILIZER X1 Z1 } GADGET G { INPUT Q 0 1 OUTPUT Q 0 1 }",
             "do not commute",
         ),
@@ -263,6 +270,31 @@ def test_compiler_and_inspector_share_sanity_checks(source, message):
             build()
         diagnostics.append(str(error.value))
     assert len(set(diagnostics)) == 1
+
+
+def test_negative_code_qubit_index_is_rejected():
+    code = parse("CODE Q [[1,1]] { LOGICAL X0 Z0 }").definitions[0]
+    assert isinstance(code, CodeDefinition)
+    code.logicals[0] = dataclasses.replace(
+        code.logicals[0], x_operator=PauliProduct(terms=(PauliTerm("X", -1),))
+    )
+    with pytest.raises(ValueError, match="LOGICAL X0 .* negative qubit index -1"):
+        validate_code(code)
+
+
+def test_identity_terms_do_not_clear_repeated_indices():
+    gadget = "GADGET G { INPUT Q 0 OUTPUT Q 0 }"
+    plain = parse(f"CODE Q [[1,1]] {{ LOGICAL X0 Z0 }} {gadget}")
+    padded, definitions = _definitions(f"CODE Q [[1,1]] {{ LOGICAL X0*I0 Z0 }} {gadget}")
+    action = gadget_action(definitions[GadgetDefinition]["G"], definitions[CodeDefinition])
+    assert action.mapping == {
+        SparsePauli.x(0): SparsePauli.x(0),
+        SparsePauli.z(0): SparsePauli.z(0),
+    }
+    assert (
+        build_jit_library(padded, loss_model=NoLossModel()).gadget_types
+        == build_jit_library(plain, loss_model=NoLossModel()).gadget_types
+    )
 
 
 def test_negative_physical_port_labels_are_rejected_by_all_consumers():
