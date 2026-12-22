@@ -7,7 +7,11 @@ import pytest
 from deqagram import GadgetDefinition, Instruction, QubitTarget
 from deq.circuit.parser import parse
 from deq.transpiler.loss import LossEventGraph, PauliInsertion, analyze_loss_events
-from deq.transpiler.loss.analysis import _split_source_occurrences
+from deq.transpiler.loss.analysis import (
+    _SINGLE_QUBIT_CLIFFORDS,
+    _conjugate_axis,
+    _split_source_occurrences,
+)
 from deq.transpiler.loss.api import (
     GateLossPolicy,
     LossAnalysisState,
@@ -30,6 +34,20 @@ def _gadget(source: str) -> GadgetDefinition:
 
 def _discover(source: str) -> LossEventGraph:
     return analyze_loss_events(_gadget(source), NeutralAtomLossModel()).graph
+
+
+def test_skip_axis_clifford_table_matches_stim_signed_conjugation():
+    stim = pytest.importorskip("stim")
+    single_qubit_unitaries = {
+        gate.name
+        for gate in stim.gate_data().values()
+        if gate.is_unitary and gate.is_single_qubit_gate
+    }
+    assert set(_SINGLE_QUBIT_CLIFFORDS) == single_qubit_unitaries
+    for name, images in _SINGLE_QUBIT_CLIFFORDS.items():
+        tableau = stim.Tableau.from_named_gate(name)
+        for axis in ("+X", "-X", "+Y", "-Y", "+Z", "-Z"):
+            assert _conjugate_axis(images, axis) == str(tableau(stim.PauliString(axis))), (name, axis)
 
 
 @pytest.mark.parametrize("gate", [

@@ -238,15 +238,7 @@ def _annotate_code(code: CodeDefinition, ptype: int | None = None) -> str:
             stab_str = _render_pauli_product(stab)
             if si in gen_map:
                 dp = sel.destabilizer_paulis[gen_map[si]]
-                terms = []
-                for q in range(len(dp)):
-                    v = dp[q]
-                    if v == 1:
-                        terms.append(f"X{q}")
-                    elif v == 2:
-                        terms.append(f"Y{q}")
-                    elif v == 3:
-                        terms.append(f"Z{q}")
+                terms = [f"{dp[qubit]}{qubit}" for qubit in dp.support]
                 ds_str = "*".join(terms) if terms else "I"
                 lines.append(
                     f"    STABILIZER {stab_str}"
