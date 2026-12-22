@@ -31,7 +31,7 @@ from deqagram import (
 )
 from deq.defaults import DEFAULT_U3_AXIS_TOLERANCE
 from deq.circuit.metadata import METADATA_DECORATORS
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import (
     ANNOTATION_INSTRUCTIONS,
     NON_CLIFFORD_AXES,
     NON_CLIFFORD_INSTRUCTIONS,

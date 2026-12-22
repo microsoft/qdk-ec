@@ -19,12 +19,12 @@ import deq.proto.deq_bin_pb2 as bin_pb
 import deq.proto.deq_jit_pb2 as jit_pb
 import deq.proto.util_pb2 as util_pb
 from deqagram import CodeDefinition, GadgetDefinition, OutputPort
-from deq.transpiler.circuit_lowering import (
+from deq.transpiler.circuits.lowering import (
     build_decomposed_body,
     flatten_body,
     max_qubit_index,
 )
-from deq.transpiler.fault_propagation import (
+from deq.transpiler.circuits.faults import (
     build_error_projection_context,
     build_error_row_from_flips,
     build_port_paulis,
@@ -33,7 +33,7 @@ from deq.transpiler.fault_propagation import (
 from deq.transpiler.loss.analysis import analyze_loss_events
 from deq.transpiler.loss.api import LossModel
 from deq.transpiler.loss.syntax import PhysicalPortLayout
-from deq.transpiler.stim_constants import single_pauli_to_stim
+from deq.transpiler.circuits.metadata import single_pauli_to_stim
 
 
 @dataclass(frozen=True)

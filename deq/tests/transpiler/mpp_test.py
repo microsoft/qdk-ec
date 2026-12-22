@@ -3,7 +3,7 @@
 
 import pytest
 from deqagram import CombinerTarget, PauliTarget
-from deq.transpiler.stim_constants import mpp_measurement_count, split_mpp_targets
+from deq.transpiler.circuits.metadata import mpp_measurement_count, split_mpp_targets
 
 # ---------------------------------------------------------------------------
 # split_mpp_targets

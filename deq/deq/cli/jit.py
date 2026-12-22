@@ -1522,7 +1522,7 @@ def iter_program_stim(
         Target,
     )
     from deqagram import MeasurementRecordTarget
-    from deq.transpiler.stim_constants import (
+    from deq.transpiler.circuits.metadata import (
         PASSTHROUGH_NOISE_INSTRUCTIONS,
         instruction_num_measurements,
     )

@@ -88,7 +88,7 @@ from deq.transpiler.loss.api import LossModel
 from deq.spec.common import bitmatrix_of
 import deq.proto.deq_jit_pb2 as jit_pb
 import deq.proto.util_pb2 as util_pb
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import (
     NOISE_INSTRUCTIONS_ALL,
     NOISY_MEASUREMENT_INSTRUCTIONS,
     instruction_num_measurements,

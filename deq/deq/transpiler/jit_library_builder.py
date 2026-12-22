@@ -91,8 +91,8 @@ import stim
 
 from deq.spec.common import bitmatrix_from_sparse
 from deq.transpiler.code_validation import validate_code
-from deq.transpiler.stim_constants import qubit_indices as _qubit_indices
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import qubit_indices as _qubit_indices
+from deq.transpiler.circuits.metadata import (
     PASSTHROUGH_NOISE_INSTRUCTIONS,
     NON_CLIFFORD_INSTRUCTIONS,
     is_loss_instruction,
