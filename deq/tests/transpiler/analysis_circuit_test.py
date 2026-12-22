@@ -11,6 +11,7 @@ from deq.transpiler.circuits.lowering import (
     flatten_body,
 )
 from deq.transpiler.circuits.faults import propagate_pauli_mechanisms
+from deq.transpiler.actions.flows import circuit_flows
 from deq.transpiler.jit_transpiler import checks_equivalent, derive_checks_auto
 from deq.transpiler.circuits.gates import PrimitiveInstruction
 
@@ -113,6 +114,7 @@ def test_all_analyses_reject_missing_visible_feedback_outcomes(text):
     gadget = _gadget(text)
     body = build_decomposed_body(flatten_body(gadget.body))
     consumers = [
+        lambda: circuit_flows(body, body.qubit_count),
         lambda: derive_checks_auto(gadget, {}),
         lambda: propagate_pauli_mechanisms([], body, [], []),
     ]
@@ -134,3 +136,21 @@ def test_empty_circuit_has_no_visible_or_hidden_outcomes(backend):
     outcomes = apply_decomposed_instructions(backend(), [])
     assert outcomes.measurement_outcomes == ()
     assert outcomes.reset_outcomes == ()
+
+
+def test_padding_bits_do_not_allocate_physical_qubits():
+    body = build_decomposed_body(flatten_body(_gadget("MPAD 0 1").body))
+    assert body.qubit_count == 0
+    assert body.total_measurements == 2
+    simulation = OutcomeCompleteSimulation(0)
+    outcomes = apply_decomposed_instructions(simulation, body.instructions)
+    assert [
+        simulation.outcome_shift[index] for index in outcomes.measurement_outcomes
+    ] == [False, True]
+
+
+@pytest.mark.parametrize("boundary", [-1, 2])
+def test_invalid_pauli_fault_boundaries_are_rejected(boundary):
+    body = build_decomposed_body(flatten_body(_gadget("H 0").body))
+    with pytest.raises(ValueError, match="fault boundary.*outside"):
+        propagate_pauli_mechanisms([(boundary, SparsePauli.x(0))], body, [], [])

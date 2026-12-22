@@ -128,6 +128,8 @@ def max_qubit_index(statements: Sequence[GadgetStatement]) -> int:
     max_idx = -1
     for stmt in statements:
         if isinstance(stmt, Instruction):
+            if stmt.name.upper() == "MPAD":
+                continue
             for target in stmt.targets:
                 if isinstance(target, QubitTarget):
                     max_idx = max(max_idx, target.index)

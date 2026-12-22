@@ -462,6 +462,20 @@ def pauli_product_as_sparse(
     )
 
 
+def sparse_pauli_to_symplectic(pauli: SparsePauli, num_qubits: int) -> list[int]:
+    """Encode a Pauli string as a ``[X | Z]`` symplectic bit vector."""
+    result = [0] * (2 * num_qubits)
+    for qubit in pauli.support:
+        if qubit >= num_qubits:
+            continue
+        character = pauli[qubit]
+        if character in {"X", "Y"}:
+            result[qubit] = 1
+        if character in {"Z", "Y"}:
+            result[num_qubits + qubit] = 1
+    return result
+
+
 def format_sparse_pauli(pauli: SparsePauli) -> str:
     """Format a Hermitian sparse Pauli as indexed Pauli terms."""
     if pauli.phase not in (1, -1):
