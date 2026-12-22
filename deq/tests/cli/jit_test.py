@@ -316,14 +316,21 @@ class TestPrivateGadgets:
             compile_program_for_jit(build_jit_library(source), programs["Run"], programs)
 
     @pytest.mark.parametrize("builder", [build_jit_library, build_jit_program])
-    @pytest.mark.parametrize("repropagate", ["", "@REPROPAGATE"])
-    def test_unsafe_public_wrapper_still_warns(self, builder, repropagate):
+    @pytest.mark.parametrize(
+        "repropagate,action",
+        [("", ""), ("@REPROPAGATE", ""), ("", "ACTION { INPUT C 0 R 0 OUTPUT C 0 }")],
+    )
+    def test_unsafe_public_wrapper_still_warns(self, builder, repropagate, action):
         source = parse(_PRIVATE_HELPER_SOURCE + f"""
             {repropagate}
-            COMPOSE Unsafe {{ INPUT C 0 FilterWrapper 0 OUTPUT C 0 }}
+            COMPOSE Unsafe {{ INPUT C 0 FilterWrapper 0 OUTPUT C 0 }} {action}
         """)
         with pytest.warns(UserWarning, match="Unsafe.*touches INPUT"):
-            builder(source)
+            if action and builder is build_jit_library:
+                with pytest.raises(ValueError, match="ACTION"):
+                    builder(source)
+            else:
+                builder(source)
 
     @pytest.mark.parametrize("instruction", ["MPP Z0", "@SIMULATE_ONLY\nX_ERROR(0.1) 0\nM 1",
                                            "@DECODE_ONLY\nX_ERROR(0.1) 0\nM 1"])
@@ -336,14 +343,19 @@ class TestPrivateGadgets:
         with pytest.warns(UserWarning, match="Unsafe.*touches INPUT"):
             build_jit_library(source)
 
-    @pytest.mark.parametrize("repropagate", ["", "@REPROPAGATE"])
-    def test_annotation_preserves_privacy(self, repropagate):
+    @pytest.mark.parametrize(
+        "repropagate,action", [("", ""), ("@REPROPAGATE", ""), ("", "ACTION { R 0 OUTPUT C 0 }")]
+    )
+    def test_annotation_preserves_privacy(self, repropagate, action):
         from deq.cli.jit import compile_program_for_jit
         from deq.cli.strip_tags import strip_jit_library
         from deq.transpiler.jit_annotate import annotate
 
         source = parse(_PRIVATE_HELPER_SOURCE.replace(
             "COMPOSE FilterWrapper", f"{repropagate} COMPOSE FilterWrapper"
+        ).replace(
+            "COMPOSE Factory { Prepare 0 FilterWrapper 0 OUTPUT C 0 }",
+            f"COMPOSE Factory {{ Prepare 0 FilterWrapper 0 OUTPUT C 0 }} {action}",
         ))
         annotated = parse(annotate(source))
         rebuilt = build_jit_library(annotated)

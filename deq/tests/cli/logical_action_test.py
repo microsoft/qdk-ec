@@ -1,5 +1,6 @@
 """Plain ACTION blocks, selection, diagnostics, and direct copy-paste validation."""
 
+from dataclasses import replace
 from pathlib import Path
 import re
 import subprocess
@@ -10,7 +11,9 @@ from paulimer import SparsePauli
 from deqagram import CodeDefinition, GadgetDefinition
 
 from deq.cli.logical_action import logical_action
-from deq.circuit.parser import parse
+from deq.circuit.parser import parse, parse_file
+from deq.transpiler.jit_library_builder import build_jit_library
+from deq.transpiler.loss.model_none import NoLossModel
 from deq.transpiler.actions.analysis import gadget_action
 
 QUBIT = "CODE Q [[1,1]] { LOGICAL X0 Z0 }\n"
@@ -209,8 +212,7 @@ def test_default_action_output_can_be_pasted_into_the_original_gadget(tmp_path, 
     output = capsys.readouterr().out
     (result,) = _parse_blocks(output)
     assert output == f"# G\n{result['action']}\n\n"
-    _, pasted = parse(source + "\n" + output).definitions
-    assert isinstance(pasted, GadgetDefinition) and pasted.action is not None
+    build_jit_library(parse(source + "\n" + output), loss_model=NoLossModel())
     assert path.read_text(encoding="utf-8") == source
 
 
@@ -256,9 +258,22 @@ def test_general_measured_channels_show_circuits_not_analysis(tmp_path, capsys):
     logical_action(str(path))
     results = _results(capsys)
     assert [result["name"] for result in results] == ["Teleport", "Prep", "Pad"]
-    for result in results:
+    document = parse(source)
+    for definition, result in zip(document.definitions[1:], results, strict=True):
+        assert isinstance(definition, GadgetDefinition)
+        assert set(result) == {"name", "action"}
         candidate = parse("GADGET Candidate {} " + result["action"]).definitions[0]
-        assert isinstance(candidate, GadgetDefinition) and candidate.action is not None
+        assert isinstance(candidate, GadgetDefinition)
+        build_jit_library(
+            replace(
+                document,
+                definitions=[
+                    document.definitions[0],
+                    replace(definition, action=candidate.action),
+                ],
+            ),
+            loss_model=NoLossModel(),
+        )
 
 
 def test_renderer_diagnostics_do_not_pollute_action_blocks_and_feedback_is_analyzed(
@@ -284,7 +299,10 @@ def test_renderer_diagnostics_do_not_pollute_action_blocks_and_feedback_is_analy
 
 @pytest.mark.parametrize(
     "source",
-    ["CODE Q [[1,1]] { LOGICAL X0 X0 } GADGET G { INPUT Q 0 OUTPUT Q 0 }"],
+    [
+        "CODE Q [[1,1]] { LOGICAL X0 X0 } GADGET G { INPUT Q 0 OUTPUT Q 0 }",
+        QUBIT + "GADGET G { INPUT Q 0 INPUT Q 0 OUTPUT Q 0 OUTPUT Q 0 }",
+    ],
 )
 def test_shared_validation_error_matches_transpile(tmp_path, capsys, source):
     from deq.cli.jit import transpile
@@ -319,42 +337,105 @@ def test_encoded_measurements_emit_short_copyable_mpp_actions(capsys):
     logical_action(str(path), gadgets=["MeasureXX", "MeasureZZ"])
     results = _results(capsys)
     assert [result["name"] for result in results] == ["MeasureZZ", "MeasureXX"]
+    document = parse_file(path)
+    codes = [item for item in document.definitions if isinstance(item, CodeDefinition)]
     for result in results:
-        axis = "X" if result["name"] == "MeasureXX" else "Z"
+        name = result["name"]
+        axis = "X" if name == "MeasureXX" else "Z"
         assert (
             result["action"]
             == f"ACTION {{\n    INPUT Code422 0 1\n    MPP {axis}0 {axis}1\n}}"
         )
+        candidate = parse("GADGET Candidate {} " + result["action"]).definitions[0]
+        gadget = next(item for item in document.definitions if item.name == name)
+        assert isinstance(candidate, GadgetDefinition) and isinstance(
+            gadget, GadgetDefinition
+        )
+        build_jit_library(
+            replace(
+                document, definitions=[*codes, replace(gadget, action=candidate.action)]
+            ),
+            loss_model=NoLossModel(),
+        )
 
 
-@pytest.mark.parametrize(
-    "definitions,owner",
-    [
-        (
-            "GADGET G { INPUT Q 0 OUTPUT Q 0 } ACTION { INPUT Q 0 OUTPUT Q 0 }",
-            "GADGET 'G'",
-        ),
-        (
-            "GADGET Child { INPUT Q 0 OUTPUT Q 0 } "
-            "COMPOSE G { INPUT Q 0 Child 0 OUTPUT Q 0 } ACTION { INPUT Q 0 OUTPUT Q 0 }",
-            "COMPOSE 'G'",
-        ),
-        (
-            "GADGET Child { INPUT Q 0 OUTPUT Q 0 } ACTION { INPUT Q 0 X 0 OUTPUT Q 0 } "
-            "COMPOSE G { INPUT Q 0 Child 0 OUTPUT Q 0 }",
-            "GADGET 'Child'",
-        ),
-    ],
-)
-def test_authored_actions_are_reported_until_the_compiler_supports_them(
-    tmp_path, capsys, definitions, owner
+@pytest.mark.parametrize("composite", [False, True])
+def test_cli_preserves_authored_circuit_structure_and_frame_choice(
+    tmp_path, capsys, composite
 ):
+    source = QUBIT + """
+        GADGET Child {
+            INPUT Q 0 OUTPUT Q 0
+            PROPAGATE OUT0.LX0 FROM IN0.LX0 FLIP
+        }
+    """
+    if composite:
+        source += " COMPOSE G { INPUT Q 0 Child 0 OUTPUT Q 0 }"
+    else:
+        source = source.replace("Child", "G")
+    source += " ACTION { INPUT Q 7 X 7 REPEAT 2 { H 7 } OUTPUT Q 7 }"
     path = tmp_path / "source.deq"
-    path.write_text(QUBIT + definitions, encoding="utf-8")
+    path.write_text(source, encoding="utf-8")
     logical_action(str(path), gadgets=["G"])
+    output = capsys.readouterr().out
+    assert output == (
+        "# G\nACTION {\n    INPUT Q 7\n    X 7\n"
+        "    REPEAT 2 {\n        H 7\n    }\n    OUTPUT Q 7\n}\n\n"
+    )
+    emitted = parse(
+        "GADGET Candidate {} " + _parse_blocks(output)[0]["action"]
+    ).definitions[0]
+    original = parse(source).definitions[-1]
+    assert [str(statement) for statement in emitted.action] == [
+        str(statement) for statement in original.action
+    ]
+
+
+def test_cli_rejects_an_invalid_authored_action_instead_of_printing_a_replacement(
+    tmp_path, capsys
+):
+    path = tmp_path / "invalid.deq"
+    path.write_text(
+        QUBIT + """
+        GADGET G { INPUT Q 0 OUTPUT Q 0 }
+        ACTION { INPUT Q 0 M 0 OUTPUT Q 0 }
+    """,
+        encoding="utf-8",
+    )
+    logical_action(str(path))
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == (
-        f"G: definition validation failed: in {owner}: "
-        "ACTION blocks are not supported by the compiler yet\n"
+    assert "G: definition validation failed" in captured.err
+    assert "1 logical measurements require 1 READOUTs, got 0" in captured.err
+
+
+def test_cli_infers_the_child_logical_action_not_its_raw_implementation(
+    tmp_path, capsys
+):
+    path = tmp_path / "source.deq"
+    path.write_text(
+        QUBIT + """
+        GADGET Child { INPUT Q 0 OUTPUT Q 0 }
+        ACTION { INPUT Q 0 X 0 OUTPUT Q 0 }
+        COMPOSE G { INPUT Q 0 Child 0 OUTPUT Q 0 }
+    """,
+        encoding="utf-8",
     )
+    logical_action(str(path), gadgets=["G"])
+    (result,) = _results(capsys)
+    assert result["action"] == "ACTION {\n    INPUT Q 0\n    X 0\n    OUTPUT Q 0\n}"
+
+
+def test_cli_emits_an_action_for_a_repropagated_composition(tmp_path, capsys):
+    path = tmp_path / "source.deq"
+    path.write_text(
+        QUBIT + """
+        GADGET Identity { INPUT Q 0 OUTPUT Q 0 }
+        @REPROPAGATE COMPOSE G { INPUT Q 0 Identity 0 OUTPUT Q 0 }
+    """,
+        encoding="utf-8",
+    )
+    logical_action(str(path), gadgets=["G"])
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert captured.out == "# G\nACTION {\n    INPUT Q 0\n    OUTPUT Q 0\n}\n\n"

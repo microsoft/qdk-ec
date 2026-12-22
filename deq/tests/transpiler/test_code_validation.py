@@ -231,6 +231,18 @@ def _definitions(source):
             "has n=2",
         ),
         (
+            "CODE Q [[1,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Q 0 INPUT Q 0 OUTPUT Q 0 OUTPUT Q 1 }",
+            "disjoint physical labels",
+        ),
+        (
+            "CODE Q [[1,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Q 0 INPUT Q 1 OUTPUT Q 0 OUTPUT Q 0 }",
+            "disjoint physical labels",
+        ),
+        (
+            "CODE Q [[2,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Q 0 0 OUTPUT Q 0 1 }",
+            "disjoint physical labels",
+        ),
+        (
             "CODE Q [[1,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Unknown 0 OUTPUT Q 0 }",
             "undefined CODE",
         ),
@@ -251,6 +263,23 @@ def test_compiler_and_inspector_share_sanity_checks(source, message):
             build()
         diagnostics.append(str(error.value))
     assert len(set(diagnostics)) == 1
+
+
+def test_negative_physical_port_labels_are_rejected_by_all_consumers():
+    document, definitions = _definitions(
+        "CODE Q [[1,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Q 0 OUTPUT Q 0 }"
+    )
+    codes = definitions[CodeDefinition]
+    gadget = definitions[GadgetDefinition]["G"]
+    gadget.input_ports[0].qubit_indices[0] = -1
+    for build in (
+        lambda: build_jit_library(document, loss_model=NoLossModel()),
+        lambda: build_jit_program(document),
+        lambda: gadget_action(gadget, codes),
+        lambda: synthesize_action_circuit(gadget, codes, {gadget.name: gadget}, {}),
+    ):
+        with pytest.raises(ValueError, match="physical qubit labels must be nonnegative"):
+            build()
 
 
 @pytest.mark.parametrize(
