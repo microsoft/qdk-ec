@@ -108,6 +108,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `deq logical-action` preserves validated authored actions or infers copy-paste
   ACTION circuits for each selected GADGET or COMPOSE, without changing the
   compiled frame convention.
+- Tutorial: an "Inspecting and Inferring Logical Actions" chapter, an ACTION
+  section in the language basics, and ACTION contracts on the tutorial and
+  Beryllium examples. The decoder-performance lattice-surgery gadgets declare
+  ACTION contracts instead of compose-level `CONDITIONAL` corrections, so their
+  frame equations change; regenerate saved samples and compiled templates.
 
 ### Changed
 - Monolithic decoding reuses error-model hashes across shots. In a 100-round

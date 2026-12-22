@@ -98,6 +98,14 @@ the ladder, no patch is ever idle, and a layer takes 2d rounds (14 for d=7).
 The library keeps the separate `PrepareXNonFT`, `MZZ`, `MXX`, and `MeasureZ`
 gadgets as well.
 
+Every gadget and composition in the generated library declares an ACTION.
+Preparations specify their logical basis and sign, syndrome rounds preserve the
+state, and `MZZ`/`MXX` preserve the parity branch reported by their readout.
+The integrated ladder contracts include ancilla preparation or destruction;
+`MXX_MZ0` also supplies the target's correction from the ancilla-Z result.
+The compiler verifies these contracts and derives the required frame updates
+before the timed run; no manual frame overrides are needed inside those gadgets.
+
 The library expresses the CNOT as a reusable DEQ subprogram:
 
 ```deq
@@ -128,6 +136,10 @@ on the XX readout, which arrives only when the control is already in its next
 merge. That merge does not wait: a correction completes at its latest
 dependency, and the next gadget on its wire may run meanwhile, because the
 decoder propagates the pending correction through it.
+
+These program-level corrections are intentional: PROGRAM has no ACTION block,
+and keeping the surgery calls separate preserves their timing and decoding
+boundaries.
 
 These annotations author the physical schedule, not a post-export timing pass.
 `@START` sets the local source cursor and the duration of that call only.
