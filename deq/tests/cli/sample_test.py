@@ -5,6 +5,8 @@ import pytest
 
 import deq.cli.sample as sample_cli
 from deq.cli.util import parse_bits
+from deq.sampler import ShotSample
+from deq.misc import pack_bits
 
 _preselect_deq = """
 CODE Trivial [[1,1,1]] {
@@ -117,7 +119,96 @@ SELECT {{
 """
     _, requires = sample_cli._strip_preselect_directives(stim_text)
 
-    assert sample_cli._require_is_satisfied(candidate, requires[0]) is expected
+    shot = ShotSample(outcomes=pack_bits(candidate))
+    assert sample_cli._require_is_satisfied(shot, requires[0]) is expected
+
+
+def test_lost_preselection_measurement_is_rejected(monkeypatch) -> None:
+    monkeypatch.setattr(sample_cli, "DEFAULT_MAX_PRESELECT_ATTEMPTS", 2)
+    circuit = "SELECT {\nR 0\nLOSS_ERROR(1) 0\nM 0\nREQUIRE rec[-1]\n}"
+    with pytest.raises(RuntimeError, match="not satisfied after 2 attempts"):
+        sample_cli._sample_stim_text(circuit, shots=1, seed=3)
+
+
+def test_preselection_preserves_unrelated_loss_and_cancels_repeated_references() -> (
+    None
+):
+    circuit = (
+        "SELECT {\nR 0 1\nLOSS_ERROR(1) 0\nM 0 1\n" "REQUIRE rec[-1] rec[-2] rec[-2]\n}"
+    )
+    assert sample_cli._sample_stim_text(circuit, shots=1, seed=3) == ["0x00 0x80"]
+
+
+def test_sample_cli_prints_measurements_and_loss_mask(tmp_path) -> None:
+    source = tmp_path / "loss.stim"
+    source.write_text("R 0 1\nX 0\nLOSS_ERROR(1) 1\nM 0 1", encoding="utf-8")
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "deq",
+            "sample",
+            str(source),
+            "--shots",
+            "2",
+            "--seed",
+            "3",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.stdout.splitlines() == ["0x80 0x40"] * 2
+
+
+def test_b8_rejects_loss_without_overwriting_output(tmp_path):
+    source = tmp_path / "loss.stim"
+    source.write_text("R 0\nLOSS_ERROR(1) 0\nM 0", encoding="utf-8")
+    output = tmp_path / "loss.b8"
+    output.write_bytes(b"keep")
+    with pytest.raises(ValueError, match="cannot represent measurement loss"):
+        sample_cli.sample(str(source), shots=1, seed=3, b8=str(output))
+    assert output.read_bytes() == b"keep"
+
+
+def test_sample_interpret_marks_loss_dependent_values_unknown(tmp_path, capsys) -> None:
+    from deq.cli.interpret import _load_library, interpret_measurements
+
+    source = tmp_path / "loss.deq"
+    source.write_text(
+        """
+GADGET G {
+    R 0 1
+    X 0
+    LOSS_ERROR(1) 1
+    M 0 1
+    READOUT M0
+    READOUT M1
+    READOUT M1 M1
+}
+PROGRAM Run { G }
+""",
+        encoding="utf-8",
+    )
+    results = sample_cli.sample(
+        str(source),
+        program="Run",
+        shots=1,
+        seed=3,
+        interpret=True,
+        verbose=True,
+        jobs=1,
+    )
+    assert results == [("0b0?", "0b1?0")]
+    output = capsys.readouterr().out
+    assert "Loss mask: 0x40" in output
+    assert "m1=?" in output
+    library = _load_library(str(source), program="Run")
+    assert interpret_measurements(library, "0x80", loss_mask="0x40") == results[0]
+    with pytest.raises(ValueError, match="both inline and separately"):
+        interpret_measurements(library, "0x80 0x40", loss_mask="0x40")
+    with pytest.raises(ValueError, match="2 measurements expected"):
+        interpret_measurements(library, "0x80", loss_mask="0b1")
 
 
 def test_sample_expands_repeat_blocks() -> None:
@@ -160,6 +251,23 @@ REPEAT 2 {
     assert expanded.count("SELECT {") == 2
     assert expanded.count("REQUIRE rec[-1]") == 2
     assert parse_bits(samples[0], 4) == [0] * 4
+
+
+def test_preselection_counts_tagged_repeated_measurements_and_ignores_comments():
+    source = (
+        "SELECT { # prepare\nR 0\n"
+        "repeat[round #1] 2 {\nM[tag{#inside] 0\n}\n"
+        "REQUIRE rec[-1] rec[-2] # same deterministic result\n}"
+    )
+    assert sample_cli._sample_stim_text(source, shots=2, seed=3) == ["0x00"] * 2
+
+
+def test_preselection_rejects_require_after_unrecognized_instruction() -> None:
+    stim_text = "SELECT {\nM 0\nNOT_A_GATE 0\nREQUIRE rec[-1]\n}\n"
+    with pytest.raises(ValueError, match="after unrecognized instruction 'NOT_A_GATE 0'"):
+        sample_cli._strip_preselect_directives(stim_text)
+    with pytest.raises(ValueError, match="invalid Stim-format instruction"):
+        sample_cli._strip_preselect_directives("!M 0\n")
 
 
 def test_sample_accepts_legacy_prepare_alias() -> None:
