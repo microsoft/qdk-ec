@@ -319,6 +319,108 @@ def gate_data(name: str | None = None) -> GateData | dict[str, GateData]:
         raise IndexError(f"Gate not found: {name!r}") from None
 
 
+_PROBABILITY_GATES = frozenset(
+    {
+        "DEPOLARIZE1",
+        "DEPOLARIZE2",
+        "E",
+        "ELSE_CORRELATED_ERROR",
+        "HERALDED_ERASE",
+        "X_ERROR",
+        "Y_ERROR",
+        "Z_ERROR",
+    }
+    | _SINGLE_MEASURE
+    | _PAIR_MEASURE
+    | {"MPAD", "MPP"}
+)
+_DISTRIBUTION_GATES = frozenset(
+    {"HERALDED_PAULI_CHANNEL_1", "II_ERROR", "I_ERROR", "PAULI_CHANNEL_1", "PAULI_CHANNEL_2"}
+)
+# Stim accepts distributions whose probabilities exceed 1 by at most this much.
+_DISTRIBUTION_SUM_TOLERANCE = 1e-7
+
+
+def validate_gate_arguments(
+    instruction_name: str, gate: GateData, arguments: Sequence[float]
+) -> None:
+    """Reject the parens arguments that Stim's parser rejects for ``gate``."""
+    allowed = gate.num_parens_arguments_range
+    if len(arguments) not in allowed:
+        expected = (
+            str(allowed.start)
+            if len(allowed) == 1
+            else f"between {allowed.start} and {allowed.stop - 1}"
+        )
+        raise ValueError(
+            f"{instruction_name} takes {expected} parens arguments, got {len(arguments)}"
+        )
+    if gate.name in _PROBABILITY_GATES | _DISTRIBUTION_GATES and any(
+        not 0 <= argument <= 1 for argument in arguments
+    ):
+        raise ValueError(
+            f"{instruction_name} arguments must be probabilities in [0, 1], got {list(arguments)}"
+        )
+    if (
+        gate.name in _DISTRIBUTION_GATES
+        and sum(arguments) > 1 + _DISTRIBUTION_SUM_TOLERANCE
+    ):
+        raise ValueError(
+            f"{instruction_name} probabilities must sum to at most 1, got {sum(arguments)}"
+        )
+    if gate.name == "OBSERVABLE_INCLUDE" and not (
+        arguments[0] >= 0 and float(arguments[0]).is_integer()
+    ):
+        raise ValueError(
+            f"OBSERVABLE_INCLUDE takes a non-negative integer index, got {arguments[0]}"
+        )
+
+
+def validate_inverted_targets(
+    instruction_name: str, gate: GateData, has_inverted_qubit: bool
+) -> None:
+    """Reject inverted qubit targets on gates other than measurements, as Stim does."""
+    if has_inverted_qubit and (not gate.produces_measurements or gate.name == "MPAD"):
+        raise ValueError(f"{instruction_name} does not take inverted qubit targets")
+
+
+def validate_distinct_pair(
+    instruction_name: str, first: object | None, second: object | None
+) -> None:
+    """Reject a two-qubit target pair that names the same target twice.
+
+    Like Stim, an inverted target differs from its plain qubit.
+    """
+    if first is not None and first == second:
+        raise ValueError(
+            f"{instruction_name} requires distinct targets in each target pair, "
+            f"got {first} twice"
+        )
+
+
+def validate_instruction(instruction: Instruction, gate: GateData) -> None:
+    """Reject the argument and target errors that Stim's parser rejects."""
+    validate_gate_arguments(
+        instruction.name, gate, [float(argument) for argument in instruction.arguments]
+    )
+    validate_inverted_targets(
+        instruction.name,
+        gate,
+        any(
+            isinstance(target, QubitTarget) and target.inverted
+            for target in instruction.targets
+        ),
+    )
+    if gate.is_two_qubit_gate:
+        targets = instruction.targets
+        for first, second in zip(targets[::2], targets[1::2]):
+            validate_distinct_pair(
+                instruction.name,
+                str(first) if isinstance(first, QubitTarget) else None,
+                str(second) if isinstance(second, QubitTarget) else None,
+            )
+
+
 # Each template item is (primitive opcode, local target indexes). Repeated local
 # indexes intentionally represent repeated applications (e.g. S^3).
 _UNITARY_DECOMPOSITIONS: dict[str, tuple[tuple[str, tuple[int, ...]], ...]] = {
@@ -747,6 +849,7 @@ def decompose_instruction(instruction: Instruction) -> list[PrimitiveInstruction
     """Decompose one ideal instruction into ``H/S/CX/M/R/MPAD`` primitives."""
     gate = gate_data(instruction.name)
     assert isinstance(gate, GateData)
+    validate_instruction(instruction, gate)
     if gate.name == "MPP":
         return _decompose_mpp(
             split_pauli_targets(instruction.targets, instruction_name=instruction.name),
@@ -820,6 +923,7 @@ def instruction_num_measurements(instruction: Instruction) -> int:
     """Return the number of measurement results produced by an instruction."""
     gate = gate_data(instruction.name)
     assert isinstance(gate, GateData)
+    validate_instruction(instruction, gate)
     if not gate.produces_measurements:
         return 0
     if gate.name in {"MPP", "SPP", "SPP_DAG"}:
