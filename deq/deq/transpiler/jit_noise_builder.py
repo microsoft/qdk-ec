@@ -70,7 +70,9 @@ from deqagram import (
     OutputPort,
     PhysicalMeasurementTarget,
     PropagateStatement,
+    ReadoutStatement,
     ReadoutTarget,
+    ReadoutTargetItem,
     VirtualLogicalStatement,
 )
 from deq.transpiler.circuits.lowering import (
@@ -1535,3 +1537,55 @@ def compute_implicit_readout_propagation(
             if len(meas_set & flips.flipped_real) % 2 == 1:
                 contributions[row].add(col)
     return contributions
+
+
+def resolved_readout_statements(
+    gadget: GadgetDefinition,
+    codes: dict[str, CodeDefinition],
+    readouts: Sequence[pb.GadgetType.Readout],
+    propagation: util_pb.BitMatrix,
+) -> list[ReadoutStatement]:
+    """Render resolved readout equations without duplicating implicit frame terms."""
+    layout = PortColumnLayout(gadget.input_ports, codes)
+    implicit = compute_implicit_readout_propagation(
+        gadget,
+        codes,
+        input_ports=gadget.input_ports,
+        readout_measurement_sets=[
+            set(readout.measurement_indices) for readout in readouts
+        ],
+    )
+    columns: list[set[int]] = [set() for _ in readouts]
+    for row, column in zip(propagation.i, propagation.j):
+        columns[row].add(column)
+    statements = []
+    for index, readout in enumerate(readouts):
+        targets: list[ReadoutTargetItem] = [
+            PhysicalMeasurementTarget(measurement)
+            for measurement in readout.measurement_indices
+        ]
+        explicit = (columns[index] - {layout.num_columns}) ^ implicit[index]
+        for column in sorted(explicit):
+            if column in layout.logical_columns:
+                observable, is_x = layout.col_to_obs[column]
+                port, logical = layout.obs_to_port[observable]
+                targets.append(
+                    LogicalPauliTarget(
+                        pauli="Z" if is_x else "X",
+                        index=logical,
+                        port_kind="IN",
+                        port_index=port,
+                    )
+                )
+            else:
+                port, stabilizer = layout.generator_map[column]
+                targets.append(
+                    DestabilizerTarget(port_index=port, stab_index=stabilizer)
+                )
+        statements.append(
+            ReadoutStatement(
+                targets=targets,
+                flip=layout.num_columns in columns[index],
+            )
+        )
+    return statements
