@@ -285,21 +285,19 @@ impl Schedule<'_> {
     /// Block the dispatcher until gadgets before `position` are written, or
     /// the shot fails, calling `before_waiting` whenever they are not written yet.
     ///
-    /// Publishing `awaited` and rereading `written` are sequentially
+    /// Publishing `awaited` before reading `written` is sequentially
     /// consistent, as are the writer's matching store and load in
     /// [`Schedule::record_written`], so either this thread sees the write or
     /// the writer sees the wait and unparks it.
     fn wait_written(&self, position: u64, mut before_waiting: impl FnMut()) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
+        self.awaited.store(position, SeqCst);
         while self.written.load(SeqCst) < position {
             before_waiting();
             if self.failed() {
                 return false;
             }
-            self.awaited.store(position, SeqCst);
-            if self.written.load(SeqCst) < position {
-                std::thread::park();
-            }
+            std::thread::park();
         }
         true
     }
