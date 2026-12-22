@@ -348,8 +348,10 @@ def gadget_action(
         replace(port, qubit_indices=[remapping[q] for q in port.qubit_indices])
         for port in outputs
     ]
+    # Without its decorator, a @CLIFFORD_PROXY rotation is dephased, not replaced by its proxy.
     dense_instructions = [
-        _remap_instruction(statement, remapping) for statement in instructions
+        replace(_remap_instruction(statement, remapping), decorators=[])
+        for statement in instructions
     ]
     dense_instructions.extend(
         _virtual_instructions(

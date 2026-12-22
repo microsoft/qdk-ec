@@ -22,7 +22,7 @@ import deq.proto.deq_jit_pb2 as jit_pb
 import deq.proto.util_pb2 as util_pb
 
 from deq.circuit.body_validation import is_private
-from deq.circuit.metadata import METADATA_DECORATORS, metadata_from
+from deq.circuit.metadata import METADATA_DECORATORS, PROXY_ROTATIONS_KEY, metadata_from
 from deqagram import (
     CodeDefinition,
     ComposeDefinition,
@@ -1350,6 +1350,11 @@ def _build_merge_compose(
     sub_jits = [
         jit_gadget_artifacts_by_name[app.gadget_name].jit_type for app in apps
     ]
+    if not has_repropagate(compose) and any(PROXY_ROTATIONS_KEY in jt.base.metadata for jt in sub_jits):
+        raise ValueError(
+            f"COMPOSE {compose.name!r} merges a gadget with @CLIFFORD_PROXY rotations; "
+            f"add @REPROPAGATE to analyze them in the composed circuit"
+        )
     mock_base = max((jt.base.gtype for jt in sub_jits), default=0) + 100
     out_mock_gt = mock_base + len(inputs)
 

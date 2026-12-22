@@ -139,7 +139,7 @@ runs this for programs of millions of logical gates.
 
 ## Metadata interpreted by deq tools
 
-Decoders never read metadata. The simulators and the sampler read three keys
+Decoders never read metadata. The simulators and the sampler read these keys
 that the transpiler writes:
 
 | Key | On | Written from | Read by |
@@ -147,6 +147,8 @@ that the transpiler writes:
 | `timing` | Gadget instances | `@START` / `@DELAY` | Timed simulators and replays |
 | `assertions` | Gadget instances | `ASSERT_EQ` | JIT sampler |
 | `co` | Error rows | `PAULI_CHANNEL_1/2` targets and `E` / `ELSE_CORRELATED_ERROR` chains | JIT sampler |
+| `inverted_rotations` | Error rows | Errors that invert `@CLIFFORD_PROXY` rotations | JIT sampler |
+| `proxy_rotations`, `proxy_output` | Gadget types | `@CLIFFORD_PROXY` | JIT sampler |
 
 - `timing` holds each gadget's start and duration in nanoseconds, written only
   from `@START` and `@DELAY`; it is reserved, see
@@ -159,3 +161,5 @@ that the transpiler writes:
   writes the links back as `@METADATA_OVERRIDE(co=...)` on `ERROR` lines, so an
   annotated source keeps its correlations. Tools that reorder error rows must
   rewrite or drop the links; dropping them affects only JIT sampling.
+- `inverted_rotations`, `proxy_rotations`, and `proxy_output` let the sampler draw
+  [native T-gate outcomes](non-clifford-gates.md#can-deq-keep-checks-that-need-the-exact-angle).

@@ -761,3 +761,22 @@ fn spans_ignored_by_equality() {
     let b: DeqFile = "GADGET G {  R 0  }\n".parse().unwrap();
     assert_eq!(a, b);
 }
+
+#[test]
+fn error_without_targets_parses_and_roundtrips() {
+    let source = "GADGET G {\n    ERROR(0.1)\n    CX 0 1\n    ERROR(0.2) C0\n}\n";
+    let ast: DeqFile = source.parse().unwrap();
+    let Definition::Gadget(gadget) = &ast.definitions[0].node else {
+        panic!("expected GADGET");
+    };
+    // The next line's instruction is not swallowed as an error target.
+    assert_eq!(gadget.body.len(), 3);
+    assert_eq!(
+        gadget.body[0],
+        GadgetStatement::Error(ErrorStatement {
+            probability: 0.1,
+            targets: vec![]
+        })
+    );
+    assert_roundtrip(source);
+}

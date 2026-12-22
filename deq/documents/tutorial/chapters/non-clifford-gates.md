@@ -200,6 +200,82 @@ It does not choose Z errors independently on the two qubits. In DEQ syntax,
 `*` joins factors of one product; for example, `TPP Z0*Z1` is a joint rotation,
 whereas `TPP Z0 Z1` specifies two separate rotations.
 
+### Can DEQ Keep Checks That Need the Exact Angle?
+
+Magic-state cultivation measures checks such as $TXT^\dagger$ that hold only for
+the exact rotation angle. Mark the T gates of such a gadget with
+`@CLIFFORD_PROXY` to keep these checks:
+
+```deq
+GADGET Sandwich {
+    RX 0
+    @CLIFFORD_PROXY
+    T 0
+    X_ERROR(0.1) 0
+    @CLIFFORD_PROXY
+    T_DAG 0
+    MX 0
+}
+```
+
+DEQ then derives checks and error rows from a *Clifford proxy*, the circuit with
+each `T` replaced by `S`, and gives every check its noiseless parity under the
+native gates. Here it retains `CHECK M0`. Physical export keeps the `T` gates.
+
+The proxy alone mispredicts noise. Above, an X error always flips `M0` in the
+proxy, but with real T gates it turns into a coherent rotation, and `M0` flips
+only half of the time. `deq sample --simulator jit` therefore does not sample the
+proxy: an error row lists the rotations it inverts in its `inverted_rotations`
+metadata, and the sampler draws the native outcome of each combination that
+occurs. The samples follow the exact native distribution, without simulating
+non-Clifford gates. An error that only inverts rotations flips nothing by itself,
+so `deq annotate` writes it as an `ERROR(p)` without targets. Decoders see the
+proxy's error rows and ignore the metadata.
+
+A factory gadget is retried until every check passes. To get its acceptance and its
+output errors, `deq_runtime.sample_survivors` rejects an attempt at its first flipped
+check and skips the measurements:
+
+```python
+from deq.circuit.parser import parse
+from deq.transpiler.jit_library_builder import build_jit_library
+import deq_runtime
+
+library = build_jit_library(parse(open("sandwich.deq").read()))
+open("sandwich.deq.jit", "wb").write(library.SerializeToString())
+survivors = deq_runtime.sample_survivors("sandwich.deq.jit", "Sandwich", attempts=1_000_000)
+print(sum(count for _, _, count in survivors) / 1_000_000)  # 0.95
+```
+
+To use the surviving state, sample the program live with `deq_runtime.JitSamplerSession`.
+Each gadget is applied when its predecessors' measurements are known, so the program
+can retry a factory and choose later gadgets as it runs:
+
+```python
+session = deq_runtime.JitSamplerSession("sandwich.deq.jit", seed=1)
+gadget_id, measurements, attempts = session.apply("Sandwich", max_attempts=100)
+assert measurements == b"\x00"  # M0, the only check, passed.
+```
+
+This analysis is exact, so DEQ rejects gadgets that it does not cover:
+
+- The decorator applies to rotations by $\pm\pi/4$ about any Pauli axis: `T`,
+  `T_DAG`, `TPP`, `TPP_DAG`, and `R_X`, `R_Y`, `R_Z`, `R_XX`, `R_YY`, `R_ZZ`, or
+  `R_PAULI` with angle `0.25` or `-0.25`. A fault inverts such a rotation, which
+  amounts to an extra rotation by $\pi/2$. For other angles, this extra rotation
+  is not Clifford. Write `CCZ` as seven `TPP` and `TPP_DAG` rotations.
+- After moving all rotations to the end of the gadget, their axes must commute.
+  Every non-Clifford gate of the gadget must be marked.
+- Checks, and readouts that depend on the rotations, must be deterministic
+  without noise.
+- The gadget has no `INPUT` port and no qubit loss. It may have one `OUTPUT` port
+  with one logical qubit, which must hold $T|+\rangle$ up to a logical Pauli.
+  Later Clifford gadgets then receive the state with its random Pauli frame.
+- A `COMPOSE` that contains the gadget needs `@REPROPAGATE`.
+
+The method follows the
+[extended detector error model](https://arxiv.org/abs/2612.09313).
+
 ## Running the Physical Experiment
 
 With DEQ and its QDK dependency installed, run these commands from the

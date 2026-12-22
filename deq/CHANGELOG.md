@@ -89,6 +89,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returns `ShotSample`s like the QDK and Stim backends; `sample_to_file` streams
   shots to a `b8` file instead. `deq sample --simulator jit` selects it, with
   the same inputs, output, and `--fixed-gauge` option as `--fast-dem`.
+- `@CLIFFORD_PROXY` on `T` gates and other rotations by ±π/4 keeps checks that
+  hold only for the exact angle, such as those of magic-state cultivation. The
+  JIT sampler draws the exact native outcomes of faults that invert them, from
+  the compiler-owned metadata keys `inverted_rotations`, `proxy_rotations` and
+  `proxy_output`.
+- `deq_runtime.sample_survivors` counts the attempts of a post-selected gadget
+  that pass every check, by their logical flips, without synthesizing
+  measurements.
+- `deq_runtime.JitSamplerSession` samples a program one gadget at a time from compiled
+  gadget types, so that each gadget, and post-selected retries, can depend on
+  earlier measurements.
+- `ERROR(p)` statements may have no targets.
 - `deq interpret` accepts a loss mask, as a second measurement field or
   `--loss-mask`, and prints `?` for checks and readouts that depend on a lost
   measurement.

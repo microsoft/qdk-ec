@@ -49,7 +49,7 @@ This module provides:
 """
 
 from dataclasses import dataclass
-from typing import Iterable, Iterator, Literal, Sequence
+from typing import Collection, Iterable, Iterator, Literal, Sequence
 
 from binar import BitMatrix, EchelonForm, null_space
 from paulimer import OutcomeCompleteSimulation, SparsePauli
@@ -1312,6 +1312,7 @@ def compute_correction_propagation(
     input_virtual_count: int,
     ov_start: int | None = None,
     propagations: dict[int, ResolvedPropagation] | None = None,
+    noiseless_output_frame: Collection[int] | None = None,
 ) -> tuple[util_pb.BitMatrix, list[tuple[int, int]]]:
     """Compute the ``correction_propagation`` matrix.
 
@@ -1332,7 +1333,8 @@ def compute_correction_propagation(
 
     The affine ``FLIP`` column (last col) absorbs constant sign
     offsets from ``VIRTUAL`` logical statements and from the flow
-    analysis's signed closure.
+    analysis's signed closure. ``noiseless_output_frame`` replaces the
+    latter when the analysis circuit differs from the native one.
 
     Returns ``(BitMatrix, logical_physical_entries)`` where the second
     element is a list of ``(output_row, internal_meas_col)`` entries
@@ -1391,7 +1393,7 @@ def compute_correction_propagation(
         output_layout=output_layout,
     )
     entries ^= flow_cp_entries
-    for row in flip_entries:
+    for row in flip_entries if noiseless_output_frame is None else noiseless_output_frame:
         entries ^= {(row, constant_col)}
 
     # Separate the combined entries (VIRTUAL + flow + unfinished) into

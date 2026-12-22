@@ -14,8 +14,15 @@ METADATA_DECORATORS = frozenset({"METADATA", "METADATA_OVERRIDE"})
 COMPILER_METADATA_KEYS = frozenset({"loss_strategy", "private_gadgets"})
 #: Links an error row to the next mutually exclusive alternative of the same fault.
 EXCLUSIVE_LINK_KEY = "co"
+#: Lists the ``@CLIFFORD_PROXY`` rotations that an error row inverts.
+INVERTED_ROTATIONS_KEY = "inverted_rotations"
+#: Gadget data from which ``sample_jit`` draws the native outcomes of inverted rotations.
+PROXY_ROTATIONS_KEY = "proxy_rotations"
+PROXY_OUTPUT_KEY = "proxy_output"
 #: Keys that regular ``@METADATA`` rejects; annotation renders them with ``@METADATA_OVERRIDE``.
-PROTECTED_METADATA_KEYS = COMPILER_METADATA_KEYS | {EXCLUSIVE_LINK_KEY}
+PROTECTED_METADATA_KEYS = COMPILER_METADATA_KEYS | {
+    EXCLUSIVE_LINK_KEY, INVERTED_ROTATIONS_KEY, PROXY_ROTATIONS_KEY, PROXY_OUTPUT_KEY,
+}
 _UNQUOTED_INTEGER_ERROR = "@METADATA integers beyond 2**53 must be quoted to preserve precision"
 
 
@@ -57,6 +64,8 @@ def _value(value: object) -> MetadataValue:
 def _literal(value: MetadataValue) -> DecoratorArgValue:
     if value is None or isinstance(value, (str, bool)):
         return value
+    if isinstance(value, float) and value.is_integer():
+        return Decimal(int(value))  # Protobuf stores every number as a double.
     if isinstance(value, (int, float)):
         return Decimal(str(value))
     if isinstance(value, list):

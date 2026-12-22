@@ -346,9 +346,10 @@ def test_decode_view_noise_annotations_and_contracts_do_not_change_analysis():
     assert action.location_count == 1
 
 
-def test_non_clifford_analysis_is_conservative_not_exact():
+@pytest.mark.parametrize("decorator", ["", "@CLIFFORD_PROXY"])
+def test_non_clifford_analysis_is_conservative_not_exact(decorator):
     with pytest.warns(UserWarning, match="conservative dephasing"):
-        action = _analyze(QUBIT + "GADGET G { INPUT Q 0 T 0 OUTPUT Q 0 }")
+        action = _analyze(QUBIT + f"GADGET G {{ INPUT Q 0 {decorator} T 0 OUTPUT Q 0 }}")
     assert action.mapping == _mapping([("Z0", "Z0")])
 
 

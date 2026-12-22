@@ -7,7 +7,9 @@
 //!    `metadata["co"]` are mutually exclusive alternatives of one fault, each
 //!    with its own probability; other rows are independent. Each such *event*
 //!    belongs to a probability class, sampled by geometric skips, so a gadget
-//!    costs O(classes) unless an error actually happens;
+//!    costs O(classes) unless an error actually happens. Errors that invert
+//!    `@CLIFFORD_PROXY` rotations add a random outcome drawn from the exact law of
+//!    the native rotations (`clifford_proxy`);
 //! 2. chooses each logical readout: the value fixed by `metadata["assertions"]`
 //!    (written by the transpiler from `ASSERT_EQ`) when the gadget completes an
 //!    assertion, or a uniformly random bit otherwise;
@@ -48,6 +50,10 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 use std::fmt;
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
+
+mod clifford_proxy;
+pub mod session;
+pub mod survivors;
 
 /// Metadata key linking an error row to the next mutually exclusive row.
 pub const EXCLUSIVE_LINK_KEY: &str = "co";
@@ -155,7 +161,7 @@ pub fn sample_jit_file(
         readouts.clear(summary.readouts_per_shot);
         let state = ShotState {
             library: library.as_ref().unwrap(),
-            shot_seed: mix(options.seed ^ mix(shot)),
+            shot_seed: shot_seed(options.seed, shot),
             fixed_gauge: options.fixed_gauge,
             ports: &ports,
             readouts: &readouts,
@@ -1307,6 +1313,7 @@ struct TypePlan {
     logical_correction: SparseRows,
     physical_correction: SparseRows,
     errors: Vec<ErrorEffect>,
+    clifford_proxy: Option<clifford_proxy::CliffordProxy>,
     error_probabilities: Vec<f64>,
     events: Vec<Event>,
     /// `(global class, events)` pairs.
@@ -1471,6 +1478,14 @@ impl TypePlan {
             "physical_correction",
         )?;
 
+        let is_in_range = |effect: &ErrorEffect| {
+            let below = |indices: &[u32], count: usize| indices.iter().all(|&index| (index as usize) < count);
+            below(&effect.finished, finished.len())
+                && below(&effect.unfinished, unfinished.len())
+                && below(&effect.readouts, num_readouts)
+                && below(&effect.residual, num_output_observables)
+        };
+        let clifford_proxy = clifford_proxy::CliffordProxy::parse(gadget_type, is_in_range).map_err(&context)?;
         let mut errors = vec![];
         let mut error_probabilities = vec![];
         let mut next = vec![None; gadget_type.errors.len()];
@@ -1487,14 +1502,7 @@ impl TypePlan {
                     .map(|base| base.residual.iter().map(|&r| r as u32).collect())
                     .unwrap_or_default(),
             };
-            if effect.finished.iter().any(|&check| check as usize >= finished.len())
-                || effect.unfinished.iter().any(|&check| check as usize >= unfinished.len())
-                || effect.readouts.iter().any(|&readout| readout as usize >= num_readouts)
-                || effect
-                    .residual
-                    .iter()
-                    .any(|&column| column as usize >= num_output_observables)
-            {
+            if !is_in_range(&effect) {
                 return Err(context(format!(
                     "error {index} refers to a missing check, readout, or observable"
                 )));
@@ -1573,6 +1581,7 @@ impl TypePlan {
             logical_correction,
             physical_correction,
             errors,
+            clifford_proxy,
             error_probabilities,
             events,
             classes: vec![],
@@ -1645,6 +1654,11 @@ fn mix(value: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+/// The seed of shot `shot` of a program sampled with `seed`.
+fn shot_seed(seed: u64, shot: u64) -> u64 {
+    mix(seed ^ mix(shot))
 }
 
 /// The independent error and free-bit streams of one gadget instance.
@@ -1858,6 +1872,12 @@ fn geometric(rng: &mut Xoshiro256PlusPlus, log_complement: f64) -> u64 {
     if draw >= 4.0e18 { u64::MAX / 2 } else { draw as u64 }
 }
 
+/// What [`ShotState::sample`] did.
+struct Sampled {
+    measurements: usize,
+    attempts: u64,
+}
+
 /// State shared by every gadget of one shot.
 struct ShotState<'a> {
     library: &'a SamplerLibrary,
@@ -1931,11 +1951,25 @@ impl ShotState<'_> {
         Ok(())
     }
 
-    /// Sample one gadget once its input ports and the readouts it reads are available.
-    #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
-    /// Returns the number of measurements, packed into `scratch.words`.
+    /// Sample a serialized gadget instruction; see [`Self::sample`].
     fn process(&self, job: &GadgetJob, scratch: &mut Scratch) -> Result<usize> {
         let instruction = StreamedInstruction::decode(job.bytes.as_slice())?;
+        self.sample(&instruction, job, None, scratch)
+            .map(|sampled| sampled.measurements)
+    }
+
+    /// Sample one gadget once its input ports and the readouts it reads are available.
+    ///
+    /// Packs its measurements into `scratch.words`. With `max_attempts`, the gadget, which must
+    /// have no inputs, is attempted until its errors flip no finished check.
+    #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
+    fn sample(
+        &self,
+        instruction: &StreamedInstruction,
+        job: &GadgetJob,
+        max_attempts: Option<u64>,
+        scratch: &mut Scratch,
+    ) -> Result<Sampled> {
         let gadget = instruction
             .gadget
             .as_ref()
@@ -1986,36 +2020,58 @@ impl ShotState<'_> {
         }
         input_observables.push(1);
 
-        self.sample_errors(plan, instruction.probability_modifier.as_ref(), &mut rng, fired)?;
-        if !fired.is_empty() {
-            self.errors
-                .fetch_add(fired.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        if max_attempts.is_some() && plan.num_input_virtual > 0 {
+            return Err(fail("a gadget with input ports cannot be attempted repeatedly".into()));
         }
         let finished_count = plan.finished.len();
-        right_hand_side.clear();
-        right_hand_side.extend_from_slice(&plan.finished_constants);
-        right_hand_side.resize(finished_count + plan.num_readouts, 0);
-        for &(check, input) in &plan.finished_inputs {
-            right_hand_side[check as usize] ^= input_virtual[input as usize];
-        }
-        reset(unfinished_flips, plan.unfinished.len());
-        reset(readout_flips, plan.num_readouts);
-        reset(residual_flips, plan.num_output_observables);
-        for &error in fired.iter() {
-            let effect = &plan.errors[error as usize];
-            effect.finished.iter().for_each(|&check| right_hand_side[check as usize] ^= 1);
-            effect
-                .unfinished
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            self.sample_errors(plan, instruction.probability_modifier.as_ref(), &mut rng, fired)?;
+            if !fired.is_empty() {
+                self.errors
+                    .fetch_add(fired.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            right_hand_side.clear();
+            right_hand_side.extend_from_slice(&plan.finished_constants);
+            right_hand_side.resize(finished_count + plan.num_readouts, 0);
+            for &(check, input) in &plan.finished_inputs {
+                right_hand_side[check as usize] ^= input_virtual[input as usize];
+            }
+            reset(unfinished_flips, plan.unfinished.len());
+            reset(readout_flips, plan.num_readouts);
+            reset(residual_flips, plan.num_output_observables);
+            let rotation_effects = plan
+                .clifford_proxy
+                .as_ref()
+                .map_or_else(Vec::new, |clifford_proxy| clifford_proxy.sample(fired, &mut rng));
+            for effect in fired
                 .iter()
-                .for_each(|&check| unfinished_flips[check as usize] ^= 1);
-            effect
-                .readouts
-                .iter()
-                .for_each(|&readout| readout_flips[readout as usize] ^= 1);
-            effect
-                .residual
-                .iter()
-                .for_each(|&column| residual_flips[column as usize] ^= 1);
+                .map(|&error| &plan.errors[error as usize])
+                .chain(rotation_effects)
+            {
+                effect.finished.iter().for_each(|&check| right_hand_side[check as usize] ^= 1);
+                effect
+                    .unfinished
+                    .iter()
+                    .for_each(|&check| unfinished_flips[check as usize] ^= 1);
+                effect
+                    .readouts
+                    .iter()
+                    .for_each(|&readout| readout_flips[readout as usize] ^= 1);
+                effect
+                    .residual
+                    .iter()
+                    .for_each(|&column| residual_flips[column as usize] ^= 1);
+            }
+            match max_attempts {
+                Some(_) if right_hand_side[..finished_count] == plan.finished_constants => break,
+                Some(max_attempts) if attempts >= max_attempts => {
+                    return Err(fail(format!("a check failed in each of {attempts} attempts")));
+                }
+                Some(_) => {}
+                None => break,
+            }
         }
 
         let modifier = gadget.modifier.as_ref();
@@ -2162,7 +2218,10 @@ impl ShotState<'_> {
             virtual_start += stabilizers;
             observable_start += observable_count;
         }
-        Ok(plan.num_measurements)
+        Ok(Sampled {
+            measurements: plan.num_measurements,
+            attempts,
+        })
     }
 }
 

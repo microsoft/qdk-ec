@@ -225,7 +225,8 @@ def sample_jit(
 
     The program is read and the samples are written incrementally, so memory
     does not grow with the program. ``jit_path`` may be gzip-compressed. Errors are drawn from the gadgets' JIT
-    error rows (rows linked by ``metadata["co"]`` are mutually exclusive), and
+    error rows (rows linked by ``metadata["co"]`` are mutually exclusive), errors that
+    invert ``@CLIFFORD_PROXY`` rotations add outcomes from the exact native law, and
     measurement values are solved from the sampled check flips. Logical
     readouts take the values fixed by the program's ``ASSERT_EQ`` statements
     and are uniform random otherwise, so an incorrect assertion produces
@@ -244,6 +245,62 @@ def sample_jit(
     ``measurements_per_shot``, ``readouts_per_shot``, ``errors`` (sampled
     error events over all shots), ``bytes_written`` (uncompressed), and
     ``stored_bytes`` (the output file's size).
+    """
+    ...
+
+
+class JitSamplerSession:
+    """Sample a program one gadget at a time, deciding each gadget after seeing earlier measurements.
+
+    :func:`sample_jit` streams a program that is already written. A session needs no program: each
+    :meth:`apply` samples one gadget of ``jit_path`` immediately, so control flow such as feed-forward
+    corrections and repeat-until-success loops can depend on its measurements. The gadget types are
+    compiled once and shared by all shots. Errors and native outcomes of ``@CLIFFORD_PROXY`` rotations
+    are those of :func:`sample_jit`; logical readouts are uniformly random, as without ``ASSERT_EQ``.
+    """
+
+    def __init__(self, jit_path: str | os.PathLike[str], *, seed: Optional[int] = None) -> None: ...
+
+    def restart(self, *, seed: Optional[int] = None) -> None:
+        """Discard the current shot and start another. Gadget ids start from 1 again."""
+        ...
+
+    def apply(
+        self,
+        gadget: str,
+        inputs: list[tuple[int, int]] = ...,
+        *,
+        max_attempts: Optional[int] = None,
+    ) -> tuple[int, bytes, int]:
+        """Sample ``gadget`` on the output ports ``inputs``, given as ``(gadget_id, port)``.
+
+        Returns its id, its measurements packed as in :func:`sample_jit`, and the number of attempts.
+        With ``max_attempts``, a gadget without input ports is attempted until its finished checks all
+        pass, and ``ValueError`` is raised if none of the attempts succeeds.
+        """
+        ...
+
+
+def sample_survivors(
+    jit_path: str | os.PathLike[str],
+    gadget: str,
+    *,
+    attempts: int,
+    seed: Optional[int] = None,
+    threads: int = 0,
+) -> list[tuple[list[int], list[int], int]]:
+    """Count the attempts of one gadget that flip none of its checks, by their logical flips.
+
+    For gadgets without input ports that are retried until every check passes, such as
+    magic-state cultivation. An attempt is rejected at the first flipped finished check, or
+    unfinished check of an output port, and no measurements are synthesized, which makes it
+    far cheaper than an attempt of :func:`sample_jit`. The errors are the same, including the
+    exact native outcomes of ``@CLIFFORD_PROXY`` rotations. Only the gadget and port types of
+    ``jit_path`` are read; it needs no program.
+
+    Returns ``(readout_flips, residual, count)`` for each combination that occurs, where
+    ``residual`` lists the flipped output observables. Results do not depend on ``threads``
+    (0 uses every available CPU).
     """
     ...
 

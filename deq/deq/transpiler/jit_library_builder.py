@@ -72,6 +72,7 @@ from deq.transpiler.check_plugins import (
     resolve_gadget_checks,
     warn_unrecognized_decorators,
 )
+from deq.transpiler.circuits.faults import build_error_projection_context
 from deq.transpiler.jit_noise_builder import (
     _resolve_logical_target_to_columns,
     _resolve_ds_to_input_cols,
@@ -86,6 +87,7 @@ from deq.transpiler.loss.transpiler import transpile_inferred_loss_model
 from deq.transpiler.loss.api import LossModel
 from deq.transpiler.loss.model_neutral_atom import NeutralAtomLossModel
 from deq.transpiler.loss.model_none import NoLossModel
+from deq.transpiler.clifford_proxy import analyze_clifford_proxy
 from deq.transpiler.loss.syntax import transpile_declared_loss_model
 
 from deq.spec.common import bitmatrix_from_sparse
@@ -822,6 +824,9 @@ def _build_jit_gadget_type(
         check_result = resolve_gadget_checks(gadget, codes)
         finished = check_result.finished
         unfinished = check_result.unfinished
+    clifford_proxy = analyze_clifford_proxy(gadget, codes)
+    if clifford_proxy is not None:
+        finished, unfinished = clifford_proxy.native_checks(finished), clifford_proxy.native_checks(unfinished)
     total = (
         input_virtual_count
         + internal_count
@@ -926,6 +931,7 @@ def _build_jit_gadget_type(
             input_virtual_count=input_virtual_count,
             ov_start=ov_start,
             propagations=propagations,
+            noiseless_output_frame=clifford_proxy.noiseless_output_frame if clifford_proxy is not None else None,
         )
     )
     logical_correction_pb = _build_logical_correction(
@@ -1023,6 +1029,17 @@ def _build_jit_gadget_type(
         physical_correction=physical_correction_pb,
         metadata=metadata_from(gadget.decorators) or None,
     )
+    if clifford_proxy is not None:
+        base.metadata.update(clifford_proxy.sampling_metadata(build_error_projection_context(
+            output_ports=output_ports,
+            codes=codes,
+            input_virtual_count=input_virtual_count,
+            finished_checks=finished,
+            unfinished_checks=unfinished,
+            output_virtual_start=ov_start,
+            readouts=readouts_pb,
+            physical_correction=physical_correction_pb,
+        )))
     loss_model_pb = (
         transpile_declared_loss_model(
             gadget,
@@ -1067,6 +1084,8 @@ def _build_jit_gadget_type(
             loss_model_pb = loss_artifacts.model
             source_loss_body_boundaries = loss_artifacts.source_body_boundaries
     if loss_model_pb is not None:
+        if clifford_proxy is not None:
+            raise ValueError(f"GADGET {gadget.name!r}: @CLIFFORD_PROXY does not model qubit loss")
         base.loss_model.CopyFrom(loss_model_pb)
     return JitGadgetArtifacts(
         jit_type=jit_pb.JitGadgetType(

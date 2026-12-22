@@ -1310,6 +1310,50 @@ fn errors_flip_unfinished_checks_readouts_and_residuals_modulo_two() {
 }
 
 #[test]
+fn inverted_rotations_add_their_flips_to_the_errors() {
+    use prost_types::{ListValue, Struct, Value, value::Kind};
+    let value = |kind| Value { kind: Some(kind) };
+    let list = |values| value(Kind::ListValue(ListValue { values }));
+    let indices = |indices: &[f64]| list(indices.iter().map(|&index| value(Kind::NumberValue(index))).collect());
+    let object = |fields: Vec<(&str, Value)>| Struct {
+        fields: fields.into_iter().map(|(key, value)| (key.to_string(), value)).collect(),
+    };
+    let rotation = |flips: &[f64]| {
+        value(Kind::StructValue(object(vec![
+            ("finished", indices(flips)),
+            ("unfinished", indices(flips)),
+            ("readouts", indices(flips)),
+            ("residual", indices(flips)),
+            ("branches", indices(&[])),
+            ("parity", value(Kind::BoolValue(true))),
+        ])))
+    };
+    let mut error = certain_error(vec![0], vec![0], vec![0], vec![0]);
+    error.base.as_mut().unwrap().metadata = Some(object(vec![("inverted_rotations", indices(&[1.0]))]));
+    let mut inverted = jit::JitGadgetType {
+        finished_checks: vec![check(vec![local(0)]), check(vec![local(1)])],
+        unfinished_checks: vec![check(vec![]), check(vec![])],
+        errors: vec![error],
+        ..process_type("inverted", 4, &[2, 3], 0, 1)
+    };
+    let base = inverted.base.as_mut().unwrap();
+    base.metadata = Some(object(vec![(
+        "proxy_rotations",
+        list(vec![rotation(&[0.0]), rotation(&[1.0])]),
+    )]));
+    let processed = process_gadget(&inverted, None, &[], 0).unwrap();
+    assert_eq!(processed.measured, [1, 1, 1, 1]);
+    assert_eq!(processed.outputs, [(vec![1, 1], vec![1, 1])]);
+
+    inverted.base.as_mut().unwrap().metadata = Some(object(vec![("proxy_rotations", list(vec![rotation(&[2.0]); 2]))]));
+    let error = process_gadget(&inverted, None, &[], 0).err().unwrap().to_string();
+    assert!(
+        error.contains("gadget type 20 (inverted): a rotation refers to a missing check"),
+        "{error}"
+    );
+}
+
+#[test]
 fn readout_constraints_add_values_flips_and_propagated_observables() {
     let mut readouts = jit::JitGadgetType {
         errors: vec![certain_error(vec![], vec![], vec![0], vec![])],

@@ -806,7 +806,8 @@ Use cases:
 - **Non-Clifford gadgets:** The automatic check and error derivation only works for
   Clifford circuits. Gadgets containing T gates (e.g., magic state distillation) require
   the user to manually decide how to decode them by declaring `CHECK` and `ERROR` directly
-  with `@CHECKS("manual")`
+  with `@CHECKS("manual")`, or to mark their T gates with
+  [`@CLIFFORD_PROXY`](non-clifford-gates.md#can-deq-keep-checks-that-need-the-exact-angle)
 - **Syndrome extraction:** Use `@CHECKS("syndrome")` for clean weight-2 time-like checks
   without metachecks (see [codes with redundant stabilizers](codes-redundant-stabilizers.md)
   for what metachecks are and when to exclude them)

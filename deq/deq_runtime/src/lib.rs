@@ -68,6 +68,8 @@ fn deq_runtime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(jit::py_static_jit_compile, m)?)?;
     m.add_function(wrap_pyfunction!(jit::py_static_jit_compile_compact, m)?)?;
     m.add_function(wrap_pyfunction!(jit::sampler::py_sample_jit, m)?)?;
+    m.add_class::<jit::sampler::session::PyJitSamplerSession>()?;
+    m.add_function(wrap_pyfunction!(jit::sampler::survivors::py_sample_survivors, m)?)?;
     Ok(())
 }
 
