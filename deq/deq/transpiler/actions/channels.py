@@ -346,6 +346,9 @@ def _validate_target(target: InstrumentChoi) -> PauliGroup:
     group = PauliGroup(target.generators)
     if not group.is_stabilizer_group:
         raise ValueError("Choi generators must define a nonzero stabilizer state")
+    group = PauliGroup(
+        [pauli for pauli in group.standard_generators if pauli.weight]
+    )
     readout_start = target.input_count + target.output_count
     if any(
         pauli[index] in ("X", "Y")

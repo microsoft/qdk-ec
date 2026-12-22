@@ -26,7 +26,12 @@ from deqagram import (
 from deq.circuit.parser import parse, parse_file
 from deq.transpiler.circuits.lowering import build_decomposed_body, flatten_body
 from deq.transpiler.jit_library_builder import build_jit_library
-from deq.transpiler.actions.channels import InstrumentChoi, synthesize_instrument
+from deq.transpiler.actions.channels import (
+    InstrumentChoi,
+    measurement_circuit,
+    preparation_circuit,
+    synthesize_instrument,
+)
 from deq.transpiler.actions.synthesis import synthesize_action_circuit
 from deq.transpiler.loss.model_none import NoLossModel
 from tests.transpiler.action_validation_test import _synthesize_free_rows
@@ -37,8 +42,6 @@ from tests.transpiler.actions.channel_reference import (
     instrument_choi,
     pauli_matrix,
 )
-
-pytestmark = pytest.mark.usefixtures("skip_action_compilation")
 
 
 def _source(
@@ -542,6 +545,43 @@ def test_synthesis_depends_on_signed_group_not_the_choice_of_generators():
         )
 
 
+@pytest.mark.parametrize(
+    "registers,independent,redundant",
+    [
+        ((0, 1, 0), ("Z0",), ("Z0", "Z0")),
+        ((0, 1, 0), ("-Z0",), ("I", "-Z0")),
+        ((0, 2, 0), ("X0 X1", "Z0 Z1"), ("X0 X1", "Z0 Z1", "-Y0 Y1")),
+        ((1, 1, 0), ("X0 X1", "Z0 Z1"), ("X0 X1", "Z0 Z1", "X0 X1", "-Y0 Y1")),
+        ((1, 0, 1), ("Z0 Z1",), ("Z0 Z1", "Z0 Z1")),
+        ((1, 1, 1), ("Z0 Z1", "Z0 Z2"), ("Z0 Z1", "Z0 Z2", "Z1 Z2")),
+    ],
+)
+def test_redundant_generators_specify_the_same_instrument(
+    registers, independent, redundant
+):
+    canonical, target = (
+        InstrumentChoi(*registers, tuple(SparsePauli(text) for text in generators))
+        for generators in (independent, redundant)
+    )
+    expected = choi_matrix(canonical)
+    np.testing.assert_allclose(choi_matrix(target), expected, atol=2e-10, rtol=0)
+    input_count = registers[0]
+    generated, outputs = synthesize_instrument(target)
+    np.testing.assert_allclose(
+        dense_instrument(generated, input_count, outputs), expected, atol=2e-10, rtol=0
+    )
+    for short_form in (measurement_circuit, preparation_circuit):
+        circuit = short_form(target)
+        assert (circuit is None) == (short_form(canonical) is None)
+        if circuit is not None:
+            np.testing.assert_allclose(
+                dense_instrument(circuit, input_count, range(registers[1])),
+                expected,
+                atol=2e-10,
+                rtol=0,
+            )
+
+
 def test_many_dependent_readouts_do_not_get_extra_hidden_measurements():
     readouts = tuple(((index % 2,), bool(index % 3)) for index in range(8))
     gadget, codes = _source("RX 0 M 0 RX 0 M 0", 0, (), readouts)
@@ -562,6 +602,16 @@ def test_many_dependent_readouts_do_not_get_extra_hidden_measurements():
         ),
         (InstrumentChoi(0, 1, 0, (SparsePauli("iX0"),)), "invalid signed"),
         (InstrumentChoi(0, 1, 0, (-SparsePauli.identity(),)), "nonzero stabilizer"),
+        (
+            InstrumentChoi(0, 1, 0, (SparsePauli.z(0), -SparsePauli.z(0))),
+            "nonzero stabilizer",
+        ),
+        (
+            InstrumentChoi(
+                0, 2, 0, tuple(SparsePauli(text) for text in ("X0 X1", "Z0 Z1", "Y0 Y1"))
+            ),
+            "nonzero stabilizer",
+        ),
     ],
 )
 def test_invalid_or_non_channel_choi_specifications_are_rejected(target, message):

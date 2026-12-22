@@ -33,10 +33,7 @@ from deq.transpiler.compose_builder import (
     compose_to_synthetic_gadget,
     validated_compose_body,
 )
-from deq.transpiler.jit_library_builder import (
-    build_jit_library,
-    build_jit_library_artifacts,
-)
+from deq.transpiler.jit_library_builder import build_jit_library_artifacts
 from deq.transpiler.code_validation import (
     port_code,
     validate_code,
@@ -192,7 +189,8 @@ def synthesize_action_circuit(
     """Validate and retain an authored ACTION, or infer the compiled logical channel.
 
     No source definitions or files are rewritten. Validation retains explicit
-    PROPAGATE constraints and child contracts. Loss analysis is disabled only
+    PROPAGATE constraints and child contracts. An inferred circuit is audited
+    against the frames compiled without it. Loss analysis is disabled only
     for this in-memory verification build, not for the authored physical circuit.
     """
     dependencies = _dependencies(definition, gadget_defs, compose_defs)
@@ -329,22 +327,5 @@ def synthesize_action_circuit(
     except ValueError as error:
         raise UnsupportedActionSynthesis(
             f"the inferred ACTION does not match the compiled frame convention: {error}"
-        ) from error
-    verification_definitions: list[Definition] = [*selected_codes.values()]
-    verification_definitions.extend(
-        (
-            replace(dependency, action=circuit)
-            if dependency.name == definition.name
-            else dependency
-        )
-        for dependency in prepared
-    )
-    try:
-        build_jit_library(
-            DeqFile(definitions=verification_definitions), loss_model=NoLossModel()
-        )
-    except ValueError as error:
-        raise UnsupportedActionSynthesis(
-            f"the synthesized ACTION did not pass validation: {error}"
         ) from error
     return circuit

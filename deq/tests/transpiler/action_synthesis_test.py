@@ -30,8 +30,6 @@ from deq.transpiler.jit_library_builder import build_jit_library
 from deq.transpiler.loss.model_none import NoLossModel
 from deq.transpiler.actions.analysis import compose_action, gadget_action
 
-pytestmark = pytest.mark.usefixtures("skip_action_compilation")
-
 QUBIT = "CODE Q [[1,1]] { LOGICAL X0 Z0 }\n"
 OPCODES = {
     "H": UnitaryOpcode.Hadamard,
@@ -82,6 +80,15 @@ def _synthesize(document, name="G"):
 
 def _action_text(circuit):
     return "ACTION {\n" + "\n".join(str(statement) for statement in circuit) + "\n}"
+
+
+def test_identity_gadget_action_is_synthesized_before_the_compiler_accepts_actions():
+    code, gadget = parse(QUBIT + "GADGET G { INPUT Q 0 OUTPUT Q 0 }").definitions
+    assert isinstance(code, CodeDefinition) and isinstance(gadget, GadgetDefinition)
+    circuit = synthesize_action_circuit(
+        gadget, {code.name: code}, {gadget.name: gadget}, {}
+    )
+    assert [str(statement) for statement in circuit] == ["INPUT Q 0", "OUTPUT Q 0"]
 
 
 @pytest.mark.parametrize("gate", ["", "H 0", "S 0", "S_DAG 0", "X 0", "Y 0", "Z 0"])
