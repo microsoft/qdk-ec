@@ -21,7 +21,14 @@ from deqagram import (
     QubitTarget,
     Target,
 )
-from deq.transpiler.circuits.gates import GateData, gate_data, split_pauli_targets
+from deq.transpiler.circuits.gates import (
+    GateData,
+    gate_data,
+    split_pauli_targets,
+    validate_distinct_pair,
+    validate_gate_arguments,
+    validate_inverted_targets,
+)
 
 _GATE_DATA = gate_data()
 assert isinstance(_GATE_DATA, dict)
@@ -207,6 +214,11 @@ def repeat_block_count(parts: StimInstructionParts | None) -> int | None:
     return count
 
 
+def _target_qubit(token: str) -> str | None:
+    """A plain or inverted qubit target token, else ``None``."""
+    return token if token.removeprefix("!").isdigit() else None
+
+
 def instruction_num_measurements(instruction_text: str) -> int:
     """Count measurement bits produced by one flat Stim-format instruction.
 
@@ -232,6 +244,27 @@ def instruction_num_measurements(instruction_text: str) -> int:
     except IndexError as error:
         raise ValueError(str(error)) from None
     assert isinstance(metadata, GateData)
+    try:
+        arguments = (
+            [float(argument) for argument in parts.arguments.split(",")]
+            if parts.arguments is not None and parts.arguments.strip()
+            else []
+        )
+    except ValueError:
+        raise ValueError(
+            f"invalid parens arguments in Stim-format instruction: {instruction_text!r}"
+        ) from None
+    validate_gate_arguments(name, metadata, arguments)
+    tokens = parts.targets.split()
+    if not metadata.takes_pauli_targets:
+        validate_inverted_targets(
+            name,
+            metadata,
+            any(token.startswith("!") and _target_qubit(token) for token in tokens),
+        )
+    if metadata.is_two_qubit_gate:
+        for first, second in zip(tokens[::2], tokens[1::2]):
+            validate_distinct_pair(name, _target_qubit(first), _target_qubit(second))
     if not metadata.produces_measurements:
         return 0
     if metadata.takes_pauli_targets:

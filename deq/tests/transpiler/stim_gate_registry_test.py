@@ -183,3 +183,63 @@ def test_decomposition_matches_stim_order_on_each_qubit(source_text: str) -> Non
         for operation in decompose_instruction(instruction)
     ]
     assert _primitive_order_by_qubit(actual) == _primitive_order_by_qubit(expected)
+
+
+def _validation_cases(name: str, gate: GateData) -> list[str]:
+    if gate.takes_pauli_targets:
+        targets = "rec[-1]" if name == "OBSERVABLE_INCLUDE" else "X0*Z1" if name in {"MPP", "SPP", "SPP_DAG"} else "X0 Z1"
+        pairs = [targets]
+    elif name in {"DETECTOR"}:
+        pairs = ["rec[-1]"]
+    elif name in {"TICK", "SHIFT_COORDS"}:
+        pairs = [""]
+    elif gate.is_two_qubit_gate:
+        pairs = ["0 1", "0 0", "!0 0", "0 1 1 2", "0 1 2 2"]
+    else:
+        pairs = ["0", "0 0", "!0"]
+    argument_sets = [[]] + [[value] for value in (0, 0.25, 1, 1.5, -0.1, 2)]
+    argument_sets += [[0.25] * count for count in (2, 3, 4, 15)]
+    argument_sets += [[0.5, 0.5, 1e-7], [0.5, 0.5, 1e-6], [0.6, 0.6, 0], [0.5, 0.5, 0, 0]]
+    cases = []
+    for arguments in argument_sets:
+        for targets in pairs:
+            parens = f"({','.join(str(value) for value in arguments)})" if arguments else ""
+            cases.append(f"{name}{parens} {targets}".strip())
+    return cases
+
+
+def test_argument_and_pair_validation_matches_stim() -> None:
+    from deq.transpiler.circuits.metadata import instruction_num_measurements
+
+    checked = 0
+    for name, gate in sorted(GATE_DATA.items()):
+        if name == "REPEAT":
+            continue
+        for text in _validation_cases(name, gate):
+            prefix = "M 0\n" if "rec[" in text else ""
+            try:
+                stim.Circuit(prefix + text)
+                stim_accepts = True
+            except ValueError:
+                stim_accepts = False
+            try:
+                instruction_num_measurements(text)
+                text_accepts = True
+            except ValueError:
+                text_accepts = False
+            assert text_accepts == stim_accepts, (text, stim_accepts)
+            if "rec[" in text or not text.split()[1:]:
+                continue
+            try:
+                (instruction,) = [
+                    statement
+                    for statement in parse(f"GADGET G {{\n    {text}\n}}").definitions[0].body
+                    if isinstance(statement, Instruction)
+                ]
+                decompose_instruction(instruction)
+                lowered_accepts = True
+            except (SyntaxError, ValueError):
+                lowered_accepts = False
+            assert lowered_accepts == stim_accepts, (text, stim_accepts)
+            checked += 1
+    assert checked > 500
