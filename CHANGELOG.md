@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `Circuit`, `CircuitAction`, `SignedPauli`, and `action_of` in the paulimer Python bindings. A `Circuit` records unitaries, Pauli exponentials, conditional Paulis, permutations, Cliffords, measurements, and random bits; its `action` returns the stabilizers, observables, and signed Choi-state generators of the circuit's action, with the linear map from random bits to outcomes.
+- `CircuitAction::outcome_matrix` and `CircuitAction::outcome_shift` in pauliverse expose that map.
+
 ## binar [0.1.9], paulimer [0.2.10], pauliverse [0.1.8] - 2026-11-18
 
 ### Added
