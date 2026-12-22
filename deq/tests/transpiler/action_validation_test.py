@@ -398,6 +398,13 @@ def test_relation_sign_rejects_non_hermitian_phases():
             "INPUT Rep2 0 INPUT Q 1 CX 1 0 OUTPUT Rep2 0 OUTPUT Q 1",
         ),
         ("R 0 M 0 READOUT M0", "MPAD 0"),
+        ("RX 0 M 0 READOUT M0", "RX 0 M 0"),
+        ("INPUT Q 0 X 0 OUTPUT Q 0", "INPUT Q 7 OUTPUT Q 7"),
+        (
+            "INPUT Q 0 M 0 RX 1 @DECODE_ONLY M 1 @SIMULATE_ONLY M 1 "
+            "PRESELECT rec[-1] 0 READOUT M0",
+            "INPUT Q 0 M 0",
+        ),
         ("RX 0 OUTPUT Q 0", "RX 0 OUTPUT Q 0"),
         (
             "INPUT Gauge 0 1 R 2 CX 0 2 MX 0 OUTPUT Gauge 2 1",
@@ -531,6 +538,18 @@ def test_feedback_frames_satisfy_their_action(body, action):
             "corrected physical channel differs from ACTION",
         ),
         (
+            "INPUT Q 0 M 0 RX 1 @DECODE_ONLY M 1 PRESELECT rec[-1] 0 "
+            "@SIMULATE_ONLY M 1 READOUT M0",
+            "INPUT Q 0 M 0",
+            "corrected physical channel differs from ACTION",
+        ),
+        ("RX 0 M 0 READOUT M0", "M 0", "ACTION depends on the state of undeclared"),
+        (
+            "INPUT Q 0 OUTPUT Q 0",
+            "INPUT Q 0 SWAP 0 1 OUTPUT Q 0",
+            "ACTION depends on the state of undeclared",
+        ),
+        (
             "INPUT Q 0 M 0 M 0 READOUT M0 READOUT M1 FLIP",
             "INPUT Q 0 M 0 M 0",
             "would change the compiled readout propagation",
@@ -617,6 +636,11 @@ def test_compiled_frames_that_violate_their_action_are_rejected(body, action, me
         (
             "INPUT Q 0 OUTPUT Q 0",
             "INPUT Q 0 @DECODE_ONLY H 0 OUTPUT Q 0",
+            "does not support H 0",
+        ),
+        (
+            "INPUT Q 0 OUTPUT Q 0",
+            "INPUT Q 0 @SIMULATE_ONLY H 0 OUTPUT Q 0",
             "does not support H 0",
         ),
         (
@@ -749,6 +773,16 @@ def test_inferred_readouts_keep_their_metadata():
         ("RX 0 M 0 M 0 READOUT M0 READOUT AUTO", "RX 0 M 0 M 0", [[0], [1]]),
         ("RX 0 M 0 RX 1 M 1 READOUT AUTO READOUT AUTO", "RX 0 M 0 RX 1 M 1", [[0], [1]]),
         ("RX 0 M 0 M 0 READOUT AUTO READOUT AUTO", "RX 0 M 0 MPAD 0", [[1], []]),
+        (
+            "INPUT Gauge 0 1 M 1 RX 2 M 2 READOUT AUTO OUTPUT Gauge 0 1",
+            "INPUT Gauge 0 RX 1 M 1 OUTPUT Gauge 0",
+            [[1]],
+        ),
+        (
+            "INPUT Gauge 0 1 M 1 RX 2 CX 2 1 M 1 READOUT AUTO OUTPUT Gauge 0 1",
+            "INPUT Gauge 0 RX 1 M 1 OUTPUT Gauge 0",
+            [[1]],
+        ),
     ],
 )
 def test_inferred_readouts_keep_independent_randomness(body, action, expected):
@@ -778,6 +812,43 @@ def test_automatic_readout_inference_completes_random_measurements():
     assert [list(readout.measurement_indices) for readout in readouts] == [[0]]
     assert _entries(correction) == _entries(compiled.correction_propagation)
     assert _entries(physical) == _entries(compiled.physical_correction)
+
+
+DEPHASE = "RX 1 CZ 1 0 R 1"
+
+
+@pytest.mark.parametrize(
+    "body,action,record",
+    [
+        ("INPUT Q 0 RX 1 M 1 OUTPUT Q 0", f"INPUT Q 0 {DEPHASE} OUTPUT Q 0", 0),
+        (
+            "INPUT Gauge 0 1 M 1 RX 2 M 2 OUTPUT Gauge 0 1",
+            f"INPUT Gauge 0 {DEPHASE} OUTPUT Gauge 0",
+            1,
+        ),
+    ],
+)
+def test_free_output_frames_can_absorb_independent_randomness(body, action, record):
+    """A random record in the X-sign frame row dephases an otherwise idle qubit."""
+    gadget, codes, compiled = _contract(body, action)
+    synthesized = _synthesize_free_rows(gadget, codes, compiled)
+    assert _entries(synthesized[1])[2] == {(0, record)}
+    validate_compiled_action(gadget, codes, _with_frames(compiled, synthesized))
+    with pytest.raises(ValueError, match="corrected physical channel differs"):
+        validate_compiled_action(gadget, codes, compiled)
+    gadget, codes, compiled = _contract("INPUT Q 0 OUTPUT Q 0", f"INPUT Q 0 {DEPHASE} OUTPUT Q 0")
+    with pytest.raises(ValueError, match="corrected physical channel differs"):
+        _synthesize_free_rows(gadget, codes, compiled)
+
+
+def test_completion_leaves_frames_that_already_dephase():
+    """Measuring logical Z already dephases; neither the gauge nor the coin is needed."""
+    gadget, codes, compiled = _contract(
+        "INPUT Gauge 0 1 M 1 M 0 RX 2 M 2 OUTPUT Gauge 0 1",
+        f"INPUT Gauge 0 {DEPHASE} OUTPUT Gauge 0",
+    )
+    _, physical, _, _ = _synthesize_free_rows(gadget, codes, compiled)
+    assert _entries(physical)[2] == set()
 
 
 @pytest.mark.parametrize(
