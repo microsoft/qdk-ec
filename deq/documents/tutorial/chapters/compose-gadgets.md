@@ -482,27 +482,27 @@ GADGET Idle3 {
     ERROR(0.01) C2 OUT0.LX0  # E5
     ERROR(0.01) C2 C3 OUT0.LX0  # E6
     ERROR(0.01) C3 OUT0.LX0  # E7
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 5 6
+    CX 0 5 1 6
+    CX 1 5 2 6
     @SIMULATE_ONLY
-    X_ERROR(0.01) 3 4
+    X_ERROR(0.01) 5 6
     ERROR(0.01) C2 C4  # E8
     ERROR(0.01) C3 C5  # E9
-    M 3 4
+    M 5 6
     @SIMULATE_ONLY
     X_ERROR(0.01) 0 1 2
     ERROR(0.01) C4 OUT0.LX0  # E10
     ERROR(0.01) C4 C5 OUT0.LX0  # E11
     ERROR(0.01) C5 OUT0.LX0  # E12
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 7 8
+    CX 0 7 1 8
+    CX 1 7 2 8
     @SIMULATE_ONLY
-    X_ERROR(0.01) 3 4
+    X_ERROR(0.01) 7 8
     ERROR(0.01) C4 C6  # E13
     ERROR(0.01) C5 C7  # E14
-    M 3 4
+    M 7 8
     OUTPUT RepetitionCode 0 1 2
     CHECK IN0.S0 M0
     CHECK IN0.S1 M1
@@ -560,27 +560,27 @@ GADGET Idle3 {
     ERROR(0.01) C2 OUT0.LX0  # E5
     ERROR(0.01) C2 C3 OUT0.LX0  # E6
     ERROR(0.01) C3 OUT0.LX0  # E7
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 5 6
+    CX 0 5 1 6
+    CX 1 5 2 6
     @SIMULATE_ONLY
-    X_ERROR(0.01) 3 4
+    X_ERROR(0.01) 5 6
     ERROR(0.01) C2 C4  # E8
     ERROR(0.01) C3 C5  # E9
-    M 3 4
+    M 5 6
     @SIMULATE_ONLY
     X_ERROR(0.01) 0 1 2
     ERROR(0.01) C4 OUT0.LX0  # E10
     ERROR(0.01) C4 C5 OUT0.LX0  # E11
     ERROR(0.01) C5 OUT0.LX0  # E12
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 7 8
+    CX 0 7 1 8
+    CX 1 7 2 8
     @SIMULATE_ONLY
-    X_ERROR(0.01) 3 4
+    X_ERROR(0.01) 7 8
     ERROR(0.01) C4 C6  # E13
     ERROR(0.01) C5 C7  # E14
-    M 3 4
+    M 7 8
     OUTPUT RepetitionCode 0 1 2
     CHECK IN0.S0 M0
     CHECK IN0.S1 M1
@@ -869,13 +869,13 @@ GADGET Idle3 {
     ERROR(0.01) C2 OUT0.LX0  # E5
     ERROR(0.01) C2 C3 OUT0.LX0  # E6
     ERROR(0.01) C3 OUT0.LX0  # E7
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 5 6
+    CX 0 5 1 6
+    CX 1 5 2 6
     @SIMULATE_ONLY
-    M(0.01) 3 4
+    M(0.01) 5 6
     @DECODE_ONLY
-    M 3 4
+    M 5 6
     ERROR(0.01) C2 C4  # E8
     ERROR(0.01) C3 C5  # E9
     @SIMULATE_ONLY
@@ -883,13 +883,13 @@ GADGET Idle3 {
     ERROR(0.01) C4 OUT0.LX0  # E10
     ERROR(0.01) C4 C5 OUT0.LX0  # E11
     ERROR(0.01) C5 OUT0.LX0  # E12
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 7 8
+    CX 0 7 1 8
+    CX 1 7 2 8
     @SIMULATE_ONLY
-    M(0.01) 3 4
+    M(0.01) 7 8
     @DECODE_ONLY
-    M 3 4
+    M 7 8
     ERROR(0.01) C4 C6  # E13
     ERROR(0.01) C5 C7  # E14
     OUTPUT RepetitionCode 0 1 2
@@ -936,13 +936,13 @@ GADGET Idle4 {
     ERROR(0.01) C2 OUT0.LX0  # E5
     ERROR(0.01) C2 C3 OUT0.LX0  # E6
     ERROR(0.01) C3 OUT0.LX0  # E7
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 5 6
+    CX 0 5 1 6
+    CX 1 5 2 6
     @SIMULATE_ONLY
-    M(0.01) 3 4
+    M(0.01) 5 6
     @DECODE_ONLY
-    M 3 4
+    M 5 6
     ERROR(0.01) C2 C4  # E8
     ERROR(0.01) C3 C5  # E9
     @SIMULATE_ONLY
@@ -950,13 +950,13 @@ GADGET Idle4 {
     ERROR(0.01) C4 OUT0.LX0  # E10
     ERROR(0.01) C4 C5 OUT0.LX0  # E11
     ERROR(0.01) C5 OUT0.LX0  # E12
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 7 8
+    CX 0 7 1 8
+    CX 1 7 2 8
     @SIMULATE_ONLY
-    M(0.01) 3 4
+    M(0.01) 7 8
     @DECODE_ONLY
-    M 3 4
+    M 7 8
     ERROR(0.01) C4 C6  # E13
     ERROR(0.01) C5 C7  # E14
     @SIMULATE_ONLY
@@ -964,13 +964,13 @@ GADGET Idle4 {
     ERROR(0.01) C6 OUT0.LX0  # E15
     ERROR(0.01) C6 C7 OUT0.LX0  # E16
     ERROR(0.01) C7 OUT0.LX0  # E17
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 9 10
+    CX 0 9 1 10
+    CX 1 9 2 10
     @SIMULATE_ONLY
-    M(0.01) 3 4
+    M(0.01) 9 10
     @DECODE_ONLY
-    M 3 4
+    M 9 10
     ERROR(0.01) C6 C8  # E18
     ERROR(0.01) C7 C9  # E19
     OUTPUT RepetitionCode 0 1 2
@@ -1031,13 +1031,13 @@ GADGET Idle4 {
     ERROR(0.01) C2 OUT0.LX0  # E5
     ERROR(0.01) C2 C3 OUT0.LX0  # E6
     ERROR(0.01) C3 OUT0.LX0  # E7
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 5 6
+    CX 0 5 1 6
+    CX 1 5 2 6
     @SIMULATE_ONLY
-    M(0.01) 3 4
+    M(0.01) 5 6
     @DECODE_ONLY
-    M 3 4
+    M 5 6
     ERROR(0.01) C2 C4  # E8
     ERROR(0.01) C3 C5  # E9
     @SIMULATE_ONLY
@@ -1045,13 +1045,13 @@ GADGET Idle4 {
     ERROR(0.01) C4 OUT0.LX0  # E10
     ERROR(0.01) C4 C5 OUT0.LX0  # E11
     ERROR(0.01) C5 OUT0.LX0  # E12
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 7 8
+    CX 0 7 1 8
+    CX 1 7 2 8
     @SIMULATE_ONLY
-    M(0.01) 3 4
+    M(0.01) 7 8
     @DECODE_ONLY
-    M 3 4
+    M 7 8
     ERROR(0.01) C4 C6  # E13
     ERROR(0.01) C5 C7  # E14
     @SIMULATE_ONLY
@@ -1059,13 +1059,13 @@ GADGET Idle4 {
     ERROR(0.01) C6 OUT0.LX0  # E15
     ERROR(0.01) C6 C7 OUT0.LX0  # E16
     ERROR(0.01) C7 OUT0.LX0  # E17
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 9 10
+    CX 0 9 1 10
+    CX 1 9 2 10
     @SIMULATE_ONLY
-    M(0.01) 3 4
+    M(0.01) 9 10
     @DECODE_ONLY
-    M 3 4
+    M 9 10
     ERROR(0.01) C6 C8  # E18
     ERROR(0.01) C7 C9  # E19
     OUTPUT RepetitionCode 0 1 2

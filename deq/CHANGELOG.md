@@ -72,8 +72,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   optional trailing `} ACTION { ... }` block, `READOUT AUTO` requests an inferred
   readout, and `READOUT _ [FLIP]` declares a constant readout. deqagram parses and
   round-trips them, the VS Code and Emacs modes highlight them, and noise
-  injection leaves ACTION blocks unchanged. Constant readouts compile; the
-  compiler rejects ACTION blocks and `READOUT AUTO` until it supports them.
+  injection leaves ACTION blocks unchanged.
+- The compiler honours `GADGET` and `COMPOSE` ACTION contracts: it keeps the
+  physical measurements and checks, synthesizes the logical frame rows (and
+  `READOUT AUTO` equations) that make the circuit implement the declared
+  Clifford channel, including signed preparations, readout correlations and
+  `PRESELECT`, and rejects the definition when no choice does. Explicit
+  `PROPAGATE` rows constrain the synthesis. ACTION qubits not declared as
+  `INPUT` are unspecified and must be reset before use; the physical circuit is
+  audited in its simulation view too when its gates or resolved `PRESELECT`
+  choices differ from the decode view. A `COMPOSE` ACTION inlines its children
+  (whose own ACTIONs are still checked) and keeps the merged checks, readouts
+  and metadata; `@REPROPAGATE` cannot be combined with ACTION. `deq annotate`
+  retains contracts and prints the resolved readout and frame equations.
+  `build_jit_program` and program-only export skip ACTION analysis.
 - `deq.misc` holds the MSB-first bit-vector helpers (`pack_bits`, `unpack_bits`,
   `split_bit_vector`, `hex_to_bits`, `parse_bits`, `bits_to_hex`, `bits_to_str`);
   `deq.cli.util` still re-exports the four it previously defined. They reject
@@ -170,6 +182,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   another `--simulator`. `deq simulate ler --fast-dem` is unchanged.
 
 ### Fixed
+- COMPOSE inlining gives each sub-gadget application fresh scratch ancillas
+  instead of reusing ids freed by earlier applications, so an unreset ancilla
+  no longer inherits another gadget's state in `@REPROPAGATE` analysis,
+  annotation or exported physical circuits. Exported programs that repeat
+  composed rounds use more physical qubits (234 → 450 in the d=5 decoder-performance
+  ladder); the decoder library is unchanged.
+- The compiler rejects INPUT or OUTPUT ports with repeated or negative physical
+  qubit labels, matching ACTION inference.
+- Constant readouts are tagged `READOUT _` and `READOUT _ FLIP` instead of
+  `READOUT` and `READOUT  FLIP`. Annotation prints a composed constant readout
+  as `READOUT _` instead of an unparsable `READOUT`, and propagation comments
+  no longer repeat a `FLIP` already on the READOUT line.
 - Program Stim export maps `E`/`ELSE_CORRELATED_ERROR` loss targets (`L<q>`)
   through each gadget's qubit map, so correlated loss no longer strikes the
   gadget-local qubit index. Exports without simulated loss (`--detectors` or the

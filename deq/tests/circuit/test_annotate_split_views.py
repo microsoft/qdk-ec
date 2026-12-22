@@ -445,7 +445,7 @@ class TestSplitViewGadget:
         assert "Z_ERROR(0.02)" not in stim_text
 
 
-_REPROPAGATE_TELEPORT_SRC = """
+_TELEPORT_SRC = """
 CODE Code[[4,1,2]] {
     LOGICAL X0*X2 Z0*Z1
     STABILIZER Z0*Z2 Z1*Z3 X0*X1*X2*X3
@@ -472,8 +472,9 @@ GADGET MeasureX {
     MX(0.02) 0 1 2 3
     READOUT M0 M2
 }
+"""
 
-@REPROPAGATE
+_TELEPORT_COMPOSE = """
 COMPOSE Teleport {
     INPUT Code 0
     PrepareZero 1
@@ -483,12 +484,25 @@ COMPOSE Teleport {
 }
 """
 
+_COMPOSITE_CONTRACTS = [
+    pytest.param("@REPROPAGATE", "", "", id="repropagate"),
+    pytest.param(
+        "",
+        "ACTION { INPUT Code 0 RX 1 M 1 OUTPUT Code 0 }",
+        "ACTION { INPUT C 0 MR 0 OUTPUT C 0 }",
+        id="action",
+    ),
+]
 
-class TestSplitViewRepropagateCompose:
-    """Split-view annotation combined with ``@REPROPAGATE``."""
 
-    def test_repropagate_round_trips(self) -> None:
-        qfile = parse(_REPROPAGATE_TELEPORT_SRC)
+@pytest.mark.parametrize("decorator,teleport_action,chain_action", _COMPOSITE_CONTRACTS)
+class TestSplitViewCompositeCompose:
+    """Split-view annotation of composes inlined by ``@REPROPAGATE`` or ACTION."""
+
+    def test_round_trips(self, decorator, teleport_action, chain_action) -> None:
+        qfile = parse(
+            _TELEPORT_SRC + decorator + _TELEPORT_COMPOSE.rstrip() + " " + teleport_action
+        )
         rendered = render_annotated(qfile)
         # The composed gadget is rendered as a flat GADGET block.
         assert "GADGET Teleport {" in rendered
@@ -505,7 +519,9 @@ class TestSplitViewRepropagateCompose:
         anno_stripped, _ = strip_jit_library(anno_lib)
         assert orig_stripped.SerializeToString() == anno_stripped.SerializeToString()
 
-    def test_repropagate_preserves_decorated_measurement_views(self) -> None:
+    def test_preserves_decorated_measurement_views(
+        self, decorator, teleport_action, chain_action
+    ) -> None:
         qfile = parse(
             """
             CODE C[[1,1,1]] { LOGICAL X0 Z0 }
@@ -518,13 +534,16 @@ class TestSplitViewRepropagateCompose:
                 READOUT M0
                 OUTPUT C 0
             }
-            @REPROPAGATE
+            """
+            + decorator
+            + """
             COMPOSE Chain {
                 INPUT C 0
                 Measure 0
                 OUTPUT C 0
             }
             """
+            + chain_action
         )
 
         rendered = render_annotated(qfile)

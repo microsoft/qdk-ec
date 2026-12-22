@@ -158,14 +158,16 @@ def transpile_program(
         :class:`~deq.proto.deq_jit_pb2.JitLibrary` via
         :func:`deq.transpiler.jit_library_builder.build_jit_library`.
         Use this when the result library will be fed into a decoder /
-        coordinator.
+        coordinator. This path validates ACTION contracts and resolves
+        READOUT AUTO equations using the decoder analysis.
 
         When ``False``, builds a program-only library via
         :func:`deq.transpiler.jit_library_builder.build_jit_program`,
         skipping per-gadget stabilizer simulation, noise propagation,
-        and check resolution. Typically more than an order of magnitude
-        faster than the full build, and still supports VIRTUAL Pauli
-        corrections in PROGRAM bodies.
+        check resolution, and ACTION verification. Typically more than an
+        order of magnitude faster than the full build, and still supports
+        VIRTUAL Pauli corrections in PROGRAM bodies. Readouts are count-only
+        placeholders, including AUTO declarations.
 
     ``COMPOSE`` definitions are inlined into synthetic gadgets via
     :func:`deq.transpiler.compose_builder.compose_to_synthetic_gadget`

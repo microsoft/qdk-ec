@@ -1,8 +1,4 @@
-"""Synthesis and verification of emitted logical contracts.
-
-The compiler does not accept ACTION blocks yet, so these tests audit each
-candidate against the gadget compiled without its contract.
-"""
+"""Synthesis and verification of emitted logical contracts."""
 
 import warnings
 
@@ -21,7 +17,6 @@ from deq.transpiler.actions.synthesis import (
     UnsupportedActionSynthesis,
     synthesize_action_circuit,
 )
-from deq.transpiler.actions.validation import validate_compiled_action
 from deq.transpiler.compose_builder import (
     bind_composed_readouts,
     compose_to_synthetic_gadget,
@@ -82,7 +77,7 @@ def _action_text(circuit):
     return "ACTION {\n" + "\n".join(str(statement) for statement in circuit) + "\n}"
 
 
-def test_identity_gadget_action_is_synthesized_before_the_compiler_accepts_actions():
+def test_identity_gadget_action_is_synthesized():
     code, gadget = parse(QUBIT + "GADGET G { INPUT Q 0 OUTPUT Q 0 }").definitions
     assert isinstance(code, CodeDefinition) and isinstance(gadget, GadgetDefinition)
     circuit = synthesize_action_circuit(
@@ -97,12 +92,18 @@ def test_candidate_round_trips_into_a_gadget(gate):
     document = parse(source)
     definition, action, circuit = _synthesize(document)
     assert definition.action is None
-    code, rebuilt = parse(source + _action_text(circuit)).definitions
-    assert isinstance(code, CodeDefinition) and isinstance(rebuilt, GadgetDefinition)
+    rebuilt = parse(source + _action_text(circuit))
     original = (
         build_jit_library(document, loss_model=NoLossModel()).gadget_types[0].base
     )
-    validate_compiled_action(rebuilt, {code.name: code}, original)
+    compiled = build_jit_library(rebuilt, loss_model=NoLossModel()).gadget_types[0].base
+    for field in (
+        "correction_propagation",
+        "physical_correction",
+        "readout_propagation",
+    ):
+        before, after = getattr(original, field), getattr(compiled, field)
+        assert set(zip(before.i, before.j)) == set(zip(after.i, after.j))
     instructions = [
         statement for statement in circuit if isinstance(statement, Instruction)
     ]
@@ -240,6 +241,16 @@ def test_simulation_view_must_also_satisfy_the_candidate():
         GADGET G { INPUT Q 0 @SIMULATE_ONLY H 0 OUTPUT Q 0 }
     """)
     with pytest.raises(UnsupportedActionSynthesis, match="compiled frame convention"):
+        _synthesize(document)
+
+
+def test_inconsistent_child_action_prevents_emission():
+    document = parse(QUBIT + """
+        GADGET Child { INPUT Q 0 H 0 OUTPUT Q 0 }
+        ACTION { INPUT Q 0 OUTPUT Q 0 PROPAGATE LZ0 FROM }
+        COMPOSE G { INPUT Q 0 Child 0 OUTPUT Q 0 }
+    """)
+    with pytest.raises(UnsupportedActionSynthesis, match="validation"):
         _synthesize(document)
 
 
