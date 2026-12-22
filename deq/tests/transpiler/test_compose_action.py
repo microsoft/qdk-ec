@@ -503,18 +503,45 @@ def test_action_does_not_silently_drop_declared_errors():
     assert strip_jit_library(library)[0] == strip_jit_library(rebuilt)[0]
 
 
-def test_abstract_errors_cannot_be_reprojected_without_measurement_deltas():
-    source = """
-        CODE Q [[1,1]] { LOGICAL X0 Z0 }
-        GADGET Abstract {
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "COMPOSE Wrapper { INPUT Q 0 Abstract 0 OUTPUT Q 0 }",
+        "COMPOSE Inner { INPUT Q 0 Abstract 0 OUTPUT Q 0 } "
+        "COMPOSE Wrapper { INPUT Q 0 Inner 0 OUTPUT Q 0 }",
+    ],
+)
+def test_abstract_errors_cannot_be_reprojected_without_measurement_deltas(wrapper):
+    source = f"""
+        CODE Q [[1,1]] {{ LOGICAL X0 Z0 }}
+        GADGET Abstract {{
             INPUT Q 0 RX 1 M 1 READOUT M0 OUTPUT Q 0
             ERROR(0.1) OUT0.LX0
-        }
-        COMPOSE Wrapper { INPUT Q 0 Abstract 0 OUTPUT Q 0 }
-        ACTION { INPUT Q 0 RX 1 M 1 CZ rec[-1] 0 OUTPUT Q 0 }
+        }}
+        {wrapper}
+        ACTION {{ INPUT Q 0 RX 1 M 1 CZ rec[-1] 0 OUTPUT Q 0 }}
     """
-    with pytest.raises(ValueError, match="ACTION.*declared ERROR or LOSS"):
+    with pytest.raises(
+        ValueError, match="'Wrapper' ACTION: sub-GADGET 'Abstract' has declared ERROR or LOSS"
+    ):
         build_jit_library(parse(source))
+
+
+def test_plain_composition_places_noise_errors_of_an_action_child():
+    from deq.transpiler.jit_annotate import annotate
+
+    rendered = annotate(parse("""
+        CODE Q [[1,1]] { LOGICAL X0 Z0 }
+        GADGET Noisy { INPUT Q 0 R 1 X_ERROR(0.1) 0 CX 1 0 M 1 OUTPUT Q 0 }
+        COMPOSE Inner { INPUT Q 0 Noisy 0 OUTPUT Q 0 } ACTION { INPUT Q 0 OUTPUT Q 0 }
+        COMPOSE Outer { INPUT Q 0 Inner 0 Inner 0 OUTPUT Q 0 }
+    """))
+    lines = [
+        line.strip() for line in rendered[rendered.index("GADGET Outer {"):].splitlines()
+    ]
+    noise = [index for index, line in enumerate(lines) if line.startswith("X_ERROR")]
+    assert len(noise) == 2
+    assert all(lines[index + 1].startswith("ERROR(0.1) OUT0.LX0") for index in noise)
 
 
 def test_declared_loss_model_is_retained_when_frames_do_not_change():

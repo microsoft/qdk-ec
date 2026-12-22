@@ -49,6 +49,7 @@ def test_infer_encoded_measurement(inverted):
     library = _build(source)
     gadget = library.gadget_types[0].base
     assert list(gadget.readouts[0].measurement_indices) == [0, 1, 2]
+    assert gadget.readouts[0].tag == "READOUT m0 m1 m2" + (" FLIP" if inverted else "")
     assert (0, 0) in _entries(gadget.readout_propagation)
     assert (
         (0, gadget.readout_propagation.cols - 1) in _entries(gadget.readout_propagation)

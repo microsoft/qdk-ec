@@ -1084,7 +1084,7 @@ def _declared_noise_source(
     def visit(sub: ComposeDefinition) -> str | None:
         if sub.name in visited:
             return None
-        visited.add(sub.name)
+        visited.add(sub.name)  # pytestmut: skip[stmt.call_remove] -- compositions cannot be cyclic, so revisiting only repeats a search with the same result
         for name, _, _ in _flatten_compose_apps_with_bindings(sub.body, known_names):
             if name in gadget_definitions:
                 for statement in flatten_body(gadget_definitions[name].body):
@@ -1340,7 +1340,7 @@ def _build_action_compose(
         )
     for kind in ("finished_checks", "unfinished_checks"):
         for source, target in zip(
-            getattr(merge_jt, kind), getattr(artifacts.jit_type, kind), strict=True
+            getattr(merge_jt, kind), getattr(artifacts.jit_type, kind), strict=True  # pytestmut: skip[bool.literal] -- check_override copies the merged check basis, so both lists have equal length
         ):
             if source.base.HasField("metadata"):
                 target.base.metadata.CopyFrom(source.base.metadata)

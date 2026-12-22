@@ -254,6 +254,36 @@ def test_inconsistent_child_action_prevents_emission():
         _synthesize(document)
 
 
+def test_emitted_action_is_compiled_with_its_dependencies(monkeypatch):
+    from deq.transpiler.actions import synthesis
+
+    compiled = []
+
+    def reject(document, **options):
+        compiled.append(document)
+        raise ValueError("rejected by the compiler")
+
+    monkeypatch.setattr(synthesis, "build_jit_library", reject)
+    document = parse(QUBIT + """
+        GADGET Child { INPUT Q 0 H 0 OUTPUT Q 0 }
+        COMPOSE G { INPUT Q 0 Child 0 OUTPUT Q 0 }
+    """)
+    with pytest.raises(
+        UnsupportedActionSynthesis,
+        match="synthesized ACTION did not pass validation: rejected by the compiler",
+    ):
+        _synthesize(document)
+    (verification,) = compiled
+    definitions = {item.name: item for item in verification.definitions}
+    assert list(definitions) == ["Q", "Child", "G"]
+    assert definitions["Child"].action is None
+    assert [str(statement) for statement in definitions["G"].action] == [
+        "INPUT Q 0",
+        "H 0",
+        "OUTPUT Q 0",
+    ]
+
+
 def test_non_symplectic_map_is_rejected_before_native_tableau_construction():
     from deq.transpiler.actions.synthesis import _unitary
     from deq.transpiler.actions.analysis import LogicalAction, LogicalPauliFlow
