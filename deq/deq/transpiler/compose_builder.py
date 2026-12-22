@@ -149,6 +149,21 @@ def validate_compose(
 
     _check_body(compose.body, "")
 
+    if has_repropagate(compose):
+        contracted = _first_descendant(
+            compose,
+            gadget_definitions,
+            compose_definitions,
+            lambda definition: definition.action is not None,
+        )
+        if contracted is not None:
+            raise ValueError(
+                f"COMPOSE {compose.name!r}: @REPROPAGATE cannot inline {contracted}, "
+                "which declares ACTION; @REPROPAGATE ignores child contracts and their "
+                f"READOUT AUTO equations, so replace @REPROPAGATE with an ACTION on "
+                f"COMPOSE {compose.name!r}"
+            )
+
 
 def _format_compose_loc(compose: ComposeDefinition) -> str:
     return f" ({compose.source_file})" if compose.source_file is not None else ""
@@ -1072,12 +1087,13 @@ def _reject_conditionals_under_repropagate(
 # ===================================================================
 
 
-def _declared_noise_source(
+def _first_descendant(
     compose: ComposeDefinition,
     gadget_definitions: Mapping[str, GadgetDefinition],
     compose_definitions: Mapping[str, ComposeDefinition],
+    matches: Callable[[GadgetDefinition | ComposeDefinition], bool],
 ) -> str | None:
-    """Find an abstract fault model whose physical measurement deltas are unknown."""
+    """Describe the first applied GADGET or COMPOSE, at any depth, that *matches*."""
     visited: set[str] = set()
     known_names = set(gadget_definitions) | set(compose_definitions)
 
@@ -1087,16 +1103,36 @@ def _declared_noise_source(
         visited.add(sub.name)  # pytestmut: skip[stmt.call_remove] -- compositions cannot be cyclic, so revisiting only repeats a search with the same result
         for name, _, _ in _flatten_compose_apps_with_bindings(sub.body, known_names):
             if name in gadget_definitions:
-                for statement in flatten_body(gadget_definitions[name].body):
-                    if isinstance(statement, (ErrorStatement, LossStatement)):
-                        return name
+                if matches(gadget_definitions[name]):
+                    return f"GADGET {name!r}"
             elif name in compose_definitions:
-                source = visit(compose_definitions[name])
+                child = compose_definitions[name]
+                if matches(child):
+                    return f"COMPOSE {name!r}"
+                source = visit(child)
                 if source is not None:
                     return source
         return None
 
     return visit(compose)
+
+
+def _declared_noise_source(
+    compose: ComposeDefinition,
+    gadget_definitions: Mapping[str, GadgetDefinition],
+    compose_definitions: Mapping[str, ComposeDefinition],
+) -> str | None:
+    """Find an abstract fault model whose physical measurement deltas are unknown."""
+    return _first_descendant(
+        compose,
+        gadget_definitions,
+        compose_definitions,
+        lambda definition: isinstance(definition, GadgetDefinition)
+        and any(
+            isinstance(statement, (ErrorStatement, LossStatement))
+            for statement in flatten_body(definition.body)
+        ),
+    )
 
 
 def compose_to_synthetic_gadget(
@@ -1367,7 +1403,7 @@ def _build_action_compose(
             }
             if original_linear != derived_linear:
                 raise ValueError(
-                    f"COMPOSE {compose.name!r} ACTION: sub-GADGET {declared_source!r} "
+                    f"COMPOSE {compose.name!r} ACTION: sub-{declared_source} "
                     "has declared ERROR or LOSS metadata, but the new propagation "
                     "requires physical fault-site information to reproject it. "
                     "Use circuit-level noise, or plain COMPOSE to preserve the model."

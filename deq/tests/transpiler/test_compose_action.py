@@ -113,6 +113,31 @@ class TestRepropagateWithAction:
             builder(parse(src))
 
 
+    @pytest.mark.parametrize("builder", [build_jit_library, build_jit_program])
+    @pytest.mark.parametrize(
+        "children,inlined",
+        [
+            ("", "GADGET 'Bit'"),
+            ("COMPOSE Inner { Bit }", "GADGET 'Bit'"),
+            ("COMPOSE Inner { Plain } ACTION { RX 0 M 0 }", "COMPOSE 'Inner'"),
+        ],
+    )
+    def test_descendant_actions_are_rejected(self, builder, children, inlined) -> None:
+        child = "Inner" if children else "Bit"
+        source = f"""
+            GADGET Bit {{ RX 0 M 0 READOUT AUTO }} ACTION {{ RX 0 M 0 }}
+            GADGET Plain {{ RX 0 M 0 READOUT M0 }}
+            {children}
+            @REPROPAGATE COMPOSE C {{ {child} }}
+        """
+        with pytest.raises(
+            ValueError,
+            match=f"COMPOSE 'C': @REPROPAGATE cannot inline {inlined}, which declares "
+            "ACTION.*replace @REPROPAGATE with an ACTION",
+        ):
+            builder(parse(source))
+
+
 class TestComposeActionBuildPath:
 
     def test_teleportation_compose_builds(self) -> None:

@@ -83,8 +83,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   audited in its simulation view too when its gates or resolved `PRESELECT`
   choices differ from the decode view. A `COMPOSE` ACTION inlines its children
   (whose own ACTIONs are still checked) and keeps the merged checks, readouts
-  and metadata; `@REPROPAGATE` cannot be combined with ACTION. `deq annotate`
-  retains contracts and prints the resolved readout and frame equations.
+  and metadata. A `@REPROPAGATE` COMPOSE cannot declare ACTION or inline a
+  GADGET or COMPOSE that does. `deq annotate` retains contracts and prints the
+  resolved readout and frame equations.
   `build_jit_program` and program-only export skip ACTION analysis.
 - `deq.misc` holds the MSB-first bit-vector helpers (`pack_bits`, `unpack_bits`,
   `split_bit_vector`, `hex_to_bits`, `parse_bits`, `bits_to_hex`, `bits_to_str`);
