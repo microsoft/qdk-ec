@@ -216,8 +216,13 @@ struct Schedule<'a> {
     slots: &'a [Slot],
     /// Gadgets before this position are written.
     written: std::sync::atomic::AtomicU64,
+    /// The `written` position the dispatcher is parked for.
+    awaited: std::sync::atomic::AtomicU64,
     failed: std::sync::atomic::AtomicBool,
     error: std::sync::Mutex<Option<JitSampleError>>,
+    /// The thread writing measurements in program order, unparked when the
+    /// gadget it waits for is ready, the shot fails or dispatching finishes.
+    writer: std::thread::Thread,
 }
 
 impl Schedule<'_> {
@@ -229,6 +234,7 @@ impl Schedule<'_> {
     fn fail(&self, error: JitSampleError) {
         self.error.lock().unwrap().get_or_insert(error);
         self.failed.store(true, std::sync::atomic::Ordering::Release);
+        self.writer.unpark();
     }
 
     fn failed(&self) -> bool {
@@ -257,6 +263,9 @@ impl Schedule<'_> {
                     state.bits = bits;
                     state.ready = true;
                     state.done = true;
+                    if self.written.load(std::sync::atomic::Ordering::Acquire) == position {
+                        self.writer.unpark();
+                    }
                     for &dependent in &state.dependents {
                         self.release(scope, dependent);
                     }
@@ -273,17 +282,36 @@ impl Schedule<'_> {
         }
     }
 
-    /// Block until gadgets before `position` are written, or the shot fails,
-    /// calling `before_waiting` whenever they are not written yet.
+    /// Block the dispatcher until gadgets before `position` are written, or
+    /// the shot fails, calling `before_waiting` whenever they are not written yet.
+    ///
+    /// Publishing `awaited` and rereading `written` are sequentially
+    /// consistent, as are the writer's matching store and load in
+    /// [`Schedule::record_written`], so either this thread sees the write or
+    /// the writer sees the wait and unparks it.
     fn wait_written(&self, position: u64, mut before_waiting: impl FnMut()) -> bool {
-        while self.written.load(std::sync::atomic::Ordering::Acquire) < position {
+        use std::sync::atomic::Ordering::SeqCst;
+        while self.written.load(SeqCst) < position {
             before_waiting();
             if self.failed() {
                 return false;
             }
-            std::thread::park_timeout(std::time::Duration::from_micros(50));
+            self.awaited.store(position, SeqCst);
+            if self.written.load(SeqCst) < position {
+                std::thread::park();
+            }
         }
         true
+    }
+
+    /// Publish that gadgets before `next` are written, unparking `dispatcher`
+    /// if it waits for them.
+    fn record_written(&self, next: u64, dispatcher: &std::thread::Thread) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.written.store(next, SeqCst);
+        if self.awaited.load(SeqCst) <= next {
+            dispatcher.unpark();
+        }
     }
 }
 
@@ -610,8 +638,10 @@ fn sample_shot<W: Write + Send>(
         state,
         slots,
         written: std::sync::atomic::AtomicU64::new(0),
+        awaited: std::sync::atomic::AtomicU64::new(u64::MAX),
         failed: std::sync::atomic::AtomicBool::new(false),
         error: std::sync::Mutex::new(None),
+        writer: std::thread::current(),
     };
     let queued = std::sync::atomic::AtomicU64::new(0);
     let finished = std::sync::atomic::AtomicBool::new(false);
@@ -665,9 +695,11 @@ fn sample_shot<W: Write + Send>(
                 });
                 queued.store(dispatcher.position, std::sync::atomic::Ordering::Release);
                 finished.store(true, std::sync::atomic::Ordering::Release);
+                schedule.writer.unpark();
                 dispatcher.readouts
             })
             .expect("cannot start the sample dispatcher");
+        let dispatcher = planner.thread().clone();
         let mut next = 0;
         loop {
             let written = {
@@ -683,7 +715,7 @@ fn sample_shot<W: Write + Send>(
                 Some(Ok(bits)) => {
                     counts.measurements += bits as u64;
                     next += 1;
-                    schedule.written.store(next, std::sync::atomic::Ordering::Release);
+                    schedule.record_written(next, &dispatcher);
                     continue;
                 }
                 Some(Err(error)) => {
@@ -700,8 +732,9 @@ fn sample_shot<W: Write + Send>(
             {
                 break;
             }
-            std::thread::park_timeout(std::time::Duration::from_micros(20));
+            std::thread::park();
         }
+        dispatcher.unpark();
         counts.gadgets = next;
         counts.readouts = planner.join().expect("the sample dispatcher panicked");
     });

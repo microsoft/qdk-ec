@@ -1412,8 +1412,10 @@ fn dispatch_after(
         state: &state,
         slots: &slots,
         written: std::sync::atomic::AtomicU64::new(written),
+        awaited: std::sync::atomic::AtomicU64::new(u64::MAX),
         failed: std::sync::atomic::AtomicBool::new(failed),
         error: std::sync::Mutex::new(None),
+        writer: std::thread::current(),
     };
     let data = instruction.encode_to_vec();
     let mut batch = Batch {
