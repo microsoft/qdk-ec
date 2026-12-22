@@ -4,7 +4,7 @@ Backend dependencies are loaded when constructing a sampler, not when importing
 this package. Each implementation compiles a circuit once and samples it in batches.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from enum import Enum
 from typing import Protocol
 
@@ -42,12 +42,19 @@ class CompiledSampler(Protocol):
 
 
 def compile_sampler(
-    circuit_text: str, seed: int | None, simulator: Simulator | str
+    circuit_text: str,
+    seed: int | None,
+    simulator: Simulator | str,
+    loss_config: Mapping[str, str] | None = None,
 ) -> CompiledSampler:
-    """Compile Stim-format ``circuit_text`` with the selected backend."""
+    """Compile Stim-format ``circuit_text`` with the selected backend.
+
+    ``loss_config`` sets QDK gate loss policies (see ``QdkCompiledSampler``).
+    Stim does not simulate loss, so its backend ignores it.
+    """
     simulator_name = simulator.value if isinstance(simulator, Simulator) else simulator
     if simulator_name == "qdk":
-        return QdkCompiledSampler(circuit_text, seed)
+        return QdkCompiledSampler(circuit_text, seed, loss_config)
     if simulator_name == "stim":
         return StimCompiledSampler(circuit_text, seed)
     raise ValueError(f"unknown simulator: {simulator_name!r}")

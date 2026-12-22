@@ -83,7 +83,8 @@ The same selector syntax works for built-ins and files, for example
 The same canonical configuration is stored as nested ``loss_strategy`` metadata
 in the compiled ``.deq.jit`` and ``.deq.bin`` artifacts.  By default,
 ``deq simulate ler --simulator qdk`` also passes that configuration to QDK, so
-decoder metadata and physical sampling stay synchronized.  To compare different
+decoder metadata and physical sampling stay synchronized; ``deq sample`` does
+the same for ``.deq`` input with its default QDK simulator.  To compare different
 assumptions deliberately, pass a JSON object with ``--simulation-loss-model``.
 This replaces the decoder-derived QDK configuration; it does not merge with it,
 and it leaves the compiled decoder metadata unchanged:

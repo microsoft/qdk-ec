@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from deqagram import QubitTarget
 from deq.misc import pack_bits
@@ -20,13 +20,24 @@ _QUBIT_TARGET_PATTERN = re.compile(r"(?P<inverted>!)?(?P<qubit>\d+)")
 
 
 class QdkCompiledSampler:
-    """Cross-platform sampler backed by QDK's Clifford simulator."""
+    """Cross-platform sampler backed by QDK's Clifford simulator.
 
-    def __init__(self, circuit_text: str, seed: int | None) -> None:
+    ``loss_config`` maps QDK gate tables to loss policies, in the
+    ``QdkLossConfig.to_json_object()`` form that ``deq simulate ler`` passes to
+    its QDK sampler, for example ``{"cz": "SKIP"}``. Unlisted gates keep QDK's
+    own defaults.
+    """
+
+    def __init__(
+        self,
+        circuit_text: str,
+        seed: int | None,
+        loss_config: Mapping[str, str] | None = None,
+    ) -> None:
         try:
             import qdk.stim
             from qdk._native import Result
-            from qdk.simulation import run_qir
+            from qdk.simulation import LossPolicy, run_qir
         except ImportError as error:
             raise RuntimeError(
                 "the qdk simulator requires the 'qdk' package"
@@ -41,6 +52,8 @@ class QdkCompiledSampler:
                 "retry with '--simulator stim' if the circuit uses syntax "
                 f"not supported by this QDK version. QDK reported: {error}"
             ) from error
+        for gate_name, policy_name in (loss_config or {}).items():
+            getattr(self._noise, gate_name).on_loss = getattr(LossPolicy, policy_name)
 
         self._run_qir = run_qir
         self._result_bits = {Result.Zero: False, Result.One: True, Result.Loss: False}

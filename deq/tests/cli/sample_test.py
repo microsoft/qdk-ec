@@ -211,6 +211,50 @@ PROGRAM Run { G }
         interpret_measurements(library, "0x80", loss_mask="0b1")
 
 
+_TRAPPED_ION_CZ_LOSS_DEQ = """
+GADGET G {
+    R 0 1
+    H 1
+    S 1
+    LOSS_ERROR(1) 0
+    CZ 0 1
+    H 1
+    M 0 1
+    READOUT M1
+}
+PROGRAM Run { G }
+"""
+
+
+@pytest.mark.parametrize("precompiled", [False, True])
+def test_sample_deq_applies_compiled_loss_model_to_qdk(tmp_path, precompiled) -> None:
+    from deq.cli.jit import transpile
+
+    source = tmp_path / "trapped_ion.deq"
+    source.write_text(_TRAPPED_ION_CZ_LOSS_DEQ, encoding="utf-8")
+    options: dict[str, str] = {"loss_model": "trapped-ion"}
+    if precompiled:
+        library = tmp_path / "trapped_ion.deq.jit"
+        transpile(str(source), out=str(library), jobs=1, loss_model="trapped-ion")
+        options = {"jit": str(library)}
+
+    samples = sample_cli.sample(
+        str(source), program="Run", shots=40, seed=3, jobs=1, **options
+    )
+
+    # RESIDUAL_S_DAGGER undoes S on the survivor, so it measures 0 every shot.
+    assert samples == ["0x00 0x80"] * 40
+
+
+def test_sample_counts_measurements_after_stripping_lowercase_require(
+    tmp_path,
+) -> None:
+    source = tmp_path / "lowercase.stim"
+    source.write_text("SELECT {\nR 0\nM 0\nrequire rec[-1]\n}\n", encoding="utf-8")
+
+    assert sample_cli.sample(str(source), shots=2, seed=3) == ["0x00"] * 2
+
+
 def test_sample_expands_repeat_blocks() -> None:
     stim_text = """
 R 0 1 2

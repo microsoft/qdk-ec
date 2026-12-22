@@ -37,7 +37,7 @@ import os
 import re
 import sys
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import redirect_stdout
 
 import arguably
@@ -48,6 +48,7 @@ from deq.proto.util_pb2 import BitVector
 from deq.noise import strip_noise as _strip_noise_text
 from deq.cli.interpret import interpret_measurements
 from deq.cli.jit import transpile, compile_, jit_compile_program_to_file
+from deq.cli.simulate import _resolve_jit_loss_config
 from deq.sampler import ShotSample, Simulator, compile_sampler
 from deq.cli.util import load_deq_files
 from deq.circuit.body_validation import is_private
@@ -210,10 +211,8 @@ def _sample_stim_text(
     simulator: Simulator | str = Simulator.qdk,
 ) -> list[str]:
     """Return one hex record per shot, followed by a loss mask when present."""
-    return [
-        _shot_to_hex(shot)
-        for shot in _sample_stim_shots(stim_text, shots, seed, simulator)
-    ]
+    samples, _ = _sample_stim_shots(stim_text, shots, seed, simulator)
+    return [_shot_to_hex(shot) for shot in samples]
 
 
 def _shot_to_hex(shot: ShotSample) -> str:
@@ -228,11 +227,15 @@ def _sample_stim_shots(
     shots: int,
     seed: int | None,
     simulator: Simulator | str = Simulator.qdk,
-) -> list[ShotSample]:
-    """Sample physical records, retaining loss flags through preselection."""
+    loss_config: Mapping[str, str] | None = None,
+) -> tuple[list[ShotSample], int]:
+    """Sample physical records, retaining loss flags through preselection.
+
+    Returns the accepted shots and the number of measurements per shot.
+    """
     stim_text = _expand_repeat_blocks(stim_text)
     stim_text, requirements = _strip_preselect_directives(stim_text)
-    sampler = compile_sampler(stim_text, seed, simulator)
+    sampler = compile_sampler(stim_text, seed, simulator, loss_config)
 
     samples: list[ShotSample] = []
     consecutive_failures = 0
@@ -252,7 +255,7 @@ def _sample_stim_shots(
                         f"{DEFAULT_MAX_PRESELECT_ATTEMPTS} attempts"
                     )
 
-    return samples
+    return samples, circuit_num_measurements(stim_text)
 
 
 def _compile_deq_to_stim_and_bin(
@@ -428,6 +431,9 @@ def sample(
     - ``--simulator qdk`` (default) compiles once with ``qdk.stim`` and
       samples the resulting QIR. ``MPAD`` and the two heralded channels
       not fully supported by QDK 1.32 are lowered to equivalent circuits.
+      For ``.deq`` input, QDK applies the gate loss policies of the compiled
+      loss model (``--loss-model``, or the one stored in ``--jit``), as
+      ``deq simulate ler`` does.
     - ``--simulator stim`` uses Stim's compiled measurement sampler and
       requires the optional ``stim`` package (``pip install 'deq[stim]'``).
     - ``--noiseless`` strips noise instructions before sampling.
@@ -518,12 +524,12 @@ def sample(
         if noiseless:
             stim_text = _strip_noise_text(stim_text)
 
-        samples = _sample_stim_shots(stim_text, shots, seed, simulator)
+        samples, measurement_count = _sample_stim_shots(
+            stim_text, shots, seed, simulator
+        )
         return _report_samples(
             samples,
-            measurement_count=circuit_num_measurements(
-                _expand_repeat_blocks(stim_text)
-            ),
+            measurement_count=measurement_count,
             b8=b8,
             interpret=interpret,
             verbose=verbose,
@@ -553,12 +559,15 @@ def sample(
         if noiseless:
             stim_text = _strip_noise_text(stim_text)
 
-        samples = _sample_stim_shots(stim_text, shots, seed, simulator)
+        loss_config = _resolve_jit_loss_config(
+            _read_jit_library(os.path.join(tmpdir, "library.deq.jit")), None
+        ).to_json_object()
+        samples, measurement_count = _sample_stim_shots(
+            stim_text, shots, seed, simulator, loss_config
+        )
         return _report_samples(
             samples,
-            measurement_count=circuit_num_measurements(
-                _expand_repeat_blocks(stim_text)
-            ),
+            measurement_count=measurement_count,
             b8=b8,
             interpret=interpret,
             verbose=verbose,

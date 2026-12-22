@@ -154,9 +154,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Annotated `CODE` blocks may list different, equally valid destabilizers.
 - **Breaking:** `deq sample` defaults to the QDK simulator, and Stim is no
   longer a dependency of `deq`; install `deq[stim]` for `--simulator stim` and
-  Stim-based tests. Shots with lost measurements print a second hex field, the
-  loss mask; `--b8` rejects them, and a `SELECT` requirement on a lost
-  measurement is not satisfied.
+  Stim-based tests. For `.deq` input, QDK applies the compiled loss model's gate
+  policies, as `deq simulate ler` does. Shots with lost measurements print a
+  second hex field, the loss mask; `--b8` rejects them, and a `SELECT`
+  requirement on a lost measurement is not satisfied.
 
 ### Fixed
 - Program Stim export maps `E`/`ELSE_CORRELATED_ERROR` loss targets (`L<q>`)
