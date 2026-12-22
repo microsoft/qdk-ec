@@ -891,7 +891,7 @@ def _render_readout_statement(
     stmt: ReadoutStatement,
     propagation_comment: str = "",
 ) -> str:
-    targets = " ".join(str(t) for t in stmt.targets)
+    targets = " ".join(str(t) for t in stmt.targets) or "_"
     suffix = " FLIP" if stmt.flip else ""
     comment = f"  {propagation_comment}" if propagation_comment else ""
     return f"READOUT {targets}{suffix}{comment}"

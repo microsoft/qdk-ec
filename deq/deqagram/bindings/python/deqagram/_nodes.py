@@ -508,12 +508,16 @@ class ReadoutStatement:
     """A ``READOUT targets... [FLIP]`` declaration (alias for OBSERVABLE_INCLUDE).
 
     ``flip=True`` marks the readout as naturally flipped: its
-    deterministic value is ``1`` in the absence of faults.
+    deterministic value is ``1`` in the absence of faults. Empty targets
+    with ``auto=False`` spell ``READOUT _``, the constant-zero parity.
+    ``auto=True`` spells ``READOUT AUTO``, which requests inference from
+    ``ACTION`` and cannot be combined with targets or ``flip``.
     """
 
     targets: list[ReadoutTargetItem] = field(default_factory=list)
     flip: bool = False
     decorators: list[Decorator] = field(default_factory=list)
+    auto: bool = False
 
 
 @dataclass
@@ -726,13 +730,14 @@ GadgetStatement = (
 
 @dataclass
 class GadgetDefinition:
-    """A ``GADGET Name { ... }`` definition."""
+    """A ``GADGET Name { ... }`` with an optional logical ``ACTION { ... }``."""
 
     name: str
     body: list[GadgetStatement] = field(default_factory=list)
     decorators: list[Decorator] = field(default_factory=list)
     source_file: str | None = None
     source_line: int | None = None
+    action: list[GadgetStatement] | None = None
 
     @property
     def input_ports(self) -> list[InputPort]:
@@ -849,13 +854,14 @@ ProgramStatement = (
 
 @dataclass
 class ComposeDefinition:
-    """A ``COMPOSE Name { ... }`` definition."""
+    """A ``COMPOSE Name { ... }`` with an optional logical ``ACTION { ... }``."""
 
     name: str
     body: list[ComposeStatement] = field(default_factory=list)
     decorators: list[Decorator] = field(default_factory=list)
     source_file: str | None = None
     source_line: int | None = None
+    action: list[GadgetStatement] | None = None
 
     @property
     def input_ports(self) -> list[InputPort]:

@@ -82,7 +82,12 @@ def inject_noise(text: str, emitter: NoiseEmitter) -> str:
 
     for line in lines:
         opens, closes = count_braces(line)
-        block_kind_match = BLOCK_OPEN_RE.match(strip_comment(line)) if opens else None
+        code = strip_comment(line).lstrip()
+        while code.startswith("}"):
+            if block_stack:
+                block_stack.pop()
+            code = code[1:].lstrip()
+        block_kind_match = BLOCK_OPEN_RE.match(code) if opens else None
 
         if opens:
             if block_kind_match:
@@ -100,7 +105,7 @@ def inject_noise(text: str, emitter: NoiseEmitter) -> str:
 
         in_gadget = bool(block_stack) and block_stack[-1]
 
-        for _ in range(closes):
+        for _ in range(code.count("}")):
             if block_stack:
                 block_stack.pop()
 
