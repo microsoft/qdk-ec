@@ -8,16 +8,74 @@ commutation relations of a valid stabilizer code:
 - All stabilizers commute with every logical operator.
 - Within each logical qubit, the X and Z operators anticommute.
 - Logical operators of *different* logical qubits commute.
+
+Also resolves port codes and validates physical gadget port interfaces.
 """
 
 
 import math
+from collections.abc import Mapping
 
 from paulimer import SparsePauli
 
-from deqagram import CodeDefinition, PauliProduct
+from deqagram import (
+    CodeDefinition,
+    GadgetDefinition,
+    InputPort,
+    OutputPort,
+    PauliProduct,
+)
 
 _PAULI_CTORS = {"X": SparsePauli.x, "Y": SparsePauli.y, "Z": SparsePauli.z}
+
+
+class MissingDefinitionError(ValueError):
+    """A referenced code or gadget is absent from the source definitions."""
+
+
+def port_code(
+    port: InputPort | OutputPort,
+    codes: Mapping[str, CodeDefinition],
+    owner: str,
+) -> CodeDefinition:
+    """Resolve a port's code with the same diagnostic in every consumer."""
+    if port.code_name not in codes:
+        known = ", ".join(repr(name) for name in sorted(codes)) or "(none)"
+        kind = "INPUT" if isinstance(port, InputPort) else "OUTPUT"
+        raise MissingDefinitionError(
+            f"{kind} port in {owner} references undefined "
+            f"CODE {port.code_name!r}. Known CODE names: {known}.\n"
+            f"  Hint: define a 'CODE {port.code_name} [[n,k,d]] {{ ... }}' "
+            f"block, or change the {kind} port to reference an existing code."
+        )
+    return codes[port.code_name]
+
+
+def validate_gadget_ports(
+    gadget: GadgetDefinition, codes: Mapping[str, CodeDefinition]
+) -> None:
+    """Check code references, physical port sizes, and disjoint nonnegative labels."""
+    for kind, ports in (("INPUT", gadget.input_ports), ("OUTPUT", gadget.output_ports)):
+        occupied: set[int] = set()
+        for port in ports:
+            code = port_code(port, codes, f"GADGET {gadget.name!r}")
+            if len(port.qubit_indices) != code.n:
+                raise ValueError(
+                    f"{kind} port '{port.code_name}' in GADGET {gadget.name!r} declares "
+                    f"{len(port.qubit_indices)} qubit(s), but code "
+                    f"'{code.name}' has n={code.n}"
+                )
+            if any(qubit < 0 for qubit in port.qubit_indices):
+                raise ValueError(
+                    f"{kind} ports in GADGET {gadget.name!r}: physical qubit labels must be nonnegative"
+                )
+            if len(set(port.qubit_indices)) != code.n or occupied.intersection(
+                port.qubit_indices
+            ):
+                raise ValueError(
+                    f"{kind} ports in GADGET {gadget.name!r} must have disjoint physical labels"
+                )
+            occupied.update(port.qubit_indices)
 
 
 def _to_sparse(product: PauliProduct) -> SparsePauli:

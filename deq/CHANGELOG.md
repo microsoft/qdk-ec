@@ -81,6 +81,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values other than zero/one and negative widths.
 - `deq.cli.util.load_deq_files` and `deq.circuit.parser.DefinitionIndex` share
   `.deq` loading (Mako, import deduplication) and definition lookup across commands.
+- `deq.sampler` compiles Stim-format circuits with the QDK or optional Stim
+  backend and returns `ShotSample`s whose `loss_mask` flags lost measurements.
+  `deq.misc.split_sample` and `deq.runtime.Sampler.split_sample` build
+  per-gadget decoder requests that keep both outcome and loss bits.
+- JIT sampler backend: `deq.sampler.JitCompiledSampler` (`Simulator.jit`)
+  samples a `.deq.jit` program's error model with `deq_runtime.sample_jit` and
+  returns `ShotSample`s like the QDK and Stim backends; `sample_to_file` streams
+  shots to a `b8` file instead. `deq sample --simulator jit` selects it, with
+  the same inputs, output, and `--fixed-gauge` option as `--fast-dem`.
+- `deq interpret` accepts a loss mask, as a second measurement field or
+  `--loss-mask`, and prints `?` for checks and readouts that depend on a lost
+  measurement.
+- `deq logical-action` infers each selected GADGET's or COMPOSE's logical channel
+  and prints it as an ACTION block, without changing the compiled frame convention.
+  It reports definitions that already declare ACTION as errors until the compiler
+  supports ACTION blocks.
 
 ### Changed
 - Monolithic decoding reuses error-model hashes across shots. In a 100-round
@@ -147,6 +163,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The transpiler's circuit modules moved into `deq.transpiler.circuits`:
   `stim_constants` is now `circuits.metadata`, `circuit_lowering` is
   `circuits.lowering`, and `fault_propagation` is `circuits.faults`.
+- The transpiler no longer imports Stim at runtime: gate metadata, ideal
+  `H`/`S`/`CX`/`M`/`R` decompositions, and measurement counts come from a
+  built-in gate registry synchronized with Stim 1.16.0, including for
+  `deq transpile --detectors`. `ThirdPartyNotices.txt`, shipped as a license
+  file, attributes the Stim-derived tables.
+  Annotated `CODE` blocks may list different, equally valid destabilizers.
+- **Breaking:** `deq sample` defaults to the QDK simulator, and Stim is no
+  longer a dependency of `deq`; install `deq[stim]` for `--simulator stim` and
+  Stim-based tests. For `.deq` input, QDK applies the compiled loss model's gate
+  policies, as `deq simulate ler` does. Shots with lost measurements print a
+  second hex field, the loss mask; `--b8` rejects them, and a `SELECT`
+  requirement on a lost measurement is not satisfied.
+
+### Deprecated
+- `deq sample --fast-dem`: use `deq sample --simulator jit`. The flag still
+  works, prints a deprecation warning on stderr, and cannot be combined with
+  another `--simulator`. `deq simulate ler --fast-dem` is unchanged.
 
 ### Fixed
 - Program Stim export maps `E`/`ELSE_CORRELATED_ERROR` loss targets (`L<q>`)
@@ -181,6 +214,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `park_timeout`, which Windows rounds up to its ~15.6 ms timer
   resolution. A three-gadget program took ~37 ms per shot on Windows and now
   takes ~0.6 ms.
+- Check discovery and logical-correction analysis apply the sign of `M !q` and
+  `MPAD 1` to later `rec[-k]` feedback, as Stim does; they previously fed back
+  the unsigned outcome. Feedback without a preceding measurement raises
+  `ValueError` instead of an `IndexError` or reading an unrelated outcome.
 
 ## [0.8.0] - 2026-11-18
 

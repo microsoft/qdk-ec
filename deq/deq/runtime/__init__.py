@@ -57,6 +57,7 @@ from deq.proto import deq_jit_pb2 as _jit_pb
 from deq.proto import simulator_pb2 as _sim_pb
 from deq.proto import util_pb2 as _util_pb
 from deq.misc import split_bit_vector as _split_bit_vector
+from deq.misc import split_sample as _split_sample
 
 # Re-export raw Rust pyclasses for callers that want to bypass the wrapper.
 RawRuntime = deq_runtime.Runtime
@@ -490,8 +491,6 @@ class Sampler:
     Example::
 
         from deq.runtime import Runtime, Sampler
-        from deq.proto import coordinator_pb2 as coord_pb
-
         sampler = Sampler("program.deq", program="Simulation", seed=42)
         instructions = list(sampler.instructions)
 
@@ -507,11 +506,7 @@ class Sampler:
                 # decoded the coordinator refuses to decode it again.
                 await jit.reset()
                 await jit.batch_execute(instructions)
-                chunks = sampler.split_outcomes(shot.outcomes)
-                readouts = await jit.batch_decode([
-                    coord_pb.Outcomes(gid=instr.gadget.gid, outcomes=chunk)
-                    for instr, chunk in zip(instructions, chunks)
-                ])
+                readouts = await jit.batch_decode(sampler.split_sample(shot))
 
     Sampling is synchronous and CPU-bound; the call releases the GIL while
     the background thread produces the next batch.
@@ -534,7 +529,7 @@ class Sampler:
     partition : list[int]
         Per-gadget measurement counts in :attr:`instructions` order — the
         shape the runtime uses to chunk each shot's flat outcome record
-        into one ``Outcomes`` per gadget. See :meth:`split_outcomes`.
+        into one ``Outcomes`` per gadget. See :meth:`split_sample`.
     circuit : str
         The Stim circuit string that the sampler is driving. Exposed for
         debugging / inspection.
@@ -657,9 +652,8 @@ class Sampler:
 
         Each entry is the number of physical measurement bits the
         corresponding gadget contributes to the flat ``shot.outcomes``
-        record. Pass it to :meth:`split_outcomes` (or slice manually)
-        to recover the per-gadget chunks the coordinator's ``decode``
-        expects.
+        record. :meth:`split_sample` uses it to produce the per-gadget
+        ``Outcomes`` messages, including optional loss flags.
         """
         return list(self._partition)
 
@@ -683,6 +677,18 @@ class Sampler:
         """
         return _split_bit_vector(outcomes, self._partition)
 
+    def split_sample(self, shot: _sim_pb.ShotSample) -> List[_coord_pb.Outcomes]:
+        """Build decoder requests for a shot, preserving its optional loss mask.
+
+        Unlike :meth:`split_outcomes`, this carries both the measurement bits
+        and their reliability flags into ``decode`` or ``batch_decode``.
+        """
+        return _split_sample(
+            shot,
+            self._partition,
+            [instruction.gadget.gid for instruction in self._instructions],
+        )
+
     @overload
     def sample(self, num_shots: int, *, raw: bool = False) -> List[_sim_pb.ShotSample]: ...
 
@@ -702,9 +708,9 @@ class Sampler:
         bytes instead.
 
         Each ``ShotSample`` carries the flat physical-measurement record
-        in its ``outcomes`` field. Use :meth:`split_outcomes` (with
-        :attr:`partition`) to slice it into per-gadget chunks suitable
-        for ``coordinator.decode`` / ``jit_controller.decode``.
+        in its ``outcomes`` field and optional loss flags in ``loss_mask``.
+        Use :meth:`split_sample` to build per-gadget requests for
+        ``coordinator.decode`` / ``jit_controller.decode`` without losing flags.
         """
         blobs = self._raw.sample(num_shots)
         if raw:

@@ -1,4 +1,4 @@
-"""Shared bit-vector conversion utilities.
+"""Shared bit-vector conversion and decoder transport utilities.
 
 DEQ protobufs and hex records use MSB-first bits within each byte. This is not
 binar's native-endian, block-padded ``BitVector._to_bytes()`` representation.
@@ -6,6 +6,8 @@ binar's native-endian, block-padded ``BitVector._to_bytes()`` representation.
 
 from collections.abc import Sequence
 
+from deq.proto.coordinator_pb2 import Outcomes
+from deq.proto.simulator_pb2 import ShotSample
 from deq.proto.util_pb2 import BitVector
 
 
@@ -56,6 +58,32 @@ def split_bit_vector(
         chunks.append(BitVector(size=count, data=bytes(chunk_bytes)))
         offset += count
     return chunks
+
+
+def split_sample(
+    shot: ShotSample, partition: Sequence[int], gids: Sequence[int]
+) -> list[Outcomes]:
+    """Build per-gadget decoder requests without dropping measurement loss.
+
+    ``partition`` gives measurement counts in circuit order, and ``gids`` gives
+    the corresponding executed gadget IDs. Loss placeholders are not imputed
+    here: the coordinator owns that policy.
+    """
+    if len(partition) != len(gids):
+        raise ValueError("measurement partition and gadget IDs must have equal lengths")
+    outcomes = split_bit_vector(shot.outcomes, partition)
+    losses = (
+        split_bit_vector(shot.loss_mask, partition)
+        if shot.HasField("loss_mask") and shot.loss_mask.size
+        else None
+    )
+    messages = []
+    for index, (gid, chunk) in enumerate(zip(gids, outcomes, strict=True)):
+        message = Outcomes(gid=gid, outcomes=chunk)
+        if losses is not None:
+            message.loss_mask.CopyFrom(losses[index])
+        messages.append(message)
+    return messages
 
 
 def hex_to_bits(hex_str: str, num_bits: int) -> list[int]:

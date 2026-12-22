@@ -4,7 +4,7 @@
 //! request before the shot starts, which bounds program size by memory. This
 //! client instead reads gadgets in program order with
 //! [`crate::jit::sampler::JitProgramStream`] and their measurements from a Stim
-//! `b8` file (or `.gz`) written by `deq sample --fast-dem`, read ahead by a
+//! `b8` file (or `.gz`) written by `deq sample --simulator jit`, read ahead by a
 //! [`crate::misc::sample_stream::SampleStream`]. Each gadget is registered
 //! `registration_lead_seconds` before its completion and delivered at its
 //! completion, both relative to the shot start; gadgets completing at the same

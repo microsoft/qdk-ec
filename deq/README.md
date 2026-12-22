@@ -17,6 +17,13 @@ See the **[Tutorial](https://github.com/microsoft/qdk-ec/blob/main/deq/documents
 pip install deq
 ```
 
+`deq sample` uses the QDK simulator by default. To sample with Stim's native
+sampler (`deq sample --simulator stim`), install the optional extra:
+
+```sh
+pip install 'deq[stim]'
+```
+
 See [Install from source](#install-from-source) below if you want a development
 build or to hack on the Rust runtime. For vs code user, it's recommended to install
 the `QDK` extension, which provides syntax highlight to deq files.

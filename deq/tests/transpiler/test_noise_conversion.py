@@ -38,7 +38,7 @@ def _xor_compose(mechanisms, num_qubits):
     def vec(pauli):
         v = 0
         for q in range(num_qubits):
-            v |= {0: 0b00, 1: 0b01, 2: 0b11, 3: 0b10}[pauli[q]] << (2 * q)
+            v |= {"I": 0b00, "X": 0b01, "Y": 0b11, "Z": 0b10}[pauli[q]] << (2 * q)
         return v
 
     dist = {0: 1.0}
@@ -280,7 +280,9 @@ def test_mixed_correlated_loss_preserves_the_pauli_product(
     ((pauli, probability),) = enumerate_noise_mechanisms(
         instruction, 3, else_chain_remaining=remaining
     )
-    assert str(pauli) == "+_XY"
+    assert pauli.support == [1, 2]
+    assert pauli[1] == "X"
+    assert pauli[2] == "Y"
     assert probability == pytest.approx(expected_probability)
     instruction.targets = [LossTarget(0), LossTarget(1)]
     assert enumerate_noise_mechanisms(instruction, 3) == []

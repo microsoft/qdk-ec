@@ -1,17 +1,19 @@
-"""Shared Stim constants and conversion helpers for the deq transpiler.
+"""Shared Stim-format constants and conversion helpers for the deq transpiler.
 
-Clifford classification sets are derived from ``stim.gate_data()`` at import
-time. QDK-Stim non-Clifford extensions have explicit argument and target rules.
+Clifford classification sets are derived from the internal gate registry in
+:mod:`deq.transpiler.circuits.gates`, which mirrors Stim's gate data without
+importing Stim. QDK-Stim non-Clifford extensions have explicit argument and
+target rules.
 """
 
 from collections.abc import Iterable
 import math
+import re
+from typing import Literal, NamedTuple, cast
 
-import stim
 from paulimer import SparsePauli
 
 from deqagram import (
-    CombinerTarget,
     Instruction,
     LossTarget,
     PauliProduct,
@@ -19,11 +21,17 @@ from deqagram import (
     QubitTarget,
     Target,
 )
-
-_GATE_DATA = stim.gate_data()
-_ALL_STIM_NAMES: frozenset[str] = frozenset(
-    alias for g in _GATE_DATA.values() for alias in g.aliases
+from deq.transpiler.circuits.gates import (
+    GateData,
+    gate_data,
+    split_pauli_targets,
+    validate_distinct_pair,
+    validate_gate_arguments,
+    validate_inverted_targets,
 )
+
+_GATE_DATA = gate_data()
+assert isinstance(_GATE_DATA, dict)
 
 NON_CLIFFORD_AXES: dict[str, str] = {
     "R_X": "X",
@@ -65,36 +73,23 @@ NON_CLIFFORD_ARGUMENT_COUNTS: dict[str, int] = {
 }
 
 
-def non_clifford_pauli_products(instruction: Instruction) -> list[stim.PauliString]:
-    """Validate and fold Hermitian Pauli products using Stim's target algebra."""
-    if not instruction.targets or any(
-        not isinstance(target, (PauliTarget, CombinerTarget))
-        or (isinstance(target, PauliTarget) and target.index < 0)
-        for target in instruction.targets
-    ):
+def non_clifford_pauli_products(instruction: Instruction) -> list[SparsePauli]:
+    """Validate and fold Hermitian Pauli products from Pauli-product targets."""
+    if not instruction.targets:
         raise ValueError(f"{instruction.name} requires Pauli-product targets")
-    measurement = stim.CircuitInstruction(
-        "MPP " + " ".join(str(target) for target in instruction.targets)
-    )
-    products: list[stim.PauliString] = []
-    for group in measurement.target_groups():
-        product = stim.PauliString(0)
+    products: list[SparsePauli] = []
+    for group in split_pauli_targets(
+        instruction.targets, instruction_name=instruction.name
+    ):
+        product = SparsePauli.identity()
         for target in group:
-            if target.is_combiner:
-                continue
-            factor = stim.PauliString(target.value + 1)
-            if target.is_x_target:
-                factor[target.value] = "X"
-            elif target.is_y_target:
-                factor[target.value] = "Y"
-            else:
-                factor[target.value] = "Z"
-            if target.is_inverted_result_target:
-                factor.sign = -1
+            factor = SparsePauli({target.index: cast(Literal["X", "Y", "Z"], target.pauli)})
+            if target.inverted:
+                factor = -factor
             product *= factor
-        if product.sign not in (1, -1):
+        if product.phase not in (1, -1):
             raise ValueError(f"{instruction.name} requires Hermitian Pauli products")
-        if not any(product):
+        if not product.support:
             raise ValueError(f"{instruction.name} does not support identity Pauli products")
         products.append(product)
     return products
@@ -131,7 +126,7 @@ def validate_non_clifford_instruction(instruction: Instruction) -> None:
             raise ValueError(f"{name} requires distinct qubits within each target group")
 
 
-# ── Derived from stim.gate_data() ───────────────────────────────────
+# ── Derived from the internal gate registry ─────────────────────────
 
 # Pure noise channels (no measurement side-effects).
 # Measurements with optional noise arguments (e.g. M(0.001)) are NOT
@@ -171,28 +166,149 @@ NOISE_INSTRUCTIONS_ALL: frozenset[str] = (
 )
 
 
-def instruction_num_measurements(instruction_text: str) -> int:
-    """Count measurement bits produced by a single stim instruction.
+_STIM_INSTRUCTION_PATTERN = re.compile(
+    r"\s*(?P<opcode>[A-Za-z_][A-Za-z_0-9]*)"
+    r"(?:\[[^\]\r\n]*\])?"
+    r"(?:\((?P<arguments>[^)\r\n]*)\))?"
+    r"(?:[ \t]+(?P<targets>[^#\r\n]*?))?"
+    r"[ \t]*(?:#(?P<comment>.*))?"
+)
 
-    Delegates to ``stim.CircuitInstruction(...).num_measurements`` for
-    instructions upstream Stim recognizes. Rotations, loss instructions and
-    correlated errors contribute no measurement bits.
+
+class StimInstructionParts(NamedTuple):
+    """Fields of one flat Stim-format instruction line."""
+
+    opcode: str
+    arguments: str | None
+    targets: str
+    comment: str | None
+
+
+def split_stim_instruction(text: str) -> StimInstructionParts | None:
+    """Split a flat instruction without treating tag contents as targets/comments.
+
+    This only locates fields; the selected compiler validates gate syntax.
+    Comments, braces, and other non-instruction lines do not match.
+    """
+    match = _STIM_INSTRUCTION_PATTERN.fullmatch(text)
+    if match is None:
+        return None
+    return StimInstructionParts(
+        match.group("opcode").upper(),
+        match.group("arguments"),
+        (match.group("targets") or "").strip(),
+        match.group("comment"),
+    )
+
+
+def repeat_block_count(parts: StimInstructionParts | None) -> int | None:
+    """Read a tagged or untagged REPEAT header, validating the expanded count."""
+    if parts is None or parts.opcode != "REPEAT":
+        return None
+    header = re.fullmatch(r"(\d+)\s*\{", parts.targets)
+    if parts.arguments is not None or header is None:
+        raise ValueError("invalid REPEAT block header (expected 'REPEAT <count> {')")
+    count = int(header.group(1))
+    if count < 1:
+        raise ValueError("REPEAT count must be at least 1")
+    return count
+
+
+def _target_qubit(token: str) -> str | None:
+    """A plain or inverted qubit target token, else ``None``."""
+    return token if token.removeprefix("!").isdigit() else None
+
+
+def instruction_num_measurements(instruction_text: str) -> int:
+    """Count measurement bits produced by one flat Stim-format instruction.
+
+    Uses the internal gate registry, so Stim is not needed. Rotations, loss
+    instructions and correlated errors contribute no measurement bits.
 
     Use this helper anywhere we used to call
     ``stim.CircuitInstruction(str(stmt)).num_measurements`` on a
     user-authored instruction; otherwise circuits containing
     ``LOSS_ERROR`` will crash the transpiler.
     """
-    head = instruction_text.split(None, 1)
-    if head:
-        name = head[0].split("[", 1)[0].split("(", 1)[0].upper()
-        if name in (
-            PASSTHROUGH_NOISE_INSTRUCTIONS
-            | CORRELATED_ERROR_INSTRUCTIONS
-            | NON_CLIFFORD_INSTRUCTIONS
-        ):
-            return 0
-    return stim.CircuitInstruction(instruction_text).num_measurements
+    line = instruction_text.strip()
+    if not line or line.startswith("#"):
+        return 0
+    parts = split_stim_instruction(line)
+    if parts is None:
+        raise ValueError(f"invalid Stim-format instruction: {instruction_text!r}")
+    name = parts.opcode
+    if name in PASSTHROUGH_NOISE_INSTRUCTIONS | NON_CLIFFORD_INSTRUCTIONS:
+        return 0
+    try:
+        metadata = gate_data(name)
+    except IndexError as error:
+        raise ValueError(str(error)) from None
+    assert isinstance(metadata, GateData)
+    try:
+        arguments = (
+            [float(argument) for argument in parts.arguments.split(",")]
+            if parts.arguments is not None and parts.arguments.strip()
+            else []
+        )
+    except ValueError:
+        raise ValueError(
+            f"invalid parens arguments in Stim-format instruction: {instruction_text!r}"
+        ) from None
+    validate_gate_arguments(name, metadata, arguments)
+    tokens = parts.targets.split()
+    if not metadata.takes_pauli_targets:
+        validate_inverted_targets(
+            name,
+            metadata,
+            any(token.startswith("!") and _target_qubit(token) for token in tokens),
+        )
+    if metadata.is_two_qubit_gate:
+        for first, second in zip(tokens[::2], tokens[1::2]):
+            validate_distinct_pair(name, _target_qubit(first), _target_qubit(second))
+    if not metadata.produces_measurements:
+        return 0
+    if metadata.takes_pauli_targets:
+        return len(re.sub(r"\s*\*\s*", "*", parts.targets).split())
+    targets = parts.targets.split()
+    if metadata.is_two_qubit_gate:
+        return len(targets) // 2
+    return len(targets)
+
+
+def circuit_num_measurements(circuit_text: str) -> int:
+    """Count measurements in Stim-format text, including nested repeats."""
+    lines = circuit_text.splitlines()
+
+    def count_block(index: int, nested: bool) -> tuple[int, int]:
+        total = 0
+        while index < len(lines):
+            raw_line = lines[index]
+            line = raw_line.partition("#")[0].strip()
+            index += 1
+            if not line:
+                continue
+            if line == "}":
+                if not nested:
+                    raise ValueError("unexpected closing brace")
+                return total, index
+            repeat_count = repeat_block_count(split_stim_instruction(raw_line))
+            if repeat_count is not None:
+                body_total, index = count_block(index, True)
+                total += repeat_count * body_total
+                continue
+            if re.fullmatch(r"(?:SELECT|PREPARE)\s*\{", line, re.IGNORECASE):
+                body_total, index = count_block(index, True)
+                total += body_total
+                continue
+            if line.startswith("REQUIRE"):
+                continue
+            total += instruction_num_measurements(raw_line)
+        if nested:
+            raise ValueError("unclosed circuit block")
+        return total, index
+
+    total, _ = count_block(0, False)
+    return total
 
 
 # Single-qubit gates that produce measurement results (M, MR, MX, etc.).
@@ -216,7 +332,7 @@ TWO_QUBIT_MEASUREMENT_INSTRUCTIONS: frozenset[str] = frozenset(
     for alias in g.aliases
 )
 
-# ── Gate classifications (derived from stim.gate_data()) ────────────
+# ── Gate classifications (derived from the internal gate registry) ──
 
 # Single-qubit unitary gates, including the non-Clifford extensions.
 ONE_QUBIT_GATES: frozenset[str] = frozenset(
@@ -322,58 +438,50 @@ class CorrelatedErrorChain:
 
 # ── Pauli conversion helpers ────────────────────────────────────────
 
-_PAULI_TO_INT: dict[str, int] = {"I": 0, "X": 1, "Y": 2, "Z": 3}
-_INT_TO_PAULI: tuple[str, ...] = ("I", "X", "Y", "Z")
-
-
-def pauli_name_to_int(pauli: str) -> int:
-    """Return Stim's integer encoding for a Pauli name."""
-    return _PAULI_TO_INT[pauli.upper()]
-
-
-def pauli_terms_to_stim(
+def pauli_terms_as_sparse(
     terms: Iterable[tuple[int, str]], num_qubits: int
-) -> stim.PauliString:
-    """Build a ``stim.PauliString`` from ``(qubit, Pauli)`` terms."""
-    result = stim.PauliString(num_qubits)
+) -> SparsePauli:
+    """Build a sparse Pauli from ``(qubit, Pauli)`` terms."""
+    characters: dict[int, str] = {}
     for qubit, pauli in terms:
         if qubit < 0 or qubit >= num_qubits:
             raise ValueError(
                 f"qubit index {qubit} out of range for gadget with {num_qubits} "
                 f"qubit(s) (valid range: 0..{num_qubits - 1})"
             )
-        result[qubit] = pauli_name_to_int(pauli)
-    return result
+        if pauli.upper() == "I":
+            characters.pop(qubit, None)
+        else:
+            characters[qubit] = pauli.upper()
+    return SparsePauli(cast(dict, characters))
 
 
-def single_pauli_to_stim(
-    pauli: str, qubit: int, num_qubits: int
-) -> stim.PauliString:
-    """Build a ``stim.PauliString`` containing one specified Pauli."""
-    return pauli_terms_to_stim(((qubit, pauli),), num_qubits)
+def single_pauli_as_sparse(pauli: str, qubit: int, num_qubits: int) -> SparsePauli:
+    """Build a sparse Pauli containing one specified Pauli."""
+    return pauli_terms_as_sparse(((qubit, pauli),), num_qubits)
 
 
-def pauli_pair_to_stim(
+def pauli_pair_as_sparse(
     first_pauli: str,
     first_qubit: int,
     second_pauli: str,
     second_qubit: int,
     num_qubits: int,
-) -> stim.PauliString:
-    """Build a ``stim.PauliString`` containing two specified Paulis."""
-    return pauli_terms_to_stim(
+) -> SparsePauli:
+    """Build a sparse Pauli containing two specified Paulis."""
+    return pauli_terms_as_sparse(
         ((first_qubit, first_pauli), (second_qubit, second_pauli)),
         num_qubits,
     )
 
 
-def pauli_product_to_stim(
+def pauli_product_as_sparse(
     product: PauliProduct,
     num_qubits: int,
     local_to_global: dict[int, int] | None = None,
-) -> stim.PauliString:
-    """Convert a circuit-model ``PauliProduct`` to a ``stim.PauliString``."""
-    return pauli_terms_to_stim(
+) -> SparsePauli:
+    """Convert a circuit-model ``PauliProduct`` to a sparse Pauli."""
+    return pauli_terms_as_sparse(
         (
             (
                 local_to_global[term.index]
@@ -387,27 +495,29 @@ def pauli_product_to_stim(
     )
 
 
-def pauli_string_to_sparse(pauli: stim.PauliString) -> SparsePauli:
-    """Convert a ``stim.PauliString`` to a paulimer ``SparsePauli``."""
-    return SparsePauli(
-        {
-            qubit: _INT_TO_PAULI[pauli[qubit]]
-            for qubit in pauli.pauli_indices()
-        }
-    )
+def sparse_pauli_to_symplectic(pauli: SparsePauli, num_qubits: int) -> list[int]:
+    """Encode a Pauli string as a ``[X | Z]`` symplectic bit vector."""
+    result = [0] * (2 * num_qubits)
+    for qubit in pauli.support:
+        if qubit >= num_qubits:
+            continue
+        character = pauli[qubit]
+        if character in {"X", "Y"}:
+            result[qubit] = 1
+        if character in {"Z", "Y"}:
+            result[num_qubits + qubit] = 1
+    return result
 
 
-def format_pauli_string(pauli: stim.PauliString) -> str:
-    """Format a ``stim.PauliString`` as indexed Pauli terms."""
-    terms = [
-        f"{_INT_TO_PAULI[pauli[qubit]]}{qubit}"
-        for qubit in pauli.pauli_indices()
-    ]
+def format_sparse_pauli(pauli: SparsePauli) -> str:
+    """Format a Hermitian sparse Pauli as indexed Pauli terms."""
+    if pauli.phase not in (1, -1):
+        raise ValueError(f"expected a Hermitian Pauli, got phase {pauli.phase!r}")
+    terms = [f"{pauli[qubit]}{qubit}" for qubit in pauli.support]
     if not terms:
         return "I"
-    sign = "-" if pauli.sign == -1 else ""
+    sign = "-" if pauli.phase == -1 else ""
     return sign + "*".join(terms)
-
 
 # ── Target helpers ───────────────────────────────────────────────────
 
@@ -427,20 +537,9 @@ def split_mpp_targets(targets: list[Target]) -> list[list[PauliTarget]]:
     Products are separated at boundaries where two consecutive
     ``PauliTarget`` entries are *not* joined by a ``CombinerTarget``.
     Within a product, ``CombinerTarget`` tokens (``*``) link the terms.
+    Uses the shared :func:`split_pauli_targets` validation rules.
     """
-    groups: list[list[PauliTarget]] = [[]]
-    prev_was_combiner = False
-    for t in targets:
-        if isinstance(t, CombinerTarget):
-            prev_was_combiner = True
-        elif isinstance(t, PauliTarget):
-            if not prev_was_combiner and groups[-1]:
-                groups.append([])
-            groups[-1].append(t)
-            prev_was_combiner = False
-        else:
-            raise ValueError(f"Unexpected target type in MPP instruction: {t!r}")
-    return [g for g in groups if g]
+    return split_pauli_targets(targets, instruction_name="MPP")
 
 
 def mpp_measurement_count(targets: list[Target]) -> int:

@@ -36,7 +36,7 @@ pub struct JitStaticSimulatorConfig {
     /// the filepath to a Stim circuit file for sampling; unused with `samples_filepath`
     #[serde(default)]
     pub filepath: String,
-    /// a Stim b8 file written by `deq sample --fast-dem` for this library; when
+    /// a Stim b8 file written by `deq sample --simulator jit` for this library; when
     /// set, the program and its samples are streamed from disk instead of
     /// sampling the Stim circuit, and logical errors are judged by the library's assertions
     #[serde(default)]

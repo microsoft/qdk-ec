@@ -17,7 +17,7 @@ layers would produce; the tests check this equality on small widths.
 The output is streamed: copies are encoded in worker processes and appended
 in order, so memory does not grow with the program length. By default each
 piece is a gzip member, compressed by the worker that encoded it; concatenated
-members form one gzip stream that ``deq sample --fast-dem``, ``deq simulate timing``
+members form one gzip stream that ``deq sample --simulator jit``, ``deq simulate timing``
 and the JIT runtime read transparently. Timing metadata dominates the
 uncompressed size (about 1 kB per CNOT), and compression removes its
 repetition (about 70 B per CNOT).

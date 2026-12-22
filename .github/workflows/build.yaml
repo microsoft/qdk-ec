@@ -418,7 +418,7 @@ jobs:
         shell: bash
         working-directory: deq
         run: |
-          pip install -e .
+          pip install -e ".[stim]"
 
       - name: Check tutorial examples and highlights are up to date
         if: runner.os == 'Linux'

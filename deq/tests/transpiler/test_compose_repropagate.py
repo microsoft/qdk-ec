@@ -522,6 +522,38 @@ class TestComposeQubitAllocation:
         ]
         assert reset_targets == [[3, 4], [3, 4], [3, 4]]
 
+    def test_padding_values_are_not_relabelled_as_qubits(self) -> None:
+        synthetic = _synthetic_gadget(
+            """
+            CODE Q[[1,1,1]] { LOGICAL X0 Z0 }
+            GADGET Pad {
+                INPUT Q 5
+                R 1
+                CX 1 5
+                MPAD 0 1
+                OUTPUT Q 5
+            }
+            COMPOSE Padded {
+                INPUT Q 0
+                INPUT Q 1
+                Pad 1
+                OUTPUT Q 0
+                OUTPUT Q 1
+            }
+            """,
+            "Padded",
+        )
+        targets = {
+            statement.name: [
+                target.index
+                for target in statement.targets
+                if isinstance(target, QubitTarget)
+            ]
+            for statement in synthetic.body
+            if isinstance(statement, Instruction)
+        }
+        assert targets == {"R": [2], "CX": [2, 1], "MPAD": [0, 1]}
+
     def test_distinct_output_register_gets_fresh_qubits(self) -> None:
         synthetic = _synthetic_gadget(
             """

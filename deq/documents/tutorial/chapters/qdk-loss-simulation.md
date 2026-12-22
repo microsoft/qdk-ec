@@ -83,7 +83,8 @@ The same selector syntax works for built-ins and files, for example
 The same canonical configuration is stored as nested ``loss_strategy`` metadata
 in the compiled ``.deq.jit`` and ``.deq.bin`` artifacts.  By default,
 ``deq simulate ler --simulator qdk`` also passes that configuration to QDK, so
-decoder metadata and physical sampling stay synchronized.  To compare different
+decoder metadata and physical sampling stay synchronized; ``deq sample`` does
+the same for ``.deq`` input with its default QDK simulator.  To compare different
 assumptions deliberately, pass a JSON object with ``--simulation-loss-model``.
 This replaces the decoder-derived QDK configuration; it does not merge with it,
 and it leaves the compiled decoder metadata unchanged:
@@ -431,10 +432,9 @@ own circuits or adapters:
 - deq narrows the simulator seed to QDK's unsigned 32-bit range and passes
   `seed + batch_index` to successive `run_qir` refills. With the supported QDK
   version, equal seeds and batching produce the same sampled shots.
-- QDK's Stim parser does **not** yet accept the compact `M(p) <q>`
-  noisy-measurement syntax or `MPP`. Use `X_ERROR(p) <q>; M <q>` for
-  noisy measurement. Record-controlled Paulis such as `CX rec[-1] <q>`
-  are supported; a loss-valued control skips the Pauli.
+- QDK accepts noisy measurements such as `M(p) <q>`, Pauli-product measurements
+  (`MPP`), and record-controlled Paulis such as `CX rec[-1] <q>`.
+  A loss-valued control skips the Pauli.
 
 ---
 
@@ -442,7 +442,7 @@ own circuits or adapters:
 
 | Layer                                          | Carries loss info? | Form                                      |
 | ---------------------------------------------- | ------------------ | ----------------------------------------- |
-| `qdk.stim.run` output                          | yes                | `Result.Loss` enum value                  |
+| QDK `run_qir` output                           | yes                | `Result.Loss` enum value                  |
 | `qdk_sampler.py` shot string                   | yes                | `'-'` character                           |
 | `ErrorSet.loss_mask` (Rust)                    | yes                | `Option<BitVector>`                       |
 | `ShotSample.loss_mask` (proto)                 | yes                | `optional BitVector` proto field          |
