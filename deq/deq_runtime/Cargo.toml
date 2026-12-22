@@ -1,6 +1,6 @@
 [package]
 name = "deq-runtime"
-version = "0.9.0-dev.2"
+version = "0.9.0-dev.3"
 edition = "2024"
 authors = ["Microsoft Corporation"]
 description = "deq: Real-time Quantum Error Correction Decoding System"
@@ -14,6 +14,7 @@ readme = "README.md"
 include = [
     "src/**/*",
     "tests/**/*",
+    "benches/**/*",
     "Cargo.toml",
     "build.rs",
     "cpp/tesseract/**/*",
@@ -53,7 +54,7 @@ simulator = [
     "dep:stim",
     "dep:rhai",
     "dep:flate2",
-] # enable simulation (Stim sampling + Rhai scripting) and gzip program files
+] # enable simulation (Stim sampling + Rhai scripting) and gzip program/sample files
 python_all = [
     "python_binding",
     "simulator",
@@ -67,6 +68,8 @@ python_all = [
 # stable C ABI (deq-decoder-abi). Default-off; the .so path comes from trusted
 # local config only.
 dylib = ["dep:deq-decoder-abi"]
+# Unstable harness for benchmarking crate-private JIT compilation without a coordinator.
+bench-internals = []
 
 [dependencies]
 bitflags = "2.13.0"
@@ -136,7 +139,17 @@ cxx-build = "1.0"
 
 [dev-dependencies]
 tempfile = "3"
+criterion = { version = "0.5", features = ["html_reports"] }
 flate2 = "1"
+
+[[bench]]
+name = "jit_compiler"
+harness = false
+required-features = ["bench-internals"]
+
+[[test]]
+name = "jit_benchmark_test"
+required-features = ["bench-internals"]
 
 [[test]]
 name = "dyn_lib_decoder_test"

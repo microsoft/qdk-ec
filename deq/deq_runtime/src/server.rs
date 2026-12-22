@@ -71,7 +71,8 @@ pub struct ServerConfigs {
         help = simulator::SimulatorType::config_help()
     )]
     pub simulator_config: serde_json::Value,
-    /// Reach the controller through gRPC rather than using in-process calls.
+    /// Let the simulator reach the controller through its gRPC service instead
+    /// of in process; timed boundaries and streamed readouts then are unavailable
     #[clap(long, default_value_t = false)]
     pub simulator_use_remote_client: bool,
     #[clap(long)]
@@ -94,7 +95,39 @@ fn validate_gap_decoder_config(config: serde_json::Value) -> Result<serde_json::
 }
 
 impl ServerConfigs {
-    pub async fn run(self) {
+    /// Check that the selected services can work together and fill in the
+    /// defaults their combination implies: block coordinator decoders with neither
+    /// `pools` nor `parallel` use `"pools": "auto"`.
+    ///
+    /// # Errors
+    /// Returns a description of the first incompatible combination.
+    pub fn validate(&mut self) -> Result<(), String> {
+        if self.coordinator == coordinator::CoordinatorType::Block {
+            if self.controller == controller::ControllerType::Jit {
+                return Err(
+                    "block coordinator types are immutable, but the JIT controller loads and unloads \
+                            generated types and attaches terminal error models"
+                        .into(),
+                );
+            }
+            if let Some(object) = self.decoder_config.as_object_mut()
+                && !object.contains_key("pools")
+                && !object.contains_key("parallel")
+            {
+                object.insert("pools".into(), json!("auto"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Start the configured services.
+    ///
+    /// # Panics
+    /// Panics if [`Self::validate`] rejects the configuration or a service cannot start.
+    pub async fn run(mut self) {
+        if let Err(error) = self.validate() {
+            panic!("invalid server configuration: {error}");
+        }
         let addr: core::net::SocketAddr = self.addr.parse().unwrap();
         let mut server = tonic::transport::Server::builder();
         let tcp_nodelay = true; // enabled by default
@@ -190,7 +223,15 @@ impl ServerConfigs {
     /// a network address. The `controller_use_remote_client` flag is ignored;
     /// in-process callers have no reason to pay gRPC overhead. Use
     /// [`LocalServer::bind_grpc`] to optionally expose a network endpoint on top.
-    pub async fn build_local(self) -> Arc<LocalServer> {
+    ///
+    /// # Panics
+    /// Panics if [`Self::validate`] rejects the configuration or its workers
+    /// cannot start.
+    pub async fn build_local(mut self) -> Arc<LocalServer> {
+        self.controller_use_remote_client = false;
+        if let Err(error) = self.validate() {
+            panic!("invalid server configuration: {error}");
+        }
         let (decoder, gap_decoder) = self.create_decoders();
         let coordinator = self
             .coordinator
@@ -361,21 +402,27 @@ impl LocalServer {
     /// third-party) is already required to cancel pending `decode()` calls as
     /// part of handling `Reset`, so there is no need for a separate
     /// cancellation RPC. The extra state-clearing `Reset` does beyond that is
-    /// harmless here since the server is being torn down right after.
+    /// harmless here since the server is being torn down right after. The
+    /// block coordinator only stops its shot, because its `Reset` starts the
+    /// next shot's pinned threads.
     ///
     /// After this returns, in-process Python callers awaiting any service
     /// method receive `Status::cancelled` rather than hanging forever, so the
     /// Python event loop can finalize cleanly without leaked pending tasks.
     pub async fn shutdown(&self) -> Result<(), String> {
         self.controller.cancel_pending().await;
-        if !matches!(self.coordinator, coordinator::DynCoordinator::None)
-            && let Err(error) = self
-                .coordinator
-                .inner()
-                .reset(Request::new(coordinator::ResetRequest::default()))
-                .await
-        {
-            eprintln!("coordinator reset (during shutdown) failed: {error}");
+        match &self.coordinator {
+            coordinator::DynCoordinator::None => {}
+            coordinator::DynCoordinator::Block(block) => block.cancel_pending().await,
+            coordinator => {
+                if let Err(error) = coordinator
+                    .inner()
+                    .reset(Request::new(coordinator::ResetRequest::default()))
+                    .await
+                {
+                    eprintln!("coordinator reset (during shutdown) failed: {error}");
+                }
+            }
         }
         self.shutdown_grpc().await;
         self.serve_handle().await
@@ -749,5 +796,49 @@ mod tests {
             panic!("expected native decoders")
         };
         assert!(!Arc::ptr_eq(&hard, &gap));
+    }
+
+    #[test]
+    fn block_coordinators_accept_any_client_but_the_jit_controller() {
+        let parse = |extra: &[&str]| {
+            let mut arguments = vec!["server", "--coordinator", "block"];
+            arguments.extend_from_slice(extra);
+            ServerConfigs::try_parse_from(arguments).unwrap()
+        };
+        assert!(parse(&["--controller", "static"]).validate().is_ok());
+        assert!(parse(&[]).validate().is_ok());
+        assert!(parse(&["--controller", "jit"]).validate().is_err());
+        assert!(
+            parse(&["--controller", "static", "--controller-use-remote-client"])
+                .validate()
+                .is_ok()
+        );
+    }
+
+    #[cfg(feature = "relay-bp")]
+    #[test]
+    fn block_coordinator_decoders_default_to_automatic_pools() {
+        let validated = |arguments: &[&str]| {
+            let mut config = ServerConfigs::try_parse_from(arguments).unwrap();
+            config.validate().unwrap();
+            config.decoder_config
+        };
+        let block = ["server", "--coordinator", "block", "--controller", "static"];
+        let with = |extra: &[&'static str]| [block.as_slice(), extra].concat();
+        assert_eq!(
+            validated(&with(&["--decoder", "black-box-relay-bp"])),
+            json!({"pools": "auto"})
+        );
+        assert_eq!(
+            validated(&with(&[
+                "--decoder",
+                "black-box-relay-bp",
+                "--decoder-config",
+                "{\"parallel\":2}"
+            ])),
+            json!({"parallel": 2})
+        );
+        assert_eq!(validated(&with(&["--decoder", "mock"])), json!({"pools": "auto"}));
+        assert_eq!(validated(&["server", "--decoder", "black-box-relay-bp"]), json!({}));
     }
 }

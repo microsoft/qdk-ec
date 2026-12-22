@@ -30,6 +30,9 @@ pub enum CoordinatorType {
     Monolithic,
     /// window decoding
     Window,
+    /// Block-window dataflow for programs of decoding blocks, without loss or
+    /// forced-gap scoring.
+    Block,
 }
 
 impl crate::controller::ParseByName for CoordinatorType {
@@ -38,12 +41,13 @@ impl crate::controller::ParseByName for CoordinatorType {
             "naive" => Some(Self::Naive),
             "monolithic" => Some(Self::Monolithic),
             "window" => Some(Self::Window),
+            "block" => Some(Self::Block),
             _ => None,
         }
     }
 
     fn variant_names() -> Vec<&'static str> {
-        vec!["naive", "monolithic", "window"]
+        vec!["naive", "monolithic", "window", "block"]
     }
 }
 
@@ -55,6 +59,9 @@ pub use monolithic_coordinator::MonolithicCoordinator;
 
 pub mod window_coordinator;
 pub use window_coordinator::WindowCoordinator;
+
+pub mod block_coordinator;
+pub use block_coordinator::BlockCoordinator;
 
 pub mod mock_coordinator;
 pub use mock_coordinator::MockCoordinator;
@@ -141,7 +148,6 @@ pub(crate) fn ready_decoding_capacity(decoder: &DynDecoder, gap_decoder: Option<
 
 /// Latches the first seed for a shot and rejects later differences.
 /// `None` means no call yet; `Some(None)` latches an absent seed.
-#[cfg(any(feature = "cli", test))]
 pub(crate) fn accept_decoder_seed(slot: &mut Option<Option<u64>>, decoder_seed: Option<u64>) -> Result<(), Status> {
     let expected = *slot.get_or_insert(decoder_seed);
     if expected == decoder_seed {
@@ -212,6 +218,9 @@ impl CoordinatorType {
 
     /// Create a coordinator with an optional backend for forced-gap alternatives.
     /// `None` reuses the hard decoder; the naive coordinator does not score gaps.
+    ///
+    /// # Panics
+    /// Panics if configuration is invalid or a block coordinator is given a gap decoder.
     #[must_use]
     pub fn create_with_gap_decoder(
         &self,
@@ -227,6 +236,13 @@ impl CoordinatorType {
             Self::Window => {
                 DynCoordinator::Window(WindowCoordinator::with_gap_decoder(config, decoder, gap_decoder).into_shared())
             }
+            Self::Block => {
+                assert!(
+                    gap_decoder.is_none(),
+                    "block coordinator does not support a forced-gap decoder"
+                );
+                DynCoordinator::Block(Arc::new(BlockCoordinator::new(config, decoder)))
+            }
         }
     }
 
@@ -235,6 +251,7 @@ impl CoordinatorType {
         help_message::<naive_coordinator::NaiveCoordinatorConfig>("NaiveCoordinatorConfig:")
             + &*help_message::<monolithic_coordinator::MonolithicCoordinatorConfig>("MonolithicCoordinatorConfig:")
             + &*help_message::<window_coordinator::WindowCoordinatorConfig>("WindowCoordinatorConfig:")
+            + &*help_message::<block_coordinator::BlockCoordinatorConfig>("BlockCoordinatorConfig:")
     }
 
     #[cfg(not(feature = "cli"))]
@@ -249,6 +266,7 @@ pub enum DynCoordinator {
     Naive(Arc<NaiveCoordinator>),
     Monolithic(Arc<MonolithicCoordinator>),
     Window(Arc<WindowCoordinator>),
+    Block(Arc<BlockCoordinator>),
     Mock(Arc<MockCoordinator>),
     /// A third-party coordinator implementing [`coordinator_server::Coordinator`]
     /// directly, wired in by a library consumer at build time rather than
@@ -263,6 +281,7 @@ impl DynCoordinator {
             DynCoordinator::Naive(v) => v.clone(),
             DynCoordinator::Monolithic(v) => v.clone(),
             DynCoordinator::Window(v) => v.clone(),
+            DynCoordinator::Block(v) => v.clone(),
             DynCoordinator::Mock(v) => v.clone(),
             DynCoordinator::Custom(v) => v.clone(),
         }
@@ -281,6 +300,7 @@ impl DynCoordinator {
             DynCoordinator::Naive(c) => Self::add_service_by(router, c),
             DynCoordinator::Monolithic(c) => Self::add_service_by(router, c),
             DynCoordinator::Window(c) => Self::add_service_by(router, c),
+            DynCoordinator::Block(c) => Self::add_service_by(router, c),
             DynCoordinator::Mock(c) => Self::add_service_by(router, c),
             DynCoordinator::Custom(c) => Self::add_service_by(router, &Arc::new(CustomCoordinatorHandle(c.clone()))),
         }

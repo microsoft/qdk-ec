@@ -381,6 +381,20 @@ def test_build_library_rejects_invalid_pin() -> None:
     with pytest.raises(ValueError, match="positive integer"):
         build_jit_library(parse(source))
 
+
+@pytest.mark.parametrize(
+    "source,message",
+    [
+        ("GADGET G { R 0 } ACTION { R 0 }", "in GADGET 'G': ACTION blocks"),
+        ("GADGET G { R 0 } COMPOSE C { G 0 } ACTION {}", "in COMPOSE 'C': ACTION blocks"),
+        ("GADGET G { M 0 REPEAT 1 { READOUT AUTO } }", "in GADGET 'G': READOUT AUTO requires ACTION"),
+    ],
+)
+def test_build_library_rejects_unsupported_action_syntax(source: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        build_jit_library(parse(source), jobs=1)
+
+
 @pytest.mark.parametrize("literal", ["1.5", "-1", "1e999", "18446744073709551616", '"2"', "true"])
 def test_id_conversion_is_validated_by_the_builder(literal):
     source = parse(f"@GTYPE({literal}) GADGET G {{ R 0 M 0 }}")

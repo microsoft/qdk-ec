@@ -491,3 +491,108 @@ def test_a_slice_beyond_the_limit_is_rejected(selector: str) -> None:
     # Every consumer that expands a selector allocates one reference per position.
     with pytest.raises(ValueError, match="more than the limit of"):
         Reference(f"circuit.readouts[{selector}]")
+
+
+def test_typed_parity_builders_match_reference_spelling() -> None:
+    import qodec
+    from qodec import gadgets
+    from qodec.gadgets import circuit, inputs, outputs, readouts
+
+    assert inputs[0].stabilizers[1] == Reference("in[0].stabilizers[1]")
+    assert inputs[0].stabilizers[1].path == "in[0].stabilizers[1]"
+    assert inputs[2].x[3].path == "in[2].x[3]"
+    assert outputs[0].z[0].path == "out[0].z[0]"
+    assert outputs[1].stabilizers[0].path == "out[1].stabilizers[0]"
+    assert circuit.readouts[0:2].path == "circuit.readouts[0:2]"
+    assert circuit.readouts[0:6:1].path == "circuit.readouts[0:6]"
+    assert circuit.readouts[0:6:2].path == "circuit.readouts[0:6:2]"
+    assert circuit.readouts[2, 0, 2].path == "circuit.readouts[2,0,2]"
+    assert readouts[0].path == "readouts[0]"
+    assert readouts[0:3].path == "readouts[0:3]"
+    assert readouts[1, 0, 1].path == "readouts[1,0,1]"
+
+    for name in ("circuit", "inputs", "outputs", "readouts"):
+        assert name in gadgets.__all__
+        assert not hasattr(qodec, name)
+
+
+def test_typed_parity_builders_keep_slices_compact_and_work_in_gadget_checks() -> None:
+    from qodec.gadgets import circuit, inputs, outputs
+
+    large = circuit.readouts[0:1000000]
+    assert large.segments[-1] == Reference.Slice(0, 1000000, step=1)
+
+    checks = [
+        [circuit.readouts[0:2], inputs[0].stabilizers[0]],
+        [circuit.readouts[0, 2], outputs[0].z[0]],
+    ]
+    gadget = Gadget(
+        Instruction("draft"),
+        Circuit(InstructionSet("draft"), "opaque", format="unknown"),
+        checks=checks,
+    )
+    assert gadget.checks == (
+        (Reference("circuit.readouts[0:2]"), Reference("in[0].stabilizers[0]")),
+        (Reference("circuit.readouts[0,2]"), Reference("out[0].z[0]")),
+    )
+
+
+@pytest.mark.parametrize("bad_index", [True, False, "0", 1.5, None, slice(0, 1), (0, 1)])
+def test_typed_builders_reject_invalid_position_types(bad_index: Any) -> None:
+    from qodec.gadgets import circuit, inputs, outputs, readouts
+
+    with pytest.raises(TypeError):
+        _ = inputs[bad_index]
+    with pytest.raises(TypeError):
+        _ = outputs[bad_index]
+    if not isinstance(bad_index, (slice, tuple)):
+        with pytest.raises(TypeError):
+            _ = circuit.readouts[bad_index]
+        with pytest.raises(TypeError):
+            _ = readouts[bad_index]
+
+
+@pytest.mark.parametrize("bad_selector", [
+    slice(True, 2),
+    slice(0, False),
+    slice(0, 2, True),
+    (True, 0),
+    [0, 1],
+])
+def test_typed_builders_reject_booleans_and_lists_in_selectors(bad_selector: Any) -> None:
+    from qodec.gadgets import circuit, inputs
+
+    with pytest.raises(TypeError):
+        _ = circuit.readouts[bad_selector]
+    with pytest.raises(TypeError):
+        _ = inputs[0].x[bad_selector]
+
+
+def test_typed_builder_rejects_zero_slice_step_before_parsing() -> None:
+    from qodec.gadgets import circuit
+
+    with pytest.raises(ValueError, match="slice step must be positive, got 0"):
+        _ = circuit.readouts[0:2:0]
+
+
+@pytest.mark.parametrize("bad_value", [
+    -1,
+    slice(None, 2),
+    slice(0, None),
+    slice(-1, 2),
+    slice(0, 2, 0),
+    slice(0, 2, -1),
+    slice(0, 0),
+    slice(3, 1),
+    (),
+    (0, -1),
+])
+def test_typed_builders_reject_negative_unbounded_and_empty_selectors(bad_value: Any) -> None:
+    from qodec.gadgets import circuit, outputs, readouts
+
+    with pytest.raises(ValueError):
+        _ = readouts[bad_value]
+    with pytest.raises(ValueError):
+        _ = circuit.readouts[bad_value]
+    with pytest.raises(ValueError):
+        _ = outputs[0].z[bad_value]

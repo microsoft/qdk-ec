@@ -125,6 +125,62 @@ def test_failed_shots_are_reported_separately_from_logical_errors() -> None:
     assert _LerResult(shots=10, failed_shots=10).error_rate == 0
 
 
+def test_ler_batches_accumulate_and_missing_counts_add_nothing() -> None:
+    result = _LerResult()
+    result.add_batch(
+        {"shots": 5, "logical_errors": 1, "failed_shots": 2, "retries": 3, "decode_time_per_shot": 0.5}
+    )
+    result.add_batch({"logical_errors": 1})
+    assert (result.shots, result.logical_errors, result.failed_shots, result.retries) == (5, 2, 2, 3)
+    assert result.decode_time_total == 2.5
+
+
+def test_simulate_rejects_gap_locality_pools_before_compilation(tmp_path):
+    with pytest.raises(ValueError, match="pools.*--decoder-config"):
+        simulate__ler(
+            str(tmp_path / "not_compiled.deq"),
+            program="TestProgram",
+            gap_decoder_config='{"pools":[{"cpus":"0"}]}',
+        )
+
+
+def test_fast_dem_assertion_script_does_not_request_measurements():
+    from deq.cli.simulate import _rhai_assertion_script
+
+    script = _rhai_assertion_script([([0], True, "ASSERT_EQ rec[-1] 1")], object())
+    assert script.splitlines()[1] == "fn is_logical_error(shot, readouts) {"
+    assert "if (readouts[0]) != true { return true; }" in script
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"timeout": 0}, "timeout must be positive"),
+        ({"timeout": math.nan}, "timeout must be positive"),
+        ({"strict_timing": True, "simulator": "preselect"}, "timed simulation currently supports"),
+        ({"trace": "trace.pb", "jobs": 2, "batch_size": 1, "shots": 1}, "--trace requires"),
+        ({"trace": "trace.pb", "jobs": 1, "batch_size": 1, "shots": 2}, "--trace requires"),
+        ({"registration_lead_seconds": 0.1}, "registration lead requires"),
+    ],
+)
+def test_simulate_rejects_invalid_timing_options_before_compilation(tmp_path, options, message):
+    with pytest.raises(ValueError, match=message):
+        simulate__ler(str(tmp_path / "missing.deq"), program="Main", **options)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"timeout": 0.5},
+        {"strict_timing": True, "simulator": "jit-static", "registration_lead_seconds": 0.1},
+        {"trace": "trace.pb", "jobs": 1, "batch_size": 2, "shots": 2},
+    ],
+)
+def test_simulate_accepts_valid_timing_options(tmp_path, options):
+    with pytest.raises(FileNotFoundError):
+        simulate__ler(str(tmp_path / "missing.deq"), program="Main", **options)
+
+
 _TEST_PROGRAM_DEQ = """\
 CODE TrivialCode [[1,1]] {
     LOGICAL X0 Z0
@@ -224,6 +280,78 @@ def test_jit_simulation_does_not_compile_an_unused_static_binary(
     assert (output / "TestProgram.deq.jit").is_file()
     assert (output / "TestProgram.stim").is_file()
     assert not (output / "TestProgram.deq.bin").exists()
+
+
+def test_export_streams_chunks_and_releases_them_before_sampling(tmp_path, monkeypatch):
+    import weakref
+    from deq.cli.jit import iter_program_stim
+
+    class TrackedText(str):
+        pass
+
+    references = []
+
+    def export(*args, **kwargs):
+        for chunk in iter_program_stim(*args, **kwargs):
+            text = TrackedText(chunk)
+            references.append(weakref.ref(text))
+            yield text
+
+    def run_batch(**kwargs):
+        assert len(references) > 1 and all(reference() is None for reference in references)
+        return {"shots": kwargs["batch_size"], "logical_errors": 0, "failed_shots": 0}
+
+    source = tmp_path / "circuit.deq"
+    source.write_text(_TEST_PROGRAM_DEQ)
+    monkeypatch.setattr("deq.cli.jit.iter_program_stim", export)
+    monkeypatch.setattr("deq.cli.simulate._run_batch", run_batch)
+    simulate__ler(
+        str(source), program="TestProgram", simulator="jit-static",
+        shots=1, errors=2, jobs=1, batch_size=1, loss_model="none",
+    )
+
+
+def test_static_compilation_uses_a_fresh_process(tmp_path, monkeypatch):
+    import concurrent.futures
+
+    executor = concurrent.futures.ProcessPoolExecutor
+    contexts = []
+
+    def record_executor(*args, **kwargs):
+        contexts.append(kwargs["mp_context"].get_start_method())
+        return executor(*args, **kwargs)
+
+    source = tmp_path / "circuit.deq"
+    source.write_text(_TEST_PROGRAM_DEQ)
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", record_executor)
+    output = tmp_path / "saved"
+    simulate__ler(
+        str(source), program="TestProgram", simulator="static",
+        shots=1, errors=2, jobs=1, batch_size=1, save=str(output),
+        loss_model="none", seed=17,
+    )
+    assert contexts == ["spawn"]
+    assert (output / "TestProgram.deq.bin").is_file()
+
+
+def test_block_coordinator_compiles_the_compact_static_library(tmp_path: Path) -> None:
+    from deq.compiler.jit_compiler import static_jit_compiler
+    from deq.proto import deq_bin_pb2, deq_jit_pb2
+
+    source = tmp_path / "circuit.deq"
+    source.write_text(_TEST_PROGRAM_DEQ)
+    output = tmp_path / "saved"
+    simulate__ler(
+        str(source), program="TestProgram", simulator="static", coordinator="block",
+        coordinator_config=json.dumps({"worker_threads": 1, "cpus": "inherit"}),
+        decoder="mwpm", decoder_config=json.dumps({"parallel": 1}),
+        shots=1, errors=2, jobs=1, batch_size=1, save=str(output),
+        loss_model="none", seed=17,
+    )
+    library = deq_jit_pb2.JitLibrary.FromString((output / "TestProgram.deq.jit").read_bytes())
+    compiled = deq_bin_pb2.Library.FromString((output / "TestProgram.deq.bin").read_bytes())
+    assert compiled == static_jit_compiler(library, compact=True)
+    assert compiled != static_jit_compiler(library)
 
 
 @pytest.mark.parametrize("simulator", ["static", "jit-static"])

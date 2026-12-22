@@ -24,25 +24,16 @@ Run with: ``python 08_sampler.py``
 import asyncio
 from pathlib import Path
 
-from deq.proto import coordinator_pb2 as coord_pb
 from deq.proto import util_pb2 as util_pb
+from deq.misc import bits_to_str, unpack_bits
 from deq.runtime import Runtime, Sampler
 
 DEQ = Path(__file__).resolve().parent.parent / "language" / "03_with_idle.deq"
 
 
 def _bits(bv: util_pb.BitVector) -> str:
-    """Render a BitVector as an MSB-first binary string of length ``bv.size``.
-
-    Matches the runtime's packing: bit ``i`` lives in ``data[i // 8]`` at
-    position ``7 - (i % 8)``. Showing exactly ``size`` characters makes
-    the per-gadget bit-count visible from the printed value (a 3-bit
-    chunk reads ``'000'``, a 2-bit chunk reads ``'00'``), instead of
-    hex which always rounds up to a byte.
-    """
-    return "".join(
-        str((bv.data[i // 8] >> (7 - (i % 8))) & 1) for i in range(bv.size)
-    )
+    """Render the declared bits without a prefix or byte padding."""
+    return bits_to_str(unpack_bits(bv))[2:]
 
 
 async def main() -> None:
@@ -82,11 +73,7 @@ async def main() -> None:
             await jit.reset()
             await jit.batch_execute(instructions)
 
-            chunks = sampler.split_outcomes(shot.outcomes)
-            readouts = await jit.batch_decode([
-                coord_pb.Outcomes(gid=instr.gadget.gid, outcomes=chunk)
-                for instr, chunk in zip(instructions, chunks)
-            ])
+            readouts = await jit.batch_decode(sampler.split_sample(shot))
             print(f"  shot {i}: readouts={[_bits(r.readouts) for r in readouts]}")
 
 

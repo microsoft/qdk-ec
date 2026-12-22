@@ -6,8 +6,6 @@ from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-import stim
-
 from deqagram import (
     CombinerTarget,
     GadgetDefinition,
@@ -16,8 +14,9 @@ from deqagram import (
     MeasurementRecordTarget,
     PauliTarget,
     QubitTarget,
+    Target,
 )
-from deq.transpiler.circuit_lowering import build_decomposed_body, flatten_body
+from deq.transpiler.circuits.lowering import build_decomposed_body, flatten_body
 from deq.transpiler.loss.api import (
     LossAnalysisState,
     LossGate,
@@ -31,7 +30,7 @@ from deq.transpiler.loss.loss_graph import (
     PauliInsertion,
     build_loss_event_graph,
 )
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import (
     ANNOTATION_INSTRUCTIONS,
     CORRELATED_ERROR_INSTRUCTIONS,
     CorrelatedErrorChain,
@@ -42,7 +41,12 @@ from deq.transpiler.stim_constants import (
     NON_CLIFFORD_PRODUCT_GATES,
     non_clifford_pauli_products,
     instruction_num_measurements,
-    split_mpp_targets,
+)
+from deq.transpiler.circuits.gates import (
+    GateData,
+    decompose_instruction,
+    gate_data,
+    split_pauli_targets,
 )
 
 
@@ -56,28 +60,58 @@ class LossAnalysisResult:
 
 
 # Every single-qubit Clifford that a SKIP-lost qubit can absorb, keyed by
-# canonical Stim name. Conjugating the lost qubit's stabilizing Pauli by them
-# keeps its sign, which matters: a skipped controlled-Pauli gate is trivial only
-# when the lost qubit is the +1 eigenstate of its local Pauli.
-_SINGLE_QUBIT_CLIFFORDS: dict[str, stim.Tableau] = {
-    gate.name: gate.tableau
-    for gate in stim.gate_data().values()
-    if gate.is_unitary and gate.is_single_qubit_gate
+# canonical gate name, with the signed images of X, Y and Z under conjugation.
+# Conjugating the lost qubit's stabilizing Pauli keeps its sign, which matters:
+# a skipped controlled-Pauli gate is trivial only when the lost qubit is the +1
+# eigenstate of its local Pauli.
+_SINGLE_QUBIT_CLIFFORDS: dict[str, tuple[str, str, str]] = {
+    "C_NXYZ": ("-Y", "+Z", "-X"),
+    "C_NZYX": ("-Z", "+X", "-Y"),
+    "C_XNYZ": ("-Y", "-Z", "+X"),
+    "C_XYNZ": ("+Y", "-Z", "-X"),
+    "C_XYZ": ("+Y", "+Z", "+X"),
+    "C_ZNYX": ("+Z", "-X", "-Y"),
+    "C_ZYNX": ("-Z", "-X", "+Y"),
+    "C_ZYX": ("+Z", "+X", "+Y"),
+    "H": ("+Z", "-Y", "+X"),
+    "H_NXY": ("-Y", "-X", "-Z"),
+    "H_NXZ": ("-Z", "-Y", "-X"),
+    "H_NYZ": ("-X", "-Z", "-Y"),
+    "H_XY": ("+Y", "+X", "-Z"),
+    "H_YZ": ("-X", "+Z", "+Y"),
+    "I": ("+X", "+Y", "+Z"),
+    "S": ("+Y", "-X", "+Z"),
+    "SQRT_X": ("+X", "+Z", "-Y"),
+    "SQRT_X_DAG": ("+X", "-Z", "+Y"),
+    "SQRT_Y": ("-Z", "+Y", "+X"),
+    "SQRT_Y_DAG": ("+Z", "+Y", "-X"),
+    "S_DAG": ("-Y", "+X", "+Z"),
+    "X": ("+X", "-Y", "-Z"),
+    "Y": ("-X", "+Y", "-Z"),
+    "Z": ("-X", "-Y", "+Z"),
 }
+
+
+def _conjugate_axis(images: tuple[str, str, str], axis: str) -> str:
+    """Conjugate a signed one-qubit Pauli such as ``"-X"`` by a Clifford's ``images``."""
+    image = images["XYZ".index(axis[1])]
+    if axis[0] == "+":
+        return image
+    return ("-" if image[0] == "+" else "+") + image[1]
 
 
 @dataclass(frozen=True)
 class _SkipAxisState:
     """SKIP envelope state of one lost qubit since its last re-randomization.
 
-    ``axis`` is the one-qubit Pauli, with sign, whose +1 eigenstate the lost
-    qubit is taken to be, or ``None`` while it is fully random.
+    ``axis`` is the signed one-qubit Pauli, such as ``"+X"``, whose +1
+    eigenstate the lost qubit is taken to be, or ``None`` while it is fully random.
     ``predecessors`` holds the axes of earlier linked losses that do not share
     this branch's source Paulis, until the next coupling settles them.
     """
 
-    axis: stim.PauliString | None = None
-    predecessors: tuple[tuple[_PendingLossBranch, stim.PauliString], ...] = ()
+    axis: str | None = None
+    predecessors: tuple[tuple[_PendingLossBranch, str], ...] = ()
 
 
 @dataclass
@@ -141,7 +175,7 @@ class _MutableLossAnalysisState(LossAnalysisState):
         probability: float,
         boundary: int,
     ) -> None:
-        predecessors: tuple[tuple[_PendingLossBranch, stim.PauliString], ...] = ()
+        predecessors: tuple[tuple[_PendingLossBranch, str], ...] = ()
         if len(source_qubits) == 1:
             (qubit,) = source_qubits
             predecessors = self._link_prior_losses_to_new_source(qubit, event_id)
@@ -168,7 +202,7 @@ class _MutableLossAnalysisState(LossAnalysisState):
 
     def _link_prior_losses_to_new_source(
         self, qubit: int, successor_event_id: int
-    ) -> tuple[tuple[_PendingLossBranch, stim.PauliString], ...]:
+    ) -> tuple[tuple[_PendingLossBranch, str], ...]:
         """Share suffixes only between single-source events on this branch.
 
         Successor links include the whole event, so linking joint sources can
@@ -179,7 +213,7 @@ class _MutableLossAnalysisState(LossAnalysisState):
         """
 
         retained: list[tuple[_PendingLossEvent, _PendingLossBranch]] = []
-        predecessors: list[tuple[_PendingLossBranch, stim.PauliString]] = []
+        predecessors: list[tuple[_PendingLossBranch, str]] = []
         for event, branch in self.pending.get(qubit, ()):
             if branch.active and len(event.source_qubits) == 1:
                 branch.active = False
@@ -371,9 +405,9 @@ class _MutableLossAnalysisState(LossAnalysisState):
         for _, branch in self.pending.get(qubit, ()):
             axis = branch.skip.axis
             branch.skip = _SkipAxisState(
-                axis=None if axis is None else clifford(axis),
+                axis=None if axis is None else _conjugate_axis(clifford, axis),
                 predecessors=tuple(
-                    (predecessor, clifford(predecessor_axis))
+                    (predecessor, _conjugate_axis(clifford, predecessor_axis))
                     for predecessor, predecessor_axis in branch.skip.predecessors
                 ),
             )
@@ -383,7 +417,7 @@ class _MutableLossAnalysisState(LossAnalysisState):
     ) -> None:
         if axis not in {"X", "Y", "Z"}:
             raise ValueError(f"unsupported SKIP axis {axis!r}")
-        coupling_axis = stim.PauliString(axis)
+        coupling_axis = f"+{axis}"
         insertion = PauliInsertion(boundary=boundary, qubit=qubit)
         for _, branch in self.pending.get(qubit, ()):
             tracked_axis = branch.skip.axis
@@ -480,7 +514,8 @@ def _collect_loss_sources(body: Sequence[object]) -> list[_LossSource]:
 
 
 def _split_source_occurrences(statement: Instruction) -> list[Instruction]:
-    gate = stim.gate_data(statement.name.upper())
+    gate = gate_data(statement.name)
+    assert isinstance(gate, GateData)
     if gate.name == "MPAD":
         return [
             Instruction(
@@ -492,8 +527,10 @@ def _split_source_occurrences(statement: Instruction) -> list[Instruction]:
         ]
     if gate.takes_pauli_targets:
         occurrences = []
-        for group in split_mpp_targets(list(statement.targets)):
-            targets = []
+        for group in split_pauli_targets(
+            statement.targets, instruction_name=statement.name
+        ):
+            targets: list[Target] = []
             for index, target in enumerate(group):
                 if index:
                     targets.append(CombinerTarget())
@@ -556,11 +593,12 @@ def _loss_gate_from_source_occurrence(
     boundary_after: int,
 ) -> LossGate:
     try:
-        gate = stim.gate_data(occurrence.name.upper())
+        gate = gate_data(occurrence.name)
     except IndexError:
         raise UnsupportedLossModelError(
             f"unknown gate {occurrence.name} is not supported by Stim"
         ) from None
+    assert isinstance(gate, GateData)
     control_measurement_indices = [
         prior_measurement_count - target.offset
         for target in occurrence.targets
@@ -605,15 +643,11 @@ def _decompose_instruction_for_loss(
     boundary: int,
     span: int,
 ) -> list[LossGate]:
-    decomposed = stim.Circuit(str(statement)).decomposed()
+    decomposed = decompose_instruction(statement)
     gates: list[LossGate] = []
     measurement_cursor = 0
     instruction_offset = 0
     for instruction in decomposed:
-        if not isinstance(instruction, stim.CircuitInstruction):
-            raise UnsupportedLossModelError(
-                f"decomposition of {statement.name} contains a repeat block"
-            )
         name = instruction.name
         if name == "TICK":
             continue
@@ -626,7 +660,7 @@ def _decompose_instruction_for_loss(
             continue
         if name not in {"H", "S", "CX", "M", "R"}:
             raise UnsupportedLossModelError(
-                f"Stim decomposition of {statement.name} produced unsupported "
+                f"decomposition of {statement.name} produced unsupported "
                 f"primitive {name}"
             )
         targets = instruction.targets_copy()
@@ -711,7 +745,7 @@ def _loss_gates_for_instruction(
             return [], measurement_index
         if source_name in NON_CLIFFORD_PRODUCT_GATES:
             supports = [
-                tuple(qubit for qubit in range(len(product)) if product[qubit])
+                tuple(product.support)
                 for product in non_clifford_pauli_products(statement)
             ]
         else:
@@ -732,11 +766,12 @@ def _loss_gates_for_instruction(
             for support in supports
         ], measurement_index
     try:
-        source_gate = stim.gate_data(source_name)
+        source_gate = gate_data(source_name)
     except IndexError:
         raise UnsupportedLossModelError(
             f"unknown gate {statement.name} is not supported by Stim"
         ) from None
+    assert isinstance(source_gate, GateData)
     statement_measurement_count = instruction_num_measurements(str(statement))
     if source_gate.name == "MPAD":
         return [], measurement_index + statement_measurement_count

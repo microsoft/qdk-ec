@@ -6,7 +6,7 @@ blank lines, and indentation are preserved exactly.
 
 import re
 
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import (
     ANNOTATION_INSTRUCTIONS,
     NOISE_INSTRUCTIONS_ALL,
     NON_CLIFFORD_THREE_QUBIT_GATES,
@@ -122,7 +122,7 @@ def fmt_prob(p: float) -> str:
 
 BLOCK_OPEN_RE = re.compile(
     r"^\s*(?:@\w+(?:\([^)]*\))?\s*)*"  # optional decorators
-    r"(?P<kind>GADGET|COMPOSE|PROGRAM|CODE|REPEAT)\b",
+    r"(?P<kind>GADGET|COMPOSE|PROGRAM|CODE|REPEAT|ACTION)\b",
 )
 
 

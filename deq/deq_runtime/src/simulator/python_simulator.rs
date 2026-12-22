@@ -175,14 +175,9 @@ impl DecoderClient for PythonSimDecoderClient {
         let n_batches = self.delay_schedule.len();
 
         for (i, batch) in self.delay_schedule.iter().enumerate() {
-            let sleep_duration = if i == 0 {
-                batch.delay_seconds
-            } else {
-                batch.delay_seconds - self.delay_schedule[i - 1].delay_seconds
-            };
-            if sleep_duration > 0.0 {
-                tokio::time::sleep(std::time::Duration::from_secs_f64(sleep_duration)).await;
-            }
+            batch
+                .wait_after(i.checked_sub(1).map(|previous| &self.delay_schedule[previous]))
+                .await;
 
             let end = batch.cumulative_count.min(all_bits.len());
             let slice = &all_bits[prev_count..end];

@@ -79,6 +79,7 @@ from deq.transpiler.jit_noise_builder import (
     compute_implicit_readout_propagation,
     compute_physical_correction,
     iter_noise_errors_with_origin,
+    link_exclusive_errors,
     resolve_propagations,
 )
 from deq.transpiler.loss.transpiler import transpile_inferred_loss_model
@@ -86,18 +87,18 @@ from deq.transpiler.loss.api import LossModel
 from deq.transpiler.loss.model_neutral_atom import NeutralAtomLossModel
 from deq.transpiler.loss.model_none import NoLossModel
 from deq.transpiler.loss.syntax import transpile_declared_loss_model
-import stim
 
 from deq.spec.common import bitmatrix_from_sparse
+from deq.circuit.parser import DefinitionIndex
 from deq.transpiler.code_validation import validate_code
-from deq.transpiler.stim_constants import qubit_indices as _qubit_indices
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import qubit_indices as _qubit_indices
+from deq.transpiler.circuits.metadata import (
     PASSTHROUGH_NOISE_INSTRUCTIONS,
     NON_CLIFFORD_INSTRUCTIONS,
     is_loss_instruction,
     instruction_num_measurements,
-    split_mpp_targets,
 )
+from deq.transpiler.circuits.gates import GateData, gate_data, split_pauli_targets
 
 
 @dataclass(frozen=True)
@@ -180,14 +181,15 @@ def _measurement_tags_of(inst: Instruction) -> list[str]:
         # ``LOSS_ERROR`` (and other QDK-style passthrough extensions) are
         # unknown to upstream Stim; they produce no measurement bits.
         return []
-    gate = stim.gate_data(name)
+    gate = gate_data(name)
+    assert isinstance(gate, GateData)
     if not gate.produces_measurements:
         return []
     if gate.takes_pauli_targets:
         # MPP / SPP — one measurement per Pauli-product group.
         # The first PauliTarget in a group may be inverted (``!``).
         tags: list[str] = []
-        for group in split_mpp_targets(list(inst.targets)):
+        for group in split_pauli_targets(inst.targets, instruction_name=inst.name):
             prefix = "!" if group[0].inverted else ""
             paulis = "*".join(f"{pt.pauli}{pt.index}" for pt in group)
             tags.append(f"{name} {prefix}{paulis}")
@@ -414,6 +416,27 @@ class _LibraryScaffold:
     private_gadgets: list[str]
 
 
+def _reject_action_contracts(
+    gadgets: list[GadgetDefinition], composes: list[ComposeDefinition]
+) -> None:
+    """Reject ACTION syntax that the compiler cannot honour yet."""
+    for kind, definitions in (("GADGET", gadgets), ("COMPOSE", composes)):
+        for definition in definitions:
+            if definition.action is not None:
+                raise ValueError(
+                    f"in {kind} {definition.name!r}: ACTION blocks are not supported by the compiler yet"
+                )
+    for gadget in gadgets:
+        if any(
+            isinstance(statement, ReadoutStatement) and statement.auto
+            for statement in flatten_body(list(gadget.body))
+        ):
+            raise ValueError(
+                f"in GADGET {gadget.name!r}: READOUT AUTO requires ACTION inference, "
+                f"which the compiler does not support yet"
+            )
+
+
 def _build_library_scaffold(qfile: DeqFile) -> _LibraryScaffold:
     """Classify definitions, run early validation, assign ids, build ports.
 
@@ -421,15 +444,10 @@ def _build_library_scaffold(qfile: DeqFile) -> _LibraryScaffold:
     are honoured for both, and unpinned definitions auto-assign from the
     smallest available id.
     """
-    codes: list[CodeDefinition] = [
-        d for d in qfile.definitions if isinstance(d, CodeDefinition)
-    ]
-    gadgets: list[GadgetDefinition] = [
-        d for d in qfile.definitions if isinstance(d, GadgetDefinition)
-    ]
-    composes: list[ComposeDefinition] = [
-        d for d in qfile.definitions if isinstance(d, ComposeDefinition)
-    ]
+    definitions = DefinitionIndex.from_file(qfile)
+    codes = list(definitions.codes.values())
+    gadgets = list(definitions.gadgets.values())
+    composes = list(definitions.composes.values())
 
     for code in codes:
         validate_code(code)
@@ -441,13 +459,14 @@ def _build_library_scaffold(qfile: DeqFile) -> _LibraryScaffold:
     for compose in composes:
         warn_unrecognized_decorators(compose)
         validate_metadata(compose.body, context="COMPOSE")
+    _reject_action_contracts(gadgets, composes)
 
     private_gadgets = sorted(
         definition.name for definition in [*gadgets, *composes]
         if is_private(definition.decorators)
     )
-    code_by_name = {code.name: code for code in codes}
-    gadget_by_name = {gadget.name: gadget for gadget in gadgets}
+    code_by_name = definitions.codes
+    gadget_by_name = definitions.gadgets
     compose_so_far: dict[str, ComposeDefinition] = {}
     for compose in composes:
         validate_compose(
@@ -959,14 +978,14 @@ def _build_jit_gadget_type(
         if isinstance(statement, ErrorStatement)
     ]
     ordered_errors = [
-        (body_index, False, error_row)
+        (body_index, False, error_row, None)
         for body_index, error_row in zip(
             declared_error_positions, declared_errors, strict=True
         )
     ]
-    ordered_errors.extend(
-        (body_index, True, error_row)
-        for body_index, error_row in iter_noise_errors_with_origin(
+    noise_groups: list[int | None] = []
+    noise_rows = list(
+        iter_noise_errors_with_origin(
             gadget,
             codes,
             output_ports=output_ports,
@@ -976,14 +995,19 @@ def _build_jit_gadget_type(
             ov_start=ov_start,
             readouts=readouts_pb,
             physical_correction=physical_correction_pb,
+            exclusive_groups=noise_groups,
         )
+    )
+    ordered_errors.extend(
+        (body_index, True, error_row, group)
+        for (body_index, error_row), group in zip(noise_rows, noise_groups, strict=True)
     )
     ordered_errors.sort(key=lambda item: item[0])
 
     errors_pb: list[jit_pb.JitGadgetType.Error] = []
     noise_error_origins: list[ErrorOrigin] = []
     declared_error_origins: list[ErrorOrigin] = []
-    for body_index, is_noise_error, error_row in ordered_errors:
+    for body_index, is_noise_error, error_row, _group in ordered_errors:
         if is_noise_error:
             noise_error_origins.append(
                 ErrorOrigin(body_index=body_index, error_index=len(errors_pb))
@@ -993,6 +1017,7 @@ def _build_jit_gadget_type(
                 ErrorOrigin(body_index=body_index, error_index=len(errors_pb))
             )
         errors_pb.append(error_row)
+    link_exclusive_errors(errors_pb, [group for *_, group in ordered_errors])
 
     base = pb.GadgetType(
         gtype=gtype,

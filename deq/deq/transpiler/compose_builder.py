@@ -54,7 +54,7 @@ from deq.transpiler.jit_transpiler import (
     is_simulation_only,
     num_frame_columns,
 )
-from deq.transpiler.stim_constants import instruction_num_measurements
+from deq.transpiler.circuits.metadata import instruction_num_measurements
 
 # ---------------------------------------------------------------------------
 # COMPOSE validation

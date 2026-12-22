@@ -85,6 +85,18 @@ def test_partition_and_split_outcomes(sampler: Sampler):
     assert sum(c.size for c in chunks) == shot.outcomes.size
 
 
+def test_split_sample_carries_loss_flags_to_gadget_requests(sampler: Sampler):
+    shot = sampler.sample(1)[0]
+    shot.loss_mask.size = 3
+    shot.loss_mask.data = b"\x80"
+    requests = sampler.split_sample(shot)
+    assert [request.gid for request in requests] == [1, 2]
+    assert [request.outcomes.size for request in requests] == [0, 3]
+    assert [request.loss_mask.size for request in requests] == [0, 3]
+    assert requests[1].loss_mask.data == b"\x80"
+    assert requests[1].outcomes == shot.outcomes
+
+
 def test_from_file_reads_a_real_deq(tmp_path: Path):
     deq_path = tmp_path / "experiment.deq"
     deq_path.write_text(_DEQ_SOURCE)
@@ -212,6 +224,8 @@ def test_circuit_property_returns_compiled_stim(sampler: Sampler):
     assert "X_ERROR(0.01)" in src
     # And the MeasureZ body contains the measurement.
     assert "M(0.01)" in src
+    assert "# fn is_logical_error(shot, readouts, measurements) {" in src
+    assert "#     if (readouts[0]) != false { return true; }" in src
 
 
 def test_raw_opt_out_returns_bytes(sampler: Sampler):
