@@ -84,6 +84,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   backend and returns `ShotSample`s whose `loss_mask` flags lost measurements.
   `deq.misc.split_sample` and `deq.runtime.Sampler.split_sample` build
   per-gadget decoder requests that keep both outcome and loss bits.
+- JIT sampler backend: `deq.sampler.JitCompiledSampler` (`Simulator.jit`)
+  samples a `.deq.jit` program's error model with `deq_runtime.sample_jit` and
+  returns `ShotSample`s like the QDK and Stim backends; `sample_to_file` streams
+  shots to a `b8` file instead. `deq sample --simulator jit` selects it, with
+  the same inputs, output, and `--fixed-gauge` option as `--fast-dem`.
 - `deq interpret` accepts a loss mask, as a second measurement field or
   `--loss-mask`, and prints `?` for checks and readouts that depend on a lost
   measurement.
@@ -158,6 +163,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policies, as `deq simulate ler` does. Shots with lost measurements print a
   second hex field, the loss mask; `--b8` rejects them, and a `SELECT`
   requirement on a lost measurement is not satisfied.
+
+### Deprecated
+- `deq sample --fast-dem`: use `deq sample --simulator jit`. The flag still
+  works, prints a deprecation warning on stderr, and cannot be combined with
+  another `--simulator`. `deq simulate ler --fast-dem` is unchanged.
 
 ### Fixed
 - Program Stim export maps `E`/`ELSE_CORRELATED_ERROR` loss targets (`L<q>`)

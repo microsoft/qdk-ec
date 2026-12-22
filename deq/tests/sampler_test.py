@@ -146,11 +146,11 @@ import sys
 
 class UnavailableModules(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split(".")[0] in {"arguably", "qdk", "stim"} or fullname.startswith("deq.cli"):
+        if fullname.split(".")[0] in {"arguably", "deq_runtime", "qdk", "stim"} or fullname.startswith("deq.cli"):
             raise ModuleNotFoundError(f"blocked dependency: {fullname}", name=fullname)
 
 sys.meta_path.insert(0, UnavailableModules())
-from deq.sampler import compile_sampler
+from deq.sampler import JitCompiledSampler, Simulator, compile_sampler
 
 for backend, message in (
     ("qdk", "the qdk simulator requires the 'qdk' package"),
@@ -168,6 +168,21 @@ for backend, message in (
         raise AssertionError(f"expected missing dependency error for {backend}")
 
 try:
+    JitCompiledSampler("circuit.deq.jit", seed=1)
+except RuntimeError as error:
+    assert str(error) == "the jit simulator requires the 'deq_runtime' package"
+else:
+    raise AssertionError("expected missing dependency error for jit")
+
+for backend in ("jit", Simulator.jit):
+    try:
+        compile_sampler("M 0", seed=1, simulator=backend)
+    except ValueError as error:
+        assert "construct JitCompiledSampler(jit_path, seed) instead" in str(error)
+    else:
+        raise AssertionError("circuit text was accepted by the jit backend")
+
+try:
     compile_sampler("M 0", seed=1, simulator="unknown")
 except ValueError as error:
     assert str(error) == "unknown simulator: 'unknown'"
@@ -176,6 +191,7 @@ else:
 
 assert not any(name.startswith("deq.cli") for name in sys.modules)
 assert "arguably" not in sys.modules
+assert "deq_runtime" not in sys.modules
 """
     completed = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, text=True, check=False
