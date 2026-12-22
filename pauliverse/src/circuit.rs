@@ -183,6 +183,7 @@ impl Circuit {
     }
 
     /// Number of qubits used by the circuit
+    #[must_use]
     pub fn qubit_count(&self) -> usize {
         self.qubit_count
     }
@@ -754,6 +755,14 @@ mod tests {
         assert_eq!(circuit.fault_count(), 0);
         assert_eq!(circuit.outcome_count(), 0);
         assert!(circuit.is_empty());
+    }
+
+    #[test]
+    fn with_capacity_preallocates_an_empty_circuit() {
+        let circuit = Circuit::with_capacity(16);
+        assert!(circuit.instructions.capacity() >= 16);
+        assert!(circuit.is_empty());
+        assert_eq!(circuit.qubit_count(), 0);
     }
 
     #[test]
