@@ -90,6 +90,7 @@ from deq.transpiler.loss.syntax import transpile_declared_loss_model
 import stim
 
 from deq.spec.common import bitmatrix_from_sparse
+from deq.circuit.parser import DefinitionIndex
 from deq.transpiler.code_validation import validate_code
 from deq.transpiler.circuits.metadata import qubit_indices as _qubit_indices
 from deq.transpiler.circuits.metadata import (
@@ -443,15 +444,10 @@ def _build_library_scaffold(qfile: DeqFile) -> _LibraryScaffold:
     are honoured for both, and unpinned definitions auto-assign from the
     smallest available id.
     """
-    codes: list[CodeDefinition] = [
-        d for d in qfile.definitions if isinstance(d, CodeDefinition)
-    ]
-    gadgets: list[GadgetDefinition] = [
-        d for d in qfile.definitions if isinstance(d, GadgetDefinition)
-    ]
-    composes: list[ComposeDefinition] = [
-        d for d in qfile.definitions if isinstance(d, ComposeDefinition)
-    ]
+    definitions = DefinitionIndex.from_file(qfile)
+    codes = list(definitions.codes.values())
+    gadgets = list(definitions.gadgets.values())
+    composes = list(definitions.composes.values())
 
     for code in codes:
         validate_code(code)
@@ -469,8 +465,8 @@ def _build_library_scaffold(qfile: DeqFile) -> _LibraryScaffold:
         definition.name for definition in [*gadgets, *composes]
         if is_private(definition.decorators)
     )
-    code_by_name = {code.name: code for code in codes}
-    gadget_by_name = {gadget.name: gadget for gadget in gadgets}
+    code_by_name = definitions.codes
+    gadget_by_name = definitions.gadgets
     compose_so_far: dict[str, ComposeDefinition] = {}
     for compose in composes:
         validate_compose(

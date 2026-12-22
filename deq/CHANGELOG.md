@@ -74,6 +74,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   round-trips them, the VS Code and Emacs modes highlight them, and noise
   injection leaves ACTION blocks unchanged. Constant readouts compile; the
   compiler rejects ACTION blocks and `READOUT AUTO` until it supports them.
+- `deq.misc` holds the MSB-first bit-vector helpers (`pack_bits`, `unpack_bits`,
+  `split_bit_vector`, `hex_to_bits`, `parse_bits`, `bits_to_hex`, `bits_to_str`);
+  `deq.cli.util` still re-exports the four it previously defined. They reject
+  values other than zero/one and negative widths.
+- `deq.cli.util.load_deq_files` and `deq.circuit.parser.DefinitionIndex` share
+  `.deq` loading (Mako, import deduplication) and definition lookup across commands.
 
 ### Changed
 - Monolithic decoding reuses error-model hashes across shots. In a 100-round
