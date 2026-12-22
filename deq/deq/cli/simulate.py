@@ -237,7 +237,7 @@ def simulate__ler(
     #: Maximum wall time per native simulation batch, in seconds.
     timeout: float = DEFAULT_TIMEOUT,
     #: Sample each batch from the program's JIT error model with the parallel
-    #: ``deq sample --fast-dem`` sampler instead of Stim. Needs a timed PROGRAM
+    #: ``deq sample --simulator jit`` sampler instead of Stim. Needs a timed PROGRAM
     #: and the static or jit-static simulator; ``ASSERT_EQ`` values serve as the
     #: noiseless reference, so they must be correct.
     fast_dem: bool = False,
@@ -658,7 +658,7 @@ def simulate__timing(
 
     Unlike ``simulate ler``, which samples as many shots as needed to reach
     a number of logical errors, this decodes exactly the shots in
-    ``samples``, written beforehand by ``deq sample --fast-dem``. The
+    ``samples``, written beforehand by ``deq sample --simulator jit``. The
     runtime simulator only replays them: one runtime process streams the
     program embedded in ``jit`` and the samples from disk, registering
     gadgets ``--registration-lead-seconds`` early and delivering each at its
@@ -669,13 +669,13 @@ def simulate__timing(
 
     Example::
 
-        deq sample circuit.deq.jit --fast-dem --b8 samples.b8 --shots 10 --seed 1
+        deq sample circuit.deq.jit --simulator jit --b8 samples.b8 --shots 10 --seed 1
         deq simulate timing circuit.deq.jit samples.b8 \\
             --registration-lead-seconds 0.14 --decoder-config '{"parallel": 24}'
 
     Args:
         jit: .deq.jit library with an embedded, timed program.
-        samples: Stim b8 file (or FIFO) from ``deq sample --fast-dem`` for
+        samples: Stim b8 file (or FIFO) from ``deq sample --simulator jit`` for
             this library; a ``.gz`` name is decompressed.
         shots: number of shots to decode; 0 decodes every shot in the file.
         decoder: decoder to use.
@@ -754,7 +754,7 @@ def _run_batch(
     """Spawn one deq_runtime server process for a batch of shots.
 
     With ``samples_path``, the jit-static simulator streams the program and
-    the samples written by ``deq sample --fast-dem`` instead of sampling ``stim_path``.
+    the samples written by ``deq sample --simulator jit`` instead of sampling ``stim_path``.
     With ``fast_dem_assertions``, the batch is first sampled from ``jit_path``
     by the parallel fast-DEM sampler, and the simulator replays those shots,
     judging them by the assertion script at that path.

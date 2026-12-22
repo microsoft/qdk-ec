@@ -81,7 +81,7 @@ Stim does not scale to millions of CNOTs. Three streaming steps do:
 ```bash
 python deq/documents/tutorial/examples/decoder-performance/generate_large_jit.py \
     --directory target/gigaquop/10m --width 2048 --layers 4886
-deq sample target/gigaquop/10m/circuit.deq.jit.gz --fast-dem \
+deq sample target/gigaquop/10m/circuit.deq.jit.gz --simulator jit \
     --b8 target/gigaquop/10m/samples.b8 --seed 2026
 deq simulate timing target/gigaquop/10m/circuit.deq.jit.gz target/gigaquop/10m/samples.b8 \
     --untimed --decoder-config '{"parallel": 22}' \
@@ -89,7 +89,7 @@ deq simulate timing target/gigaquop/10m/circuit.deq.jit.gz target/gigaquop/10m/s
 ```
 
 `generate_large_jit.py` compiles a short template and repeats its one-layer
-period, so generation never compiles the whole program. `deq sample --fast-dem`
+period, so generation never compiles the whole program. `deq sample --simulator jit`
 samples from the program's error model and its `ASSERT_EQ` values, which must
 therefore be correct, on every CPU unless `--jobs` limits it (see
 [timed simulation](../../chapters/timed-simulation.md#sampling-programs-too-large-for-stim)).

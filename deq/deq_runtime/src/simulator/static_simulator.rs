@@ -28,7 +28,7 @@ pub struct StaticSimulatorConfig {
     #[serde(default)]
     pub filepath: String,
     /// Stim `b8` measurements of consecutive shots (a file or FIFO; a `.gz`
-    /// name is decompressed), for example from `deq sample --fast-dem --b8`.
+    /// name is decompressed), for example from `deq sample --simulator jit --b8`.
     /// When set, the shots are replayed instead of sampled, streaming the
     /// program through the local static controller, and logical errors are
     /// judged by the program's `ASSERT_EQ` metadata; requires `strict_timing`.
