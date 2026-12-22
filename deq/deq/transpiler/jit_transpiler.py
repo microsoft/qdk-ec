@@ -431,38 +431,29 @@ def select_stabilizer_generators(
         pauli_product_as_sparse(logical.z_operator, n) for logical in code.logicals
     ]
     constraints = gen_sparse + logical_x_sparse + logical_z_sparse
-    constraint_rows: list[list[bool]] = []
-    for pauli in constraints:
-        constraint_row = [False] * (2 * n)
-        for qubit in pauli.support:
-            character = pauli[qubit]
-            constraint_row[qubit] = character in {"Z", "Y"}
-            constraint_row[n + qubit] = character in {"X", "Y"}
-        constraint_rows.append(constraint_row)
+    constraint_rows = [
+        [qubit for qubit in pauli.support if pauli[qubit] in {"Z", "Y"}]
+        + [n + qubit for qubit in pauli.support if pauli[qubit] in {"X", "Y"}]
+        for pauli in constraints
+    ]
     constraint_form = EchelonForm(
-        BitMatrix(constraint_rows) if constraint_rows else BitMatrix.zeros(0, 2 * n)
+        BitMatrix.from_sparse_rows(constraint_rows, len(constraints), 2 * n)
     )
 
     fixed_destabilizers: list[SparsePauli] = []
     for generator_index in range(num_generators):
-        rhs = [False] * len(constraints)
-        rhs[generator_index] = True
-        solution = constraint_form.solve(BitVector(rhs))
+        rhs = BitVector.zeros(len(constraints))
+        rhs.negate_index(generator_index)
+        solution = constraint_form.solve(rhs)
         if solution is None:
             raise ValueError(
                 f"stabilizer {generator_indices[generator_index]} of code "
                 f"{code.name!r} has no logical-commuting destabilizer"
             )
         characters: dict[int, str] = {}
-        for qubit in range(n):
-            x_bit = solution[qubit]
-            z_bit = solution[n + qubit]
-            if x_bit and z_bit:
-                characters[qubit] = "Y"
-            elif x_bit:
-                characters[qubit] = "X"
-            elif z_bit:
-                characters[qubit] = "Z"
+        for column in solution.support:
+            qubit, pauli = (column, "X") if column < n else (column - n, "Z")
+            characters[qubit] = "Y" if qubit in characters else pauli
         fixed_destabilizers.append(SparsePauli(cast(dict, characters)))
 
     result = SelectedGenerators(
