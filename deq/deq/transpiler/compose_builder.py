@@ -294,6 +294,62 @@ def _expand_compose_body(
     return inputs, outputs, items
 
 
+def validated_compose_body(
+    compose: ComposeDefinition,
+    *,
+    gadget_definitions: Mapping[str, GadgetDefinition],
+    compose_definitions: Mapping[str, ComposeDefinition],
+) -> tuple[
+    list[InputPort],
+    list[OutputPort],
+    list[GadgetApplication | ConditionalCorrection],
+]:
+    """Expand applications and validate their shared port/wire interface."""
+    validate_compose(
+        compose,
+        gadget_definitions=gadget_definitions,
+        compose_definitions=compose_definitions,
+    )
+    inputs, outputs, items = _expand_compose_body(
+        list(compose.body),
+        gadget_definitions=gadget_definitions,
+        compose_definitions=compose_definitions,
+    )
+    # The validators only care about real gadget applications; conditional
+    # corrections sit between gadgets and do not change the wire's port
+    # type or producer/consumer count.
+    apps = [it for it in items if isinstance(it, GadgetApplication)]
+
+    # ── Validate port-type compatibility between consecutive gadgets ──
+    _validate_compose_port_types(
+        compose,
+        inputs,
+        apps,
+        gadget_definitions=gadget_definitions,
+        compose_definitions=compose_definitions,
+    )
+
+    # ── Validate that no wire is bound to multiple INPUT or OUTPUT ──
+    # ports.  Duplicate bindings (especially on OUTPUT) collapse in the
+    # set-based dangling-output check below, but cause the Rust JIT
+    # compiler to panic when the second consumer of the same source
+    # port indexes an already-emptied check vector.
+    _validate_compose_no_duplicate_port_wires(compose, inputs, outputs)
+
+    # ── Validate that all live wires are declared as OUTPUT ──
+    # Without this, a dangling wire causes the JIT compiler to block
+    # forever waiting for a consumer of that port.
+    _validate_compose_no_dangling_outputs(
+        compose,
+        inputs,
+        outputs,
+        apps,
+        gadget_definitions=gadget_definitions,
+        compose_definitions=compose_definitions,
+    )
+    return inputs, outputs, items
+
+
 # ===================================================================
 # Port-type compatibility validation
 # ===================================================================
@@ -860,7 +916,7 @@ def _collect_qubit_indices_from_stmts(
     """Collect all qubit indices referenced in instructions."""
     indices: set[int] = set()
     for stmt in stmts:
-        if isinstance(stmt, Instruction):
+        if isinstance(stmt, Instruction) and stmt.name.upper() != "MPAD":
             for t in stmt.targets:
                 if isinstance(t, (QubitTarget, PauliTarget, LossTarget)):
                     indices.add(t.index)
@@ -871,7 +927,7 @@ def _remap_instruction(stmt: Instruction, qmap: dict[int, int]) -> Instruction:
     """Return a copy of *stmt* with qubit indices remapped via *qmap*."""
     new_targets: list[Target] = []
     for t in stmt.targets:
-        if isinstance(t, QubitTarget):
+        if isinstance(t, QubitTarget) and stmt.name.upper() != "MPAD":
             new_targets.append(
                 QubitTarget(index=qmap.get(t.index, t.index), inverted=t.inverted)
             )
@@ -1017,12 +1073,14 @@ def compose_to_synthetic_gadget(
     Only ``@PRIVATE`` is preserved; callers re-attach ``@GTYPE`` / ``@CHECKS``
     as needed.
 
-    Used exclusively by the ``@REPROPAGATE`` build/annotate path (see
+    Used by the ``@REPROPAGATE`` build/annotate path (see
     :func:`_build_repropagated_compose`), which requires the body to be
     free of any CONDITIONAL frame correction.
     :func:`_reject_conditionals_under_repropagate` runs first at the
     ``@REPROPAGATE`` dispatch site to enforce that invariant, so no
-    ``ConditionalStatement`` reconstruction is needed here.
+    ``ConditionalStatement`` reconstruction is needed here. ACTION synthesis
+    also inlines compositions here; it calls :func:`bind_composed_readouts`
+    with the resolved readout equations before analysing the result.
     """
     known_names = set(gadget_definitions) | set(compose_definitions)
     input_ports, circuit, output_ports = expand_compose_circuit(
@@ -1040,6 +1098,45 @@ def compose_to_synthetic_gadget(
         source_file=compose.source_file,
         source_line=compose.source_line,
     )
+
+
+def bind_composed_readouts(
+    synthetic: GadgetDefinition,
+    codes: Mapping[str, CodeDefinition],
+    *,
+    readouts: Sequence[pb.GadgetType.Readout],
+    readout_propagation: util_pb.BitMatrix,
+) -> None:
+    """Bind resolved readout equations in place, retaining order and decorators.
+
+    Supply the merged equations for ACTION synthesis or the final compiled
+    equations for annotation. These include inherited frame terms absent from
+    the inlined source declarations.
+    """
+    from deq.transpiler.jit_noise_builder import resolved_readout_statements
+
+    resolved_readouts = resolved_readout_statements(
+        synthetic,
+        dict(codes),
+        readouts,
+        readout_propagation,
+    )
+    readout_index = 0
+    for body_index, statement in enumerate(synthetic.body):
+        if not isinstance(statement, ReadoutStatement):
+            continue
+        if readout_index >= len(readouts):
+            raise ValueError(
+                f"COMPOSE {synthetic.name!r}: inconsistent child readout count"
+            )
+        resolved = resolved_readouts[readout_index]
+        resolved.decorators = list(statement.decorators)
+        synthetic.body[body_index] = resolved
+        readout_index += 1
+    if readout_index != len(readouts):
+        raise ValueError(
+            f"COMPOSE {synthetic.name!r}: inconsistent child readout count"
+        )
 
 
 def _build_repropagated_compose(
@@ -1240,43 +1337,12 @@ def _build_merge_compose(
 
     The caller is expected to have already run :func:`validate_compose`.
     """
-    inputs, outputs, items = _expand_compose_body(
-        list(compose.body),
+    inputs, outputs, items = validated_compose_body(
+        compose,
         gadget_definitions=gadget_definitions,
         compose_definitions=compose_definitions,
     )
-    # The validators only care about real gadget applications; conditional
-    # corrections sit between gadgets and do not change the wire's port
-    # type or producer/consumer count.
     apps = [it for it in items if isinstance(it, GadgetApplication)]
-
-    # ── Validate port-type compatibility between consecutive gadgets ──
-    _validate_compose_port_types(
-        compose,
-        inputs,
-        apps,
-        gadget_definitions=gadget_definitions,
-        compose_definitions=compose_definitions,
-    )
-
-    # ── Validate that no wire is bound to multiple INPUT or OUTPUT ──
-    # ports.  Duplicate bindings (especially on OUTPUT) collapse in the
-    # set-based dangling-output check below, but cause the Rust JIT
-    # compiler to panic when the second consumer of the same source
-    # port indexes an already-emptied check vector.
-    _validate_compose_no_duplicate_port_wires(compose, inputs, outputs)
-
-    # ── Validate that all live wires are declared as OUTPUT ──
-    # Without this, a dangling wire causes the JIT compiler to block
-    # forever waiting for a consumer of that port.
-    _validate_compose_no_dangling_outputs(
-        compose,
-        inputs,
-        outputs,
-        apps,
-        gadget_definitions=gadget_definitions,
-        compose_definitions=compose_definitions,
-    )
 
     in_ptypes = [ptype_of_code[p.code_name] for p in inputs]
     in_stabs = [len(codes[p.code_name].stabilizers) for p in inputs]

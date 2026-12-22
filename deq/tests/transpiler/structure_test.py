@@ -11,6 +11,8 @@ import pytest
 @pytest.mark.parametrize(
     "first",
     [
+        "deq.transpiler.actions.analysis",
+        "deq.transpiler.actions.synthesis",
         "deq.transpiler.actions.validation",
         "deq.transpiler.actions.flows",
         "deq.transpiler.jit_library_builder",
