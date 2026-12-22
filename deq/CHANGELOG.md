@@ -55,7 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bounded disk-backed store, also on Windows; a readout too far ahead fails
   its shot. `deq simulate timing JIT SAMPLES` decodes exactly a sample file's
   shots, and `deq simulate ler --fast-dem` samples each batch with the
-  fast-DEM sampler. Python samplers may return packed `bytes` shots.
+  fast-DEM sampler (`--fixed-gauge` for programs whose Pauli corrections are
+  left to post-processing). Python samplers may return packed `bytes` shots.
 - Rhai assertion scripts may define `is_logical_error(shot, readouts)`, which
   skips unpacking measurements; `deq simulate ler --fast-dem` emits it. When
   both forms are defined, the three-argument one wins.

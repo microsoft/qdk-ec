@@ -122,6 +122,7 @@ def run_case(
                 block_seconds=configuration["block_ns"] / 1_000_000_000,
                 use_3aux=configuration.get("use_3aux", False),
                 circuit=configuration.get("circuit", "brickwall"),
+                feedforward=configuration.get("feedforward", True),
             )
         )
     command = [
@@ -171,6 +172,9 @@ def run_case(
     ]
     if registration_lead_seconds is not None:
         command.extend(["--registration-lead-seconds", str(registration_lead_seconds)])
+    if not configuration.get("feedforward", True):
+        # Without feedforward, the assertions hold only for samples of a fixed gauge.
+        command.append("--fixed-gauge")
     save_json(run / "command.json", command)
     resources = run_process(
         command,

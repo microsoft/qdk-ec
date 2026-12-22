@@ -24,7 +24,7 @@ sys.path.insert(0, str(JIT_EXAMPLE))
 
 from lattice_surgery import compile_case
 from lattice_surgery_latency import run_case, run_directory
-from study_utils import run_process, sampling_plan, save_json
+from study_utils import keep_awake, run_process, sampling_plan, save_json
 from summarize import summary_path, write_summary
 
 
@@ -39,8 +39,8 @@ class Series:
 
 BASIS = "Z"
 INPUT_PROTOCOL = (
-    "CNOT ladder; fresh fast-DEM samples at every width; native PROGRAM timing; "
-    "one discarded warm-up shot per point"
+    "CNOT ladder; fresh fast-DEM samples at every width, of a fixed gauge without "
+    "feedforward; native PROGRAM timing; one discarded warm-up shot per point"
 )
 # A program's final windows occur once per shot, so its first shot builds their
 # decoders while its final readouts wait; that shot is run but not measured.
@@ -68,6 +68,10 @@ class Settings:
     distance: int = 7
     probability: float = 0.001
     layers: int = 50
+    # Without feedforward, the CNOTs' Pauli corrections are left to post-processing
+    # and each layer's even controls come before its odd ones, so readouts along
+    # the ladder do not wait for each other.
+    feedforward: bool = False
     interval_ms: float = 70
     seed: int = 42
     stop_mean_ms: float = 1_000
@@ -169,6 +173,7 @@ def perform_task(job: dict) -> dict:
             block_seconds=settings.interval_ms / 1000,
             export_physical=False,
             circuit="ladder",
+            feedforward=settings.feedforward,
         )
     series = next(item for item in SERIES if item.key == job["task"])
     shots = job["plan"]["shots"]
@@ -177,25 +182,26 @@ def perform_task(job: dict) -> dict:
     if "cpus" in tuning:
         # Unpinned runtime threads and the CLI inherit this mask; pinned workers do not.
         os.sched_setaffinity(0, parse_cpus(tuning["cpus"]))
-    result = run_case(
-        case,
-        shots=shots,
-        threads=settings.threads,
-        noiseless=False,
-        warmup_shots=WARMUP_SHOTS,
-        simulator="static" if series.static else "jit-static",
-        decoder=series.decoder,
-        decoder_config={
-            **({"cluster_node_limit": 10} if series.decoder == "mwpf" else {}),
-            **tuning.get("decoder_config", {}),
-        },
-        memory_gib=settings.memory_gib,
-        timeout_seconds=timeout,
-        registration_lead_seconds=2 * settings.interval_ms / 1000,
-        coordinator=series.coordinator,
-        coordinator_config=tuning.get("coordinator_config"),
-        environment=tuning.get("environment"),
-    )
+    with keep_awake(sorted(parse_cpus(tuning["keep_awake"])) if "keep_awake" in tuning else []):
+        result = run_case(
+            case,
+            shots=shots,
+            threads=settings.threads,
+            noiseless=False,
+            warmup_shots=WARMUP_SHOTS,
+            simulator="static" if series.static else "jit-static",
+            decoder=series.decoder,
+            decoder_config={
+                **({"cluster_node_limit": 10} if series.decoder == "mwpf" else {}),
+                **tuning.get("decoder_config", {}),
+            },
+            memory_gib=settings.memory_gib,
+            timeout_seconds=timeout,
+            registration_lead_seconds=2 * settings.interval_ms / 1000,
+            coordinator=series.coordinator,
+            coordinator_config=tuning.get("coordinator_config"),
+            environment=tuning.get("environment"),
+        )
     return prepare_point(result, series, job["plan"])
 
 
@@ -208,15 +214,14 @@ def parse_cpus(text: str) -> set[int]:
     return cpus
 
 
-def validate_tuning(tuning: dict | None, series: list[Series]) -> None:
+def validate_tuning(tuning: dict | None) -> None:
     if tuning is None:
         return
-    if not set(tuning) <= {"cpus", "decoder_config", "coordinator_config", "environment"}:
+    if not set(tuning) <= {"cpus", "keep_awake", "decoder_config", "coordinator_config", "environment"}:
         raise ValueError(f"unknown host tuning keys: {sorted(tuning)}")
-    if any(item.coordinator != "block" for item in series):
-        raise ValueError("host tuning applies only to block-coordinator series")
-    if "cpus" in tuning and not parse_cpus(tuning["cpus"]):
-        raise ValueError("host tuning needs at least one CPU")
+    for key in ("cpus", "keep_awake"):
+        if key in tuning and not parse_cpus(tuning[key]):
+            raise ValueError(f"host tuning {key} needs at least one CPU")
 
 
 def archive_failed_task(job: dict, request: Path) -> None:
@@ -348,14 +353,16 @@ def evaluate(
     retry_failed: bool = False,
     tuning: dict | None = None,
 ) -> dict:
-    """Run the sweep; ``tuning`` places block-coordinator runs on the host.
+    """Run the sweep; ``tuning`` places the block-coordinator runs on the host.
 
     ``tuning`` may set ``cpus`` (the affinity of each run's CLI and unpinned
-    runtime threads), ``decoder_config`` and ``coordinator_config`` (merged
-    into each run's configurations), and ``environment`` (added variables).
+    runtime threads), ``keep_awake`` (CPUs kept from halting by idle-priority
+    busy loops during each run), ``decoder_config`` and ``coordinator_config``
+    (merged into each run's configurations), and ``environment`` (added
+    variables).
     """
     settings.validate()
-    validate_tuning(tuning, settings.chosen_series())
+    validate_tuning(tuning)
     identity = provenance()
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
@@ -404,6 +411,7 @@ def evaluate(
         flush=True,
     )
     chosen = settings.chosen_series()
+    block_series = {series.key for series in chosen if series.coordinator == "block"}
     width = 1
     try:
         while len(document["stopped"]) < len(chosen) and (
@@ -439,7 +447,8 @@ def evaluate(
                         "width": width,
                         "case": str(case.resolve()),
                         "plan": plan,
-                        **({"tuning": tuning} if tuning is not None and task != "prepare" else {}),
+                        # Host tuning places block-coordinator runs only.
+                        **({"tuning": tuning} if tuning is not None and task in block_series else {}),
                     }
                     result = run_worker(
                         job,
@@ -480,6 +489,11 @@ def evaluate(
     return document
 
 
+def load_tuning(text: str) -> dict:
+    """Host tuning from JSON text, or from the JSON file at ``@path``."""
+    return json.loads(Path(text[1:]).read_text() if text.startswith("@") else text)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--results", type=Path, default=HERE / "results.json")
@@ -499,6 +513,17 @@ def main() -> None:
         choices=[series.key for series in SERIES],
         default=[series.key for series in SERIES],
         help="Decoder configurations to evaluate (default: all)",
+    )
+    parser.add_argument(
+        "--feedforward",
+        action="store_true",
+        help="Apply the CNOTs' Pauli corrections as classical feedforward, as fresh samples of a random gauge need",
+    )
+    parser.add_argument(
+        "--tuning",
+        type=load_tuning,
+        help="Block-coordinator host placement: JSON, or @path to a JSON file (keys: cpus, keep_awake, "
+        "decoder_config, coordinator_config, environment)",
     )
     parser.add_argument("--resume", action="store_true")
     parser.add_argument(
@@ -523,10 +548,12 @@ def main() -> None:
                 max_width=arguments.max_width,
                 task_timeout_seconds=arguments.task_timeout_seconds,
                 series=[series.key for series in SERIES if series.key in arguments.series],
+                feedforward=arguments.feedforward,
             ),
             arguments.results.resolve(),
             resume=arguments.resume,
             retry_failed=arguments.retry_failed,
+            tuning=arguments.tuning,
         )
 
 
