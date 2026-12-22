@@ -154,6 +154,17 @@ class TestAssertEqParity:
         assert f"if ({parity}) != {expected_bit} {{ return true; }}" in script
         assert f"// ASSERT_EQ {terms}" in script
 
+    def test_rhai_signature_includes_measurements_only_when_requested(self):
+        from deq.cli.jit import _render_rhai_assertion_block
+
+        assertions, program = self.compile("rec[-1] 0")
+        assert "# fn is_logical_error(shot, readouts, measurements) {" in _render_rhai_assertion_block(
+            assertions, program
+        )
+        assert "# fn is_logical_error(shot, readouts) {" in _render_rhai_assertion_block(
+            assertions, program, include_measurements=False
+        )
+
     @pytest.mark.parametrize(
         "extra,last_rows",
         [

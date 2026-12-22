@@ -90,9 +90,10 @@ from deq.transpiler.loss.syntax import transpile_declared_loss_model
 import stim
 
 from deq.spec.common import bitmatrix_from_sparse
+from deq.circuit.parser import DefinitionIndex
 from deq.transpiler.code_validation import validate_code
-from deq.transpiler.stim_constants import qubit_indices as _qubit_indices
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import qubit_indices as _qubit_indices
+from deq.transpiler.circuits.metadata import (
     PASSTHROUGH_NOISE_INSTRUCTIONS,
     NON_CLIFFORD_INSTRUCTIONS,
     is_loss_instruction,
@@ -415,6 +416,27 @@ class _LibraryScaffold:
     private_gadgets: list[str]
 
 
+def _reject_action_contracts(
+    gadgets: list[GadgetDefinition], composes: list[ComposeDefinition]
+) -> None:
+    """Reject ACTION syntax that the compiler cannot honour yet."""
+    for kind, definitions in (("GADGET", gadgets), ("COMPOSE", composes)):
+        for definition in definitions:
+            if definition.action is not None:
+                raise ValueError(
+                    f"in {kind} {definition.name!r}: ACTION blocks are not supported by the compiler yet"
+                )
+    for gadget in gadgets:
+        if any(
+            isinstance(statement, ReadoutStatement) and statement.auto
+            for statement in flatten_body(list(gadget.body))
+        ):
+            raise ValueError(
+                f"in GADGET {gadget.name!r}: READOUT AUTO requires ACTION inference, "
+                f"which the compiler does not support yet"
+            )
+
+
 def _build_library_scaffold(qfile: DeqFile) -> _LibraryScaffold:
     """Classify definitions, run early validation, assign ids, build ports.
 
@@ -422,15 +444,10 @@ def _build_library_scaffold(qfile: DeqFile) -> _LibraryScaffold:
     are honoured for both, and unpinned definitions auto-assign from the
     smallest available id.
     """
-    codes: list[CodeDefinition] = [
-        d for d in qfile.definitions if isinstance(d, CodeDefinition)
-    ]
-    gadgets: list[GadgetDefinition] = [
-        d for d in qfile.definitions if isinstance(d, GadgetDefinition)
-    ]
-    composes: list[ComposeDefinition] = [
-        d for d in qfile.definitions if isinstance(d, ComposeDefinition)
-    ]
+    definitions = DefinitionIndex.from_file(qfile)
+    codes = list(definitions.codes.values())
+    gadgets = list(definitions.gadgets.values())
+    composes = list(definitions.composes.values())
 
     for code in codes:
         validate_code(code)
@@ -442,13 +459,14 @@ def _build_library_scaffold(qfile: DeqFile) -> _LibraryScaffold:
     for compose in composes:
         warn_unrecognized_decorators(compose)
         validate_metadata(compose.body, context="COMPOSE")
+    _reject_action_contracts(gadgets, composes)
 
     private_gadgets = sorted(
         definition.name for definition in [*gadgets, *composes]
         if is_private(definition.decorators)
     )
-    code_by_name = {code.name: code for code in codes}
-    gadget_by_name = {gadget.name: gadget for gadget in gadgets}
+    code_by_name = definitions.codes
+    gadget_by_name = definitions.gadgets
     compose_so_far: dict[str, ComposeDefinition] = {}
     for compose in composes:
         validate_compose(

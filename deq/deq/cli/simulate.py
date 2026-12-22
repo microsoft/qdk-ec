@@ -29,7 +29,6 @@ from deqagram import (
     CodeDefinition,
     ComposeDefinition,
     GadgetDefinition,
-    ProgramDefinition,
 )
 from deq.proto import simulator_pb2 as simulator_pb
 from deq.defaults import (
@@ -308,8 +307,8 @@ def simulate__ler(
     from deq.cli.jit import compile_program_for_jit, iter_program_stim
     from deq.transpiler.jit_transpiler import flatten_body
     from deq.transpiler.jit_annotate import expand_compose_circuit
-    from deq.circuit.mako_support import parse_mako_vars
-    from deq.circuit.parser import render_and_parse_files
+    from deq.cli.util import load_deq_files
+    from deq.circuit.parser import DefinitionIndex
     import deq.proto.deq_jit_pb2 as jit_pb
 
     if not deq_files:
@@ -349,6 +348,11 @@ def simulate__ler(
     selected_loss_model = (
         create_loss_model(loss_model or "neutral-atom") if jit is None else None
     )
+    print("Parsing DEQ files...")
+    merged = load_deq_files(
+        deq_files, mako=mako, skip_mako_warning=skip_mako_warning
+    )
+
     # Use a temp dir unless --save is given.
     tmpdir_ctx = tempfile.TemporaryDirectory() if save is None else None
     out = save if save is not None else tmpdir_ctx.__enter__()  # type: ignore[union-attr]
@@ -359,17 +363,7 @@ def simulate__ler(
         if debug_dir is not None:
             os.makedirs(debug_dir, exist_ok=True)
 
-        # --- Parse DEQ files ---
-        print("Parsing DEQ files...")
-
-        mako_vars = parse_mako_vars(mako) if mako else None
-        merged = render_and_parse_files(
-            list(deq_files), mako_defs=mako_vars, skip_mako_warning=skip_mako_warning
-        )
-
-        programs = {
-            d.name: d for d in merged.definitions if isinstance(d, ProgramDefinition)
-        }
+        programs = DefinitionIndex.from_file(merged).programs
         if program not in programs:
             available = list(programs.keys())
             raise ValueError(f"Program '{program}' not found. Available: {available}")
@@ -729,7 +723,7 @@ def _rhai_assertion_script(assertions: list[tuple[list[int], bool, str]], progra
     """The ``ASSERT_EQ`` checks as a standalone Rhai script, as Stim files embed them."""
     from deq.cli.jit import _render_rhai_assertion_block
 
-    block = _render_rhai_assertion_block(assertions, program_def).splitlines()[1:]
+    block = _render_rhai_assertion_block(assertions, program_def, include_measurements=False).splitlines()[1:]
     return "\n".join(line.removeprefix("# ").removeprefix("#") for line in block) + "\n"
 
 

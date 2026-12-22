@@ -70,3 +70,95 @@ fn reads_spanning_chunks_return_consecutive_measurements() {
     }
     assert!(stream.finished().unwrap());
 }
+
+#[test]
+fn shots_ending_on_a_chunk_boundary_continue_from_the_next_chunk() {
+    let shot = SampleStream::CHUNK / 2;
+    let bytes: Vec<u8> = (0..3 * shot).map(|index| u8::try_from(index * 13 % 251).unwrap()).collect();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("samples.b8");
+    std::fs::write(&path, &bytes).unwrap();
+    let mut stream = SampleStream::open(&path, 0, None).unwrap();
+    for expected in bytes.chunks(shot) {
+        assert!(!stream.finished().unwrap());
+        let bits = stream.take(shot * 8).unwrap();
+        assert!(bits.data.iter().zip(expected).all(|(&bit, &byte)| bit == byte.reverse_bits()));
+        stream.end_shot();
+    }
+    assert!(stream.finished().unwrap());
+}
+
+#[test]
+fn the_reader_stops_at_the_end_of_the_stream() {
+    let (bytes, _) = two_shots();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("samples.b8");
+    std::fs::write(&path, &bytes).unwrap();
+    let mut stream = SampleStream::open(&path, 1 << 20, None).unwrap();
+    stream.take(bytes.len() * 8).unwrap();
+    assert!(stream.finished().unwrap());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while stream.spare.send(Vec::new()).is_ok() {
+        assert!(std::time::Instant::now() < deadline, "the reader kept running after the end");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn read_ahead_is_a_whole_number_of_chunks_and_at_least_two() {
+    assert_eq!(SampleStream::read_ahead_chunks(DEFAULT_READ_AHEAD), 8);
+    assert_eq!(SampleStream::read_ahead_chunks(3 * SampleStream::CHUNK + 1), 3);
+    assert_eq!(SampleStream::read_ahead_chunks(1 << 20), 2);
+}
+
+/// Bytes three at a time after one interrupted read, then a failure if
+/// `failing`; empty reads, which only a full chunk would make, are rejected.
+struct Trickle {
+    data: Vec<u8>,
+    position: usize,
+    interrupted: bool,
+    failing: bool,
+}
+
+impl Read for Trickle {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        assert!(!buffer.is_empty(), "read into a full chunk");
+        if !self.interrupted {
+            self.interrupted = true;
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        if self.position == self.data.len() && self.failing {
+            self.failing = false;
+            return Err(std::io::Error::other("disk failure"));
+        }
+        let count = buffer.len().min(3).min(self.data.len() - self.position);
+        buffer[..count].copy_from_slice(&self.data[self.position..self.position + count]);
+        self.position += count;
+        Ok(count)
+    }
+}
+
+#[test]
+fn chunks_are_filled_across_short_and_interrupted_reads_until_the_end_or_an_error() {
+    let data: Vec<u8> = (1..=10).collect();
+    let mut reader = Trickle {
+        data: data.clone(),
+        position: 0,
+        interrupted: false,
+        failing: false,
+    };
+    let mut chunk = [0; 8];
+    assert_eq!(read_chunk(&mut reader, &mut chunk).unwrap(), 8);
+    assert_eq!(chunk, data[..8]);
+    assert_eq!(read_chunk(&mut reader, &mut chunk).unwrap(), 2);
+    assert_eq!(chunk[..2], data[8..]);
+
+    let mut failing = Trickle {
+        data: vec![1],
+        position: 0,
+        interrupted: true,
+        failing: true,
+    };
+    let error = read_chunk(&mut failing, &mut chunk).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Other);
+}

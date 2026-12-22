@@ -88,11 +88,12 @@ from deq.transpiler.loss.api import LossModel
 from deq.spec.common import bitmatrix_of
 import deq.proto.deq_jit_pb2 as jit_pb
 import deq.proto.util_pb2 as util_pb
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import (
     NOISE_INSTRUCTIONS_ALL,
     NOISY_MEASUREMENT_INSTRUCTIONS,
     instruction_num_measurements,
 )
+from deq.circuit.parser import DefinitionIndex
 
 
 def annotate(qfile: DeqFile, *, loss_model: LossModel | None = None) -> str:
@@ -112,17 +113,12 @@ def annotate(qfile: DeqFile, *, loss_model: LossModel | None = None) -> str:
     Existing visibility decorators are preserved by intent, and measurement
     counts must remain equal between the two views.
     """
-    codes: dict[str, CodeDefinition] = {
-        d.name: d for d in qfile.definitions if isinstance(d, CodeDefinition)
-    }
+    definitions = DefinitionIndex.from_file(qfile)
+    codes = definitions.codes
     for code in codes.values():
         validate_code(code)
-    gadget_defs: dict[str, GadgetDefinition] = {
-        d.name: d for d in qfile.definitions if isinstance(d, GadgetDefinition)
-    }
-    compose_defs: dict[str, ComposeDefinition] = {
-        d.name: d for d in qfile.definitions if isinstance(d, ComposeDefinition)
-    }
+    gadget_defs = definitions.gadgets
+    compose_defs = definitions.composes
 
     # Always build the JIT library to get stable gtype/ptype assignments
     # and to render COMPOSE definitions as GADGET blocks.
@@ -891,7 +887,7 @@ def _render_readout_statement(
     stmt: ReadoutStatement,
     propagation_comment: str = "",
 ) -> str:
-    targets = " ".join(str(t) for t in stmt.targets)
+    targets = " ".join(str(t) for t in stmt.targets) or "_"
     suffix = " FLIP" if stmt.flip else ""
     comment = f"  {propagation_comment}" if propagation_comment else ""
     return f"READOUT {targets}{suffix}{comment}"

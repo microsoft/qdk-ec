@@ -18,7 +18,7 @@ use crate::controller::client::JitClient;
 use crate::controller::jit_controller::BatchOutcomes;
 use crate::jit::sampler::{JitProgramStream, assertion_rows};
 use crate::misc::deadline::DeadlineTimer;
-use crate::misc::sample_stream::{DEFAULT_READ_AHEAD_MIB, SampleStream};
+use crate::misc::sample_stream::{DEFAULT_READ_AHEAD, SampleStream};
 use crate::simulator::common::CommonSimulatorConfig;
 use crate::{coordinator, jit, util};
 use prost::Message;
@@ -88,6 +88,28 @@ const MAX_CONCURRENT_REGISTRATIONS: usize = 512;
 /// registration pauses instead of buffering the program, so lateness grows
 /// while memory stays bounded.
 const MAX_OUTSTANDING_GADGETS: u64 = 262_144;
+/// Registrations kept for the gadgets that depend on them, four registration
+/// batches, before those already completed are forgotten.
+const MAX_REGISTERING: usize = 262_144;
+/// How often a shot reports its progress.
+const REPORT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Forget the completed registrations once more than `limit` are kept; those
+/// still in progress stay for the gadgets that wait on them.
+fn forget_registered(registering: &mut hashbrown::HashMap<u64, watch::Receiver<bool>>, limit: usize) {
+    if registering.len() > limit {
+        registering.retain(|_, done| !*done.borrow());
+    }
+}
+
+/// Whether a progress report is due, restarting its interval if so.
+fn report_due(last_report: &mut Instant) -> bool {
+    let due = last_report.elapsed() >= REPORT_INTERVAL;
+    if due {
+        *last_report = Instant::now();
+    }
+    due
+}
 
 fn completion(gadget: &crate::bin::Gadget) -> Result<Duration, BoxError> {
     let (start, duration) = crate::simulator::program_timing::gadget_timing(gadget)?
@@ -139,14 +161,19 @@ fn absorb(delivered: Delivered, statistics: &mut Statistics, decoded: &mut Vec<u
                 decoded.resize(word + 1, 0);
             }
             if crate::misc::bit_vector::get_bit(&values, index) {
-                decoded[word] |= 1 << (global % 64);
+                decoded[word] |= 1 << (global & 63);
             }
         }
     }
     Ok(())
 }
 
-async fn decode_shot(config: &StreamConfig, client: &mut JitClient, samples: &mut SampleStream) -> Result<Shot, BoxError> {
+/// Decode one shot, registering at most `MAX_OUTSTANDING` gadgets not yet decoded.
+async fn decode_shot<const MAX_OUTSTANDING: u64>(
+    config: &StreamConfig,
+    client: &mut JitClient,
+    samples: &mut SampleStream,
+) -> Result<Shot, BoxError> {
     let mut stream = JitProgramStream::new(crate::jit::sampler::open_jit_file(&config.jit_library_filepath)?)?;
     let counts: hashbrown::HashMap<u64, (usize, u64)> = stream
         .gadget_types
@@ -169,7 +196,6 @@ async fn decode_shot(config: &StreamConfig, client: &mut JitClient, samples: &mu
     let mut last_report = Instant::now();
     let t0 = Instant::now();
     let mut upcoming = fetch(&mut stream, strict, &mut previous_completion)?;
-    let mut exhausted = upcoming.is_none();
 
     loop {
         while let Some(result) = in_flight.try_join_next() {
@@ -178,15 +204,12 @@ async fn decode_shot(config: &StreamConfig, client: &mut JitClient, samples: &mu
         while let Some(result) = registrations.try_join_next() {
             result??;
         }
-        if registering.len() > 4 * MAX_REGISTRATION_BATCH {
-            registering.retain(|_, done| !*done.borrow());
-        }
+        forget_registered(&mut registering, MAX_REGISTERING);
         while in_flight.len() >= MAX_IN_FLIGHT_BATCHES {
             let result = in_flight.join_next().await.unwrap();
             absorb(result??, &mut statistics, &mut decoded_readouts)?;
         }
-        if last_report.elapsed() >= Duration::from_secs(60) {
-            last_report = Instant::now();
+        if report_due(&mut last_report) {
             if let Ok(stats) = client.get_memory_stats().await {
                 eprintln!(
                     "[stream] live gadgets {} jit gadgets {} check models {} error models {} check/error types {}/{} frame gadgets {} retained readouts {}",
@@ -211,17 +234,16 @@ async fn decode_shot(config: &StreamConfig, client: &mut JitClient, samples: &mu
             );
         }
         let now = t0.elapsed();
-        let register_due = statistics.outstanding < MAX_OUTSTANDING_GADGETS
-            && upcoming
+        let is_due = |upcoming: &Option<(Duration, jit::JitInstruction)>| {
+            upcoming
                 .as_ref()
-                .is_some_and(|(due, _)| due.saturating_sub(config.registration_lead) <= now);
-        if register_due {
+                .is_some_and(|(due, _)| due.saturating_sub(config.registration_lead) <= now)
+        };
+        let can_register = statistics.outstanding < MAX_OUTSTANDING;
+        if can_register && is_due(&upcoming) {
             let mut batch = vec![];
             let mut instructions = vec![];
-            while let Some((due, _)) = upcoming.as_ref() {
-                if due.saturating_sub(config.registration_lead) > now {
-                    break;
-                }
+            while is_due(&upcoming) {
                 let (due, mut instruction) = upcoming.take().unwrap();
                 let gadget = instruction.gadget.as_mut().unwrap();
                 let (measurement_count, readout_count) = *counts
@@ -262,11 +284,8 @@ async fn decode_shot(config: &StreamConfig, client: &mut JitClient, samples: &mu
                 measurement_total += measurement_count as u64;
                 gadget_total += 1;
                 instructions.push((instruction, dependencies, done));
-                if !exhausted {
-                    upcoming = fetch(&mut stream, strict, &mut previous_completion)?;
-                    exhausted = upcoming.is_none();
-                }
-                if instructions.len() >= MAX_REGISTRATION_BATCH || statistics.outstanding >= MAX_OUTSTANDING_GADGETS {
+                upcoming = fetch(&mut stream, strict, &mut previous_completion)?;
+                if instructions.len() >= MAX_REGISTRATION_BATCH || statistics.outstanding >= MAX_OUTSTANDING {
                     break;
                 }
             }
@@ -301,13 +320,14 @@ async fn decode_shot(config: &StreamConfig, client: &mut JitClient, samples: &mu
             spawn_delivery(&mut in_flight, client.clone(), batch, t0, completion);
             continue;
         }
-        if exhausted && upcoming.is_none() && registered.is_empty() {
+        if upcoming.is_none() && registered.is_empty() {
             break;
         }
+        // Nothing was registered or delivered, so `can_register` still holds.
         let next = [
             upcoming
                 .as_ref()
-                .filter(|_| statistics.outstanding < MAX_OUTSTANDING_GADGETS)
+                .filter(|_| can_register)
                 .map(|(due, _)| due.saturating_sub(config.registration_lead)),
             registered.front().map(|pending| pending.completion),
         ]
@@ -316,17 +336,14 @@ async fn decode_shot(config: &StreamConfig, client: &mut JitClient, samples: &mu
         .min()
         .unwrap_or(now + Duration::from_millis(200));
         let wake = next.min(now + Duration::from_millis(200));
-        if !in_flight.is_empty() && wake > now + Duration::from_millis(1) {
-            tokio::select! {
-                result = in_flight.join_next() => {
-                    if let Some(result) = result {
-                        absorb(result??, &mut statistics, &mut decoded_readouts)?;
-                    }
-                }
-                waited = timer.wait_until(t0 + wake) => waited?,
-            }
+        let deadline = t0.checked_add(wake).ok_or("wake time overflows")?;
+        if wake.saturating_sub(now) <= Duration::from_millis(1) {
+            timer.wait_until(deadline).await?;
         } else {
-            timer.wait_until(t0 + wake).await?;
+            tokio::select! {
+                Some(result) = in_flight.join_next() => absorb(result??, &mut statistics, &mut decoded_readouts)?,
+                waited = timer.wait_until(deadline) => waited?,
+            }
         }
     }
     while let Some(result) = in_flight.join_next().await {
@@ -340,7 +357,7 @@ async fn decode_shot(config: &StreamConfig, client: &mut JitClient, samples: &mu
     let bit = |index: u64| {
         decoded_readouts
             .get((index / 64) as usize)
-            .is_some_and(|word| word >> (index % 64) & 1 != 0)
+            .is_some_and(|word| word >> (index & 63) & 1 != 0)
     };
     let failed_assertions = assertions
         .iter()
@@ -393,50 +410,84 @@ fn spawn_delivery(
     });
 }
 
+/// Shots decoded so far, against the run's limits.
+#[derive(Default)]
+struct Tally {
+    max_shots: usize,
+    max_errors: usize,
+    shots: usize,
+    logical_errors: usize,
+    failed: usize,
+    decoding: Duration,
+    latency: Duration,
+}
+
+impl Tally {
+    /// No shots yet, with `common`'s limits; 0 is unlimited.
+    fn new(common: &CommonSimulatorConfig) -> Self {
+        let limit = |value: usize| if value == 0 { usize::MAX } else { value };
+        Self {
+            max_shots: limit(common.shots),
+            max_errors: limit(common.errors),
+            ..Self::default()
+        }
+    }
+
+    fn wants_more(&self) -> bool {
+        self.shots < self.max_shots && self.logical_errors < self.max_errors
+    }
+
+    /// The standard simulation summary.
+    fn summary(&self) -> String {
+        let shots = self.shots;
+        let retained = shots - self.failed;
+        let rate = self.logical_errors as f64 / retained.max(1) as f64;
+        let limit = |value: usize, max: usize| if max == usize::MAX { value } else { max };
+        format!(
+            "=== Simulation Complete ===\n  Shots: {shots}/{}\n  Logical errors: {}/{}\n  Failed shots: {}\n  \
+             Error rate: {rate:.6e} ± {:.2e}\n  Decoding time: {:.3}s ({:.3e}s per shot)\n  \
+             Last-batch latency: {:.3}s ({:.3e}s per shot)",
+            limit(shots, self.max_shots),
+            self.logical_errors,
+            limit(self.logical_errors, self.max_errors),
+            self.failed,
+            1.96 * (rate * (1.0 - rate) / retained.max(1) as f64).sqrt(),
+            self.decoding.as_secs_f64(),
+            self.decoding.as_secs_f64() / shots.max(1) as f64,
+            self.latency.as_secs_f64(),
+            self.latency.as_secs_f64() / shots.max(1) as f64,
+        )
+    }
+}
+
 /// Decode `common.shots` shots streamed from disk and print the standard summary.
 pub async fn run(config: StreamConfig, controller: crate::controller::ControllerClient, shutdown: Sender<()>) {
+    match replay(&config, controller).await {
+        Ok(tally) => {
+            println!("{}", tally.summary());
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
+        Err(error) => eprintln!("{error}"),
+    }
+    shutdown.send(()).unwrap();
+}
+
+/// Decode the configured shots, printing each; fails if the run cannot start.
+async fn replay(config: &StreamConfig, controller: crate::controller::ControllerClient) -> Result<Tally, String> {
     if config.common.simulator_trace_output.is_some() {
         eprintln!("simulator_trace_output is not supported with samples_filepath and is ignored");
     }
-    let mut client = match controller.jit_controller().await {
-        Ok(client) => client,
-        Err(error) => {
-            eprintln!("Failed to initialize client: {error}");
-            shutdown.send(()).unwrap();
-            return;
-        }
-    };
-    let mut samples = match SampleStream::open(
-        std::path::Path::new(&config.samples_filepath),
-        DEFAULT_READ_AHEAD_MIB << 20,
-        None,
-    ) {
-        Ok(samples) => samples,
-        Err(error) => {
-            eprintln!("Failed to open the samples: {error}");
-            shutdown.send(()).unwrap();
-            return;
-        }
-    };
-    let max_shots = if config.common.shots == 0 {
-        usize::MAX
-    } else {
-        config.common.shots
-    };
-    let max_errors = if config.common.errors == 0 {
-        usize::MAX
-    } else {
-        config.common.errors
-    };
-    let (mut shots, mut logical_errors, mut failed) = (0_usize, 0_usize, 0_usize);
-    let mut decoding = Duration::ZERO;
-    let mut latency = Duration::ZERO;
+    let mut client = controller
+        .jit_controller()
+        .await
+        .map_err(|error| format!("Failed to initialize client: {error}"))?;
+    let mut samples = SampleStream::open(std::path::Path::new(&config.samples_filepath), DEFAULT_READ_AHEAD, None)
+        .map_err(|error| format!("Failed to open the samples: {error}"))?;
     if config.common.skip_shots > 0 {
-        eprintln!("skip_shots is not supported with samples_filepath");
-        shutdown.send(()).unwrap();
-        return;
+        return Err("skip_shots is not supported with samples_filepath".into());
     }
-    while shots < max_shots && logical_errors < max_errors {
+    let mut tally = Tally::new(&config.common);
+    while tally.wants_more() {
         match samples.finished() {
             Ok(false) => {}
             Ok(true) => break,
@@ -445,17 +496,17 @@ pub async fn run(config: StreamConfig, controller: crate::controller::Controller
                 break;
             }
         }
-        shots += 1;
-        match decode_shot(&config, &mut client, &mut samples).await {
+        tally.shots += 1;
+        match decode_shot::<MAX_OUTSTANDING_GADGETS>(config, &mut client, &mut samples).await {
             Ok(shot) => {
-                decoding += shot.elapsed;
-                latency += shot.statistics.last_lateness;
+                tally.decoding += shot.elapsed;
+                tally.latency += shot.statistics.last_lateness;
                 let statistics = &shot.statistics;
                 println!(
                     "[stream] shot {} gadgets {} measurements {} elapsed {:.3}s scheduled {:.3}s batches {} \
                      mean lateness {:.6}s max lateness {:.6}s max readout lateness {:.6}s final lateness {:.6}s \
                      failed assertions {}/{}",
-                    shots - 1,
+                    tally.shots - 1,
                     shot.gadgets,
                     shot.measurements,
                     shot.elapsed.as_secs_f64(),
@@ -468,11 +519,11 @@ pub async fn run(config: StreamConfig, controller: crate::controller::Controller
                     shot.failed_assertions,
                     shot.assertions,
                 );
-                logical_errors += usize::from(shot.failed_assertions > 0);
+                tally.logical_errors += usize::from(shot.failed_assertions > 0);
             }
             Err(error) => {
-                eprintln!("Decode failed for shot {}: {error}", shots - 1);
-                failed += 1;
+                eprintln!("Decode failed for shot {}: {error}", tally.shots - 1);
+                tally.failed += 1;
                 break;
             }
         }
@@ -488,33 +539,9 @@ pub async fn run(config: StreamConfig, controller: crate::controller::Controller
             break;
         }
     }
-    let retained = shots - failed;
-    let rate = logical_errors as f64 / retained.max(1) as f64;
-    println!("=== Simulation Complete ===");
-    println!("  Shots: {shots}/{}", if max_shots == usize::MAX { shots } else { max_shots });
-    println!(
-        "  Logical errors: {logical_errors}/{}",
-        if max_errors == usize::MAX {
-            logical_errors
-        } else {
-            max_errors
-        }
-    );
-    println!("  Failed shots: {failed}");
-    println!(
-        "  Error rate: {rate:.6e} ± {:.2e}",
-        1.96 * (rate * (1.0 - rate) / retained.max(1) as f64).sqrt()
-    );
-    println!(
-        "  Decoding time: {:.3}s ({:.3e}s per shot)",
-        decoding.as_secs_f64(),
-        decoding.as_secs_f64() / shots.max(1) as f64
-    );
-    println!(
-        "  Last-batch latency: {:.3}s ({:.3e}s per shot)",
-        latency.as_secs_f64(),
-        latency.as_secs_f64() / shots.max(1) as f64
-    );
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    shutdown.send(()).unwrap();
+    Ok(tally)
 }
+
+#[cfg(all(test, feature = "relay-bp"))]
+#[path = "../../../tests/unit/jit_stream_replay_test.rs"]
+mod tests;

@@ -103,6 +103,7 @@ fn definition<'py>(model: &Model<'py>, lines: &Lines, definition: Spanned<ast::D
                 body: statements(model, lines, &body, gadget_statement)?,
                 decorators: decorators(model, &gadget.decorators)?,
                 source_line: line,
+                action: action_body(model, lines, gadget.action)?,
             })
         }
         ast::Definition::Compose(compose) => {
@@ -113,6 +114,7 @@ fn definition<'py>(model: &Model<'py>, lines: &Lines, definition: Spanned<ast::D
                 body: statements(model, lines, &body, compose_statement)?,
                 decorators: decorators(model, &compose.decorators)?,
                 source_line: line,
+                action: action_body(model, lines, compose.action)?,
             })
         }
         ast::Definition::Program(program) => {
@@ -126,6 +128,20 @@ fn definition<'py>(model: &Model<'py>, lines: &Lines, definition: Spanned<ast::D
             })
         }
     }
+}
+
+fn action_body<'py>(
+    model: &Model<'py>,
+    lines: &Lines,
+    action: Option<Vec<Spanned<GadgetStatement>>>,
+) -> PyResult<Option<Vec<Object<'py>>>> {
+    action
+        .map(|action| {
+            let (body, dangling) = attach_gadget_body(action);
+            reject_dangling(&dangling, lines)?;
+            statements(model, lines, &body, gadget_statement)
+        })
+        .transpose()
 }
 
 // ── Statements ───────────────────────────────────────────────────────
@@ -167,6 +183,7 @@ fn gadget_statement<'py>(
             targets: each(&readout.targets, |item| readout_item(model, item))?,
             flip: readout.flip,
             decorators: decorators(model, attached)?,
+            auto: readout.auto,
         }),
         GadgetStatement::Check(check) => new!(model, "CheckStatement", {
             targets: each(&check.targets, |target| self::target(model, target))?,

@@ -150,20 +150,17 @@ pub(crate) fn bit_vector_to_binar_bitvec(bit_vector: &BitVector) -> binar::BitVe
 /// time, since measurements are sliced and appended this way on the decoding path.
 pub(crate) fn shift_left_into(target: &mut [u8], source: &[u8], shift: usize) {
     debug_assert!((1..8).contains(&shift) && target.len() <= source.len());
-    let (chunks, _) = target.as_chunks_mut::<8>();
-    let mut index = 0;
-    for chunk in chunks {
-        let Some(&next) = source.get(index + 8) else {
-            break;
-        };
-        let word = u64::from_be_bytes(source[index..index + 8].try_into().unwrap());
-        chunk.copy_from_slice(&(word << shift | u64::from(next >> (8 - shift))).to_be_bytes());
-        index += 8;
+    let low = |position: usize| source.get(position).map_or(0, |&low| low >> (8 - shift));
+    let (chunks, remainder) = target.as_chunks_mut::<8>();
+    let tail = 8 * chunks.len();
+    for (index, chunk) in chunks.iter_mut().enumerate() {
+        let start = 8 * index;
+        let word = u64::from_be_bytes(source[start..start + 8].try_into().unwrap());
+        chunk.copy_from_slice(&((word << shift) + u64::from(low(start + 8))).to_be_bytes());
     }
-    for (offset, byte) in target[index..].iter_mut().enumerate() {
-        let position = index + offset;
-        let low = source.get(position + 1).map_or(0, |&low| low >> (8 - shift));
-        *byte = source[position] << shift | low;
+    for (offset, byte) in remainder.iter_mut().enumerate() {
+        let position = tail + offset;
+        *byte = (source[position] << shift) + low(position + 1);
     }
 }
 
@@ -190,7 +187,7 @@ pub fn slice_bytes(source: &[u8], start: usize, length: usize) -> BitVector {
     if let Some(last) = data.last_mut()
         && !length.is_multiple_of(8)
     {
-        *last &= u8::MAX << (8 - length % 8);
+        *last &= u8::MAX << (8 - (length & 7));
     }
     BitVector {
         size: length as u64,
@@ -216,11 +213,11 @@ pub fn append(bit_vector: &mut BitVector, other: &BitVector) {
         bit_vector.data[byte_start..byte_start + source.len()].copy_from_slice(source);
     } else {
         let target = &mut bit_vector.data[byte_start..];
-        target[0] = (target[0] & (u8::MAX << (8 - shift))) | (source[0] >> shift);
+        target[0] = (target[0] & (u8::MAX << (8 - shift))) + (source[0] >> shift);
         shift_left_into(&mut target[1..], source, 8 - usize::try_from(shift).unwrap());
     }
     if !bit_vector.size.is_multiple_of(8) {
-        *bit_vector.data.last_mut().unwrap() &= u8::MAX << (8 - bit_vector.size % 8);
+        *bit_vector.data.last_mut().unwrap() &= u8::MAX << (8 - (bit_vector.size & 7));
     }
 }
 

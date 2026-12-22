@@ -45,6 +45,26 @@ function scoped(tokens, text, scope) {
     `${JSON.stringify(text)} must have scope ${scope}: ${JSON.stringify(matches)}`);
 }
 
+test("ACTION and inferred readouts coexist with metadata decorators", () => {
+  const tokens = tokenize(`@METADATA(label="measurement")
+GADGET Read {
+  INPUT Q 0
+  M 0
+  @METADATA(label="result")
+  READOUT AUTO
+  READOUT _ FLIP
+} ACTION {
+  INPUT Q 0
+  M !0
+  MPAD 1
+}`);
+  scoped(tokens, "ACTION", "keyword.control.deq");
+  for (const keyword of ["AUTO", "_", "FLIP"]) {
+    scoped(tokens, keyword, "keyword.directive.deq");
+  }
+  scoped(tokens, "@METADATA", "entity.name.function.decorator.deq");
+});
+
 test("nested multiline metadata has keys, values, and scientific numbers", () => {
   const tokens = tokenize(`@METADATA(mytool={
   "enabled": true,

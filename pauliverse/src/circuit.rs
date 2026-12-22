@@ -121,6 +121,7 @@ impl Instruction {
 #[must_use]
 pub struct Circuit {
     pub(crate) instructions: Vec<Instruction>,
+    qubit_count: usize,
 }
 
 #[derive(Debug)]
@@ -139,11 +140,15 @@ impl Circuit {
     pub fn with_capacity(capacity: usize) -> Self {
         Circuit {
             instructions: Vec::with_capacity(capacity),
+            qubit_count: 0,
         }
     }
 
     /// Push an instruction to the circuit.
     pub(crate) fn push(&mut self, instruction: Instruction) {
+        if let Some(max_id) = instruction.max_qubit_id() {
+            self.qubit_count = self.qubit_count.max(max_id + 1);
+        }
         self.instructions.push(instruction);
     }
 
@@ -178,12 +183,9 @@ impl Circuit {
     }
 
     /// Number of qubits used by the circuit
+    #[must_use]
     pub fn qubit_count(&self) -> usize {
-        self.instructions
-            .iter()
-            .filter_map(Instruction::max_qubit_id)
-            .max()
-            .map_or(0, |max_id| max_id + 1)
+        self.qubit_count
     }
 
     /// # Errors
@@ -756,6 +758,14 @@ mod tests {
     }
 
     #[test]
+    fn with_capacity_preallocates_an_empty_circuit() {
+        let circuit = Circuit::with_capacity(16);
+        assert!(circuit.instructions.capacity() >= 16);
+        assert!(circuit.is_empty());
+        assert_eq!(circuit.qubit_count(), 0);
+    }
+
+    #[test]
     fn circuit_with_gates() {
         let mut circuit = Circuit::new();
         circuit.push(Instruction::Unitary {
@@ -985,6 +995,13 @@ mod tests {
             let circuit: Circuit = circuit;
             prop_assert_eq!(circuit.len(), circuit.instructions.len());
             prop_assert_eq!(circuit.iter().count(), circuit.len());
+        }
+
+        #[test]
+        fn qubit_count_covers_every_instruction_qubit(circuit in arbitrary_circuit_strategy(1..20, 1..50)) {
+            let circuit: Circuit = circuit;
+            let expected = circuit.iter().filter_map(Instruction::max_qubit_id).max().map_or(0, |max_id| max_id + 1);
+            prop_assert_eq!(circuit.qubit_count(), expected);
         }
 
         #[test]

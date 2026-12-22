@@ -212,6 +212,8 @@ def test_circuit_property_returns_compiled_stim(sampler: Sampler):
     assert "X_ERROR(0.01)" in src
     # And the MeasureZ body contains the measurement.
     assert "M(0.01)" in src
+    assert "# fn is_logical_error(shot, readouts, measurements) {" in src
+    assert "#     if (readouts[0]) != false { return true; }" in src
 
 
 def test_raw_opt_out_returns_bytes(sampler: Sampler):

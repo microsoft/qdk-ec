@@ -33,6 +33,7 @@ fn quantiles_separate_latencies_ten_percent_apart_and_merge() {
     assert!((fast.quantile_us(1.0) - 1_100.0).abs() < 1e-9);
     assert!((fast.mean_us() - 1_001.0).abs() < 1e-9);
     let json = fast.to_json();
+    assert_eq!(json["max_us"], 1_100.0);
     let buckets = json["buckets"].as_array().unwrap();
     assert_eq!(buckets.len(), 2);
     assert_eq!(buckets.iter().map(|bucket| bucket[2].as_u64().unwrap()).sum::<u64>(), 100);

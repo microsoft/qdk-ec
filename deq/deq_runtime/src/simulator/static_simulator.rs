@@ -492,7 +492,7 @@ impl DecoderClient for StaticDecoderClient {
             );
             delivery.property("scheduled_offset_ns", || batch.completion.as_nanos().to_string());
             delivery.property("completed_gadgets", || format!("{boundary:?}"));
-            delivery.property("measurement_count", || (end - previous).to_string());
+            delivery.property("measurement_count", || (previous..end).len().to_string());
             timer
                 .wait_until(origin.checked_add(batch.completion).ok_or("completion deadline overflow")?)
                 .await?;

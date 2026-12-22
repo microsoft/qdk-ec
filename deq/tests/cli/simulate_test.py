@@ -125,6 +125,16 @@ def test_failed_shots_are_reported_separately_from_logical_errors() -> None:
     assert _LerResult(shots=10, failed_shots=10).error_rate == 0
 
 
+def test_ler_batches_accumulate_and_missing_counts_add_nothing() -> None:
+    result = _LerResult()
+    result.add_batch(
+        {"shots": 5, "logical_errors": 1, "failed_shots": 2, "retries": 3, "decode_time_per_shot": 0.5}
+    )
+    result.add_batch({"logical_errors": 1})
+    assert (result.shots, result.logical_errors, result.failed_shots, result.retries) == (5, 2, 2, 3)
+    assert result.decode_time_total == 2.5
+
+
 def test_simulate_rejects_gap_locality_pools_before_compilation(tmp_path):
     with pytest.raises(ValueError, match="pools.*--decoder-config"):
         simulate__ler(
@@ -132,6 +142,14 @@ def test_simulate_rejects_gap_locality_pools_before_compilation(tmp_path):
             program="TestProgram",
             gap_decoder_config='{"pools":[{"cpus":"0"}]}',
         )
+
+
+def test_fast_dem_assertion_script_does_not_request_measurements():
+    from deq.cli.simulate import _rhai_assertion_script
+
+    script = _rhai_assertion_script([([0], True, "ASSERT_EQ rec[-1] 1")], object())
+    assert script.splitlines()[1] == "fn is_logical_error(shot, readouts) {"
+    assert "if (readouts[0]) != true { return true; }" in script
 
 
 @pytest.mark.parametrize(

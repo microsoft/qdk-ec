@@ -130,7 +130,7 @@ from deqagram import (
     PauliProduct,
     PhysicalMeasurementTarget,
 )
-from deq.transpiler.circuit_lowering import (
+from deq.transpiler.circuits.lowering import (
     DecomposedBody as DecomposedBody,
     build_decomposed_body as build_decomposed_body,
     flatten_body as flatten_body,
@@ -138,7 +138,7 @@ from deq.transpiler.circuit_lowering import (
     is_simulation_only as is_simulation_only,
     max_qubit_index as max_qubit_index,
 )
-from deq.transpiler.stim_constants import pauli_product_to_stim
+from deq.transpiler.circuits.metadata import pauli_product_to_stim
 
 
 # ---------------------------------------------------------------------------

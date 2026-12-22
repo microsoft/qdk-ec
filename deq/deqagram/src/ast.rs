@@ -396,16 +396,27 @@ impl fmt::Display for GadgetApplication {
 // ── GADGET-only statements ───────────────────────────────────────────
 
 /// A `READOUT`/`OBSERVABLE_INCLUDE targets... [FLIP]` statement.
+///
+/// Empty targets with `auto == false` spell `READOUT _`, a constant readout;
+/// `auto` spells `READOUT AUTO` and excludes targets and `FLIP`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadoutStatement {
     pub targets: Vec<Spanned<ReadoutTargetItem>>,
     pub flip: bool,
+    pub auto: bool,
 }
 
 impl fmt::Display for ReadoutStatement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "READOUT ")?;
-        write_separated(f, &self.targets, " ")?;
+        if self.auto {
+            return write!(f, "AUTO");
+        }
+        if self.targets.is_empty() {
+            write!(f, "_")?;
+        } else {
+            write_separated(f, &self.targets, " ")?;
+        }
         if self.flip {
             write!(f, " FLIP")?;
         }
@@ -714,20 +725,22 @@ pub struct CodeDefinition {
     pub decorators: Vec<Decorator>,
 }
 
-/// A `GADGET Name { ... }` definition.
+/// A `GADGET Name { ... }` definition with an optional `ACTION { ... }` block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GadgetDefinition {
     pub name: String,
     pub body: Vec<Spanned<GadgetStatement>>,
     pub decorators: Vec<Decorator>,
+    pub action: Option<Vec<Spanned<GadgetStatement>>>,
 }
 
-/// A `COMPOSE Name { ... }` definition.
+/// A `COMPOSE Name { ... }` definition with an optional `ACTION { ... }` block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComposeDefinition {
     pub name: String,
     pub body: Vec<Spanned<ComposeStatement>>,
     pub decorators: Vec<Decorator>,
+    pub action: Option<Vec<Spanned<GadgetStatement>>>,
 }
 
 /// A `PROGRAM Name { ... }` definition.
@@ -1104,6 +1117,7 @@ fn parse_gadget_application(pair: Pair<Rule>) -> Result<GadgetApplication, Parse
 fn parse_readout_statement(pair: Pair<Rule>) -> Result<ReadoutStatement, ParseError> {
     let mut targets = Vec::new();
     let mut flip = false;
+    let mut auto = false;
     for inner in pair.into_inner() {
         match inner.as_rule() {
             Rule::target => {
@@ -1121,10 +1135,12 @@ fn parse_readout_statement(pair: Pair<Rule>) -> Result<ReadoutStatement, ParseEr
                 targets.push(Spanned::new(ReadoutTargetItem::Destabilizer { port, stabilizer }, span));
             }
             Rule::flip_flag => flip = true,
+            Rule::readout_auto => auto = true,
+            Rule::readout_zero => {}
             rule => unreachable!("unexpected readout rule {rule:?}"),
         }
     }
-    Ok(ReadoutStatement { targets, flip })
+    Ok(ReadoutStatement { targets, flip, auto })
 }
 
 fn parse_check_statement(pair: Pair<Rule>) -> Result<CheckStatement, ParseError> {
@@ -1332,8 +1348,8 @@ fn parse_gadget_statement(pair: Pair<Rule>) -> Result<Spanned<GadgetStatement>, 
             let body = inner.map(parse_gadget_statement).collect::<Result<Vec<_>, _>>()?;
             GadgetStatement::Repeat { count, body }
         }
-        Rule::input_port => GadgetStatement::InputPort(parse_port(pair)?),
-        Rule::output_port => GadgetStatement::OutputPort(parse_port(pair)?),
+        Rule::input_port | Rule::action_input_port => GadgetStatement::InputPort(parse_port(pair)?),
+        Rule::output_port | Rule::action_output_port => GadgetStatement::OutputPort(parse_port(pair)?),
         Rule::readout_statement => GadgetStatement::Readout(parse_readout_statement(pair)?),
         Rule::check_statement => GadgetStatement::Check(parse_check_statement(pair)?),
         Rule::error_statement => GadgetStatement::Error(parse_error_statement(pair)?),
@@ -1523,14 +1539,48 @@ fn parse_definition(pair: Pair<Rule>, decorators: Vec<Decorator>) -> Result<Defi
         Rule::gadget_definition => {
             let mut inner = pair.into_inner();
             let name = inner.next().unwrap().as_str().to_string();
-            let body = inner.map(parse_gadget_statement).collect::<Result<Vec<_>, _>>()?;
-            Definition::Gadget(GadgetDefinition { name, body, decorators })
+            let mut body = Vec::new();
+            let mut action = None;
+            for item in inner {
+                if item.as_rule() == Rule::action_block {
+                    action = Some(
+                        item.into_inner()
+                            .map(parse_gadget_statement)
+                            .collect::<Result<_, _>>()?,
+                    );
+                } else {
+                    body.push(parse_gadget_statement(item)?);
+                }
+            }
+            Definition::Gadget(GadgetDefinition {
+                name,
+                body,
+                decorators,
+                action,
+            })
         }
         Rule::compose_definition => {
             let mut inner = pair.into_inner();
             let name = inner.next().unwrap().as_str().to_string();
-            let body = inner.map(parse_compose_statement).collect::<Result<Vec<_>, _>>()?;
-            Definition::Compose(ComposeDefinition { name, body, decorators })
+            let mut body = Vec::new();
+            let mut action = None;
+            for item in inner {
+                if item.as_rule() == Rule::action_block {
+                    action = Some(
+                        item.into_inner()
+                            .map(parse_gadget_statement)
+                            .collect::<Result<_, _>>()?,
+                    );
+                } else {
+                    body.push(parse_compose_statement(item)?);
+                }
+            }
+            Definition::Compose(ComposeDefinition {
+                name,
+                body,
+                decorators,
+                action,
+            })
         }
         Rule::program_definition => {
             let mut inner = pair.into_inner();
@@ -1715,6 +1765,10 @@ impl fmt::Display for GadgetDefinition {
         write_decorators(f, &self.decorators)?;
         writeln!(f, "GADGET {} {{", self.name)?;
         write_gadget_body(f, &self.body, 1)?;
+        if let Some(action) = &self.action {
+            writeln!(f, "}} ACTION {{")?;
+            write_gadget_body(f, action, 1)?;
+        }
         writeln!(f, "}}")
     }
 }
@@ -1724,6 +1778,10 @@ impl fmt::Display for ComposeDefinition {
         write_decorators(f, &self.decorators)?;
         writeln!(f, "COMPOSE {} {{", self.name)?;
         write_compose_body(f, &self.body, 1)?;
+        if let Some(action) = &self.action {
+            writeln!(f, "}} ACTION {{")?;
+            write_gadget_body(f, action, 1)?;
+        }
         writeln!(f, "}}")
     }
 }

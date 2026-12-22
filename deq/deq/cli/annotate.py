@@ -4,12 +4,12 @@ import sys
 
 import arguably
 
-from deq.circuit.parser import render_and_parse_file, parse as parse_deq
+from deq.circuit.parser import parse as parse_deq
+from deq.cli.util import load_deq_files
 from deq.cli.strip_tags import strip_jit_library
 from deq.transpiler.jit_annotate import annotate as _annotate_impl
 from deq.transpiler.jit_library_builder import build_jit_library
 from deq.transpiler.loss import create_loss_model
-from deq.circuit.mako_support import parse_mako_vars
 
 
 @arguably.command
@@ -71,10 +71,9 @@ def annotate(
         for p in plugin:
             register_plugin_file(p)
 
-    mako_vars = parse_mako_vars(mako) if mako else None
-    qfile = render_and_parse_file(
-        deq_file,
-        mako_defs=mako_vars,
+    qfile = load_deq_files(
+        [deq_file],
+        mako=mako,
         skip_mako_warning=skip_mako_warning,
     )
 
