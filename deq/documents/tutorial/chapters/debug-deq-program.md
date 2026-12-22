@@ -338,6 +338,9 @@ sample measurement outcomes from this circuit using `sample`:
 deq sample 03_with_idle.stim --shots 10 --seed 1
 ```
 
+The output looks like this; the exact shots depend on the simulator backend
+and its version:
+
 ```
 0x00
 0x00
@@ -356,6 +359,38 @@ Each line is a hex string encoding one shot's measurement outcomes in BitVector 
 (no errors), but shots 4 and 9 show `0x48` (bits 1 and 4 flipped) and shot 5 shows `0xd0`
 (bits 0, 1, and 2 flipped — a multi-error event). You can copy any of these hex strings
 directly into `interpret`.
+
+`sample` uses the cross-platform QDK Stim simulator by default. It compiles the
+circuit once and reuses the resulting QIR for all shots. To use Stim's faster
+native sampler on a supported platform, install the optional extra with
+`pip install 'deq[stim]'` and select it explicitly:
+
+```sh
+deq sample 03_with_idle.stim --simulator stim --shots 10 --seed 1
+```
+
+QDK 1.32 natively handles every gate in deq's Stim-derived gate registry
+except `MPAD`, `HERALDED_ERASE`, and `HERALDED_PAULI_CHANNEL_1`. DEQ
+lowers those instructions to equivalent measurement or correlated-error
+circuits. Unknown future instructions fail explicitly; the sampler never
+changes backends silently.
+
+QDK shots containing loss have a second hex field, for example `0x80 0x40`.
+The first field contains outcome bits; the second flags lost measurements.
+Here bit 0 is one and bit 1 is lost. A zero in a lost slot is only a placeholder,
+not an observed zero. Loss-free output keeps the single-field format above.
+
+For loss-free circuits, `--b8 samples.b8` writes Stim's compact binary format;
+use a `.gz` suffix for compression. Unlike the hex format above, `b8` packs the
+first measurement into the least-significant bit. It has no loss-mask field,
+so loss-bearing shots are rejected rather than silently losing their flags.
+
+Pass the complete record to `interpret` as `--measurements "0x80 0x40"`, or
+provide the fields separately as `--measurements 0x80 --loss-mask 0x40`.
+Interpretation prints `?`
+for checks and readouts that depend on a lost result. It does not decode or
+perform random imputation; the decoder coordinator owns those policies.
+Similarly, a `SELECT` condition that depends on a lost result cannot pass.
 
 ### Interpreting with `interpret`
 
