@@ -224,6 +224,39 @@ def record_kernel(
     )
 
 
+def _input_centralizer(
+    input_stabilizers: Sequence[SparsePauli], qubits: int
+) -> list[SparsePauli]:
+    return [
+        abs(pauli)
+        for pauli in centralizer_of(
+            PauliGroup(input_stabilizers), range(qubits)
+        ).generators
+        if pauli.weight
+    ]
+
+
+def unspecified_input_parities(
+    flows: Sequence[PauliFlow],
+    input_stabilizers: Sequence[SparsePauli],
+    input_basis: Sequence[SparsePauli],
+    qubits: int,
+) -> list[set[int]]:
+    """Return record parities fixed by input-code centralizer operators.
+
+    Their span contains every parity that reveals unspecified input gauge or
+    ancillary state, together with parities fixed by the declared input basis.
+    Without unspecified degrees of freedom there is nothing to reveal.
+    """
+    centralizer = _input_centralizer(input_stabilizers, qubits)
+    if len(centralizer) <= len(input_basis):  # pytestmut: skip[cmp.boundary] -- an equally large centralizer is spanned by the input basis, whose parities are already fixed rows
+        return []
+    return [
+        set(relation.flow.measurements)
+        for relation in project_flows(flows, centralizer, [], qubits)
+    ]
+
+
 def validate_input_independence(
     flows: Sequence[PauliFlow],
     input_stabilizers: Sequence[SparsePauli],
@@ -240,13 +273,7 @@ def validate_input_independence(
     Projecting onto the declared input basis first would certify only the
     maximally mixed average over unspecified input degrees of freedom.
     """
-    centralizer = [
-        abs(pauli)
-        for pauli in centralizer_of(
-            PauliGroup(input_stabilizers), range(qubits)
-        ).generators
-        if pauli.weight
-    ]
+    centralizer = _input_centralizer(input_stabilizers, qubits)
     if len(centralizer) <= len(input_basis):  # pytestmut: skip[cmp.boundary] -- an equally large centralizer is spanned by the input basis, so the check cannot fail
         return
     relations = project_flows(flows, centralizer, output_basis, qubits)

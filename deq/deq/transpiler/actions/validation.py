@@ -9,12 +9,16 @@ to the declared circuit, not to the physical simulator's generator ordering.
 Explicit PROPAGATE rows are fixed constraints. Their decoded-readout terms
 participate in the joint solve, but remain separate in the runtime matrices.
 READOUT AUTO parities are solved with the output frames. Remaining free
-measurement coefficients are completed without collapsing available randomness,
-then audited against the declared quantum/classical channel.
+measurement coefficients, including those of unpinned output frames, are
+completed without collapsing available randomness or selecting parities fixed
+by unspecified input state, then audited against the declared channel.
+The ACTION itself must not depend on undeclared qubits: they are unspecified,
+not maximally mixed, so it must reset them before use.
 
 Finally compare signed Choi stabilizer groups, retaining declared readouts and
 incoming-frame sign references while tracing out other outcomes. Check input
-gauge independence after corrections in both physical views. This checks joint
+gauge independence after corrections in both physical views, which differ when
+their lowered gates or resolved PRESELECT records differ. This checks joint
 correlations, not just individual output rows. Output code stabilizers must also
 have their declared corrected signs. Noise is omitted from this ideal-channel
 check, not from error analysis.
@@ -63,6 +67,7 @@ from deq.transpiler.actions.flows import (
     project_flows,
     record_kernel,
     relation_sign,
+    unspecified_input_parities,
     validate_input_independence,
 )
 from deq.transpiler.jit_transpiler import PortColumnLayout
@@ -117,7 +122,9 @@ def _action_gadget(
                 "ACTION cannot be combined with VIRTUAL or CONDITIONAL; "
                 "use PROPAGATE constraints to pin explicit frame rows"
             )
-    for statement in flatten_body(action.body):
+    for statement in chain(
+        flatten_body(action.body), flatten_body(action.body, for_simulate=True)
+    ):
         if isinstance(statement, (InputPort, OutputPort)):
             continue
         if not isinstance(statement, Instruction):
@@ -134,13 +141,11 @@ def _action_gadget(
     return action
 
 
-def _selected_flows(
-    gadget: GadgetDefinition,
-    body: DecomposedBody,
-    *,
-    for_simulate: bool = False,
+def _preselect_flows(
+    gadget: GadgetDefinition, *, for_simulate: bool = False
 ) -> list[PauliFlow]:
-    flows = circuit_flows(body, body.qubit_count)
+    """Resolve each PRESELECT against the measurements of one instruction view."""
+    flows = []
     measurements = 0
     for statement in flatten_body(gadget.body, for_simulate=for_simulate):
         if isinstance(statement, Instruction):
@@ -170,6 +175,17 @@ def _selected_flows(
                 )
             )
     return flows
+
+
+def _selected_flows(
+    gadget: GadgetDefinition,
+    body: DecomposedBody,
+    *,
+    for_simulate: bool = False,
+) -> list[PauliFlow]:
+    return circuit_flows(body, body.qubit_count) + _preselect_flows(
+        gadget, for_simulate=for_simulate
+    )
 
 
 def _choi(
@@ -447,8 +463,25 @@ def _synthesize(
     ]
     flows = _selected_flows(gadget, body)
     relations = project_flows(flows, input_basis, output_basis, body.qubit_count)
+    ideal_flows = circuit_flows(ideal_body, ideal_body.qubit_count)
+    try:
+        validate_input_independence(
+            ideal_flows,
+            [],
+            ideal_input,
+            ideal_output,
+            [set() for _ in ideal_output],
+            [{index} for index in range(ideal_body.total_measurements)],
+            ideal_body.qubit_count,
+            ideal_body.total_measurements,
+        )
+    except ValueError as error:
+        raise ValueError(
+            "ACTION depends on the state of undeclared qubits; "
+            "reset them or declare them in INPUT"
+        ) from error
     expected = project_flows(
-        circuit_flows(ideal_body, ideal_body.qubit_count),
+        ideal_flows,
         ideal_input,
         ideal_output,
         ideal_body.qubit_count,
@@ -615,7 +648,7 @@ def _synthesize(
             for value in readout_rows
         ]
 
-    if inferred_readouts:
+    if variable_count:
         freedom = null_space(constraint_matrix)
         variation_rows = []
         for relation in relations:
@@ -630,11 +663,16 @@ def _synthesize(
             [False] * len(free_outputs) + [index == row for index in inferred_readouts]
             for row in range(len(readouts))
         )
+        # Keep parities that may reveal unspecified input state out of completion.
+        unspecified = unspecified_input_parities(
+            flows, input_stabilizers, input_basis, body.qubit_count
+        )
+        variation_rows.extend([False] * variable_count for _ in unspecified)
         variations = binary_matrix(variation_rows, variable_count) @ freedom.T
         masks = binary_matrix(
             [
                 [column in mask for column in range(measurement_count)]
-                for mask in measurement_masks(relations)
+                for mask in measurement_masks(relations) + unspecified
             ],
             measurement_count,
         )
@@ -753,7 +791,9 @@ def _synthesize(
     simulation_body = build_decomposed_body(
         flatten_body(gadget.body, for_simulate=True)
     )
-    if simulation_body.instructions != body.instructions:
+    if simulation_body.instructions != body.instructions or _preselect_flows(
+        gadget, for_simulate=True
+    ) != _preselect_flows(gadget):
         simulation_flows = _selected_flows(gadget, simulation_body, for_simulate=True)
         audit(
             project_flows(
