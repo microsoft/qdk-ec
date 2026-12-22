@@ -415,6 +415,27 @@ class _LibraryScaffold:
     private_gadgets: list[str]
 
 
+def _reject_action_contracts(
+    gadgets: list[GadgetDefinition], composes: list[ComposeDefinition]
+) -> None:
+    """Reject ACTION syntax that the compiler cannot honour yet."""
+    for kind, definitions in (("GADGET", gadgets), ("COMPOSE", composes)):
+        for definition in definitions:
+            if definition.action is not None:
+                raise ValueError(
+                    f"in {kind} {definition.name!r}: ACTION blocks are not supported by the compiler yet"
+                )
+    for gadget in gadgets:
+        if any(
+            isinstance(statement, ReadoutStatement) and statement.auto
+            for statement in flatten_body(list(gadget.body))
+        ):
+            raise ValueError(
+                f"in GADGET {gadget.name!r}: READOUT AUTO requires ACTION inference, "
+                f"which the compiler does not support yet"
+            )
+
+
 def _build_library_scaffold(qfile: DeqFile) -> _LibraryScaffold:
     """Classify definitions, run early validation, assign ids, build ports.
 
@@ -442,6 +463,7 @@ def _build_library_scaffold(qfile: DeqFile) -> _LibraryScaffold:
     for compose in composes:
         warn_unrecognized_decorators(compose)
         validate_metadata(compose.body, context="COMPOSE")
+    _reject_action_contracts(gadgets, composes)
 
     private_gadgets = sorted(
         definition.name for definition in [*gadgets, *composes]

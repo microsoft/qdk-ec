@@ -68,6 +68,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Decoder-performance tutorial chapter and study tools: latency and
   logical-error-rate sweeps, large-program generation, and block-coordinator
   real-time studies. The `benchmark` extra installs their dependencies.
+- DEQ syntax for logical contracts: `GADGET` and `COMPOSE` definitions accept an
+  optional trailing `} ACTION { ... }` block, `READOUT AUTO` requests an inferred
+  readout, and `READOUT _ [FLIP]` declares a constant readout. deqagram parses and
+  round-trips them, the VS Code and Emacs modes highlight them, and noise
+  injection leaves ACTION blocks unchanged. Constant readouts compile; the
+  compiler rejects ACTION blocks and `READOUT AUTO` until it supports them.
 
 ### Changed
 - Monolithic decoding reuses error-model hashes across shots. In a 100-round
@@ -102,6 +108,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking (Rust API):** `StaticSimulatorConfig` and
   `JitStaticSimulatorConfig` gain public fields; set them in struct literals.
   JSON configurations are unaffected.
+- **Breaking (Rust API):** deqagram's `GadgetDefinition` and `ComposeDefinition`
+  gain `action`, and `ReadoutStatement` gains `auto`; set them in struct literals.
+  `ACTION` is reserved in definition bodies.
 - **Breaking (Rust API):** `StaticController::library` is an
   `Arc<bin::Library>`, and `StimSampler::new` panics on an invalid circuit
   instead of the first sample; validate circuits before constructing it.
