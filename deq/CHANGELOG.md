@@ -105,10 +105,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `deq interpret` accepts a loss mask, as a second measurement field or
   `--loss-mask`, and prints `?` for checks and readouts that depend on a lost
   measurement.
-- `deq logical-action` infers each selected GADGET's or COMPOSE's logical channel
-  and prints it as an ACTION block, without changing the compiled frame convention.
-  It reports definitions that already declare ACTION as errors until the compiler
-  supports ACTION blocks.
+- `deq logical-action` preserves validated authored actions or infers copy-paste
+  ACTION circuits for each selected GADGET or COMPOSE, without changing the
+  compiled frame convention.
 
 ### Changed
 - Monolithic decoding reuses error-model hashes across shots. In a 100-round
