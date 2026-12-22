@@ -6,12 +6,17 @@ GADGET Start {
     R 0
     LOSS_ERROR(1) 0  # Deterministic loss for backend-contract inspection.
     OUTPUT FixedZero 0
+} ACTION {
+    OUTPUT FixedZero
 }
 
 GADGET Finish {
     INPUT FixedZero 0
     M 0
     READOUT rec[-1]
+} ACTION {
+    INPUT FixedZero
+    MPAD 0
 }
 
 PROGRAM Run {

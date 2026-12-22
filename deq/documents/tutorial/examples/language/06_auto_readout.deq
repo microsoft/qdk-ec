@@ -1,0 +1,29 @@
+CODE RepetitionCode [[3,1,1]] {
+    LOGICAL X0*X1*X2 Z0
+    STABILIZER Z0*Z1 Z1*Z2
+}
+
+GADGET PreparePlus {
+    R 0 1 2
+    H 0
+    CX 0 1 0 2
+    OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    RX 0
+    OUTPUT RepetitionCode 0
+}
+
+GADGET MeasureInvertedX {
+    INPUT RepetitionCode 0 1 2
+    MX 0 1 2
+    READOUT AUTO
+} ACTION {
+    INPUT RepetitionCode 0
+    MX !0
+}
+
+PROGRAM Simulation {
+    PreparePlus 0
+    MeasureInvertedX 0
+    ASSERT_EQ rec[-1] 1
+}

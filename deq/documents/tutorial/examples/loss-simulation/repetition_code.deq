@@ -39,12 +39,9 @@ fresh = [2 * d - 1 + i for i in range(d)]
 # gates, no SWAP, just a slot rename in the port declaration — the
 # whole replenish costs three instructions per data qubit.
 #
-# A textbook teleportation also applies a classically-controlled Z
-# correction after the X-basis measurement; we omit it because the
-# memory experiment is Z-basis (the logical state lives in the Z
-# computational basis and the Z correction only changes an
-# unobservable global sign). QDK accepts ``CZ rec[-1] q``; this example
-# omits it only because it cannot change the measured result.
+# The identity ACTION makes deq synthesize the measurement-dependent
+# Z corrections in the Pauli frame, so no physical feed-forward gate
+# is needed.
 #
 # When ``q`` is alive at the start of the replenish, the CX transfers
 # the Z-eigenvalue (with any accumulated X-error history) onto ``f``
@@ -66,7 +63,10 @@ GADGET PrepareOne {
     X ${" ".join(str(q) for q in data)}
     X_ERROR(${p}) ${" ".join(str(q) for q in data)}
     OUTPUT Rep ${" ".join(str(q) for q in data)}
-    VIRTUAL LX0  # added so that this is indeed outputing the logical |1> state
+} ACTION {
+    RZ 0
+    X 0
+    OUTPUT Rep 0
 }
 
 GADGET MeasureZ {
@@ -74,6 +74,9 @@ GADGET MeasureZ {
     X_ERROR(${p}) ${" ".join(str(q) for q in data)}
     M ${" ".join(str(q) for q in data)}
     READOUT rec[-${d}]
+} ACTION {
+    INPUT Rep 0
+    MZ 0
 }
 
 GADGET Syndrome {
@@ -101,9 +104,8 @@ GADGET Syndrome {
     # Z-eigenstate to the buddy.  The data state now lives on
     # ``fresh``, so we just declare the OUTPUT port on the
     # ``fresh`` slots — the deq compiler wires those physicals into
-    # the next ``Syndrome``'s INPUT with no extra gates.  The would-be
-    # conditional Z corrections are omitted: see the header comment
-    # for why this is safe in a Z-basis memory experiment.
+    # the next ``Syndrome``'s INPUT with no extra gates. ACTION supplies
+    # the conditional Z corrections in the Pauli frame.
 % for q, f in zip(data, fresh):
     R ${f}
     CX ${q} ${f}
@@ -113,6 +115,9 @@ GADGET Syndrome {
 % endif
 
     OUTPUT Rep ${" ".join(str(q) for q in (fresh if replenish else data))}
+} ACTION {
+    INPUT Rep 0
+    OUTPUT Rep 0
 }
 
 PROGRAM Memory {
