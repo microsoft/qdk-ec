@@ -1,12 +1,23 @@
 """Verify that the DEQ source notice survives source and wheel distribution."""
 
 from email.parser import BytesParser
+import importlib.util
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tarfile
 from zipfile import ZipFile
+
+import pytest
+
+
+def _can_build_wheels() -> bool:
+    """Whether setuptools here builds wheels without an isolated build environment."""
+    return (
+        importlib.util.find_spec("setuptools.command.bdist_wheel") is not None
+        or importlib.util.find_spec("wheel") is not None
+    )
 
 
 def test_source_notice_is_discoverable_in_sdist_and_wheel(tmp_path):
@@ -63,6 +74,8 @@ def test_source_notice_is_discoverable_in_sdist_and_wheel(tmp_path):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(content.read())
 
+    if not _can_build_wheels():
+        pytest.skip("setuptools without bdist_wheel needs the wheel package, which build isolation supplies")
     built = subprocess.run(
         [
             sys.executable,
