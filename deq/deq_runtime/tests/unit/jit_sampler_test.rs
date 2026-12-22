@@ -1387,14 +1387,8 @@ fn dispatcher(position: u64, outputs: &[((u64, u64), u64)]) -> Dispatcher {
     }
 }
 
-/// Dispatch `instruction` once gadgets before `written` are written, and
-/// return whether it was dispatched and the gadgets waiting for gadget `written`.
-fn dispatch_after(
-    dispatcher: &mut Dispatcher,
-    instruction: &jit::JitInstruction,
-    written: u64,
-    failed: bool,
-) -> (bool, Vec<u64>) {
+/// Run `body` with a schedule whose gadgets before `written` are written.
+fn with_schedule<T>(written: u64, failed: bool, body: impl FnOnce(&Schedule) -> T) -> T {
     let library = sampler_library();
     let library = SamplerLibrary::new(&library.gadget_types, &library.port_types).unwrap();
     let ports = PortStore::new();
@@ -1412,24 +1406,57 @@ fn dispatch_after(
         state: &state,
         slots: &slots,
         written: std::sync::atomic::AtomicU64::new(written),
+        awaited: std::sync::atomic::AtomicU64::new(u64::MAX),
         failed: std::sync::atomic::AtomicBool::new(failed),
         error: std::sync::Mutex::new(None),
+        writer: std::thread::current(),
     };
-    let data = instruction.encode_to_vec();
-    let mut batch = Batch {
-        ends: vec![data.len()],
-        data: vec![],
-        headers: vec![],
-        connectors: vec![],
-        remote_readouts: vec![],
-    };
-    batch
-        .headers
-        .push(scan_header(&data, &mut batch.connectors, &mut batch.remote_readouts).unwrap());
-    batch.data = data;
-    let dispatched = rayon::in_place_scope_fifo(|scope| dispatcher.dispatch(&schedule, scope, &batch, 0)).unwrap();
-    let dependents = std::mem::take(&mut schedule.slot(written).state.lock().unwrap().dependents);
-    (dispatched, dependents)
+    body(&schedule)
+}
+
+/// Dispatch `instruction` once gadgets before `written` are written, and
+/// return whether it was dispatched and the gadgets waiting for gadget `written`.
+fn dispatch_after(
+    dispatcher: &mut Dispatcher,
+    instruction: &jit::JitInstruction,
+    written: u64,
+    failed: bool,
+) -> (bool, Vec<u64>) {
+    with_schedule(written, failed, |schedule| {
+        let data = instruction.encode_to_vec();
+        let mut batch = Batch {
+            ends: vec![data.len()],
+            data: vec![],
+            headers: vec![],
+            connectors: vec![],
+            remote_readouts: vec![],
+        };
+        batch
+            .headers
+            .push(scan_header(&data, &mut batch.connectors, &mut batch.remote_readouts).unwrap());
+        batch.data = data;
+        let dispatched = rayon::in_place_scope_fifo(|scope| dispatcher.dispatch(schedule, scope, &batch, 0)).unwrap();
+        let dependents = std::mem::take(&mut schedule.slot(written).state.lock().unwrap().dependents);
+        (dispatched, dependents)
+    })
+}
+
+#[test]
+fn writing_the_awaited_gadget_unparks_the_dispatcher() {
+    with_schedule(0, false, |schedule| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            let waiter = threads.spawn(move || sender.send(schedule.wait_written(2, || {})).unwrap());
+            let dispatcher = waiter.thread().clone();
+            schedule.record_written(1, &dispatcher);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            schedule.record_written(2, &dispatcher);
+            let woken = receiver.recv_timeout(std::time::Duration::from_secs(5));
+            schedule.failed.store(true, std::sync::atomic::Ordering::Release);
+            dispatcher.unpark();
+            assert_eq!(woken, Ok(true), "the dispatcher stayed parked after its gadget was written");
+        });
+    });
 }
 
 #[test]

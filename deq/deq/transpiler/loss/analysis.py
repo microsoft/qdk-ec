@@ -17,7 +17,7 @@ from deqagram import (
     PauliTarget,
     QubitTarget,
 )
-from deq.transpiler.circuit_lowering import build_decomposed_body, flatten_body
+from deq.transpiler.circuits.lowering import build_decomposed_body, flatten_body
 from deq.transpiler.loss.api import (
     LossAnalysisState,
     LossGate,
@@ -31,7 +31,7 @@ from deq.transpiler.loss.loss_graph import (
     PauliInsertion,
     build_loss_event_graph,
 )
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import (
     ANNOTATION_INSTRUCTIONS,
     CORRELATED_ERROR_INSTRUCTIONS,
     CorrelatedErrorChain,

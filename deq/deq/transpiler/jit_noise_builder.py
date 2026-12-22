@@ -19,7 +19,7 @@ tests.
 Two complementary techniques drive the computation:
 
 - **Batched frame propagation**
-  (:func:`~deq.transpiler.fault_propagation.propagate_pauli_mechanisms`)
+  (:func:`~deq.transpiler.circuits.faults.propagate_pauli_mechanisms`)
   pushes many Paulis through the body in one pass, recording which real
   measurements each flips.  Used by :func:`compute_noise_errors` (each
   noise mechanism's footprint) and by
@@ -74,13 +74,13 @@ from deqagram import (
     ReadoutTarget,
     VirtualLogicalStatement,
 )
-from deq.transpiler.circuit_lowering import (
+from deq.transpiler.circuits.lowering import (
     DecomposedBody,
     build_decomposed_body,
     flatten_body,
     max_qubit_index,
 )
-from deq.transpiler.fault_propagation import (
+from deq.transpiler.circuits.faults import (
     ErrorProjectionContext,
     MechanismFlips,
     build_error_projection_context,
@@ -97,7 +97,7 @@ from deq.transpiler.jit_transpiler import (
     resolve_measurement_ref_global,
     select_stabilizer_generators,
 )
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import (
     CorrelatedErrorChain,
     NOISE_INSTRUCTIONS,
     NOISE_INSTRUCTIONS_ALL,
@@ -109,7 +109,7 @@ from deq.transpiler.stim_constants import (
     pauli_terms_to_stim,
     single_pauli_to_stim,
 )
-from deq.transpiler.stim_constants import qubit_indices as _qubit_indices
+from deq.transpiler.circuits.metadata import qubit_indices as _qubit_indices
 
 # ---------------------------------------------------------------------------
 # Helpers

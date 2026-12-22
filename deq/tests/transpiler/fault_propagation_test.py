@@ -8,8 +8,8 @@ import numpy as np
 
 from deqagram import GadgetDefinition, GadgetStatement, Instruction
 from deq.circuit.parser import parse
-from deq.transpiler.circuit_lowering import build_decomposed_body, flatten_body
-from deq.transpiler.fault_propagation import (
+from deq.transpiler.circuits.lowering import build_decomposed_body, flatten_body
+from deq.transpiler.circuits.faults import (
     ErrorProjectionContext,
     MechanismFlips,
     propagate_pauli_mechanisms,
@@ -127,7 +127,7 @@ def test_record_fault_preserves_propagator_qubit_count(measurement):
     from paulimer import FramePropagator
 
     body = build_decomposed_body(_body(f"GADGET G {{ R 0 1 {measurement} CX rec[-1] 1 }}"))
-    with patch("deq.transpiler.fault_propagation.FramePropagator", wraps=FramePropagator) as constructor:
+    with patch("deq.transpiler.circuits.faults.FramePropagator", wraps=FramePropagator) as constructor:
         result = propagate_pauli_mechanisms([], body, [], [stim.PauliString("_Z")], measurement_flips=[0])
     assert constructor.call_args.args[0] == body.qubit_count
     assert result == [MechanismFlips(flipped_real={0}, flipped_output_stabilizers=[], flipped_frame_columns=[0])]

@@ -68,6 +68,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Decoder-performance tutorial chapter and study tools: latency and
   logical-error-rate sweeps, large-program generation, and block-coordinator
   real-time studies. The `benchmark` extra installs their dependencies.
+- DEQ syntax for logical contracts: `GADGET` and `COMPOSE` definitions accept an
+  optional trailing `} ACTION { ... }` block, `READOUT AUTO` requests an inferred
+  readout, and `READOUT _ [FLIP]` declares a constant readout. deqagram parses and
+  round-trips them, the VS Code and Emacs modes highlight them, and noise
+  injection leaves ACTION blocks unchanged. Constant readouts compile; the
+  compiler rejects ACTION blocks and `READOUT AUTO` until it supports them.
 - `deq.misc` holds the MSB-first bit-vector helpers (`pack_bits`, `unpack_bits`,
   `split_bit_vector`, `hex_to_bits`, `parse_bits`, `bits_to_hex`, `bits_to_str`);
   `deq.cli.util` still re-exports the four it previously defined. They reject
@@ -108,6 +114,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking (Rust API):** `StaticSimulatorConfig` and
   `JitStaticSimulatorConfig` gain public fields; set them in struct literals.
   JSON configurations are unaffected.
+- **Breaking (Rust API):** deqagram's `GadgetDefinition` and `ComposeDefinition`
+  gain `action`, and `ReadoutStatement` gains `auto`; set them in struct literals.
+  `ACTION` is reserved in definition bodies.
 - **Breaking (Rust API):** `StaticController::library` is an
   `Arc<bin::Library>`, and `StimSampler::new` panics on an invalid circuit
   instead of the first sample; validate circuits before constructing it.
@@ -127,6 +136,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Rust `python_binding` feature no longer enables PyO3's deprecated
   `extension-module` feature; maturin builds extension modules without it.
   The runtime now builds and tests with `--all-features`.
+- The transpiler's circuit modules moved into `deq.transpiler.circuits`:
+  `stim_constants` is now `circuits.metadata`, `circuit_lowering` is
+  `circuits.lowering`, and `fault_propagation` is `circuits.faults`.
 
 ### Fixed
 - Program Stim export maps `E`/`ELSE_CORRELATED_ERROR` loss targets (`L<q>`)
@@ -155,6 +167,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Strict-timing deliveries wake on time: async waits wake up to 500 µs early
   and yield until the deadline instead of waking at it and arriving late.
 - Simulator initialization and reset failures exit with a nonzero status.
+- `sample_jit`, and with it `--fast-dem` sampling and LER, no longer waits on
+  timer ticks between gadgets:
+  the writer and dispatcher threads now wake each other instead of polling
+  with `park_timeout`, which Windows rounds up to its ~15.6 ms timer
+  resolution. A three-gadget program took ~37 ms per shot on Windows and now
+  takes ~0.6 ms.
 
 ## [0.8.0] - 2026-11-18
 

@@ -430,6 +430,23 @@ def test_annotate_readout_no_inputs_no_flips() -> None:
     assert "#" not in readout_lines[0]
 
 
+def test_annotate_constant_readouts_roundtrip() -> None:
+    qfile = parse("""
+        GADGET G {
+            M 0
+            READOUT _
+            READOUT _ FLIP
+        }
+        """)
+    annotated = annotate(qfile)
+    readout_lines = [line.strip() for line in annotated.splitlines() if "READOUT" in line]
+    assert readout_lines[0] == "READOUT _"
+    assert readout_lines[1].startswith("READOUT _ FLIP")
+    original = build_jit_library(qfile)
+    recompiled = build_jit_library(parse(annotated))
+    assert recompiled.gadget_types[0].base.readout_propagation == original.gadget_types[0].base.readout_propagation
+
+
 def test_annotate_readout_comment_survives_roundtrip() -> None:
     """Propagation comments are stripped by parser — round-trip still works."""
     qfile = parse("""
