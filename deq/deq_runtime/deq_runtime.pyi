@@ -9,6 +9,7 @@ top.
 """
 
 import os
+import types
 from typing import Optional
 
 
@@ -33,6 +34,16 @@ def static_jit_compile_compact(jit_library: bytes) -> bytes:
 
 
 def cli_run(*args: str, **kwargs: str) -> None: ...
+
+
+def builtin_sampler(name: str) -> types.ModuleType:
+    """Return the compile-time-embedded sampler adapter ``name`` as a module.
+
+    For example, ``builtin_sampler("qdk_sampler").lower_for_qdk`` is the
+    lowering the ``"qdk"`` sampler applies before QDK compiles a circuit.
+    Raises :class:`ValueError` for an unknown name.
+    """
+    ...
 
 
 class DecodingHypergraph:
@@ -268,7 +279,9 @@ class Sampler:
 
     * ``"qdk"`` (default) — QDK's loss-aware stabilizer simulator through
       the builtin ``@qdk_sampler`` adapter; needs the ``qdk`` Python
-      package. Accepts ``batch_size``, ``loss_config``, and ``type``.
+      package. Accepts ``batch_size``, ``loss_config``, and
+      ``simulation_type`` (QDK's ``type``). Lowers ``MPAD`` and heralded
+      channels, which QDK 1.32 lacks, without changing measurement indices.
     * ``"stim"`` — Stim's compiled measurement sampler.
     * ``"preselect"`` — Tableau-based Stim sampler with
       retry-from-checkpoint semantics; runs each SELECT block natively.

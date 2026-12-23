@@ -10,8 +10,7 @@ use crate::jit;
 use crate::misc::bit_vector;
 use crate::simulator::DeterministicRng;
 use crate::simulator::common::{
-    CircuitSampler, CommonSimulatorConfig, DelayBatch, QdkSamplerConfig, Sampler, load_circuit,
-    validate_circuit_sampler_selection,
+    CircuitSampler, CommonSimulatorConfig, DelayBatch, Sampler, load_circuit, validate_circuit_sampler_selection,
 };
 #[cfg(feature = "cli")]
 use crate::simulator::common::{DecoderClient, ErrorSet, run_simulation_loop};
@@ -40,15 +39,14 @@ pub struct JitStaticSimulatorConfig {
     /// `circuit_sampler`; unused with `samples_filepath`
     #[serde(default)]
     pub filepath: String,
-    /// the sampler of `filepath`: `"qdk"` (default; QDK's loss-aware
-    /// simulator through the builtin `@qdk_sampler` Python adapter, needing
-    /// the `python` feature and the `qdk` Python package) or `"stim"`
-    /// (needing the `stim` feature)
+    /// the sampler of `filepath`: `{"type": "qdk"}` (default; QDK's
+    /// loss-aware simulator through the builtin `@qdk_sampler` Python adapter,
+    /// needing the `python` feature and the `qdk` Python package), with
+    /// optional `batch_size`, `loss_config`, and `simulation_type`; or
+    /// `{"type": "stim"}` (needing the `stim` feature)
     #[serde(default)]
+    #[cfg_attr(feature = "cli", structdoc(leaf = "JSON object"))]
     pub circuit_sampler: Option<CircuitSampler>,
-    /// options of the QDK circuit sampler: `batch_size`, `loss_config`, and `type`
-    #[serde(default)]
-    pub qdk_sampler_config: Option<QdkSamplerConfig>,
     /// a Stim b8 file written by `deq sample --simulator jit` for this library; when
     /// set, the program and its samples are streamed from disk instead of
     /// sampling the circuit file, and logical errors are judged by the library's assertions
@@ -76,8 +74,7 @@ impl JitStaticSimulatorConfig {
         #[cfg(not(feature = "python"))]
         let python_sampling = false;
         validate_circuit_sampler_selection(
-            self.circuit_sampler,
-            self.qdk_sampler_config.as_ref(),
+            self.circuit_sampler.as_ref(),
             self.samples_filepath.is_none() && !python_sampling,
         )
     }
@@ -163,8 +160,7 @@ impl JitStaticSimulator {
         let (sampler, delay_schedule, embedded_rhai_script) = python_sampling.unwrap_or_else(|| {
             load_circuit(
                 &config.filepath,
-                config.circuit_sampler.unwrap_or_default(),
-                &config.qdk_sampler_config.clone().unwrap_or_default(),
+                &config.circuit_sampler.clone().unwrap_or_default(),
                 seed,
                 &config.common,
             )
@@ -522,24 +518,18 @@ mod tests {
             config[key] = value;
             config
         };
-        assert!(validate(with("circuit_sampler", "stim".into())).is_ok());
-        assert!(validate(with("qdk_sampler_config", serde_json::json!({"batch_size": 8}))).is_ok());
-        let mut stim_with_qdk_options = with("circuit_sampler", "stim".into());
-        stim_with_qdk_options["qdk_sampler_config"] = serde_json::json!({});
-        assert_eq!(
-            validate(stim_with_qdk_options),
-            Err("qdk_sampler_config requires the qdk circuit sampler")
-        );
-        let unsampled = "circuit_sampler and qdk_sampler_config apply only to sampling filepath";
+        assert!(validate(with("circuit_sampler", serde_json::json!({"type": "stim"}))).is_ok());
+        assert!(validate(with("circuit_sampler", serde_json::json!({"type": "qdk", "batch_size": 8}))).is_ok());
+        let unsampled = "circuit_sampler applies only to sampling filepath";
         let replay = serde_json::json!({
-            "samples_filepath": "samples.b8", "circuit_sampler": "qdk", "jit_library_filepath": "unused",
+            "samples_filepath": "samples.b8", "circuit_sampler": {"type": "qdk"}, "jit_library_filepath": "unused",
         });
         assert_eq!(validate(replay), Err(unsampled));
         #[cfg(feature = "python")]
         assert_eq!(
             validate(serde_json::json!({
                 "python_sampler": {"sampler": "@b8_sampler"},
-                "circuit_sampler": "qdk",
+                "circuit_sampler": {"type": "qdk"},
                 "jit_library_filepath": "unused",
             })),
             Err(unsampled)

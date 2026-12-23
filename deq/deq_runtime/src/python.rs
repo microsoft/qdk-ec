@@ -498,7 +498,8 @@ impl PySampler {
     ///     ``"preselect"`` need a build with Stim (see ``HAS_STIM``).
     ///   simulator_config: Optional JSON-string config for the backend. Every
     ///     backend accepts ``preselect_max_attempts`` (int); ``"qdk"`` also
-    ///     accepts ``batch_size``, ``loss_config``, and ``type``.
+    ///     accepts ``batch_size``, ``loss_config``, and ``simulation_type``
+    ///     (forwarded to QDK as ``type``).
     ///   seed: Optional deterministic seed. When None, a random seed is
     ///     drawn from the OS.
     ///   skip_shots: Number of initial shots to consume and discard. Useful

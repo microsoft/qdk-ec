@@ -2,8 +2,7 @@
 use crate::coordinator;
 use crate::simulator::DeterministicRng;
 use crate::simulator::common::{
-    CircuitSampler, CommonSimulatorConfig, DelayBatch, QdkSamplerConfig, Sampler, load_circuit,
-    validate_circuit_sampler_selection,
+    CircuitSampler, CommonSimulatorConfig, DelayBatch, Sampler, load_circuit, validate_circuit_sampler_selection,
 };
 #[cfg(feature = "cli")]
 use crate::simulator::common::{DecoderClient, ErrorSet, run_simulation_loop};
@@ -31,15 +30,14 @@ pub struct StaticSimulatorConfig {
     /// `circuit_sampler`; unused with `samples_filepath`
     #[serde(default)]
     pub filepath: String,
-    /// the sampler of `filepath`: `"qdk"` (default; QDK's loss-aware
-    /// simulator through the builtin `@qdk_sampler` Python adapter, needing
-    /// the `python` feature and the `qdk` Python package) or `"stim"`
-    /// (needing the `stim` feature)
+    /// the sampler of `filepath`: `{"type": "qdk"}` (default; QDK's
+    /// loss-aware simulator through the builtin `@qdk_sampler` Python adapter,
+    /// needing the `python` feature and the `qdk` Python package), with
+    /// optional `batch_size`, `loss_config`, and `simulation_type`; or
+    /// `{"type": "stim"}` (needing the `stim` feature)
     #[serde(default)]
+    #[cfg_attr(feature = "cli", structdoc(leaf = "JSON object"))]
     pub circuit_sampler: Option<CircuitSampler>,
-    /// options of the QDK circuit sampler: `batch_size`, `loss_config`, and `type`
-    #[serde(default)]
-    pub qdk_sampler_config: Option<QdkSamplerConfig>,
     /// Stim `b8` measurements of consecutive shots (a file or FIFO; a `.gz`
     /// name is decompressed), for example from `deq sample --simulator jit --b8`.
     /// When set, the shots are replayed instead of sampled, streaming the
@@ -134,8 +132,7 @@ impl StaticSimulatorConfig {
         #[cfg(not(feature = "python"))]
         let python_sampling = false;
         validate_circuit_sampler_selection(
-            self.circuit_sampler,
-            self.qdk_sampler_config.as_ref(),
+            self.circuit_sampler.as_ref(),
             self.samples_filepath.is_none() && !python_sampling,
         )?;
         if self.latency_series_readouts == 0 {
@@ -231,8 +228,7 @@ impl StaticSimulator {
         let (sampler, delay_schedule, embedded_rhai_script) = python_sampling.unwrap_or_else(|| {
             load_circuit(
                 &config.filepath,
-                config.circuit_sampler.unwrap_or_default(),
-                &config.qdk_sampler_config.clone().unwrap_or_default(),
+                &config.circuit_sampler.clone().unwrap_or_default(),
                 seed,
                 &config.common,
             )

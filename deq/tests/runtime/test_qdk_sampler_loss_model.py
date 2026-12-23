@@ -83,6 +83,17 @@ def test_non_clifford_seed_replay_and_skip_across_refills():
     assert shots[17:] == [skipped.sample() for _ in range(63)]
 
 
+def test_adjacent_run_seeds_draw_distinct_refills():
+    """``deq simulate ler`` seeds successive batches with consecutive seeds;
+    their QDK refills must not reuse each other's seeded shots."""
+
+    def refills(seed):
+        sampler = _SAMPLER.Sampler("H 0\nM 0", {"seed": seed, "batch_size": 64})
+        return ["".join(sampler.sample() for _ in range(64)) for _ in range(4)]
+
+    assert not set(refills(42)) & set(refills(43))
+
+
 def test_non_clifford_branching_with_many_qubits():
     targets = " ".join(str(qubit) for qubit in range(65))
     sampler = _SAMPLER.Sampler(

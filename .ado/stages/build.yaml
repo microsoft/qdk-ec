@@ -300,6 +300,40 @@ stages:
               parameters:
                 platform: ${{ platform }}
 
+            # mwpf's highs-sys runs bindgen, which loads libclang. Like cmake in
+            # _platform_setup_steps.yaml, prefer a preinstalled copy (an existing
+            # LIBCLANG_PATH, the LLVM installer's default directory, or Visual
+            # Studio's bundled Clang); otherwise download LLVM from github.com,
+            # since 1ES agents restrict outbound network to internal feeds and
+            # github.com.
+            - ${{ if and(eq(platform.os, 'windows'), eq(platform.arch, 'aarch64')) }}:
+              - pwsh: |
+                  $ErrorActionPreference = "Stop"
+                  $candidates = @()
+                  if ($env:LIBCLANG_PATH) { $candidates += $env:LIBCLANG_PATH }
+                  $candidates += "C:\Program Files\LLVM\bin"
+                  $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+                  if (Test-Path $vswhere) {
+                    $vsPath = & $vswhere -latest -products * -property installationPath
+                    if ($vsPath) { $candidates += Join-Path $vsPath "VC\Tools\Llvm\ARM64\bin" }
+                  }
+                  $libclangDir = $candidates | Where-Object { Test-Path (Join-Path $_ "libclang.dll") } | Select-Object -First 1
+                  if (-not $libclangDir) {
+                    $tempDir = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+                    $llvmVersion = "20.1.8"
+                    $llvmUrl = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$llvmVersion/LLVM-$llvmVersion-woa64.exe"
+                    $installer = Join-Path $tempDir "LLVM-$llvmVersion-woa64.exe"
+                    $llvmDir = Join-Path $tempDir "llvm"
+                    Write-Host "Downloading LLVM $llvmVersion from $llvmUrl"
+                    Invoke-WebRequest -Uri $llvmUrl -OutFile $installer
+                    Start-Process -FilePath $installer -ArgumentList "/S", "/D=$llvmDir" -Wait -NoNewWindow
+                    $libclangDir = Join-Path $llvmDir "bin"
+                    if (-not (Test-Path (Join-Path $libclangDir "libclang.dll"))) { throw "libclang.dll not found in $libclangDir" }
+                  }
+                  Write-Host "Using libclang from $libclangDir"
+                  Write-Host "##vso[task.setvariable variable=LIBCLANG_PATH]$libclangDir"
+                displayName: Find or install libclang (Windows ARM64)
+
             - bash: |
                 set -euo pipefail
                 mkdir -p target/wheels
@@ -359,7 +393,9 @@ stages:
                 pip install --upgrade pip
                 python -m pip install -r requirements-build.txt
                 if ($LASTEXITCODE -ne 0) { throw "Build tool installation failed" }
-                uv python install 3.11 3.14t 3.15.0b4 3.15.0b4+freethreaded
+                $versions = @('3.11', '3.14t', '3.15.0b4', '3.15.0b4+freethreaded')
+                $pythonRequests = $versions | ForEach-Object { "cpython-$_-windows-$(arch)-none" }
+                uv python install @pythonRequests
                 if ($LASTEXITCODE -ne 0) { throw "Interpreter installation failed" }
                 # Stim's vendored C++ does not build for Windows ARM64, so
                 # only x64 wheels enable the `stim` feature. maturin's
@@ -368,8 +404,8 @@ stages:
                 $hasStim = '$(arch)' -ne 'aarch64'
                 $featureArgs = if ($hasStim) { @('--features', 'python_wheel,stim') } else { @() }
                 $expectedStim = if ($hasStim) { 'True' } else { 'False' }
-                foreach ($version in @('3.11', '3.14t', '3.15.0b4', '3.15.0b4+freethreaded')) {
-                  $interpreter = uv python find --managed-python $version
+                foreach ($version in $versions) {
+                  $interpreter = uv python find --managed-python "cpython-$version-windows-$(arch)-none"
                   if ($LASTEXITCODE -ne 0) { throw "Interpreter lookup failed" }
                   & $interpreter -m venv ".venv-$version"
                   if ($LASTEXITCODE -ne 0) { throw "Virtual environment creation failed" }
@@ -378,7 +414,7 @@ stages:
                   if ($version -eq '3.15.0b4+freethreaded') {
                     $abiDir = 'target/abi-wheels/3.15.0b4'
                   } else {
-                    maturin build --release --strip @featureArgs --manifest-path deq/deq_runtime/Cargo.toml --interpreter $testPython --out $abiDir
+                    maturin build --release --strip --target "$(arch)-pc-windows-msvc" @featureArgs --manifest-path deq/deq_runtime/Cargo.toml --interpreter $testPython --out $abiDir
                     if ($LASTEXITCODE -ne 0) { throw "maturin build failed" }
                     Copy-Item -Path "$abiDir/*.whl" -Destination target/wheels
                   }

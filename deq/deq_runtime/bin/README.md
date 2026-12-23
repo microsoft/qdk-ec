@@ -29,7 +29,7 @@ cargo run --features cli,stim -- server \
     --simulator jit-static \
     --simulator-config '{
         "filepath":"bin/repetition_code.stim",
-        "circuit_sampler":"stim",
+        "circuit_sampler":{"type":"stim"},
         "jit_library_filepath":"bin/repetition_code.deq.jit",
         "shots": 10000,
         "seed": 123

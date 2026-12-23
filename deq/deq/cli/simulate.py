@@ -19,6 +19,7 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import arguably
@@ -118,6 +119,19 @@ def _require_stim(simulator: str, sampler: str | None) -> None:
 
 def _batch_trace_path(directory: str, batch_id: int) -> str:
     return os.path.join(directory, f".simulator-trace-{batch_id}.pb")
+
+
+def _circuit_sampler(
+    sampler: str | None, batch_size: int, loss_config: Mapping[str, object] | None
+) -> dict[str, object]:
+    """The static and jit-static simulators' ``circuit_sampler`` for one batch.
+
+    QDK draws ``batch_size + 1`` shots per refill, as with ``--simulator qdk``,
+    and applies the loss model's QDK configuration.
+    """
+    if sampler == "stim":
+        return {"type": "stim"}
+    return {"type": "qdk", "batch_size": batch_size + 1, "loss_config": loss_config}
 
 
 def _merge_simulator_traces(
@@ -534,6 +548,7 @@ def simulate__ler(
         result = _LerResult()
         next_seed = seed
         collect_trace = simulator_trace_output is not None
+        loss_config = simulation_loss_config.to_json_object()
 
         pbar = tqdm(
             total=errors,
@@ -582,8 +597,12 @@ def simulate__ler(
                     seed=next_seed,
                     debug_dir=debug_dir,
                     simulator=simulator,
-                    circuit_sampler=sampler or "qdk",
-                    loss_config=simulation_loss_config.to_json_object(),
+                    circuit_sampling=(
+                        {"circuit_sampler": _circuit_sampler(sampler, this_batch, loss_config)}
+                        if simulator in ("static", "jit-static")
+                        else None
+                    ),
+                    loss_config=loss_config,
                     simulator_trace_output=batch_trace_output,
                     strict_timing=strict_timing,
                     trace=trace,
@@ -788,12 +807,13 @@ def _run_batch(
     registration_lead_seconds: float | None = None,
     samples_path: str | None = None,
     fast_dem_assertions: str | None = None,
-    circuit_sampler: str = "qdk",
+    circuit_sampling: dict[str, object] | None = None,
 ) -> dict[str, int | float]:
     """Spawn one deq_runtime server process for a batch of shots.
 
-    The static and jit-static simulators sample ``stim_path`` with
-    ``circuit_sampler`` (``"qdk"`` or ``"stim"``); QDK receives ``loss_config``.
+    ``circuit_sampling`` holds simulator configuration entries, such as
+    ``circuit_sampler``, that apply only while the simulator samples
+    ``stim_path``.
     With ``samples_path``, the jit-static simulator streams the program and
     the samples written by ``deq sample --simulator jit`` instead of sampling ``stim_path``.
     With ``fast_dem_assertions``, the batch is first sampled from ``jit_path``
@@ -837,11 +857,8 @@ def _run_batch(
             raise ValueError("streamed samples require the jit-static simulator")
         del simulator_config["filepath"]
         simulator_config["samples_filepath"] = samples_path
-    qdk_options = {"batch_size": batch_size + 1, "loss_config": loss_config}
-    if simulator in ("static", "jit-static") and "filepath" in simulator_config:
-        simulator_config["circuit_sampler"] = circuit_sampler
-        if circuit_sampler == "qdk":
-            simulator_config["qdk_sampler_config"] = qdk_options
+    if circuit_sampling is not None and "filepath" in simulator_config:
+        simulator_config.update(circuit_sampling)
     if simulator == "jit-static":
         simulator_config["jit_library_filepath"] = jit_path
         controller_name = "jit"
@@ -849,7 +866,10 @@ def _run_batch(
         runtime_simulator = simulator
     elif simulator == "qdk":
         simulator_config["sampler"] = "@qdk_sampler"
-        simulator_config["py_config"] = qdk_options
+        simulator_config["py_config"] = {
+            "batch_size": batch_size + 1,
+            "loss_config": loss_config,
+        }
         controller_name = "static"
         controller_config = {"filepath": bin_path}
         runtime_simulator = "python"

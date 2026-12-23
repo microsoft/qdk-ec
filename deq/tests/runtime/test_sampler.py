@@ -399,3 +399,26 @@ def test_multi_target_preselect_enforces_odd_parity(simulator):
             f"multi-target PRESELECT with parity=1 was violated: {bits}"
         )
 
+
+
+@pytest.mark.parametrize(
+    "circuit, bits",
+    [
+        ("MPAD 0 1", [0, 1]),
+        ("R 0\nHERALDED_PAULI_CHANNEL_1(0, 1, 0, 0) 0\nM 0", [1, 1]),
+        ("R 0\nHERALDED_ERASE(0) 0\nM 0", [0, 0]),
+        ("REPEAT 2 {\nX 0\nM 0\n}", [1, 0]),
+    ],
+)
+def test_qdk_backend_lowers_unsupported_instructions_and_counts_repeats(circuit, bits):
+    """The QDK backend lowers MPAD and heralded channels for QDK and counts
+    each REPEAT iteration's measurements."""
+    pytest.importorskip("qdk")
+    for blob in RawSampler(circuit, simulator="qdk", seed=3).sample(2):
+        assert _shot_bits(sim_pb.ShotSample.FromString(blob)) == bits
+
+
+@requires_stim
+def test_stim_backend_counts_repeats():
+    blob = RawSampler("REPEAT 2 {\nX 0\nM 0\n}", simulator="stim", seed=3).sample(1)[0]
+    assert _shot_bits(sim_pb.ShotSample.FromString(blob)) == [1, 0]

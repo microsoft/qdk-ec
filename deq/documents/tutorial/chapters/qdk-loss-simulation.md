@@ -408,8 +408,12 @@ deq's `--simulator python` plug-point.  Four short hops:
    small registry inside
    [python_sampler.rs](../../../deq_runtime/src/simulator/python_sampler.rs). You can
    still point `sampler` at your own `*.py` adapter when you want to. The
-   static and jit-static simulators' default `circuit_sampler: "qdk"` uses the
-   same adapter, forwarding their `qdk_sampler_config` as its `py_config`.
+   static and jit-static simulators' default
+   `"circuit_sampler": {"type": "qdk", ...}` uses the same adapter; its
+   `batch_size` and `loss_config` become the adapter's `py_config`, and its
+   `simulation_type` becomes `type`. Before compiling, the adapter lowers
+   `MPAD` and heralded channels, which QDK 1.32 lacks, onto a scratch qubit
+   without changing measurement indices.
 2. **`qdk_sampler.py`** calls `qdk.stim.compile(src, None)` once to turn
    the Stim source (with `LOSS_ERROR`) into QIR, then batches
    `qdk.simulation.run_qir(shots=N)` (default `batch_size=256`) to
@@ -443,9 +447,10 @@ Three QDK-specific caveats are worth knowing if you're writing your
 own circuits or adapters:
 
 - The `qdk.stim` module is marked **experimental**; its API may shift.
-- deq narrows the simulator seed to QDK's unsigned 32-bit range and passes
-  `seed + batch_index` to successive `run_qir` refills. With the supported QDK
-  version, equal seeds and batching produce the same sampled shots.
+- deq hashes the simulator seed with each refill's index into QDK's unsigned
+  32-bit seed range, so successive `run_qir` refills, and runs with adjacent
+  seeds, draw distinct shots. With the supported QDK version, equal seeds and
+  batching produce the same sampled shots.
 - QDK accepts noisy measurements such as `M(p) <q>`, Pauli-product measurements
   (`MPP`), and record-controlled Paulis such as `CX rec[-1] <q>`.
   A loss-valued control skips the Pauli.

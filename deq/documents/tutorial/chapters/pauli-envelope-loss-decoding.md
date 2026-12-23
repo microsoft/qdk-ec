@@ -941,8 +941,8 @@ decoder configuration with the embedded reference implementation:
 Both commands use the same compiled platform model and deterministic loss
 condition. They do not set the simulator's `--seed`, so treat them as request-
 shape examples rather than paired statistical runs. For reproducible QDK
-sampling, pass `--seed`: deq forwards a 32-bit seed to QDK and uses
-`seed + batch_index` for successive sampler refills. Pin
+sampling, pass `--seed`: deq hashes the seed with each sampler refill's index
+into a 32-bit QDK seed. Pin
 `loss_random_imputation_seed` separately to fix the coordinator's replacement-
 bit stream. The coordinator advances one shared imputation RNG as loss-bearing
 outcomes arrive, so exact replay also requires the same outcome-processing

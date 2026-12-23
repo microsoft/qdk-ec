@@ -107,6 +107,33 @@ fn default_class_name() -> String {
     "Sampler".to_string()
 }
 
+/// Load the compile-time-embedded sampler adapter `name` (without the
+/// leading `@`) as a Python module, reusing it once loaded.
+fn load_builtin_sampler<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+    let (fname, source) = builtin_samplers::lookup(name).ok_or_else(|| {
+        let known = builtin_samplers::names()
+            .iter()
+            .map(|n| format!("@{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        PyValueError::new_err(format!("unknown builtin sampler '@{name}'.  Known builtins: {known}"))
+    })?;
+    get_or_load_module_from_source(py, fname, source)
+}
+
+/// Return the compile-time-embedded sampler adapter `name` (for example
+/// ``"qdk_sampler"``) as a Python module, so Python code can reuse its
+/// helpers, such as ``lower_for_qdk``, without a copy.
+///
+/// # Errors
+/// Returns an error for an unknown name or if the module fails to load.
+#[cfg(feature = "python_binding")]
+#[pyfunction]
+#[pyo3(name = "builtin_sampler")]
+pub fn py_builtin_sampler<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+    load_builtin_sampler(py, name)
+}
+
 /// A sampler that forwards each shot request to a Python ``sample()`` method.
 ///
 /// The Python object is held behind a [`Mutex`] so the sampler can implement
@@ -173,15 +200,7 @@ impl PythonSampler {
 
         let instance = Python::attach(|py| -> PyResult<Py<PyAny>> {
             let module = if let Some(builtin_name) = config.sampler.strip_prefix('@') {
-                let (fname, source) = builtin_samplers::lookup(builtin_name).ok_or_else(|| {
-                    let known = builtin_samplers::names()
-                        .iter()
-                        .map(|n| format!("@{n}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    PyValueError::new_err(format!("unknown builtin sampler '@{builtin_name}'.  Known builtins: {known}"))
-                })?;
-                get_or_load_module_from_source(py, fname, source)?
+                load_builtin_sampler(py, builtin_name)?
             } else {
                 get_or_load_module(py, &config.sampler)?
             };

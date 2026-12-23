@@ -231,7 +231,7 @@ async fn static_simulator_uses_only_standard_rpc_and_stim_measurement_deadlines(
         )
         .unwrap();
         let simulator = StaticSimulator::new(serde_json::json!({
-            "filepath": circuit.path(), "circuit_sampler": "stim", "shots": 2, "errors": 0, "strict_timing": true, "seed": 42,
+            "filepath": circuit.path(), "circuit_sampler": {"type": "stim"}, "shots": 2, "errors": 0, "strict_timing": true, "seed": 42,
         }));
         let (shutdown, receiver) = tokio::sync::oneshot::channel();
         let origin = Instant::now();
@@ -338,7 +338,7 @@ async fn native_static_simulator_derives_timing_from_the_binary_program() {
         )
         .unwrap();
         let simulator = StaticSimulator::new(serde_json::json!({
-            "filepath": circuit.path(), "circuit_sampler": "stim", "shots": 2, "errors": 0, "strict_timing": true, "seed": 42,
+            "filepath": circuit.path(), "circuit_sampler": {"type": "stim"}, "shots": 2, "errors": 0, "strict_timing": true, "seed": 42,
         }));
         let (shutdown, receiver) = tokio::sync::oneshot::channel();
         let origin = Instant::now();
@@ -621,12 +621,14 @@ fn replay_settings_need_samples_and_strict_timing() {
         Err("registration_lead_seconds must be finite and nonnegative")
     );
     assert_eq!(
-        validate(with("circuit_sampler", "stim".into())),
-        Err("circuit_sampler and qdk_sampler_config apply only to sampling filepath")
+        validate(with("circuit_sampler", serde_json::json!({"type": "stim"}))),
+        Err("circuit_sampler applies only to sampling filepath")
     );
-    assert_eq!(
-        validate(serde_json::json!({"filepath": "circuit.stim", "circuit_sampler": "stim", "qdk_sampler_config": {}})),
-        Err("qdk_sampler_config requires the qdk circuit sampler")
+    assert!(
+        serde_json::from_value::<StaticSimulatorConfig>(
+            serde_json::json!({"filepath": "circuit.stim", "circuit_sampler": {"type": "stim", "batch_size": 8}})
+        )
+        .is_err()
     );
     #[cfg(feature = "python")]
     assert_eq!(

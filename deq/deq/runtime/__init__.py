@@ -485,7 +485,8 @@ class Sampler:
             (``deq_runtime.HAS_STIM``).
         simulator_config: Optional JSON string or mapping with backend
             options: ``preselect_max_attempts`` for every backend, plus
-            ``batch_size``, ``loss_config``, and ``type`` for ``"qdk"``.
+            ``batch_size``, ``loss_config``, and ``simulation_type`` (QDK's
+            ``type``) for ``"qdk"``.
         seed: Optional deterministic seed. When omitted, a random seed is
             drawn from the OS.
         skip_shots: Number of initial shots to consume and discard. Useful

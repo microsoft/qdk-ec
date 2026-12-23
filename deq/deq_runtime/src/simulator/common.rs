@@ -507,59 +507,79 @@ pub trait Sampler: Send + Sync {
 }
 
 /// Circuit sampler that draws the static and jit-static simulators' shots
-/// from their Stim-format `filepath`.
+/// from their Stim-format `filepath`, selected by its `type`:
+/// `{"type": "qdk", ...}` with [`QdkSamplerConfig`] options, or
+/// `{"type": "stim"}`.
 #[cfg(feature = "simulator")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[cfg_attr(feature = "cli", derive(StructDoc))]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CircuitSampler {
     /// QDK's loss-aware stabilizer simulator, run by the builtin
-    /// ``@qdk_sampler`` Python adapter and configured by
-    /// ``qdk_sampler_config``. The default; requires the `python` feature
-    /// and the ``qdk`` Python package.
-    #[default]
-    Qdk,
+    /// ``@qdk_sampler`` Python adapter. The default; requires the `python`
+    /// feature and the ``qdk`` Python package.
+    Qdk(QdkSamplerConfig),
     /// Stim's compiled measurement sampler; requires the `stim` feature.
-    Stim,
+    Stim {},
+}
+
+#[cfg(feature = "simulator")]
+impl Default for CircuitSampler {
+    fn default() -> Self {
+        Self::Qdk(QdkSamplerConfig::default())
+    }
 }
 
 /// Options of the QDK circuit sampler, forwarded to the builtin
 /// ``@qdk_sampler`` Python adapter.
 #[cfg(feature = "simulator")]
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "cli", derive(StructDoc))]
 #[serde(deny_unknown_fields)]
 pub struct QdkSamplerConfig {
     /// shots drawn per QDK call, by default 256
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "cli", structdoc(leaf = "positive integer"))]
     pub batch_size: Option<std::num::NonZeroUsize>,
     /// QDK gate-to-loss-policy overrides; unlisted gates keep QDK's defaults
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "cli", structdoc(leaf = "JSON object"))]
     pub loss_config: Option<serde_json::Value>,
-    /// QDK simulator type: ``"clifford"`` (default; stabilizer branching for
-    /// sparse non-Clifford gates) or ``"cpu"`` (full state)
-    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
-    pub simulator_type: Option<String>,
+    /// QDK simulation type, passed to QDK as `type`: ``"clifford"``
+    /// (default; stabilizer branching for sparse non-Clifford gates) or
+    /// ``"cpu"`` (full state)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub simulation_type: Option<String>,
+}
+
+#[cfg(feature = "simulator")]
+impl QdkSamplerConfig {
+    /// The `config` of the ``@qdk_sampler`` adapter, which names the
+    /// simulation type `type`.
+    #[must_use]
+    pub fn adapter_config(&self) -> serde_json::Value {
+        let mut config = serde_json::Map::new();
+        if let Some(batch_size) = self.batch_size {
+            config.insert("batch_size".into(), batch_size.get().into());
+        }
+        if let Some(loss_config) = &self.loss_config {
+            config.insert("loss_config".into(), loss_config.clone());
+        }
+        if let Some(simulation_type) = &self.simulation_type {
+            config.insert("type".into(), simulation_type.as_str().into());
+        }
+        serde_json::Value::Object(config)
+    }
 }
 
 /// Check that a simulator only selects a circuit sampler when it samples its
-/// `filepath`, and only configures QDK when QDK samples it.
+/// `filepath`.
 ///
 /// # Errors
 /// Returns the reason the selection is inconsistent.
 #[cfg(feature = "simulator")]
 pub fn validate_circuit_sampler_selection(
-    circuit_sampler: Option<CircuitSampler>,
-    qdk_sampler_config: Option<&QdkSamplerConfig>,
+    circuit_sampler: Option<&CircuitSampler>,
     samples_circuit: bool,
 ) -> Result<(), &'static str> {
-    if !samples_circuit && (circuit_sampler.is_some() || qdk_sampler_config.is_some()) {
-        return Err("circuit_sampler and qdk_sampler_config apply only to sampling filepath");
-    }
-    if circuit_sampler == Some(CircuitSampler::Stim) && qdk_sampler_config.is_some() {
-        return Err("qdk_sampler_config requires the qdk circuit sampler");
+    if circuit_sampler.is_some() && !samples_circuit {
+        return Err("circuit_sampler applies only to sampling filepath");
     }
     Ok(())
 }
@@ -582,8 +602,7 @@ pub fn validate_circuit_sampler_selection(
 )]
 pub fn sample_circuit_text(
     circuit_text: &std::sync::Arc<String>,
-    circuit_sampler: CircuitSampler,
-    qdk_sampler_config: &QdkSamplerConfig,
+    circuit_sampler: &CircuitSampler,
     seed: u64,
     skip_shots: usize,
     strict_timing: bool,
@@ -597,13 +616,13 @@ pub fn sample_circuit_text(
     };
     let (sampler, measurement_count) = match circuit_sampler {
         #[cfg(feature = "python")]
-        CircuitSampler::Qdk => qdk_circuit_sampler(&sampler_text, qdk_sampler_config, seed, skip_shots),
+        CircuitSampler::Qdk(config) => qdk_circuit_sampler(&sampler_text, config, seed, skip_shots),
         #[cfg(not(feature = "python"))]
-        CircuitSampler::Qdk => Err(QDK_UNAVAILABLE.to_owned()),
+        CircuitSampler::Qdk(_) => Err(QDK_UNAVAILABLE.to_owned()),
         #[cfg(feature = "stim")]
-        CircuitSampler::Stim => Ok(stim_circuit_sampler(sampler_text, seed, skip_shots, strict_timing)),
+        CircuitSampler::Stim {} => Ok(stim_circuit_sampler(sampler_text, seed, skip_shots, strict_timing)),
         #[cfg(not(feature = "stim"))]
-        CircuitSampler::Stim => Err(STIM_UNAVAILABLE.to_owned()),
+        CircuitSampler::Stim {} => Err(STIM_UNAVAILABLE.to_owned()),
     }?;
     let sampler: Box<dyn Sampler> = if preselect_schedule.is_empty() {
         sampler
@@ -629,12 +648,16 @@ fn qdk_circuit_sampler(
     let python_config = PythonSamplerConfig {
         sampler: "@qdk_sampler".into(),
         name: "Sampler".into(),
-        py_config: Some(serde_json::to_value(config).expect("QDK sampler options serialize to JSON")),
+        py_config: Some(config.adapter_config()),
     };
     let sampler_text = crate::simulator::rhai_assert::strip_rhai_scripts(sampler_text);
     let sampler =
         PythonSampler::try_new(&sampler_text, &python_config, seed, skip_shots, measurement_count).map_err(|error| {
-            format!("failed to start the QDK circuit sampler, which needs the `qdk` Python package: {error}")
+            if pyo3::Python::attach(|py| error.is_instance_of::<pyo3::exceptions::PyImportError>(py)) {
+                format!("the QDK circuit sampler needs the `qdk` Python package: {error}")
+            } else {
+                format!("failed to start the QDK circuit sampler: {error}")
+            }
         })?;
     Ok((Box::new(sampler), measurement_count))
 }
@@ -669,8 +692,7 @@ const STIM_UNAVAILABLE: &str = "Stim sampling requires Stim, which this deq_runt
 #[must_use]
 pub fn load_circuit(
     filepath: &str,
-    circuit_sampler: CircuitSampler,
-    qdk_sampler_config: &QdkSamplerConfig,
+    circuit_sampler: &CircuitSampler,
     seed: u64,
     common: &CommonSimulatorConfig,
 ) -> (Box<dyn Sampler>, Vec<DelayBatch>, Option<String>) {
@@ -681,7 +703,6 @@ pub fn load_circuit(
     let (sampler, measurement_count) = sample_circuit_text(
         &circuit_text,
         circuit_sampler,
-        qdk_sampler_config,
         seed,
         common.skip_shots,
         common.strict_timing,
@@ -759,8 +780,7 @@ impl SamplerType {
                     qdk_backend_config(config).map_err(|e| format!("invalid qdk simulator_config: {e}"))?;
                 let (sampler, _) = sample_circuit_text(
                     &circuit_text,
-                    CircuitSampler::Qdk,
-                    &qdk_config,
+                    &CircuitSampler::Qdk(qdk_config),
                     seed,
                     skip_shots,
                     false,
@@ -774,8 +794,7 @@ impl SamplerType {
                     serde_json::from_value(config).map_err(|e| format!("invalid stim simulator_config: {e}"))?;
                 let (sampler, _) = sample_circuit_text(
                     &circuit_text,
-                    CircuitSampler::Stim,
-                    &QdkSamplerConfig::default(),
+                    &CircuitSampler::Stim {},
                     seed,
                     skip_shots,
                     false,
@@ -851,19 +870,32 @@ impl ResamplePreselectSampler {
         }
     }
 
-    fn checks_pass(&self, measurements: &BitVector) -> bool {
-        for check in &self.schedule.checks {
-            let all_in_range = check.targets.iter().all(|t| (t.abs_meas_idx as u64) < measurements.size);
-            if !all_in_range {
-                return false;
-            }
-            let passes = check.is_satisfied(|idx| bit_vector::get_bit(measurements, idx as u64));
-            if !passes {
-                return false;
-            }
-        }
-        true
+    /// Whether every check passes on `sample`.
+    fn checks_pass(&self, sample: &ErrorSet) -> bool {
+        self.schedule.checks.iter().all(|check| check_passes(check, sample))
     }
+}
+
+/// Whether `check` passes on `sample`: every measurement it depends on, after
+/// duplicate references cancel, was measured and not lost, and the XOR of its
+/// (possibly negated) targets is 0.
+#[cfg(feature = "simulator")]
+fn check_passes(check: &crate::simulator::preselect_directives::PreselectCheck, sample: &ErrorSet) -> bool {
+    let mut indices: Vec<u64> = check.targets.iter().map(|target| target.abs_meas_idx as u64).collect();
+    indices.sort_unstable();
+    let mut parity = check.targets.iter().fold(false, |parity, target| parity ^ target.negated);
+    for references in indices.chunk_by(|first, second| first == second) {
+        if references.len().is_multiple_of(2) {
+            continue;
+        }
+        let index = references[0];
+        let lost = sample.loss_mask.as_ref().is_some_and(|mask| bit_vector::get_bit(mask, index));
+        if index >= sample.measurements.size || lost {
+            return false;
+        }
+        parity ^= bit_vector::get_bit(&sample.measurements, index);
+    }
+    !parity
 }
 
 #[cfg(feature = "simulator")]
@@ -871,7 +903,7 @@ impl Sampler for ResamplePreselectSampler {
     fn sample(&self, rng: &mut DeterministicRng) -> ErrorSet {
         for _ in 0..self.max_attempts {
             let sample = self.inner.sample(rng);
-            if self.checks_pass(&sample.measurements) {
+            if self.checks_pass(&sample) {
                 return sample;
             }
             self.filtered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1089,18 +1121,24 @@ mod tests {
     use super::*;
     use rand::{Rng, SeedableRng};
 
-    /// One measurement per shot: whether the simulation's next random number is even.
-    struct CoinSampler;
+    /// One measurement per shot from a coin flip of the simulation's random
+    /// number generator: the flip itself, or, when `lossy`, a zero
+    /// placeholder that the flip marks as lost.
+    struct CoinSampler {
+        lossy: bool,
+    }
 
     impl Sampler for CoinSampler {
         fn sample(&self, rng: &mut DeterministicRng) -> ErrorSet {
+            let heads = [rng.next_u64().is_multiple_of(2)];
+            let one_bit = |bits: &[bool]| BitVector {
+                size: 1,
+                data: bit_vector::pack_bits(bits),
+            };
             ErrorSet {
                 errors: vec![],
-                measurements: BitVector {
-                    size: 1,
-                    data: bit_vector::pack_bits(&[rng.next_u64().is_multiple_of(2)]),
-                },
-                loss_mask: None,
+                measurements: one_bit(if self.lossy { &[false] } else { &heads }),
+                loss_mask: self.lossy.then(|| one_bit(&heads)),
             }
         }
         fn sample_single_error(&self, _index: usize) -> ErrorSet {
@@ -1183,7 +1221,7 @@ mod tests {
             "shots": 6, "errors": 7, "simulator_trace_output": output.path(),
         }))
         .unwrap();
-        let sampler = CoinSampler;
+        let sampler = CoinSampler { lossy: false };
         let mut client = Client { attempts: 0, resets: 0 };
         let (shutdown, receiver) = tokio::sync::oneshot::channel();
         let engine = crate::simulator::rhai_assert::RhaiAssertEngine::from_source(
@@ -1278,7 +1316,7 @@ mod tests {
         );
         run_simulation_loop(
             &config,
-            &CoinSampler,
+            &CoinSampler { lossy: false },
             &mut DeterministicRng::seed_from_u64(3),
             &mut Client,
             shutdown,
@@ -1390,7 +1428,7 @@ mod tests {
         // About half the samples should be rejected.
         let circuit_text = "SELECT {\nH 0\nM 0\nREQUIRE rec[-1]\n}\n";
 
-        let inner = CoinSampler;
+        let inner = CoinSampler { lossy: false };
         let schedule = crate::simulator::preselect_directives::extract_preselect_schedule(circuit_text);
         assert!(!schedule.is_empty(), "schedule should have 1 check");
 
@@ -1464,27 +1502,46 @@ mod tests {
 
     #[test]
     fn circuit_sampler_settings_apply_only_to_sampling_the_circuit_file() {
-        let qdk = QdkSamplerConfig::default();
-        let stim = Some(CircuitSampler::Stim);
-        assert!(validate_circuit_sampler_selection(None, None, false).is_ok());
-        assert!(validate_circuit_sampler_selection(stim, None, true).is_ok());
-        assert!(validate_circuit_sampler_selection(None, Some(&qdk), true).is_ok());
-        assert!(validate_circuit_sampler_selection(Some(CircuitSampler::Qdk), Some(&qdk), true).is_ok());
+        let stim = CircuitSampler::Stim {};
+        assert!(validate_circuit_sampler_selection(None, false).is_ok());
+        assert!(validate_circuit_sampler_selection(None, true).is_ok());
+        assert!(validate_circuit_sampler_selection(Some(&stim), true).is_ok());
         assert_eq!(
-            validate_circuit_sampler_selection(stim, Some(&qdk), true),
-            Err("qdk_sampler_config requires the qdk circuit sampler")
+            validate_circuit_sampler_selection(Some(&stim), false),
+            Err("circuit_sampler applies only to sampling filepath")
         );
-        for (circuit_sampler, qdk_sampler_config) in [(stim, None), (None, Some(&qdk))] {
-            assert_eq!(
-                validate_circuit_sampler_selection(circuit_sampler, qdk_sampler_config, false),
-                Err("circuit_sampler and qdk_sampler_config apply only to sampling filepath")
-            );
+    }
+
+    #[test]
+    fn circuit_samplers_are_tagged_by_type_and_forward_qdk_options() {
+        let parse = |value: serde_json::Value| serde_json::from_value::<CircuitSampler>(value);
+        assert_eq!(parse(serde_json::json!({"type": "stim"})).unwrap(), CircuitSampler::Stim {});
+        assert_eq!(parse(serde_json::json!({"type": "qdk"})).unwrap(), CircuitSampler::default());
+        let qdk = parse(serde_json::json!({
+            "type": "qdk", "batch_size": 8, "loss_config": {"cz": "SKIP"}, "simulation_type": "cpu",
+        }))
+        .unwrap();
+        let CircuitSampler::Qdk(config) = qdk else {
+            panic!("expected the QDK sampler");
+        };
+        assert_eq!(
+            config.adapter_config(),
+            serde_json::json!({"batch_size": 8, "loss_config": {"cz": "SKIP"}, "type": "cpu"})
+        );
+        for invalid in [
+            serde_json::json!({"type": "stim", "batch_size": 8}),
+            serde_json::json!({"type": "qdk", "qdk_typo": 1}),
+            serde_json::json!({"type": "qdk", "batch_size": 0}),
+            serde_json::json!({"type": "tableau"}),
+            serde_json::json!({}),
+        ] {
+            assert!(parse(invalid.clone()).is_err(), "{invalid}");
         }
     }
 
     #[test]
     fn qdk_backend_config_separates_the_preselect_limit_and_rejects_unknown_options() {
-        let options = serde_json::json!({"batch_size": 8, "type": "cpu", "loss_config": {"mz": "Remove"}});
+        let options = serde_json::json!({"batch_size": 8, "simulation_type": "cpu", "loss_config": {"mz": "Remove"}});
         let mut config = options.clone();
         config["preselect_max_attempts"] = 5.into();
         let (qdk_config, preselect_max_attempts) = qdk_backend_config(config).unwrap();
@@ -1508,16 +1565,8 @@ mod tests {
     #[test]
     fn stim_circuit_text_is_resampled_until_preselect_checks_pass() {
         let circuit_text = std::sync::Arc::new("SELECT {\nH 0\nM 0\nREQUIRE rec[-1]\n}\nM 1\n".to_owned());
-        let (sampler, measurement_count) = sample_circuit_text(
-            &circuit_text,
-            CircuitSampler::Stim,
-            &QdkSamplerConfig::default(),
-            7,
-            0,
-            false,
-            1_000_000,
-        )
-        .unwrap();
+        let (sampler, measurement_count) =
+            sample_circuit_text(&circuit_text, &CircuitSampler::Stim {}, 7, 0, false, 1_000_000).unwrap();
         assert_eq!(measurement_count, 2);
         let mut rng = DeterministicRng::seed_from_u64(0);
         for _ in 0..20 {
@@ -1530,15 +1579,7 @@ mod tests {
     #[test]
     fn stim_sampling_without_stim_explains_how_to_enable_it() {
         let circuit_text = std::sync::Arc::new("M 0\n".to_owned());
-        let Err(error) = sample_circuit_text(
-            &circuit_text,
-            CircuitSampler::Stim,
-            &QdkSamplerConfig::default(),
-            0,
-            0,
-            false,
-            1,
-        ) else {
+        let Err(error) = sample_circuit_text(&circuit_text, &CircuitSampler::Stim {}, 0, 0, false, 1) else {
             panic!("Stim sampling must fail without the stim feature");
         };
         assert!(error.contains("--features stim"), "{error}");
@@ -1552,18 +1593,80 @@ mod tests {
     #[test]
     fn qdk_sampling_without_python_explains_how_to_enable_it() {
         let circuit_text = std::sync::Arc::new("M 0\n".to_owned());
-        let Err(error) = sample_circuit_text(
-            &circuit_text,
-            CircuitSampler::Qdk,
-            &QdkSamplerConfig::default(),
-            0,
-            0,
-            false,
-            1,
-        ) else {
+        let Err(error) = sample_circuit_text(&circuit_text, &CircuitSampler::default(), 0, 0, false, 1) else {
             panic!("QDK sampling must fail without the python feature");
         };
         assert!(error.contains("--features python"), "{error}");
+    }
+
+    #[test]
+    fn preselect_checks_reject_lost_measurements_unless_their_references_cancel() {
+        let circuit_text = "SELECT {\nM 0\nREQUIRE rec[-1]\n}\n";
+        let schedule = crate::simulator::preselect_directives::extract_preselect_schedule(circuit_text);
+        let sampler = ResamplePreselectSampler::new(Box::new(CoinSampler { lossy: true }), schedule, 1_000_000);
+        let mut rng = DeterministicRng::seed_from_u64(99);
+        for _ in 0..20 {
+            let loss_mask = sampler.sample(&mut rng).loss_mask.unwrap();
+            assert!(!bit_vector::get_bit(&loss_mask, 0), "a lost REQUIRE target must be resampled");
+        }
+        assert!(sampler.filtered_count() > 0);
+
+        let cancelled = "SELECT {\nM 0\nREQUIRE rec[-1] rec[-1]\n}\n";
+        let schedule = crate::simulator::preselect_directives::extract_preselect_schedule(cancelled);
+        let sampler = ResamplePreselectSampler::new(Box::new(CoinSampler { lossy: true }), schedule, 1);
+        for _ in 0..20 {
+            sampler.sample(&mut rng);
+        }
+        assert_eq!(sampler.filtered_count(), 0);
+
+        let negated = "SELECT {\nM 0\nREQUIRE !rec[-1]\n}\n";
+        let schedule = crate::simulator::preselect_directives::extract_preselect_schedule(negated);
+        let sampler = ResamplePreselectSampler::new(Box::new(CoinSampler { lossy: false }), schedule, 1_000_000);
+        for _ in 0..20 {
+            assert!(bit_vector::get_bit(&sampler.sample(&mut rng).measurements, 0));
+        }
+        assert!(sampler.filtered_count() > 0);
+
+        let cancelled_negations = "SELECT {\nM 0\nREQUIRE !rec[-1] !rec[-1]\n}\n";
+        let schedule = crate::simulator::preselect_directives::extract_preselect_schedule(cancelled_negations);
+        let sampler = ResamplePreselectSampler::new(Box::new(CoinSampler { lossy: false }), schedule, 1);
+        for _ in 0..20 {
+            sampler.sample(&mut rng);
+        }
+        assert_eq!(sampler.filtered_count(), 0);
+    }
+
+    #[cfg(feature = "stim")]
+    #[test]
+    fn stim_circuit_text_with_repeat_blocks_is_counted_and_sampled() {
+        let circuit_text = std::sync::Arc::new("REPEAT 2 {\nX 0\nM 0\n}\n".to_owned());
+        let (sampler, measurement_count) =
+            sample_circuit_text(&circuit_text, &CircuitSampler::Stim {}, 3, 0, false, 1).unwrap();
+        assert_eq!(measurement_count, 2);
+        let measurements = sampler.sample(&mut DeterministicRng::seed_from_u64(0)).measurements;
+        assert_eq!(bit_vector::unpack_bits(&measurements.data, measurements.size), [true, false]);
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), circuit_text.as_str()).unwrap();
+        let common: CommonSimulatorConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        let (_, delay_schedule, _) = load_circuit(file.path().to_str().unwrap(), &CircuitSampler::Stim {}, 3, &common);
+        assert!(delay_schedule.is_empty());
+    }
+
+    /// QDK samples when its Python package is importable; otherwise starting
+    /// the sampler fails with the reason, after counting the measurements.
+    #[cfg(feature = "python")]
+    #[test]
+    fn qdk_circuit_text_with_repeat_blocks_is_counted() {
+        let qdk_installed = pyo3::Python::attach(|py| py.import("qdk").is_ok());
+        let result = qdk_circuit_sampler("REPEAT 2 {\nX 0\nM 0\n}\n", &QdkSamplerConfig::default(), 3, 0);
+        if !qdk_installed {
+            assert!(result.is_err());
+            return;
+        }
+        let (sampler, measurement_count) = result.unwrap();
+        assert_eq!(measurement_count, 2);
+        let measurements = sampler.sample(&mut DeterministicRng::seed_from_u64(0)).measurements;
+        assert_eq!(bit_vector::unpack_bits(&measurements.data, measurements.size), [true, false]);
     }
 
     #[test]
@@ -1618,5 +1721,9 @@ mod tests {
             bit_vector::unpack_bits(&measurements.data, measurements.size),
             [true, false, false]
         );
+        let Err(error) = qdk_circuit_sampler("NOT_A_GATE 0\n", &QdkSamplerConfig::default(), 5, 0) else {
+            panic!("QDK cannot compile an unknown gate");
+        };
+        assert!(error.starts_with("failed to start the QDK circuit sampler"), "{error}");
     }
 }
