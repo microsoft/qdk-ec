@@ -265,7 +265,8 @@ def stop(processes: list[subprocess.Popen]) -> None:
                 process.wait()
 
 
-def measure(case: Path, program: dict, bins: int, window: int) -> None:
+def measure(case: Path, program: dict, bins: int, window: int, coordinator: dict | None = None) -> None:
+    """Decode one shot in real time; ``coordinator`` adds block-coordinator settings."""
     directory = case / "program"
     fifo = case / "samples.fifo"
     fifo.unlink(missing_ok=True)
@@ -291,7 +292,7 @@ def measure(case: Path, program: dict, bins: int, window: int) -> None:
             {"pools": [{"name": "node-1", "cpus": POOL_CPUS, "max_initializations": 2, "idle_spin_us": 1_000_000}]}
         ),
         "--coordinator", "block",
-        "--coordinator-config", json.dumps({"worker_threads": 6, "cpus": COORDINATOR_CPUS}),
+        "--coordinator-config", json.dumps({"worker_threads": 6, "cpus": COORDINATOR_CPUS, **(coordinator or {})}),
         "--controller", "static",
         "--controller-config", json.dumps({"filepath": str(directory / "circuit.deq.bin.gz"), "stream_program": True}),
         "--simulator", "static",
@@ -305,8 +306,9 @@ def measure(case: Path, program: dict, bins: int, window: int) -> None:
     (case / "commands.json").write_text(
         json.dumps({"server": server, "sampler": sampler, "environment": ENVIRONMENT}, indent=2) + "\n"
     )
-    expected_seconds = program["layers"] * 2 * BLOCK_SECONDS
-    log(f"Decoding {program['cnots']} CNOTs, about {expected_seconds / 3600:.1f} h; {per_bin} readouts per bin")
+    expected_seconds = program["layers"] * program.get("blocks_per_layer", 2) * BLOCK_SECONDS
+    operations = f"{program['cnots']} CNOTs" if "cnots" in program else f"{program['merges']} merges"
+    log(f"Decoding {operations}, about {expected_seconds / 3600:.2f} h; {per_bin} readouts per bin")
     environment = {**os.environ, **ENVIRONMENT}
     limit = MEMORY_FRACTION * psutil.virtual_memory().total
     stopped = None

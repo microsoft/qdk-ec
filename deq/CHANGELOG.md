@@ -48,7 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bounded disk-backed store, also on Windows; a readout too far ahead fails
   its shot. `deq simulate timing JIT SAMPLES` decodes exactly a sample file's
   shots, and `deq simulate ler --fast-dem` samples each batch with the
-  fast-DEM sampler. Python samplers may return packed `bytes` shots.
+  fast-DEM sampler (`--fixed-gauge` for programs whose Pauli corrections are
+  left to post-processing). Python samplers may return packed `bytes` shots.
 - Rhai assertion scripts may define `is_logical_error(shot, readouts)`, which
   skips unpacking measurements; `deq simulate ler --fast-dem` emits it. When
   both forms are defined, the three-argument one wins.
@@ -122,6 +123,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Monolithic decoding reuses error-model hashes across shots. In a 100-round
   distance-5 surface-code benchmark, MWPM decoded 1,000 shots ~6× faster.
+- The `block` coordinator keys decoder templates by what a window's hypergraph
+  depends on: check counts, its own error type and placement, and the
+  hyperedges neighbouring error models add, whatever their types. Error models
+  of gadgets outside the window, such as its successors' other predecessors,
+  committed or not, only open a boundary on the checks their errors touch.
+  One period of a random 256-wide merge circuit needs 100 templates instead of
+  17,347.
 - **Breaking:** static programs need non-zero instruction IDs, with gadget IDs
   in program order, and static libraries must be in execution order (gadget,
   check model, error model); recompile `.deq.bin` files.

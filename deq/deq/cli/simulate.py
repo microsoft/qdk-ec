@@ -280,6 +280,10 @@ def simulate__ler(
     #: ``ASSERT_EQ`` values serve as the noiseless reference, so they must be
     #: correct.
     fast_dem: bool = False,
+    #: With ``--fast-dem``, sample every random measurement and logical readout
+    #: as 0 apart from errors (``deq sample --fixed-gauge``), so that assertions
+    #: hold for programs whose Pauli corrections are left to post-processing.
+    fixed_gauge: bool = False,
 ) -> None:
     """
     Run logical error rate simulation from .deq files.
@@ -371,6 +375,8 @@ def simulate__ler(
             "simulators and cannot be combined with --fast-dem"
         )
     _require_stim(simulator, sampler)
+    if fixed_gauge and not fast_dem:
+        raise ValueError("--fixed-gauge requires --fast-dem")
     if trace is not None and (jobs != 1 or batch_size < shots):
         raise ValueError("--trace requires --jobs 1 and --batch-size at least --shots")
     if registration_lead_seconds is not None and (
@@ -609,6 +615,7 @@ def simulate__ler(
                     registration_lead_seconds=registration_lead_seconds,
                     timeout=timeout,
                     fast_dem_assertions=assert_path,
+                    fixed_gauge=fixed_gauge,
                 )
                 futures[fut] = (this_batch, batch_trace_output, batch_id)
                 if next_seed is not None:
@@ -808,6 +815,7 @@ def _run_batch(
     samples_path: str | None = None,
     fast_dem_assertions: str | None = None,
     circuit_sampling: dict[str, object] | None = None,
+    fixed_gauge: bool = False,
 ) -> dict[str, int | float]:
     """Spawn one deq_runtime server process for a batch of shots.
 
@@ -846,7 +854,7 @@ def _run_batch(
 
         descriptor, fast_dem_samples = tempfile.mkstemp(suffix=".b8", dir=os.path.dirname(jit_path))
         os.close(descriptor)
-        deq_runtime.sample_jit(jit_path, fast_dem_samples, seed=seed, shots=batch_size)
+        deq_runtime.sample_jit(jit_path, fast_dem_samples, seed=seed, shots=batch_size, fixed_gauge=fixed_gauge)
         del simulator_config["filepath"]
         simulator_config["python_sampler"] = {"sampler": "@b8_sampler", "py_config": {"path": fast_dem_samples}}
         simulator_config["logical_assert_filepath"] = fast_dem_assertions

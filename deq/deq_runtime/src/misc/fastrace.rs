@@ -919,6 +919,10 @@ pub struct Span;
 #[cfg(not(feature = "cli"))]
 impl Span {
     #[inline]
+    pub fn noop() -> Self {
+        Self
+    }
+    #[inline]
     pub fn root(_name: &'static str, _context: SpanContext) -> Self {
         Self
     }

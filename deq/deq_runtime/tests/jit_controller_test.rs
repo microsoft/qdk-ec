@@ -345,10 +345,11 @@ async fn test_basic_compilation() {
 async fn native_window_decodes_open_jit_frontier_without_future_gadget() {
     use deq_runtime::coordinator::{DynCoordinator, Outcomes, window_coordinator::WindowCoordinator};
     use deq_runtime::decoder::{DynDecoder, MockDecoder};
-    let window = Arc::new(WindowCoordinator::new(
+    let window = WindowCoordinator::new(
         serde_json::json!({"buffer_radius": 0, "lookahead_radius": 0}),
         DynDecoder::Mock(Arc::new(MockDecoder::new())),
-    ));
+    )
+    .into_shared();
     let mut library = basic_jit_library();
     library.gadget_types[0].base.as_mut().unwrap().logical_correction = Some(deq_runtime::util::BitMatrix {
         rows: 2,
@@ -395,10 +396,8 @@ async fn native_window_decodes_open_jit_frontier_without_future_gadget() {
 async fn native_monolithic_decode_wait_is_cancellable() {
     use deq_runtime::coordinator::{DynCoordinator, Outcomes, monolithic_coordinator::MonolithicCoordinator};
     use deq_runtime::decoder::{DynDecoder, MockDecoder};
-    let coordinator = Arc::new(MonolithicCoordinator::new(
-        serde_json::json!({}),
-        DynDecoder::Mock(Arc::new(MockDecoder::new())),
-    ));
+    let coordinator =
+        MonolithicCoordinator::new(serde_json::json!({}), DynDecoder::Mock(Arc::new(MockDecoder::new()))).into_shared();
     let mut library = basic_jit_library();
     library.gadget_types[0].base.as_mut().unwrap().logical_correction = Some(deq_runtime::util::BitMatrix {
         rows: 2,

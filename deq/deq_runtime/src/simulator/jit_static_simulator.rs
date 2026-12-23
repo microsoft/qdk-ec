@@ -785,6 +785,12 @@ mod tests {
         const GADGETS: u64 = 65;
         let library = future_context_library(GADGETS);
         let decoder_config = serde_json::json!({"parallel": workers}).to_string();
+        let coordinator_config = if coordinator_name == "window" {
+            serde_json::json!({"buffer_radius": 128, "lookahead_radius": 0, "persistent_decoder": false})
+        } else {
+            serde_json::json!({"persistent_decoder": false})
+        };
+        let coordinator_config = coordinator_config.to_string();
         let config = ServerConfigs::try_parse_from([
             "server",
             "--decoder",
@@ -794,11 +800,7 @@ mod tests {
             "--coordinator",
             coordinator_name,
             "--coordinator-config",
-            if coordinator_name == "window" {
-                "{\"buffer_radius\":128,\"lookahead_radius\":0,\"persistent_decoder\":false}"
-            } else {
-                "{\"persistent_decoder\":false}"
-            },
+            &coordinator_config,
             "--controller",
             "jit",
         ])
@@ -873,7 +875,7 @@ mod tests {
         .await;
         supplied.expect("occupied graph slots must not prevent publishing future inputs");
         let crate::decoder::DynDecoder::Native(decoder) = decoder else {
-            panic!("expected a pooled decoder");
+            panic!("expected a native decoder");
         };
         assert_eq!(
             *decoder.in_flight().borrow(),
