@@ -99,7 +99,7 @@ from deq.transpiler.loss.transpiler import transpile_inferred_loss_model
 from deq.transpiler.loss.api import LossModel
 from deq.transpiler.loss.model_neutral_atom import NeutralAtomLossModel
 from deq.transpiler.loss.model_none import NoLossModel
-from deq.transpiler.clifford_proxy import analyze_clifford_proxy
+from deq.transpiler.clifford_proxy import analyze_clifford_proxy, validate_magic_action
 from deq.transpiler.actions.validation import automatic_readouts, synthesize_action
 from deq.transpiler.loss.syntax import transpile_declared_loss_model
 
@@ -928,7 +928,9 @@ def _build_jit_gadget_type(
         physical_conditionals=resolved_physical_conditionals,
         logical_physical_entries=logical_physical_entries,
     )
-    if gadget.action is not None:
+    if gadget.action is not None and clifford_proxy is not None:
+        validate_magic_action(gadget)
+    elif gadget.action is not None:
         (
             correction_propagation_pb,
             physical_correction_pb,

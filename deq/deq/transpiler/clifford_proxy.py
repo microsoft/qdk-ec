@@ -33,7 +33,16 @@ from binar import BitMatrix, null_space
 from paulimer import OutcomeCompleteSimulation, SparsePauli
 
 import deq.proto.deq_jit_pb2 as jit_pb
-from deqagram import CodeDefinition, GadgetDefinition, Instruction
+from deqagram import (
+    CodeDefinition,
+    ConditionalStatement,
+    GadgetDefinition,
+    Instruction,
+    OutputPort,
+    PropagateStatement,
+    ReadoutStatement,
+    VirtualLogicalStatement,
+)
 from deq.circuit.metadata import PROXY_ROTATIONS_KEY, PROXY_OUTPUT_KEY, MetadataValue
 from deq.transpiler.circuits.faults import (
     ErrorProjectionContext,
@@ -275,6 +284,31 @@ class CliffordProxyAnalysis:
                 "odd_turn_frame": [*self.output.odd_turn_frame],
             }
         return metadata
+
+
+def validate_magic_action(gadget: GadgetDefinition) -> None:
+    """Check that the ACTION of a gadget with ``@CLIFFORD_PROXY`` rotations declares what its analysis certifies.
+
+    :func:`analyze_clifford_proxy` only accepts an output port that holds ``T|+>`` in the Pauli frame that it
+    returns. That is the channel ``RX 0  T 0``, so no other ACTION can be verified.
+    """
+    assert gadget.action is not None
+    for statement in flatten_body(list(gadget.body)):
+        if isinstance(statement, (ReadoutStatement, VirtualLogicalStatement, ConditionalStatement, PropagateStatement)):
+            raise ValueError(
+                f"GADGET {gadget.name!r} ACTION: {str(statement)!r} cannot be verified with @CLIFFORD_PROXY rotations"
+            )
+    match flatten_body(gadget.action):
+        case [Instruction() as reset, Instruction() as rotation, OutputPort() as port] if (
+            [str(reset), str(rotation)] == [f"{name} {port.qubit_indices[0]}" for name in ("RX", "T")]
+            and len(port.qubit_indices) == 1
+            and [port.code_name] == [physical.code_name for physical in gadget.output_ports]
+        ):
+            return
+    raise ValueError(
+        f"GADGET {gadget.name!r} ACTION: with @CLIFFORD_PROXY rotations, only the preparation of a magic state "
+        f"can be verified: RX 0  T 0  OUTPUT <code> 0"
+    )
 
 
 def analyze_clifford_proxy(gadget: GadgetDefinition, codes: dict[str, CodeDefinition]) -> CliffordProxyAnalysis | None:

@@ -279,7 +279,9 @@ This analysis is exact, so DEQ rejects gadgets that it does not cover:
 - The gadget has no `INPUT` port and no qubit loss. It may have one `OUTPUT` port
   with one logical qubit, which must hold $T|+\rangle$ up to a logical Pauli.
   Later Clifford gadgets then receive the state with its random Pauli frame.
-- A `COMPOSE` that contains the gadget needs `@REPROPAGATE`.
+- The gadget may declare `ACTION { RX 0  T 0  OUTPUT Code 0 }`. This is the only
+  ACTION that DEQ can verify for it, because the analysis certifies exactly this
+  state. A `COMPOSE` that contains the gadget must declare it.
 
 The method follows the
 [extended detector error model](https://arxiv.org/abs/2612.09313).
