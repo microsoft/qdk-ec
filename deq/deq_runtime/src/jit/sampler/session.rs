@@ -3,24 +3,89 @@
 //! [`super::sample_jit_file`] streams a program that is already written. A session instead
 //! samples each gadget as soon as it is applied and returns its measurements, so the next gadget
 //! can depend on them. Only gadget types are compiled, once; the program never exists as a whole.
+//! [`JitSamplerSession::split`] lets several threads sample gadgets that one thread orders.
 
-use super::{
-    GadgetJob, PortStore, ReadoutStore, Result, SamplerLibrary, Scratch, ShotState, StreamedGadget, StreamedInstruction,
-    invalid,
-};
+use super::{GadgetJob, PortStore, ReadoutStore, Result, SamplerLibrary, Scratch, ShotState, StreamedInstruction, invalid};
 use crate::{bin, jit};
 use hashbrown::HashMap;
 
 /// The live state of one shot, on compiled gadget types that every shot shares.
 pub struct JitSamplerSession {
+    shot: LiveShot,
+    order: Order,
+    worker: Worker,
+}
+
+/// The part of a session that several threads can sample from at once.
+pub struct LiveShot {
     library: SamplerLibrary,
-    types_by_name: HashMap<String, u64>,
     ports: PortStore,
     readouts: ReadoutStore,
-    readout_count: u64,
     seed: u64,
+}
+
+/// The place of the next gadget in the program.
+#[derive(Default)]
+struct Order {
+    /// Gadget type and number of readouts.
+    types_by_name: HashMap<String, (u64, u64)>,
+    readout_count: u64,
     position: u64,
+}
+
+/// Appends gadgets to a session's program; see [`JitSamplerSession::split`].
+pub struct Submitter<'a> {
+    shot: &'a LiveShot,
+    order: &'a mut Order,
+}
+
+/// A gadget that has its place in the program but is not sampled yet.
+pub struct Submitted {
+    gtype: u64,
+    position: u64,
+    first_readout: u64,
+    inputs: Inputs,
+    max_attempts: Option<u64>,
+}
+
+/// `(gid, port)` pairs, without an allocation for as many as lattice surgery merges.
+enum Inputs {
+    Few([(u64, u64); 3], usize),
+    Many(Box<[(u64, u64)]>),
+}
+
+impl Inputs {
+    fn new(ports: &[(u64, u64)]) -> Self {
+        let mut few = [(0, 0); 3];
+        if let Some(slots) = few.get_mut(..ports.len()) {
+            slots.copy_from_slice(ports);
+            Self::Few(few, ports.len())
+        } else {
+            Self::Many(ports.into())
+        }
+    }
+
+    fn as_slice(&self) -> &[(u64, u64)] {
+        match self {
+            Self::Few(ports, count) => &ports[..*count],
+            Self::Many(ports) => ports,
+        }
+    }
+}
+
+impl Submitted {
+    /// The id by which later gadgets refer to this gadget's output ports.
+    #[must_use]
+    pub fn gid(&self) -> u64 {
+        self.position + 1
+    }
+}
+
+/// Buffers that a thread reuses across gadgets.
+#[derive(Default)]
+pub struct Worker {
     scratch: Scratch,
+    instruction: StreamedInstruction,
 }
 
 /// One sampled gadget.
@@ -46,29 +111,33 @@ impl JitSamplerSession {
         let library = SamplerLibrary::new(&library.gadget_types, &library.port_types)?;
         let mut types_by_name = HashMap::new();
         for (&gtype, plan) in &library.types {
-            if types_by_name.insert(plan.name.clone(), gtype).is_some() {
+            let entry = (gtype, plan.num_readouts as u64);
+            if types_by_name.insert(plan.name.clone(), entry).is_some() {
                 return invalid(format!("several gadget types are named {}", plan.name));
             }
         }
         Ok(Self {
-            library,
-            types_by_name,
-            ports: PortStore::new(),
-            readouts: ReadoutStore::new(),
-            readout_count: 0,
-            seed,
-            position: 0,
-            scratch: Scratch::default(),
+            shot: LiveShot {
+                library,
+                ports: PortStore::new(),
+                readouts: ReadoutStore::new(),
+                seed,
+            },
+            order: Order {
+                types_by_name,
+                ..Order::default()
+            },
+            worker: Worker::default(),
         })
     }
 
     /// Discard the current shot and start another. Gadget ids start from 1 again.
     pub fn restart(&mut self, seed: u64) {
-        self.ports = PortStore::new();
-        self.readouts.clear(self.readout_count);
-        self.readout_count = 0;
-        self.seed = seed;
-        self.position = 0;
+        self.shot.ports = PortStore::new();
+        self.shot.readouts.clear(self.order.readout_count);
+        self.shot.seed = seed;
+        self.order.readout_count = 0;
+        self.order.position = 0;
     }
 
     /// Sample a gadget on the output ports `inputs`, given as `(gid, port)`.
@@ -79,29 +148,60 @@ impl JitSamplerSession {
     /// # Errors
     /// Returns an error if the gadget is unknown, its inputs do not match, or every attempt fails.
     pub fn apply(&mut self, gadget: &str, inputs: &[(u64, u64)], max_attempts: Option<u64>) -> Result<Applied<'_>> {
-        let Some(&gtype) = self.types_by_name.get(gadget) else {
+        let (mut submitter, shot) = self.shot.with(&mut self.order);
+        let submitted = submitter.submit(gadget, inputs, max_attempts)?;
+        shot.sample(&submitted, &mut self.worker)
+    }
+
+    /// Separate ordering gadgets from sampling them, so that other threads can sample.
+    ///
+    /// One thread submits gadgets in program order. Any thread can sample a submitted gadget once
+    /// [`LiveShot::is_ready`]. The outcomes are those of the same calls to [`Self::apply`],
+    /// whichever thread samples a gadget and in whatever order.
+    pub fn split(&mut self) -> (Submitter<'_>, &LiveShot) {
+        self.shot.with(&mut self.order)
+    }
+}
+
+impl Submitter<'_> {
+    /// Give a gadget its place in the program; the arguments are those of [`JitSamplerSession::apply`].
+    ///
+    /// # Errors
+    /// Returns an error if the gadget is unknown or the program has too many logical readouts.
+    pub fn submit(&mut self, gadget: &str, inputs: &[(u64, u64)], max_attempts: Option<u64>) -> Result<Submitted> {
+        let Some(&(gtype, readouts)) = self.order.types_by_name.get(gadget) else {
             return invalid(format!("no gadget named {gadget}"));
         };
-        let gid = self.position + 1;
-        let connectors = inputs.iter().map(|&(gid, port)| bin::gadget::Connector { gid, port });
-        let instruction = StreamedInstruction {
-            gadget: Some(StreamedGadget {
-                gtype,
-                connectors: connectors.collect(),
-                ..StreamedGadget::default()
-            }),
-            ..StreamedInstruction::default()
+        let submitted = Submitted {
+            gtype,
+            position: self.order.position,
+            first_readout: self.order.readout_count,
+            inputs: Inputs::new(inputs),
+            max_attempts,
         };
-        let job = GadgetJob {
-            bytes: vec![],
-            position: self.position,
-            gid,
-            first_readout: self.readout_count,
-            remote_readouts: vec![],
-        };
-        self.position += 1;
-        self.readout_count += self.library.types[&gtype].num_readouts as u64;
-        self.readouts.reserve(self.readout_count)?;
+        self.order.position += 1;
+        self.order.readout_count += readouts;
+        self.shot.readouts.reserve(self.order.readout_count)?;
+        Ok(submitted)
+    }
+}
+
+impl LiveShot {
+    fn with<'a>(&'a self, order: &'a mut Order) -> (Submitter<'a>, &'a Self) {
+        (Submitter { shot: self, order }, self)
+    }
+
+    /// Whether every gadget that `submitted` takes an input from has been sampled.
+    pub fn is_ready(&self, submitted: &Submitted) -> bool {
+        let mut inputs = submitted.inputs.as_slice().iter();
+        inputs.all(|&input| self.ports.contains(input))
+    }
+
+    /// Sample a gadget that is ready.
+    ///
+    /// # Errors
+    /// Returns an error if the gadget is not ready, its inputs do not match, or every attempt fails.
+    pub fn sample<'a>(&self, submitted: &Submitted, worker: &'a mut Worker) -> Result<Applied<'a>> {
         let shot = ShotState {
             library: &self.library,
             shot_seed: self.seed,
@@ -113,13 +213,28 @@ impl JitSamplerSession {
             losses: std::sync::atomic::AtomicU64::new(0),
             loss_measurements: std::sync::atomic::AtomicU64::new(0),
         };
-        let sampled = shot.sample(&instruction, &job, max_attempts, &mut self.scratch)?;
+        let gid = submitted.gid();
+        let gadget = worker.instruction.gadget.get_or_insert_default();
+        gadget.gtype = submitted.gtype;
+        gadget.connectors.clear();
+        let inputs = submitted.inputs.as_slice().iter();
+        gadget
+            .connectors
+            .extend(inputs.map(|&(gid, port)| bin::gadget::Connector { gid, port }));
+        let job = GadgetJob {
+            bytes: vec![],
+            position: submitted.position,
+            gid,
+            first_readout: submitted.first_readout,
+            remote_readouts: vec![],
+        };
+        let sampled = shot.sample(&worker.instruction, &job, submitted.max_attempts, &mut worker.scratch)?;
         Ok(Applied {
             gid,
             attempts: sampled.attempts,
             measurements: sampled.measurements,
-            words: &self.scratch.words,
-            loss_words: &self.scratch.loss_words,
+            words: &worker.scratch.words,
+            loss_words: &worker.scratch.loss_words,
         })
     }
 }
@@ -169,7 +284,7 @@ impl PyJitSamplerSession {
     }
 
     fn loss_mask(&self) -> std::borrow::Cow<'_, [u8]> {
-        let mut mask = packed_bytes(&self.session.scratch.loss_words, self.width);
+        let mut mask = packed_bytes(&self.session.worker.scratch.loss_words, self.width);
         mask.resize(self.width, 0);
         mask.into()
     }

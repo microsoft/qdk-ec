@@ -271,3 +271,52 @@ fn gadgets_with_a_loss_model_cannot_be_post_selected() {
         .to_string();
     assert!(error.contains("has a loss model"), "{error}");
 }
+
+#[test]
+fn threads_reproduce_the_outcomes_of_a_single_caller() {
+    let library = library(0.3, 0.2);
+    let gadgets = ["Prepare", "Idle", "Idle", "Idle", "Measure"];
+    let mut session = JitSamplerSession::new(&library, 4).unwrap();
+    // Chains whose gadgets alternate, so that consecutive ones can be sampled at the same time.
+    let chains = 30;
+    let mut expected = vec![];
+    let mut previous: Vec<Vec<(u64, u64)>> = vec![vec![]; chains];
+    for gadget in gadgets {
+        for inputs in &mut previous {
+            let applied = session.apply(gadget, inputs, None).unwrap();
+            expected.push(applied.words.to_vec());
+            *inputs = vec![(applied.gid, 0)];
+        }
+    }
+
+    session.restart(4);
+    let (mut submitter, shot) = session.split();
+    let mut previous: Vec<Vec<(u64, u64)>> = vec![vec![]; chains];
+    let mut submitted = vec![];
+    for gadget in gadgets {
+        for inputs in &mut previous {
+            let next = submitter.submit(gadget, inputs, None).unwrap();
+            *inputs = vec![(next.gid(), 0)];
+            submitted.push(next);
+        }
+    }
+    assert!(shot.is_ready(&submitted[0]) && !shot.is_ready(&submitted[chains]));
+    let outcomes: Vec<std::sync::OnceLock<Vec<u64>>> = submitted.iter().map(|_| std::sync::OnceLock::new()).collect();
+    std::thread::scope(|scope| {
+        for thread in 0..3 {
+            let (submitted, outcomes) = (&submitted, &outcomes);
+            scope.spawn(move || {
+                let mut worker = Worker::default();
+                for (index, gadget) in submitted.iter().enumerate().skip(thread).step_by(3) {
+                    while !shot.is_ready(gadget) {
+                        std::thread::yield_now();
+                    }
+                    let words = shot.sample(gadget, &mut worker).unwrap().words.to_vec();
+                    outcomes[index].set(words).unwrap();
+                }
+            });
+        }
+    });
+    let outcomes: Vec<_> = outcomes.into_iter().map(|outcome| outcome.into_inner().unwrap()).collect();
+    assert_eq!(outcomes, expected);
+}

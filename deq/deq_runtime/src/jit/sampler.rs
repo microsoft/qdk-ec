@@ -2367,6 +2367,10 @@ impl PortStore {
         self.shard(key.0).lock().unwrap().remove(&key)
     }
 
+    fn contains(&self, key: (u64, u64)) -> bool {
+        self.shard(key.0).lock().unwrap().contains_key(&key)
+    }
+
     fn insert(&self, key: (u64, u64), state: PortState) {
         self.shard(key.0).lock().unwrap().insert(key, state);
     }
