@@ -257,9 +257,10 @@ stages:
         # deq-runtime is built in its own per-platform job so its expensive
         # wheel matrix (stim C++ + LTO, built without debuginfo) gets its own
         # time budget (120 minutes; 180 on native Windows ARM64) rather than
-        # competing with the binar/paulimer build+test job. Every platform enables the `stim` feature except
-        # Windows ARM64, where `stim-cxx` vendors MSVC x86-only intrinsics
-        # (_umul128 etc); that wheel samples circuits with QDK only.
+        # competing with the binar/paulimer build+test job. Every platform
+        # enables the `stim` feature except Windows ARM64, where `stim-cxx`
+        # vendors MSVC x86-only intrinsics (_umul128 etc); that wheel samples
+        # circuits with QDK only.
         - ${{ if eq(parameters.buildDeqRuntime, true) }}:
           - job: ${{ platform.name }}_deq_runtime
             displayName: Build deq-runtime ${{ platform.name }}
