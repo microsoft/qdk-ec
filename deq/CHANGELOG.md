@@ -106,7 +106,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   measurements.
 - `deq_runtime.JitSamplerSession` samples a program one gadget at a time from compiled
   gadget types, so that each gadget, and post-selected retries, can depend on
-  earlier measurements.
+  earlier measurements. `apply(readouts=...)` assumes noiseless logical readouts,
+  as `ASSERT_EQ` does in a written program, and `readouts()` returns them, to
+  score a decoder that runs live.
 - `ERROR(p)` statements may have no targets.
 - `deq interpret` accepts a loss mask, as a second measurement field or
   `--loss-mask`, and prints `?` for checks and readouts that depend on a lost

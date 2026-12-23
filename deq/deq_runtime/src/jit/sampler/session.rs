@@ -44,8 +44,10 @@ pub struct Submitted {
     gtype: u64,
     position: u64,
     first_readout: u64,
+    readouts: u64,
     inputs: Inputs,
     max_attempts: Option<u64>,
+    assumed_readouts: Vec<Option<bool>>,
 }
 
 /// `(gid, port)` pairs, without an allocation for as many as lattice surgery merges.
@@ -79,6 +81,22 @@ impl Submitted {
     pub fn gid(&self) -> u64 {
         self.position + 1
     }
+
+    /// Fix the logical readouts that are not `None`; see [`JitSamplerSession::apply_assuming`].
+    ///
+    /// # Errors
+    /// Returns an error unless there is one entry for each logical readout of the gadget.
+    pub fn assuming(mut self, readouts: &[Option<bool>]) -> Result<Self> {
+        if readouts.len() as u64 != self.readouts {
+            return invalid(format!(
+                "{} assumed values for a gadget with {} logical readouts",
+                readouts.len(),
+                self.readouts
+            ));
+        }
+        self.assumed_readouts = readouts.to_vec();
+        Ok(self)
+    }
 }
 
 /// Buffers that a thread reuses across gadgets.
@@ -100,6 +118,9 @@ pub struct Applied<'a> {
     /// Which measurements were lost, packed the same way; empty if no gadget type has a loss model.
     /// Lost measurements read 0 in `words`.
     pub loss_words: &'a [u64],
+    /// The logical readouts without any error, assumed or random, packed the same way: what a decoder
+    /// should answer.
+    pub readouts: &'a [u64],
 }
 
 impl JitSamplerSession {
@@ -142,14 +163,34 @@ impl JitSamplerSession {
 
     /// Sample a gadget on the output ports `inputs`, given as `(gid, port)`.
     ///
-    /// Logical readouts are uniformly random, as for a program without `ASSERT_EQ`. With
-    /// `max_attempts`, a gadget without inputs is attempted until all its finished checks pass.
+    /// Logical readouts are uniformly random, as for a program without `ASSERT_EQ`. With `max_attempts`,
+    /// a gadget without inputs is attempted until all its finished checks pass.
     ///
     /// # Errors
     /// Returns an error if the gadget is unknown, its inputs do not match, or every attempt fails.
     pub fn apply(&mut self, gadget: &str, inputs: &[(u64, u64)], max_attempts: Option<u64>) -> Result<Applied<'_>> {
         let (mut submitter, shot) = self.shot.with(&mut self.order);
         let submitted = submitter.submit(gadget, inputs, max_attempts)?;
+        shot.sample(&submitted, &mut self.worker)
+    }
+
+    /// [`Self::apply`] with an assumed value for each logical readout, or `None` for a random one.
+    ///
+    /// This is to a live program what `ASSERT_EQ` is to a written one. The session does not track the
+    /// logical state, so it is the caller who knows which readouts earlier ones determine. As with
+    /// `ASSERT_EQ`, a wrong value yields samples that no physical circuit could produce.
+    ///
+    /// # Errors
+    /// Returns an error like [`Self::apply`], or if `readouts` does not have an entry for every readout.
+    pub fn apply_assuming(
+        &mut self,
+        gadget: &str,
+        inputs: &[(u64, u64)],
+        max_attempts: Option<u64>,
+        readouts: &[Option<bool>],
+    ) -> Result<Applied<'_>> {
+        let (mut submitter, shot) = self.shot.with(&mut self.order);
+        let submitted = submitter.submit(gadget, inputs, max_attempts)?.assuming(readouts)?;
         shot.sample(&submitted, &mut self.worker)
     }
 
@@ -176,8 +217,10 @@ impl Submitter<'_> {
             gtype,
             position: self.order.position,
             first_readout: self.order.readout_count,
+            readouts,
             inputs: Inputs::new(inputs),
             max_attempts,
+            assumed_readouts: vec![],
         };
         self.order.position += 1;
         self.order.readout_count += readouts;
@@ -227,6 +270,7 @@ impl LiveShot {
             gid,
             first_readout: submitted.first_readout,
             remote_readouts: vec![],
+            assumed_readouts: submitted.assumed_readouts.clone(),
         };
         let sampled = shot.sample(&worker.instruction, &job, submitted.max_attempts, &mut worker.scratch)?;
         Ok(Applied {
@@ -235,6 +279,7 @@ impl LiveShot {
             measurements: sampled.measurements,
             words: &worker.scratch.words,
             loss_words: &worker.scratch.loss_words,
+            readouts: &worker.scratch.readout_values,
         })
     }
 }
@@ -246,6 +291,8 @@ pub struct PyJitSamplerSession {
     session: JitSamplerSession,
     /// Bytes of the last applied gadget's packed measurements.
     width: usize,
+    /// Logical readouts of the last applied gadget without errors.
+    readouts: Vec<bool>,
 }
 
 #[cfg(feature = "python_binding")]
@@ -256,7 +303,11 @@ impl PyJitSamplerSession {
     fn py_new(jit_path: std::path::PathBuf, seed: Option<u64>) -> pyo3::PyResult<Self> {
         let library = super::read_library_types(jit_path).map_err(value_error)?;
         JitSamplerSession::new(&library, seed_or_random(seed))
-            .map(|session| Self { session, width: 0 })
+            .map(|session| Self {
+                session,
+                width: 0,
+                readouts: vec![],
+            })
             .map_err(value_error)
     }
 
@@ -264,23 +315,42 @@ impl PyJitSamplerSession {
     fn restart(&mut self, seed: Option<u64>) {
         self.session.restart(seed_or_random(seed));
         self.width = 0;
+        self.readouts.clear();
     }
 
-    #[pyo3(signature = (gadget, inputs = vec![], *, max_attempts = None))]
+    #[pyo3(signature = (gadget, inputs = vec![], *, max_attempts = None, readouts = None))]
     #[allow(clippy::needless_pass_by_value, reason = "extracted from Python")]
     fn apply(
         &mut self,
         gadget: &str,
         inputs: Vec<(u64, u64)>,
         max_attempts: Option<u64>,
+        readouts: Option<Vec<Option<bool>>>,
     ) -> pyo3::PyResult<(u64, std::borrow::Cow<'_, [u8]>, u64)> {
         self.width = 0;
-        let applied = self.session.apply(gadget, &inputs, max_attempts).map_err(value_error)?;
+        self.readouts.clear();
+        let count = self
+            .session
+            .order
+            .types_by_name
+            .get(gadget)
+            .map_or(0, |&(_, readouts)| readouts);
+        let applied = match readouts {
+            Some(readouts) => self.session.apply_assuming(gadget, &inputs, max_attempts, &readouts),
+            None => self.session.apply(gadget, &inputs, max_attempts),
+        }
+        .map_err(value_error)?;
+        self.readouts
+            .extend((0..count as usize).map(|readout| super::linear::bit(applied.readouts, readout) != 0));
         let width = applied.measurements.div_ceil(8);
         let measurements = packed_bytes(applied.words, width);
         let result = (applied.gid, measurements.into(), applied.attempts);
         self.width = width;
         Ok(result)
+    }
+
+    fn readouts(&self) -> Vec<bool> {
+        self.readouts.clone()
     }
 
     fn loss_mask(&self) -> std::borrow::Cow<'_, [u8]> {

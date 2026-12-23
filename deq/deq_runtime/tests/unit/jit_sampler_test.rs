@@ -1217,6 +1217,7 @@ fn process_gadget(
         gid: 1,
         first_readout,
         remote_readouts: vec![],
+        assumed_readouts: vec![],
     };
     let mut scratch = Scratch::default();
     let bits = state.process(&job, &mut scratch)?;

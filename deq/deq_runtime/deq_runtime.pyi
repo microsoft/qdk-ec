@@ -264,7 +264,8 @@ class JitSamplerSession:
     :meth:`apply` samples one gadget of ``jit_path`` immediately, so control flow such as feed-forward
     corrections and repeat-until-success loops can depend on its measurements. The gadget types are
     compiled once and shared by all shots. Errors and native outcomes of ``@CLIFFORD_PROXY`` rotations
-    are those of :func:`sample_jit`; logical readouts are uniformly random, as without ``ASSERT_EQ``.
+    are those of :func:`sample_jit`; logical readouts are uniformly random, as without ``ASSERT_EQ``,
+    unless :meth:`apply` is given values for them.
     """
 
     def __init__(self, jit_path: str | os.PathLike[str], *, seed: Optional[int] = None) -> None: ...
@@ -279,6 +280,7 @@ class JitSamplerSession:
         inputs: list[tuple[int, int]] = ...,
         *,
         max_attempts: Optional[int] = None,
+        readouts: Optional[list[Optional[bool]]] = None,
     ) -> tuple[int, bytes, int]:
         """Sample ``gadget`` on the output ports ``inputs``, given as ``(gadget_id, port)``.
 
@@ -286,7 +288,16 @@ class JitSamplerSession:
         With ``max_attempts``, a gadget without input ports is attempted until its finished checks all
         pass, and ``ValueError`` is raised if none of the attempts succeeds. A gadget with a loss
         model cannot be post-selected.
+
+        ``readouts`` assumes a noiseless value for each logical readout of the gadget, or None for a
+        random one, as ``ASSERT_EQ`` does in a written program. The session does not track the logical
+        state: pass the values that earlier readouts determine. A wrong value yields samples that no
+        physical circuit could produce.
         """
+        ...
+
+    def readouts(self) -> list[bool]:
+        """The logical readouts of the last applied gadget without errors: what a decoder should answer."""
         ...
 
     def loss_mask(self) -> bytes:

@@ -320,3 +320,45 @@ fn threads_reproduce_the_outcomes_of_a_single_caller() {
     let outcomes: Vec<_> = outcomes.into_iter().map(|outcome| outcome.into_inner().unwrap()).collect();
     assert_eq!(outcomes, expected);
 }
+
+#[test]
+fn a_caller_can_assume_readouts_and_the_others_are_random() {
+    // Prepare reads out its unchecked measurement, which an error with probability 0.3 flips.
+    let mut library = library(0.0, 0.0);
+    let prepare = library.gadget_types[0].base.as_mut().unwrap();
+    prepare.readouts = vec![gadget_type::Readout {
+        measurement_indices: vec![0],
+        ..Default::default()
+    }];
+    let error = library.gadget_types[0].errors[0].base.as_mut().unwrap();
+    error.probability = 0.3;
+    error.readout_flips = vec![0];
+    library.gadget_types[0].errors[0].finished_checks.clear();
+    let mut session = JitSamplerSession::new(&library, 1).unwrap();
+    for (assumed, expected_ones) in [(None, 5000), (Some(false), 0), (Some(true), 10_000)] {
+        let (mut ones, mut flips) = (0, 0);
+        for _ in 0..10_000 {
+            let prepared = session.apply_assuming("Prepare", &[], None, &[assumed]).unwrap();
+            ones += prepared.readouts[0];
+            flips += (prepared.words[0] ^ prepared.readouts[0]) & 1;
+        }
+        let tolerance = if assumed.is_none() { 250 } else { 0 };
+        assert!(ones.abs_diff(expected_ones) <= tolerance, "{assumed:?}: {ones}");
+        assert!(flips.abs_diff(3000) < 250, "{assumed:?}: {flips}");
+    }
+    let gid = session.apply("Prepare", &[], None).unwrap().gid;
+    assert!(
+        session
+            .apply_assuming("Measure", &[(gid, 0)], None, &[])
+            .unwrap()
+            .readouts
+            .is_empty()
+    );
+    let error = session.apply_assuming("Prepare", &[], None, &[]).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("0 assumed values for a gadget with 1 logical readouts"),
+        "{error}"
+    );
+}

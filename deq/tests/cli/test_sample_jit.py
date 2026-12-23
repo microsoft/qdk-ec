@@ -659,6 +659,26 @@ def test_jit_samplers_report_which_measurements_were_lost(tmp_path: Path) -> Non
         sample_cli.sample(str(jit_path), simulator="jit", b8=str(tmp_path / "out.b8"), shots=64, seed=3)
 
 
+def test_a_session_measures_what_the_assumed_readouts_say(tmp_path: Path) -> None:
+    source = """CODE Bare [[1,1]] { LOGICAL X0 Z0 }
+    GADGET Prepare { R 0  OUTPUT Bare 0 }
+    GADGET Read { INPUT Bare 0  M 0  READOUT rec[-1] }
+    PROGRAM Main { Prepare 0  Read 0 }"""
+    session = deq_runtime.JitSamplerSession(_compile_inline_loss_program(tmp_path, "bare", source), seed=3)
+    seen = set()
+    for assumed in (None, False, True):
+        for _ in range(64):
+            gadget_id, _, _ = session.apply("Prepare")
+            assert session.readouts() == []
+            _, measurements, _ = session.apply("Read", [(gadget_id, 0)], readouts=[assumed])
+            assert session.readouts() == [measurements == b"\x01"]
+            seen.add((assumed, measurements))
+    assert seen == {(None, b"\x00"), (None, b"\x01"), (False, b"\x00"), (True, b"\x01")}
+    gadget_id, _, _ = session.apply("Prepare")
+    with pytest.raises(ValueError, match="2 assumed values for a gadget with 1 logical readouts"):
+        session.apply("Read", [(gadget_id, 0)], readouts=[None, None])
+
+
 def test_fast_dem_simulate_ler_loss_reweight_beats_ignore(tmp_path: Path) -> None:
     from deq.cli.simulate import simulate__ler
 

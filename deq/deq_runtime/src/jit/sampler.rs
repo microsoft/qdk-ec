@@ -2518,6 +2518,8 @@ struct GadgetJob {
     first_readout: u64,
     /// Global indices of the remote readouts its conditional correction reads.
     remote_readouts: Vec<u64>,
+    /// Values for its first logical readouts that a live session's caller fixed.
+    assumed_readouts: Vec<Option<bool>>,
 }
 
 /// Buffers a worker reuses across gadgets.
@@ -3013,6 +3015,8 @@ impl ShotState<'_> {
                             None => self.readouts.get(other),
                         }
                 })
+            } else if let Some(&Some(assumed)) = job.assumed_readouts.get(readout) {
+                u8::from(assumed)
             } else {
                 coins.flip()
             };
