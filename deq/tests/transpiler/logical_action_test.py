@@ -172,7 +172,13 @@ def test_lattice_surgery_declared_mzz():
     assert library.gadget_types[0].base.name == "MZZ"
 
 
-@pytest.mark.parametrize("filename", ["floquet/floquet.deq"])
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "floquet/floquet.deq",
+        "lattice-surgery/00_lattice_surgery_library.deq",
+    ],
+)
 def test_encoded_actions_and_annotation_roundtrip(filename):
     path = Path(__file__).parents[2] / "documents/tutorial/examples" / filename
     source = render_and_parse_file(path, mako_defs={"p": "0.001"})
@@ -533,9 +539,12 @@ def test_negative_preparation_end_to_end(
     assert "Failed shots:   0" in output
     assert "Shots:          16" in output
 
+
 @pytest.mark.parametrize(
     "filename,program",
     [
+        ("compose-repropagate/02_teleport_action.deq", "Simulation"),
+        ("conditional-correction/01_teleport_action.deq", "TeleportActionMemoryZ"),
         ("floquet/floquet.deq", "ThreeRoundAction"),
         ("floquet/floquet.deq", "SixRoundIdentity"),
         (
@@ -547,6 +556,20 @@ def test_negative_preparation_end_to_end(
         MeasureBlue 0
         ASSERT_EQ rec[-1] 1
         ASSERT_EQ rec[-2] 1
+    """,
+        ),
+        (
+            "lattice-surgery/00_lattice_surgery_library.deq",
+            """
+        PrepareZ 0
+        PrepareZ 1
+        VIRTUAL X0 1
+        ComposeMZZ 0 1
+        MeasureZ 0
+        MeasureZ 1
+        ASSERT_EQ rec[-3] 1
+        ASSERT_EQ rec[-2] 0
+        ASSERT_EQ rec[-1] 1
     """,
         ),
     ],

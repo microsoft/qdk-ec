@@ -138,7 +138,7 @@ the particular implementation.
 an `ACTION`. The outer action must produce the same number of measurement
 results. It does not hide readouts or change `rec[-k]` indexing.
 
-A child may use `READOUT AUTO`
+A child may use [`READOUT AUTO`](language-basics.md#choosing-or-inferring-a-readout)
 to infer its local equation from its own action. That equation is resolved
 before composition. The parent retains it, including earlier frame dependencies,
 rather than treating the child placeholder as a fresh inference request.

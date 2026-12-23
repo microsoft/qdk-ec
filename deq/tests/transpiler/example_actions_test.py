@@ -26,11 +26,6 @@ INFERENCE_LESSONS = {
     "tutorial/examples/lattice-surgery/01_mzz_before_conditional.deq",
     "tutorial/examples/lattice-surgery/02_ls_merge_multi_round.deq",
 }
-# These tutorials still teach @REPROPAGATE; they gain ACTION contracts when it is removed.
-REPROPAGATE_TUTORIALS = {
-    "tutorial/examples/compose-repropagate/02_teleport_repropagate.deq",
-    "tutorial/examples/lattice-surgery/00_lattice_surgery_library.deq",
-}
 
 
 def _examples() -> list[Path]:
@@ -40,8 +35,7 @@ def _examples() -> list[Path]:
             if (
                 path.name.startswith("snippet_")
                 or path.name.endswith((".annotated.deq", ".noisy.deq"))
-                or path.relative_to(DOCUMENTS).as_posix()
-                in INFERENCE_LESSONS | REPROPAGATE_TUTORIALS
+                or path.relative_to(DOCUMENTS).as_posix() in INFERENCE_LESSONS
             ):
                 continue
             if re.search(r"(?m)^GADGET ", path.read_text(encoding="utf-8")):
@@ -173,6 +167,22 @@ def test_private_postselection_example() -> None:
         parse(annotate(document, loss_model=NoLossModel())), loss_model=NoLossModel()
     )
     assert strip_jit_library(library)[0] == strip_jit_library(restored)[0]
+
+
+@pytest.mark.parametrize(
+    "relative,name,readouts",
+    [
+        ("compose-repropagate/02_teleport_action.deq", "Teleport", 1),
+        ("conditional-correction/01_teleport_action.deq", "TeleportAction", 2),
+    ],
+)
+def test_composite_action_tutorials(relative, name, readouts):
+    document = render_and_parse_file(
+        DOCUMENTS / "tutorial/examples" / relative, mako_defs={}
+    )
+    library = build_jit_library(document, loss_model=NoLossModel())
+    gadget = next(g for g in library.gadget_types if g.base.name == name)
+    assert len(gadget.base.readouts) == readouts
 
 
 def test_readme_quick_start_declares_actions() -> None:
