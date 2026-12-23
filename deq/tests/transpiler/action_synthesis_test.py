@@ -1,6 +1,7 @@
 """Synthesis and verification of emitted logical contracts."""
 
 import warnings
+from pathlib import Path
 
 import pytest
 from paulimer import CliffordUnitary, DensePauli, SparsePauli, UnitaryOpcode
@@ -12,7 +13,7 @@ from deqagram import (
     ReadoutStatement,
 )
 
-from deq.circuit.parser import DefinitionIndex, parse
+from deq.circuit.parser import DefinitionIndex, parse, render_and_parse_file
 from deq.transpiler.actions.synthesis import (
     UnsupportedActionSynthesis,
     synthesize_action_circuit,
@@ -130,6 +131,39 @@ def test_candidate_round_trips_into_a_gadget(gate):
             % 2
         )
         assert image == DensePauli.from_sparse(-expected if flip else expected, 1)
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "0000_syndrome",
+        "0005_cx_all",
+        "0035_fold_s_9",
+        "0045_fold_h_9",
+        "0075_permute_0",
+    ],
+)
+def test_beryllium_unitary_action_candidates(filename):
+    path = (
+        Path(__file__).parents[2]
+        / "documents/examples/beryllium_code"
+        / f"{filename}.deq"
+    )
+    document = render_and_parse_file(path, mako_defs={})
+    definition = next(
+        item for item in document.definitions if isinstance(item, GadgetDefinition)
+    )
+    authored_action = definition.action
+    _, _, circuit = _synthesize(document, definition.name)
+    assert definition.action is authored_action
+    assert circuit == authored_action
+    assert circuit is not authored_action
+    parsed = parse("GADGET Candidate {} " + _action_text(circuit)).definitions[0]
+    assert isinstance(parsed, GadgetDefinition)
+    assert parsed.action is not None
+    assert [str(statement) for statement in parsed.action] == [
+        str(statement) for statement in authored_action
+    ]
 
 
 def test_port_names_and_logical_indices_survive_code_changes_and_permutations():

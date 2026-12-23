@@ -107,6 +107,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `deq logical-action` preserves validated authored actions or infers copy-paste
   ACTION circuits for each selected GADGET or COMPOSE, without changing the
   compiled frame convention.
+- Tutorial: an "Inspecting and Inferring Logical Actions" chapter, an ACTION
+  section in the language basics, and ACTION contracts on the tutorial and
+  Beryllium examples. The decoder-performance lattice-surgery gadgets declare
+  ACTION contracts instead of compose-level `CONDITIONAL` corrections, so their
+  frame equations change; regenerate saved samples and compiled templates.
 
 ### Changed
 - Monolithic decoding reuses error-model hashes across shots. In a 100-round
@@ -196,6 +201,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ladder); the decoder library is unchanged.
 - The compiler rejects INPUT or OUTPUT ports with repeated or negative physical
   qubit labels, matching ACTION inference.
+- `CODE` validation rejects a stabilizer or logical operator that repeats a
+  qubit index outside `I` terms, or uses a negative one. Validation multiplied
+  repeated terms while compilation kept only the last, so `LOGICAL X0*Z0 Z0`
+  compiled silently with both logicals equal to `Z0`. An `I` term no longer
+  clears an earlier Pauli on its qubit: `LOGICAL X0*I0 Z0` compiles as `X0`
+  instead of dropping the logical X.
 - Constant readouts are tagged `READOUT _` and `READOUT _ FLIP` instead of
   `READOUT` and `READOUT  FLIP`. Annotation prints a composed constant readout
   as `READOUT _` instead of an unparsable `READOUT`, and propagation comments

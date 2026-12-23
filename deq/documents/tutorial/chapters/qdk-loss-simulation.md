@@ -200,9 +200,9 @@ boolean knob, `replenish`:
   the syndrome.
 - **Loss-aware (`replenish=True`)**: at cycle end, teleport each
   data qubit `q` onto a fresh buddy `f`.  Textbook teleportation is
-  `R f; CX q → f; MX q; CZ rec[-1] f`. The example omits the final
-  correction because it reads out only in Z, where that phase correction
-  cannot change the result. In this case,
+  `R f; CX q → f; MX q; CZ rec[-1] f`. The example's identity ACTION
+  makes deq supply the conditional Z correction in the Pauli frame, so the
+  physical circuit needs no final `CZ` gate. In the Z-basis memory experiment,
   loss becomes a one-cycle random bit-flip the decoder attributes
   to `X_ERROR`, and code distance still achieves sub-threshold
   scaling.
@@ -248,15 +248,18 @@ Two observations:
 
 ### Caveats
 
-The omitted conditional `Z` correction is **safe only for a Z-basis
-memory experiment**.  For an arbitrary logical state (X-basis prep,
-mid-circuit logical rotations, anything where the Pauli frame
-matters), the missing classical-feedforward `CZ rec[-1] q` would
-leave a real phase error. QDK and deq now accept record-controlled Pauli
-gates. If the controlling measurement is loss, QDK skips the gate and deq's
-loss analysis adds the corresponding event-conditioned Pauli generator to the
-target. An arbitrary-state protocol should therefore include the correction;
-this Z-basis-only example omits it solely because it is observationally inert.
+The identity ACTION verifies the ideal logical teleportation, including its
+measurement-dependent Z-frame correction. The plotted experiment, however,
+prepares and measures only in the Z basis. It does not by itself test the
+phase component of the frame or demonstrate protection against arbitrary
+Pauli noise. Add X-basis preparation and readout when testing the phase
+behavior, and choose a code and noise model appropriate to the desired
+protection.
+
+A controller may instead implement a physical record-controlled Pauli, such as
+`CZ rec[-1] q`. If that controlling measurement reports loss, QDK skips the
+gate and deq's loss analysis adds the corresponding event-conditioned Pauli
+generator to the target.
 
 ---
 
@@ -295,9 +298,8 @@ GADGET Syndrome {
     # Z-eigenstate to the buddy.  The data state now lives on
     # ``fresh``, so we just declare the OUTPUT port on the
     # ``fresh`` slots — the deq compiler wires those physicals into
-    # the next ``Syndrome``'s INPUT with no extra gates.  The would-be
-    # conditional Z corrections are omitted: see the header comment
-    # for why this is safe in a Z-basis memory experiment.
+    # the next ``Syndrome``'s INPUT with no extra gates. ACTION supplies
+    # the conditional Z corrections in the Pauli frame.
 % for q, f in zip(data, fresh):
     R ${f}
     CX ${q} ${f}
@@ -307,6 +309,9 @@ GADGET Syndrome {
 % endif
 
     OUTPUT Rep ${" ".join(str(q) for q in (fresh if replenish else data))}
+} ACTION {
+    INPUT Rep 0
+    OUTPUT Rep 0
 }
 ```
 <!-- deq-highlight-end: ../examples/loss-simulation/snippet_syndrome.deq -->
@@ -365,7 +370,10 @@ GADGET PrepareOne {
     X ${" ".join(str(q) for q in data)}
     X_ERROR(${p}) ${" ".join(str(q) for q in data)}
     OUTPUT Rep ${" ".join(str(q) for q in data)}
-    VIRTUAL LX0  # added so that this is indeed outputing the logical |1> state
+} ACTION {
+    RZ 0
+    X 0
+    OUTPUT Rep 0
 }
 ```
 <!-- deq-highlight-end: ../examples/loss-simulation/snippet_prepareone.deq -->

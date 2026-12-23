@@ -30,6 +30,9 @@ GADGET PrepareZ {
     R 0 1 2
     X_ERROR(0.05) 0 1 2
     OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET Syndrome {
@@ -41,6 +44,9 @@ GADGET Syndrome {
     X_ERROR(0.05) 1 3
     M 1 3
     OUTPUT RepetitionCode 0 2 4
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET MeasureZ {
@@ -48,6 +54,9 @@ GADGET MeasureZ {
     X_ERROR(0.05) 0 1 2
     M 0 1 2
     READOUT rec[-3] rec[-2] rec[-1]
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 # d=3 rounds of syndrome extraction
@@ -162,6 +171,9 @@ GADGET PrepareZ {
     R ${" ".join(str(i) for i in range(d))}
     X_ERROR(${p}) ${" ".join(str(i) for i in range(d))}
     OUTPUT RepetitionCode ${" ".join(str(i) for i in range(d))}
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET Syndrome {
@@ -173,6 +185,9 @@ GADGET Syndrome {
     X_ERROR(${p}) ${" ".join(f"{2*i+1}" for i in range(d-1))}
     M ${" ".join(f"{2*i+1}" for i in range(d-1))}
     OUTPUT RepetitionCode ${" ".join(str(2*i) for i in range(d))}
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET MeasureZ {
@@ -180,6 +195,9 @@ GADGET MeasureZ {
     X_ERROR(${p}) ${" ".join(str(i) for i in range(d))}
     M ${" ".join(str(i) for i in range(d))}
     READOUT ${" ".join(f"rec[-{i}]" for i in range(1,d+1))}
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 # d rounds of syndrome extraction for fault tolerance
@@ -228,6 +246,9 @@ GADGET Syndrome {
     X_ERROR(${p}) ${" ".join(f"{2*i+1}" for i in range(d-1))}
     M ${" ".join(f"{2*i+1}" for i in range(d-1))}
     OUTPUT RepetitionCode ${" ".join(str(2*i) for i in range(d))}
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 ```
 <!-- deq-highlight-end: ../examples/mako/snippet_mako_gadget.deq -->
@@ -261,6 +282,9 @@ GADGET PrepareZ {
     R 0 1 2 3 4
     X_ERROR(0.05) 0 1 2 3 4
     OUTPUT RepetitionCode 0 1 2 3 4
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET Syndrome {
@@ -272,6 +296,9 @@ GADGET Syndrome {
     X_ERROR(0.05) 1 3 5 7
     M 1 3 5 7
     OUTPUT RepetitionCode 0 2 4 6 8
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET MeasureZ {
@@ -279,6 +306,9 @@ GADGET MeasureZ {
     X_ERROR(0.05) 0 1 2 3 4
     M 0 1 2 3 4
     READOUT rec[-1] rec[-2] rec[-3] rec[-4] rec[-5]
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 # d rounds of syndrome extraction for fault tolerance
@@ -376,6 +406,9 @@ GADGET Syndrome {
     X_ERROR(0.05) 0 2 4
     <%include file="syndrome_body.stim"/>
     OUTPUT RepetitionCode 0 2 4
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 ```
 <!-- deq-highlight-end: ../examples/mako/03_include.deq -->
@@ -384,7 +417,7 @@ The included file [syndrome_body.stim](../examples/mako/syndrome_body.stim) cont
 just the raw circuit instructions:
 
 ```text
-R 0 1 2
+R 1 3
 CX 0 1 2 3
 CX 2 1 4 3
 M 1 3
