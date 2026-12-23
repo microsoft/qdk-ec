@@ -1,0 +1,7 @@
+# Generated programs, logs, and per-bin JSON data; only the figures are tracked.
+/w*/
+/smoke/
+*.json
+*.jsonl
+*.fifo
+*.log

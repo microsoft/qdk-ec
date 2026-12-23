@@ -477,10 +477,17 @@ def test_host_tuning_reaches_jobs_and_guards_resume(tmp_path, monkeypatch):
     assert [job.get("tuning") for job in jobs] == [None, tuning, None, tuning]
     with pytest.raises(ValueError, match="same host tuning"):
         runner.evaluate(settings, output, resume=True)
-    with pytest.raises(ValueError, match="only to block"):
-        runner.evaluate(
-            runner.Settings(series=["mwpm"]), tmp_path / "window.json", tuning=tuning
-        )
+    before = len(jobs)
+    runner.evaluate(
+        runner.Settings(max_width=1, series=["mwpm", "block"]),
+        tmp_path / "mixed" / "results.json",
+        tuning=tuning,
+    )
+    assert [(job["task"], job.get("tuning")) for job in jobs[before:]] == [
+        ("prepare", None),
+        ("mwpm", None),
+        ("block", tuning),
+    ]
     with pytest.raises(ValueError, match="unknown host tuning"):
         runner.evaluate(settings, tmp_path / "unknown.json", tuning={"threads": 2})
     assert runner.parse_cpus("0-2,5") == {0, 1, 2, 5}
@@ -499,6 +506,7 @@ def test_tuned_block_run_uses_given_placement(tmp_path: Path):
         "coordinator_config": {"worker_threads": 1, "cpus": "inherit", "idle_spin_us": 0},
         "decoder_config": {"pools": [{"name": "tuned", "cpus": "0"}]},
         "environment": {"DEQ_TUNING_MARKER": "1"},
+        "keep_awake": "0",
     }
     job |= {
         "task": "block",
@@ -513,6 +521,7 @@ def test_tuned_block_run_uses_given_placement(tmp_path: Path):
     result = runner.perform_task(job)
     run = Path(result["run_directory"])
     command = json.loads((run / "command.json").read_text())
+    assert "--fixed-gauge" in command, "a ladder without feedforward needs fixed-gauge samples"
     assert json.loads(command[command.index("--coordinator-config") + 1]) == (
         tuning["coordinator_config"]
     )

@@ -37,6 +37,7 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
         request: Request<crate::coordinator::OutcomesBatch>,
     ) -> Result<Response<Self::DecodeBatchStream>, Status> {
         crate::coordinator::decode_each(&self.this, request.into_inner(), |coordinator, outcomes| async move {
+            // The `Arc`-backed inherent decode keeps caller-pool scheduling.
             coordinator.decode(Request::new(outcomes)).await
         })
     }
