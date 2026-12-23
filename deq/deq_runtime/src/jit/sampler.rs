@@ -215,7 +215,7 @@ pub fn sample_jit_file(
 const WINDOW: usize = 1 << 16;
 /// Gadgets that the writer and the dispatcher let accumulate before waking up, because a thread
 /// wake-up costs about as much as sampling a gadget.
-const WAKE_BATCH: u64 = 16;
+const WAKE_BATCH: u64 = 1024;
 /// Gadgets dispatched between handing the ready ones to the workers, as one task.
 const READY_GROUP: usize = 16;
 /// Serialized instructions handed from the reader to the dispatcher at a time.
