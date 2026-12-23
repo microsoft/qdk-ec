@@ -353,8 +353,8 @@ def simulate__ler(
         raise ValueError(f"--sampler must be qdk or stim, got {sampler!r}")
     if sampler is not None and (fast_dem or simulator not in ("static", "jit-static")):
         raise ValueError(
-            "--sampler selects the static or jit-static simulator's circuit sampler "
-            "and cannot be combined with --fast-dem"
+            "--sampler selects the circuit sampler of the static and jit-static "
+            "simulators and cannot be combined with --fast-dem"
         )
     _require_stim(simulator, sampler)
     if trace is not None and (jobs != 1 or batch_size < shots):
