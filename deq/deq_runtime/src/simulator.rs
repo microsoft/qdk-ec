@@ -22,7 +22,8 @@ pub enum SimulatorType {
     Static,
     /// a simulator that uses the JIT controller to execute programs before sampling
     JitStatic,
-    /// a simulator that drives TableauSimulator with retry-from-BEGIN semantics
+    /// a simulator that drives Stim's `TableauSimulator` with retry-from-BEGIN
+    /// semantics; requires the `stim` feature
     Preselect,
     /// a simulator that draws each shot's measurements from a user-supplied
     /// Python sampler (e.g. wrapping ``qdk.stim.run``); loss outcomes
@@ -36,7 +37,7 @@ pub mod common;
 pub mod jit_static_simulator;
 #[cfg(feature = "simulator")]
 pub mod preselect_directives;
-#[cfg(feature = "simulator")]
+#[cfg(feature = "stim")]
 pub mod preselect_simulator;
 #[cfg(feature = "simulator")]
 pub(crate) mod program_timing;
@@ -50,11 +51,11 @@ pub mod rhai_assert;
 pub mod static_simulator;
 #[cfg(feature = "simulator")]
 pub mod stim_delays;
-#[cfg(feature = "simulator")]
+#[cfg(feature = "stim")]
 pub mod tableau_preselect_sampler;
 #[cfg(feature = "simulator")]
 pub use jit_static_simulator::JitStaticSimulator;
-#[cfg(feature = "simulator")]
+#[cfg(feature = "stim")]
 pub use preselect_simulator::PreselectSimulator;
 #[cfg(all(feature = "simulator", feature = "python"))]
 pub use python_simulator::PythonSimulator;
@@ -97,8 +98,13 @@ impl SimulatorType {
             Self::Static => DynSimulator::Static(Box::new(StaticSimulator::new(config))),
             #[cfg(feature = "simulator")]
             Self::JitStatic => DynSimulator::JitStatic(Box::new(JitStaticSimulator::new(config))),
-            #[cfg(feature = "simulator")]
+            #[cfg(feature = "stim")]
             Self::Preselect => DynSimulator::Preselect(Box::new(PreselectSimulator::new(config))),
+            #[cfg(all(feature = "simulator", not(feature = "stim")))]
+            Self::Preselect => {
+                let _ = config;
+                panic!("the preselect simulator requires Stim, which this build lacks; rebuild with `--features stim`")
+            }
             #[cfg(all(feature = "simulator", feature = "python"))]
             Self::Python => DynSimulator::Python(Box::new(PythonSimulator::new(config))),
             #[cfg(not(feature = "simulator"))]
@@ -117,9 +123,13 @@ impl SimulatorType {
             let python_help = help_message::<python_simulator::PythonSimulatorConfig>("PythonSimulatorConfig:");
             #[cfg(not(feature = "python"))]
             let python_help = String::new();
+            #[cfg(feature = "stim")]
+            let preselect_help = help_message::<preselect_simulator::PreselectSimulatorConfig>("PreselectSimulatorConfig:");
+            #[cfg(not(feature = "stim"))]
+            let preselect_help = String::new();
             help_message::<static_simulator::StaticSimulatorConfig>("StaticSimulatorConfig:")
                 + &*help_message::<jit_static_simulator::JitStaticSimulatorConfig>("JitStaticSimulatorConfig:")
-                + &*help_message::<preselect_simulator::PreselectSimulatorConfig>("PreselectSimulatorConfig:")
+                + &*preselect_help
                 + &*python_help
         }
         #[cfg(not(feature = "simulator"))]
@@ -138,7 +148,7 @@ pub enum DynSimulator {
     Static(Box<StaticSimulator>),
     #[cfg(feature = "simulator")]
     JitStatic(Box<JitStaticSimulator>),
-    #[cfg(feature = "simulator")]
+    #[cfg(feature = "stim")]
     Preselect(Box<PreselectSimulator>),
     #[cfg(all(feature = "simulator", feature = "python"))]
     Python(Box<PythonSimulator>),
@@ -162,7 +172,7 @@ impl DynSimulator {
             DynSimulator::Static(simulator) => simulator.start(controller, shutdown_signal).await,
             #[cfg(feature = "simulator")]
             DynSimulator::JitStatic(simulator) => simulator.start(controller, shutdown_signal).await,
-            #[cfg(feature = "simulator")]
+            #[cfg(feature = "stim")]
             DynSimulator::Preselect(simulator) => simulator.start(controller, shutdown_signal).await,
             #[cfg(all(feature = "simulator", feature = "python"))]
             DynSimulator::Python(simulator) => simulator.start(controller, shutdown_signal).await,

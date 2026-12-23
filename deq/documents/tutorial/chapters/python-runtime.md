@@ -670,8 +670,9 @@ messages, one per shot. Each carries:
 - `outcomes: util_pb2.BitVector` — the physical measurement outcomes
   in order, packed into bytes.
 - Optional `loss_mask: util_pb2.BitVector` — one flag per measurement. A set
-  flag marks an unreliable outcome placeholder. Stim-native samplers omit it;
-  loss-aware QDK samplers use the same `ShotSample` representation.
+  flag marks an unreliable outcome placeholder. The default QDK backend sets
+  it on every shot; the Stim backends (`simulator="stim"` or `"preselect"`,
+  in builds with Stim) omit it.
 
 Pass `raw=True` to skip the proto parse and get a `list[bytes]` instead —
 useful for storage or transport. These are serialized `ShotSample` messages,

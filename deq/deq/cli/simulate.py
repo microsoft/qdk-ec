@@ -97,6 +97,25 @@ def _configure_loss_imputation(
     return json.dumps(config, sort_keys=True, separators=(",", ":"))
 
 
+def _require_stim(simulator: str, sampler: str | None) -> None:
+    """Reject Stim sampling up front when ``deq_runtime`` was built without Stim."""
+    import deq_runtime
+
+    if deq_runtime.HAS_STIM:
+        return
+    if simulator == "preselect":
+        option = "--simulator preselect"
+    elif sampler == "stim":
+        option = "--sampler stim"
+    else:
+        return
+    raise ValueError(
+        f"{option} needs Stim, but this deq_runtime was built without it "
+        "(Windows ARM64 wheels lack Stim); rebuild deq_runtime with "
+        "`--features stim` or use the default QDK sampler"
+    )
+
+
 def _batch_trace_path(directory: str, batch_id: int) -> str:
     return os.path.join(directory, f".simulator-trace-{batch_id}.pb")
 
@@ -223,11 +242,16 @@ def simulate__ler(
     #: Write a protobuf containing per-shot hard readouts, optional scores,
     #: and logical-error labels.
     simulator_trace_output: str | None = None,
-    #: simulator type: "static" (native Stim bulk sampler), "jit-static"
+    #: simulator type: "static" (static controller), "jit-static"
     #: (JIT-controller-driven), "preselect" (retry from gadget start via
-    #: TableauSimulator), or "qdk" (QDK loss-aware sampling with
-    #: stabilizer branching for non-Clifford gates).
+    #: Stim's TableauSimulator; needs a deq_runtime built with Stim), or
+    #: "qdk" (QDK loss-aware sampling with stabilizer branching for
+    #: non-Clifford gates through the Python simulator).
     simulator: str = "static",
+    #: circuit sampler of the static and jit-static simulators: "qdk"
+    #: (default; QDK's loss-aware stabilizer simulator) or "stim" (Stim's
+    #: compiled sampler; needs a deq_runtime built with Stim).
+    sampler: str | None = None,
     #: Honor PROGRAM timing and deliver whole-gadget measurements at absolute deadlines.
     strict_timing: bool = False,
     #: Native trace output; requires one worker and a single batch.
@@ -237,9 +261,10 @@ def simulate__ler(
     #: Maximum wall time per native simulation batch, in seconds.
     timeout: float = DEFAULT_TIMEOUT,
     #: Sample each batch from the program's JIT error model with the parallel
-    #: ``deq sample --simulator jit`` sampler instead of Stim. Needs a timed PROGRAM
-    #: and the static or jit-static simulator; ``ASSERT_EQ`` values serve as the
-    #: noiseless reference, so they must be correct.
+    #: ``deq sample --simulator jit`` sampler instead of the circuit sampler.
+    #: Needs a timed PROGRAM and the static or jit-static simulator;
+    #: ``ASSERT_EQ`` values serve as the noiseless reference, so they must be
+    #: correct.
     fast_dem: bool = False,
 ) -> None:
     """
@@ -295,6 +320,10 @@ def simulate__ler(
             omitted, QDK sampling uses the decoder loss model's configuration.
         simulator_trace_output: Optional protobuf file for per-shot hard
             readouts, optional scores, and logical-error labels.
+        sampler: Circuit sampler of the static and jit-static simulators:
+            ``qdk`` (default) samples the exported Stim-format circuit with
+            QDK and the loss model's QDK configuration; ``stim`` uses Stim's
+            compiled sampler instead.
     """
     import tempfile
     import shutil
@@ -320,6 +349,14 @@ def simulate__ler(
         raise ValueError("timed simulation currently supports static and jit-static")
     if fast_dem and (simulator not in ("static", "jit-static") or stim is not None):
         raise ValueError("--fast-dem samples for the static or jit-static simulator without --stim")
+    if sampler not in (None, "qdk", "stim"):
+        raise ValueError(f"--sampler must be qdk or stim, got {sampler!r}")
+    if sampler is not None and (fast_dem or simulator not in ("static", "jit-static")):
+        raise ValueError(
+            "--sampler selects the static or jit-static simulator's circuit sampler "
+            "and cannot be combined with --fast-dem"
+        )
+    _require_stim(simulator, sampler)
     if trace is not None and (jobs != 1 or batch_size < shots):
         raise ValueError("--trace requires --jobs 1 and --batch-size at least --shots")
     if registration_lead_seconds is not None and (
@@ -545,6 +582,7 @@ def simulate__ler(
                     seed=next_seed,
                     debug_dir=debug_dir,
                     simulator=simulator,
+                    circuit_sampler=sampler or "qdk",
                     loss_config=simulation_loss_config.to_json_object(),
                     simulator_trace_output=batch_trace_output,
                     strict_timing=strict_timing,
@@ -750,9 +788,12 @@ def _run_batch(
     registration_lead_seconds: float | None = None,
     samples_path: str | None = None,
     fast_dem_assertions: str | None = None,
+    circuit_sampler: str = "qdk",
 ) -> dict[str, int | float]:
     """Spawn one deq_runtime server process for a batch of shots.
 
+    The static and jit-static simulators sample ``stim_path`` with
+    ``circuit_sampler`` (``"qdk"`` or ``"stim"``); QDK receives ``loss_config``.
     With ``samples_path``, the jit-static simulator streams the program and
     the samples written by ``deq sample --simulator jit`` instead of sampling ``stim_path``.
     With ``fast_dem_assertions``, the batch is first sampled from ``jit_path``
@@ -796,6 +837,11 @@ def _run_batch(
             raise ValueError("streamed samples require the jit-static simulator")
         del simulator_config["filepath"]
         simulator_config["samples_filepath"] = samples_path
+    qdk_options = {"batch_size": batch_size + 1, "loss_config": loss_config}
+    if simulator in ("static", "jit-static") and "filepath" in simulator_config:
+        simulator_config["circuit_sampler"] = circuit_sampler
+        if circuit_sampler == "qdk":
+            simulator_config["qdk_sampler_config"] = qdk_options
     if simulator == "jit-static":
         simulator_config["jit_library_filepath"] = jit_path
         controller_name = "jit"
@@ -803,10 +849,7 @@ def _run_batch(
         runtime_simulator = simulator
     elif simulator == "qdk":
         simulator_config["sampler"] = "@qdk_sampler"
-        simulator_config["py_config"] = {
-            "batch_size": batch_size + 1,
-            "loss_config": loss_config,
-        }
+        simulator_config["py_config"] = qdk_options
         controller_name = "static"
         controller_config = {"filepath": bin_path}
         runtime_simulator = "python"

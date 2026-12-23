@@ -9,7 +9,10 @@ use crate::jit;
 #[cfg(feature = "cli")]
 use crate::misc::bit_vector;
 use crate::simulator::DeterministicRng;
-use crate::simulator::common::{CommonSimulatorConfig, DelayBatch, Sampler, load_stim_circuit};
+use crate::simulator::common::{
+    CircuitSampler, CommonSimulatorConfig, DelayBatch, QdkSamplerConfig, Sampler, load_circuit,
+    validate_circuit_sampler_selection,
+};
 #[cfg(feature = "cli")]
 use crate::simulator::common::{DecoderClient, ErrorSet, run_simulation_loop};
 #[cfg(feature = "cli")]
@@ -33,12 +36,22 @@ use tokio::sync::watch;
 #[cfg_attr(feature = "cli", derive(StructDoc))]
 #[serde(deny_unknown_fields)]
 pub struct JitStaticSimulatorConfig {
-    /// the filepath to a Stim circuit file for sampling; unused with `samples_filepath`
+    /// the filepath to a Stim-format circuit file, sampled by
+    /// `circuit_sampler`; unused with `samples_filepath`
     #[serde(default)]
     pub filepath: String,
+    /// the sampler of `filepath`: `"qdk"` (default; QDK's loss-aware
+    /// simulator through the builtin `@qdk_sampler` Python adapter, needing
+    /// the `python` feature and the `qdk` Python package) or `"stim"`
+    /// (needing the `stim` feature)
+    #[serde(default)]
+    pub circuit_sampler: Option<CircuitSampler>,
+    /// options of the QDK circuit sampler: `batch_size`, `loss_config`, and `type`
+    #[serde(default)]
+    pub qdk_sampler_config: Option<QdkSamplerConfig>,
     /// a Stim b8 file written by `deq sample --simulator jit` for this library; when
     /// set, the program and its samples are streamed from disk instead of
-    /// sampling the Stim circuit, and logical errors are judged by the library's assertions
+    /// sampling the circuit file, and logical errors are judged by the library's assertions
     #[serde(default)]
     pub samples_filepath: Option<String>,
     /// Python sampling using the JIT library's measurement count and typed schedule.
@@ -57,6 +70,18 @@ pub struct JitStaticSimulatorConfig {
 }
 
 impl JitStaticSimulatorConfig {
+    fn validate_circuit_sampler(&self) -> Result<(), &'static str> {
+        #[cfg(feature = "python")]
+        let python_sampling = self.python_sampler.is_some();
+        #[cfg(not(feature = "python"))]
+        let python_sampling = false;
+        validate_circuit_sampler_selection(
+            self.circuit_sampler,
+            self.qdk_sampler_config.as_ref(),
+            self.samples_filepath.is_none() && !python_sampling,
+        )
+    }
+
     fn validate_registration_timing(&self) -> Result<(), &'static str> {
         if let Some(lead) = self.registration_lead_seconds {
             if !self.common.strict_timing {
@@ -90,6 +115,7 @@ impl JitStaticSimulator {
         config
             .validate_registration_timing()
             .expect("invalid JIT registration timing");
+        config.validate_circuit_sampler().expect("invalid circuit sampler");
         let seed: u64 = config.common.seed.unwrap_or_else(|| rand::rng().next_u64());
         if config.samples_filepath.is_some() {
             assert!(
@@ -131,11 +157,17 @@ impl JitStaticSimulator {
             not(feature = "python"),
             allow(
                 clippy::unnecessary_literal_unwrap,
-                reason = "only Python sampling replaces the Stim circuit"
+                reason = "only Python sampling replaces the circuit sampler"
             )
         )]
         let (sampler, delay_schedule, embedded_rhai_script) = python_sampling.unwrap_or_else(|| {
-            load_stim_circuit(&config.filepath, seed, config.common.skip_shots, config.common.strict_timing)
+            load_circuit(
+                &config.filepath,
+                config.circuit_sampler.unwrap_or_default(),
+                &config.qdk_sampler_config.clone().unwrap_or_default(),
+                seed,
+                &config.common,
+            )
         });
         if let Some(timing) = super::program_timing::validate(&jit_library).expect("invalid program timing") {
             super::program_timing::validate_stim(&timing, &delay_schedule).expect("invalid Stim/program timing");

@@ -24,6 +24,10 @@ sampler (`deq sample --simulator stim`), install the optional extra:
 pip install 'deq[stim]'
 ```
 
+`deq simulate ler` also samples circuits with QDK by default. Its
+`--sampler stim` uses the Stim sampler built into `deq-runtime`, which every
+wheel except Windows ARM64 includes.
+
 See [Install from source](#install-from-source) below if you want a development
 build or to hack on the Rust runtime. For vs code user, it's recommended to install
 the `QDK` extension, which provides syntax highlight to deq files.
@@ -103,8 +107,9 @@ Build the runtime with the `dylib` feature (off by default), then select the
 plugin by path:
 
 ```sh
-# build deq_runtime with plugin loading enabled
-cd deq_runtime && maturin develop --release --features dylib && cd ..
+# build deq_runtime with plugin loading enabled (`python_wheel`, the
+# pyproject.toml feature set, includes `dylib`)
+cd deq_runtime && maturin develop --release && cd ..
 
 # decode with a plugin. `library` is the path to the shared object and
 # `parallel` is deq's worker count; plugin-specific parameters go in the
@@ -133,9 +138,13 @@ using its header [`deq_decoder.h`](deq_decoder_abi/include/deq_decoder.h)
 ### Steps
 
 ```sh
-# 1. Build and install the Rust runtime (deq_runtime)
+# 1. Build and install the Rust runtime (deq_runtime). The `stim` feature adds
+#    Stim sampling (`--sampler stim`, `--simulator preselect`); use plain
+#    `maturin develop --release` where Stim does not build, such as Windows
+#    ARM64. QDK is the default sampler. `--features` replaces the wheel
+#    features of pyproject.toml, which `python_wheel` repeats.
 cd deq_runtime
-maturin develop --release
+maturin develop --release --features python_wheel,stim
 cd ..
 
 # 2. Generate protobuf Python bindings

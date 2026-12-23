@@ -1,8 +1,8 @@
 use super::*;
 use crate::bin;
+use crate::controller::ControllerClient;
 use crate::controller::client::StaticClient;
 use crate::controller::static_controller::StaticController;
-use crate::controller::{ControllerClient, DynController};
 use crate::coordinator::{CoordinatorClient, DynCoordinator, MockCoordinator};
 use crate::server::{LocalServer, ServerConfigs};
 use crate::util::BitVector;
@@ -216,6 +216,7 @@ async fn timed_static_rejects_truncated_samples_instead_of_clamping_schedule() {
     server.shutdown().await.unwrap();
 }
 
+#[cfg(feature = "stim")]
 #[tokio::test]
 async fn static_simulator_uses_only_standard_rpc_and_stim_measurement_deadlines() {
     for measured in [false, true] {
@@ -230,7 +231,7 @@ async fn static_simulator_uses_only_standard_rpc_and_stim_measurement_deadlines(
         )
         .unwrap();
         let simulator = StaticSimulator::new(serde_json::json!({
-            "filepath": circuit.path(), "shots": 2, "errors": 0, "strict_timing": true, "seed": 42,
+            "filepath": circuit.path(), "circuit_sampler": "stim", "shots": 2, "errors": 0, "strict_timing": true, "seed": 42,
         }));
         let (shutdown, receiver) = tokio::sync::oneshot::channel();
         let origin = Instant::now();
@@ -321,6 +322,7 @@ async fn timed_local_static_waits_for_terminal_gadgets_on_each_shot() {
     }
 }
 
+#[cfg(feature = "stim")]
 #[tokio::test]
 async fn native_static_simulator_derives_timing_from_the_binary_program() {
     for measured in [false, true] {
@@ -336,12 +338,15 @@ async fn native_static_simulator_derives_timing_from_the_binary_program() {
         )
         .unwrap();
         let simulator = StaticSimulator::new(serde_json::json!({
-            "filepath": circuit.path(), "shots": 2, "errors": 0, "strict_timing": true, "seed": 42,
+            "filepath": circuit.path(), "circuit_sampler": "stim", "shots": 2, "errors": 0, "strict_timing": true, "seed": 42,
         }));
         let (shutdown, receiver) = tokio::sync::oneshot::channel();
         let origin = Instant::now();
         simulator
-            .start(ControllerClient::Local(DynController::Static(controller)), shutdown)
+            .start(
+                ControllerClient::Local(crate::controller::DynController::Static(controller)),
+                shutdown,
+            )
             .await
             .unwrap();
         receiver.await.unwrap();
@@ -614,6 +619,14 @@ fn replay_settings_need_samples_and_strict_timing() {
     assert_eq!(
         validate(with("registration_lead_seconds", (-1.0).into())),
         Err("registration_lead_seconds must be finite and nonnegative")
+    );
+    assert_eq!(
+        validate(with("circuit_sampler", "stim".into())),
+        Err("circuit_sampler and qdk_sampler_config apply only to sampling filepath")
+    );
+    assert_eq!(
+        validate(serde_json::json!({"filepath": "circuit.stim", "circuit_sampler": "stim", "qdk_sampler_config": {}})),
+        Err("qdk_sampler_config requires the qdk circuit sampler")
     );
     #[cfg(feature = "python")]
     assert_eq!(

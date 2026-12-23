@@ -217,7 +217,7 @@ def run_batch(
     gap = gap_configuration(backend, gap_decoder, gap_decoder_config)
     final_readouts = 1 if code == "surface-code" else 2
     simulator = "static" if code == "surface-code" else "python"
-    sampler_config = {} if code == "surface-code" else {
+    sampler_config = {"circuit_sampler": "stim"} if code == "surface-code" else {
         "sampler": "@qdk_sampler",
         "py_config": {
             "batch_size": min(shots, 64),

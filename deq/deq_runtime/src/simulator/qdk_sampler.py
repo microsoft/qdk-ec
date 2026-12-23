@@ -37,6 +37,11 @@ The ``config`` dictionary may contain:
 Invocation options
 ------------------
 
+**Default circuit sampler.** The static and jit-static simulators sample
+their ``filepath`` with this adapter unless ``circuit_sampler`` is
+``"stim"``, passing ``qdk_sampler_config`` as ``config``. The ``"qdk"``
+backend of ``deq_runtime.Sampler`` uses it too.
+
 **Recommended: the ``@qdk_sampler`` builtin sentinel.** This module is
 compiled into the ``deq_runtime`` binary via a small ``builtin_samplers``
 registry inside ``python_sampler.rs``, and the ``PythonSampler`` config

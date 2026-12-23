@@ -11,8 +11,13 @@ from pathlib import Path
 
 import pytest
 
+import deq_runtime
 from deq.proto import simulator_pb2 as sim_pb
 from deq.runtime import RawSampler, Sampler
+
+requires_stim = pytest.mark.skipif(
+    not deq_runtime.HAS_STIM, reason="deq_runtime was built without Stim"
+)
 
 
 # ── fixtures ────────────────────────────────────────────────────────────────
@@ -68,6 +73,9 @@ def test_from_source_compiles_and_samples(sampler: Sampler):
         assert isinstance(shot, sim_pb.ShotSample)
         # PrepareZ has 0 measurements, MeasureZ has 3 → flat size = 3.
         assert shot.outcomes.size == 3
+        # The default QDK backend flags lost measurements; this circuit has none.
+        assert shot.loss_mask.size == 3
+        assert not any(shot.loss_mask.data)
 
 
 def test_partition_and_split_outcomes(sampler: Sampler):
@@ -265,9 +273,10 @@ def test_raw_accessor_returns_underlying_pyclass(sampler: Sampler):
 # ── backend selection ──────────────────────────────────────────────────────
 
 
+@requires_stim
 def test_preselect_backend_produces_shots():
     """The ``"preselect"`` backend (tableau-based) accepts any Stim circuit
-    and produces shots with the same shape as the default ``"stim"`` one."""
+    and produces shots with the same shape as the default ``"qdk"`` one."""
     sampler = Sampler.from_source(
         _DEQ_SOURCE, program="Simulation", simulator="preselect", seed=42
     )
@@ -277,14 +286,23 @@ def test_preselect_backend_produces_shots():
         assert shot.outcomes.size == 3
 
 
+@pytest.mark.skipif(deq_runtime.HAS_STIM, reason="deq_runtime was built with Stim")
+@pytest.mark.parametrize("simulator", ["stim", "preselect"])
+def test_stim_backends_explain_how_to_enable_stim(simulator):
+    with pytest.raises(ValueError, match="--features stim"):
+        Sampler.from_source(_DEQ_SOURCE, program="Simulation", simulator=simulator)
+
+
 def test_simulator_config_accepts_dict_and_json_string():
     """``simulator_config`` accepts a Python mapping or a JSON string —
     both must be threaded through to the Rust backend without error."""
-    for cfg in ({"preselect_max_attempts": 100}, '{"preselect_max_attempts": 100}'):
+    for cfg in (
+        {"preselect_max_attempts": 100, "batch_size": 4},
+        '{"preselect_max_attempts": 100, "batch_size": 4}',
+    ):
         sampler = Sampler.from_source(
             _DEQ_SOURCE,
             program="Simulation",
-            simulator="preselect",
             simulator_config=cfg,
             seed=0,
         )
@@ -305,21 +323,19 @@ def test_invalid_simulator_config_raises_value_error():
         )
 
 
-def test_simulator_config_rejects_unknown_field():
+@pytest.mark.parametrize(
+    "simulator",
+    ["qdk", pytest.param("stim", marks=requires_stim), pytest.param("preselect", marks=requires_stim)],
+)
+def test_simulator_config_rejects_unknown_field(simulator):
     """Each backend has its own config struct with ``deny_unknown_fields``,
     so a typo'd key under one backend surfaces a clear, backend-tagged
     error pointing at the keys that backend actually accepts."""
-    with pytest.raises(ValueError, match="invalid stim simulator_config"):
+    with pytest.raises(ValueError, match=f"invalid {simulator} simulator_config"):
         Sampler.from_source(
             _DEQ_SOURCE,
             program="Simulation",
-            simulator_config={"max_attempts_typo": 100},
-        )
-    with pytest.raises(ValueError, match="invalid preselect simulator_config"):
-        Sampler.from_source(
-            _DEQ_SOURCE,
-            program="Simulation",
-            simulator="preselect",
+            simulator=simulator,
             simulator_config={"max_attempts_typo": 100},
         )
 
@@ -361,11 +377,14 @@ def _shot_bits(shot) -> list[int]:
     ]
 
 
-@pytest.mark.parametrize("simulator", ["stim", "preselect"])
+@pytest.mark.parametrize(
+    "simulator",
+    ["qdk", pytest.param("stim", marks=requires_stim), pytest.param("preselect", marks=requires_stim)],
+)
 def test_multi_target_preselect_enforces_odd_parity(simulator):
     """``PRESELECT rec[-1] rec[-2] 1`` must reject shots whose XOR is 0.
 
-    Both backends (resample-mode via ``stim`` and retry-mode via
+    Every backend (resample-mode via ``qdk`` and ``stim``, retry-mode via
     ``preselect``) must produce only odd-parity shots.
     """
     sampler = Sampler.from_source(

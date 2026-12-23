@@ -256,10 +256,11 @@ stages:
 
         # deq-runtime is built in its own per-platform job so its expensive
         # wheel matrix (stim C++ + LTO) gets its own 120-min budget rather
-        # than competing with the binar/paulimer build+test job. Windows
-        # ARM64 is skipped because `stim-cxx` vendors MSVC x86-only
-        # intrinsics (_umul128 etc) and upstream stim has no win-arm64 wheel.
-        - ${{ if and(eq(parameters.buildDeqRuntime, true), not(and(eq(platform.os, 'windows'), eq(platform.arch, 'aarch64')))) }}:
+        # than competing with the binar/paulimer build+test job. Every
+        # platform enables the `stim` feature except Windows ARM64, where
+        # `stim-cxx` vendors MSVC x86-only intrinsics (_umul128 etc); that
+        # wheel samples circuits with QDK only.
+        - ${{ if eq(parameters.buildDeqRuntime, true) }}:
           - job: ${{ platform.name }}_deq_runtime
             displayName: Build deq-runtime ${{ platform.name }}
             dependsOn: []
@@ -307,7 +308,10 @@ stages:
                 source .venv/bin/activate
                 pip install --upgrade pip
                 python -m pip install -r requirements-build.txt
-                maturin_args=(--release --strip)
+                # Every Unix platform builds deq-runtime with Stim. maturin's
+                # `--features` replaces the pyproject list, which
+                # `python_wheel` repeats.
+                maturin_args=(--release --strip --features python_wheel,stim)
                 if [[ "$(uname -s)" == "Linux" ]]; then
                   linux_target="$(uname -m)-unknown-linux-gnu"
                   export BINDGEN_EXTRA_CLANG_ARGS="$(python tools/zig.py --print-bindgen-args "$linux_target")"
@@ -322,7 +326,7 @@ stages:
                   maturin build "${maturin_args[@]}" --manifest-path deq/deq_runtime/Cargo.toml --interpreter "$test_python" --out "target/abi-wheels/$version"
                   "$test_python" -m pip install --upgrade pip
                   "$test_python" -m pip install --no-deps "target/abi-wheels/$version/"*.whl
-                  "$test_python" -I -c "import deq_runtime; print('deq_runtime imported successfully')"
+                  "$test_python" -I -c "import deq_runtime; assert deq_runtime.HAS_STIM; print('deq_runtime imported successfully')"
                   cp "target/abi-wheels/$version/"*.whl target/wheels/
                 done
                 "$(uv python find --managed-python 3.15.0b4+freethreaded)" -m venv .venv-315t
@@ -357,6 +361,13 @@ stages:
                 if ($LASTEXITCODE -ne 0) { throw "Build tool installation failed" }
                 uv python install 3.11 3.14t 3.15.0b4 3.15.0b4+freethreaded
                 if ($LASTEXITCODE -ne 0) { throw "Interpreter installation failed" }
+                # Stim's vendored C++ does not build for Windows ARM64, so
+                # only x64 wheels enable the `stim` feature. maturin's
+                # `--features` replaces the pyproject list, which
+                # `python_wheel` repeats.
+                $hasStim = '$(arch)' -ne 'aarch64'
+                $featureArgs = if ($hasStim) { @('--features', 'python_wheel,stim') } else { @() }
+                $expectedStim = if ($hasStim) { 'True' } else { 'False' }
                 foreach ($version in @('3.11', '3.14t', '3.15.0b4', '3.15.0b4+freethreaded')) {
                   $interpreter = uv python find --managed-python $version
                   if ($LASTEXITCODE -ne 0) { throw "Interpreter lookup failed" }
@@ -367,7 +378,7 @@ stages:
                   if ($version -eq '3.15.0b4+freethreaded') {
                     $abiDir = 'target/abi-wheels/3.15.0b4'
                   } else {
-                    maturin build --release --strip --manifest-path deq/deq_runtime/Cargo.toml --interpreter $testPython --out $abiDir
+                    maturin build --release --strip @featureArgs --manifest-path deq/deq_runtime/Cargo.toml --interpreter $testPython --out $abiDir
                     if ($LASTEXITCODE -ne 0) { throw "maturin build failed" }
                     Copy-Item -Path "$abiDir/*.whl" -Destination target/wheels
                   }
@@ -376,7 +387,7 @@ stages:
                   $wheel = Get-ChildItem $abiDir -Filter '*.whl' | Select-Object -ExpandProperty FullName
                   & $testPython -m pip install --no-deps $wheel
                   if ($LASTEXITCODE -ne 0) { throw "Wheel installation failed" }
-                  & $testPython -I -c "import deq_runtime; print('deq_runtime imported successfully')"
+                  & $testPython -I -c "import deq_runtime; assert deq_runtime.HAS_STIM is $expectedStim; print('deq_runtime imported successfully')"
                   if ($LASTEXITCODE -ne 0) { throw "Import failed" }
                 }
                 dir target\wheels

@@ -82,8 +82,10 @@ The same selector syntax works for built-ins and files, for example
 
 The same canonical configuration is stored as nested ``loss_strategy`` metadata
 in the compiled ``.deq.jit`` and ``.deq.bin`` artifacts.  By default,
-``deq simulate ler --simulator qdk`` also passes that configuration to QDK, so
-decoder metadata and physical sampling stay synchronized; ``deq sample`` does
+``deq simulate ler`` also passes that configuration to QDK, whether QDK samples
+through ``--simulator qdk`` or as the static and jit-static simulators' default
+circuit sampler, so decoder metadata and physical sampling stay synchronized;
+``deq sample`` does
 the same for ``.deq`` input with its default QDK simulator.  To compare different
 assumptions deliberately, pass a JSON object with ``--simulation-loss-model``.
 This replaces the decoder-derived QDK configuration; it does not merge with it,
@@ -321,8 +323,10 @@ deq's transpiler treats it as a **passthrough noise instruction**:
 emitted verbatim into the generated `.stim` (with the usual
 local→physical qubit relabel). It produces no measurement by itself. The loss
 analysis separately constructs its heralded Pauli envelope for decoding.
-Upstream Stim does not recognize `LOSS_ERROR`; use `--simulator qdk` or the
-Python `@qdk_sampler` to simulate the loss.
+Upstream Stim does not recognize `LOSS_ERROR`; `deq simulate ler` simulates the
+loss with QDK, the default circuit sampler of its static and jit-static
+simulators and the sampler of `--simulator qdk`. The Python `@qdk_sampler` and
+the `"qdk"` backend of `deq.runtime.Sampler` simulate it too.
 
 ### Correlated loss targets
 
@@ -403,7 +407,9 @@ deq's `--simulator python` plug-point.  Four short hops:
    [qdk_sampler.py](../../../deq_runtime/src/simulator/qdk_sampler.py) via a
    small registry inside
    [python_sampler.rs](../../../deq_runtime/src/simulator/python_sampler.rs). You can
-   still point `sampler` at your own `*.py` adapter when you want to.
+   still point `sampler` at your own `*.py` adapter when you want to. The
+   static and jit-static simulators' default `circuit_sampler: "qdk"` uses the
+   same adapter, forwarding their `qdk_sampler_config` as its `py_config`.
 2. **`qdk_sampler.py`** calls `qdk.stim.compile(src, None)` once to turn
    the Stim source (with `LOSS_ERROR`) into QIR, then batches
    `qdk.simulation.run_qir(shots=N)` (default `batch_size=256`) to
