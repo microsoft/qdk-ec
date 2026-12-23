@@ -9,6 +9,18 @@ Each ``JitGadgetType`` is fully populated: ``finished_checks``,
 ``unfinished_checks``, and ``errors`` (from both explicit ``ERROR``
 statements and automatic noise-channel propagation).
 
+A ``GADGET`` or ``COMPOSE`` with a trailing ``ACTION { ... }`` block declares
+its ideal logical channel. The compiler keeps the measurements and checks
+derived from the physical circuit and synthesizes the frame rows and
+``READOUT AUTO`` equations that make that circuit implement the ACTION,
+treating explicit ``PROPAGATE`` rows as constraints (see
+:mod:`deq.transpiler.actions.validation`); it rejects the definition when no
+choice does. The error model is derived against the synthesized frames.
+Qubits of the ACTION that are not declared as ``INPUT`` start in an
+unspecified state, so the ACTION must reset them before use. The physical
+circuit is also audited in its simulation view when its lowered gates or
+resolved ``PRESELECT`` records differ from the decode view.
+
 ``@GTYPE(n)`` and ``@PTYPE(n)`` decorators may pin a specific
 globally-unique id on ``GADGET`` / ``CODE`` / ``COMPOSE`` definitions;
 remaining definitions are auto-assigned sequentially starting at the
@@ -88,11 +100,12 @@ from deq.transpiler.loss.api import LossModel
 from deq.transpiler.loss.model_neutral_atom import NeutralAtomLossModel
 from deq.transpiler.loss.model_none import NoLossModel
 from deq.transpiler.clifford_proxy import analyze_clifford_proxy
+from deq.transpiler.actions.validation import automatic_readouts, synthesize_action
 from deq.transpiler.loss.syntax import transpile_declared_loss_model
 
 from deq.spec.common import bitmatrix_from_sparse
 from deq.circuit.parser import DefinitionIndex
-from deq.transpiler.code_validation import port_code, validate_code
+from deq.transpiler.code_validation import validate_code, validate_gadget_ports
 from deq.transpiler.circuits.metadata import qubit_indices as _qubit_indices
 from deq.transpiler.circuits.metadata import (
     PASSTHROUGH_NOISE_INSTRUCTIONS,
@@ -344,7 +357,9 @@ def build_jit_program(qfile: DeqFile) -> jit_pb.JitLibrary:
     and check resolution, so it's typically more than an order of
     magnitude faster than :func:`build_jit_library`. The result is
     **not** decoder-compatible. Like the full builder, it exports only public
-    gadget types.
+    gadget types. ACTION contracts and READOUT AUTO equations are not analyzed
+    here: every READOUT contributes one placeholder regardless of its equation.
+    Use :func:`build_jit_library` to validate contracts and obtain decoder data.
     """
     scaffold = _build_library_scaffold(qfile)
 
@@ -418,27 +433,6 @@ class _LibraryScaffold:
     private_gadgets: list[str]
 
 
-def _reject_action_contracts(
-    gadgets: list[GadgetDefinition], composes: list[ComposeDefinition]
-) -> None:
-    """Reject ACTION syntax that the compiler cannot honour yet."""
-    for kind, definitions in (("GADGET", gadgets), ("COMPOSE", composes)):
-        for definition in definitions:
-            if definition.action is not None:
-                raise ValueError(
-                    f"in {kind} {definition.name!r}: ACTION blocks are not supported by the compiler yet"
-                )
-    for gadget in gadgets:
-        if any(
-            isinstance(statement, ReadoutStatement) and statement.auto
-            for statement in flatten_body(list(gadget.body))
-        ):
-            raise ValueError(
-                f"in GADGET {gadget.name!r}: READOUT AUTO requires ACTION inference, "
-                f"which the compiler does not support yet"
-            )
-
-
 def _build_library_scaffold(qfile: DeqFile) -> _LibraryScaffold:
     """Classify definitions, run early validation, assign ids, build ports.
 
@@ -456,12 +450,12 @@ def _build_library_scaffold(qfile: DeqFile) -> _LibraryScaffold:
     for code in codes:
         warn_unrecognized_decorators(code)
     for gadget in gadgets:
+        automatic_readouts(gadget)
         warn_unrecognized_decorators(gadget)
         validate_metadata(gadget.body, context="GADGET")
     for compose in composes:
         warn_unrecognized_decorators(compose)
         validate_metadata(compose.body, context="COMPOSE")
-    _reject_action_contracts(gadgets, composes)
 
     private_gadgets = sorted(
         definition.name for definition in [*gadgets, *composes]
@@ -533,10 +527,7 @@ def _build_jit_program_gadget_type(
     actually emits — so a partition derived from ``base.measurements``
     lines up with the bits Stim produces.
     """
-    for port in gadget.input_ports:
-        _validate_port_qubit_count(port, codes, gadget.name, "INPUT")
-    for port in gadget.output_ports:
-        _validate_port_qubit_count(port, codes, gadget.name, "OUTPUT")
+    validate_gadget_ports(gadget, codes)
 
     input_observable_count = sum(
         obs_count_of_ptype[ptype_of_code[port.code_name]] for port in gadget.input_ports
@@ -697,22 +688,6 @@ def _assign_ids(
 # ---------------------------------------------------------------------------
 
 
-def _validate_port_qubit_count(
-    port: InputPort | OutputPort,
-    codes: dict[str, CodeDefinition],
-    gadget_name: str,
-    kind: str,
-) -> None:
-    """Raise if the port declares a different number of qubits than the code's ``n``."""
-    code = port_code(port, codes, f"GADGET {gadget_name!r}")
-    if len(port.qubit_indices) != code.n:
-        raise ValueError(
-            f"{kind} port '{port.code_name}' in GADGET {gadget_name!r} declares "
-            f"{len(port.qubit_indices)} qubit(s), but code "
-            f"'{code.name}' has n={code.n}"
-        )
-
-
 def _build_jit_port_type(code: CodeDefinition, ptype: int) -> jit_pb.JitPortType:
     observables: list[pb.PortType.Observable] = []
     # Logical observables: LX_i, LZ_i per logical qubit
@@ -762,17 +737,14 @@ def _build_jit_gadget_type(
     gadget body.  The propagation matrices and noise-derived ERROR
     rows are then computed against this externally supplied check basis
     so all downstream check indices remain self-consistent.  This is
-    used by the ``@REPROPAGATE`` compose path to graft the merge()
+    used by the composite ACTION path to graft the merge()
     pipeline's check structure onto a flat-circuit propagation /
     error derivation.
     """
     input_ports = gadget.input_ports
     output_ports = gadget.output_ports
 
-    for port in input_ports:
-        _validate_port_qubit_count(port, codes, gadget.name, "INPUT")
-    for port in output_ports:
-        _validate_port_qubit_count(port, codes, gadget.name, "OUTPUT")
+    validate_gadget_ports(gadget, codes)
 
     layout = compute_layout(gadget, codes)
     input_virtual_count = layout.input_virtual_count
@@ -915,10 +887,8 @@ def _build_jit_gadget_type(
     # CONDITIONAL R<j> statements and PROPAGATE R<k> terms in the body
     # are both translated faithfully into the ``logical_correction``
     # matrix (see :func:`_build_logical_correction` below).  PROPAGATE
-    # rows are authoritative: whatever the user declares is installed
-    # verbatim into ``correction_propagation`` / ``physical_correction``
-    # for that output row, with no basis-freedom check against the
-    # natural-Heisenberg derivation.
+    # rows are installed verbatim. With ACTION they constrain synthesis;
+    # without ACTION they retain their legacy override semantics.
 
     correction_propagation_pb, logical_physical_entries = (
         compute_correction_propagation(
@@ -927,9 +897,7 @@ def _build_jit_gadget_type(
             input_ports=input_ports,
             output_ports=output_ports,
             unfinished_checks=unfinished,
-            finished_checks=finished,
             input_virtual_count=input_virtual_count,
-            ov_start=ov_start,
             propagations=propagations,
             noiseless_output_frame=clifford_proxy.noiseless_output_frame if clifford_proxy is not None else None,
         )
@@ -960,6 +928,31 @@ def _build_jit_gadget_type(
         physical_conditionals=resolved_physical_conditionals,
         logical_physical_entries=logical_physical_entries,
     )
+    if gadget.action is not None:
+        (
+            correction_propagation_pb,
+            physical_correction_pb,
+            readout_propagation_pb,
+            readouts_pb,
+        ) = synthesize_action(
+            gadget,
+            codes,
+            readouts_pb,
+            readout_propagation_pb,
+            correction_propagation_pb,
+            physical_correction_pb,
+            logical_correction_pb,
+            propagations,
+        )
+        readout_flips = {
+            row
+            for row, column in zip(readout_propagation_pb.i, readout_propagation_pb.j)
+            if column == readout_propagation_pb.cols - 1
+        }
+        for index, readout in enumerate(readouts_pb):
+            readout.tag = _readout_tag(
+                list(readout.measurement_indices), index in readout_flips
+            )
 
     declared_errors = _build_errors(
         gadget,
@@ -1657,7 +1650,9 @@ def _resolve_measurement_target(
 
 
 def _render_readout(stmt: ReadoutStatement) -> str:
-    targets = " ".join(str(t) for t in stmt.targets)
+    if stmt.auto:
+        return "READOUT AUTO"
+    targets = " ".join(str(t) for t in stmt.targets) or "_"
     suffix = " FLIP" if stmt.flip else ""
     return f"READOUT {targets}{suffix}".rstrip()
 
@@ -1670,7 +1665,7 @@ def _xor_deduplicate(indices: list[int]) -> list[int]:
 
 
 def _readout_tag(measurement_indices: list[int], flip: bool) -> str:
-    body = " ".join(f"m{m}" for m in measurement_indices)
+    body = " ".join(f"m{m}" for m in measurement_indices) or "_"
     suffix = " FLIP" if flip else ""
     return f"READOUT {body}{suffix}".strip()
 

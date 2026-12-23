@@ -51,11 +51,14 @@ def draw(case: Path, output: Path) -> Path:
     memory = read_lines(case / "rss.jsonl")
     summary = optional(case / "summary.json")
     stopped = optional(case / "stopped.json")
-    program_hours = program["layers"] * 2 * program["block_ns"] / 3.6e12
+    program_hours = program["layers"] * program.get("blocks_per_layer", 2) * program["block_ns"] / 3.6e12
+    # Shots shorter than an hour are drawn in minutes.
+    unit, per_hour = ("minutes", 60) if program_hours < 1 else ("hours", 1)
+    operations, operation = (program["cnots"], "CNOTs") if "cnots" in program else (program["merges"], "merges")
     figure, (latency, resident) = plt.subplots(
         2, 1, figsize=(9, 6.4), sharex=True, gridspec_kw={"height_ratios": [2.2, 1]}
     )
-    hours = [line["elapsed_s"] / 3600 for line in lines]
+    hours = [line["elapsed_s"] / 3600 * per_hour for line in lines]
     for key, label, color in STATISTICS:
         latency.plot(hours, [line[key] for line in lines], "o-", color=color, markersize=2.5, linewidth=1, label=label)
     latency.set_yscale("log")
@@ -66,32 +69,33 @@ def draw(case: Path, output: Path) -> Path:
     high = max(line["p9999_us"] for line in lines)
     latency.set_ylim(10 ** math.floor(math.log10(low)), 10 ** math.ceil(math.log10(high)))
     if memory:
-        seconds = [sample["seconds"] / 3600 for sample in memory]
+        seconds = [sample["seconds"] / 3600 * per_hour for sample in memory]
         resident.plot(seconds, [sample["rss_bytes"] / 2**30 for sample in memory], color="#7f7f7f", linewidth=1, label="Resident")
         resident.plot(seconds, [sample["peak_rss_bytes"] / 2**30 for sample in memory], color="#2a9d55", linewidth=1.4, label="Peak")
         resident.set_ylim(0, max(sample["peak_rss_bytes"] for sample in memory) / 2**30 * 1.15)
         resident.legend(frameon=False, fontsize=9, loc="upper left", ncol=2)
     resident.set_ylabel("Server memory (GiB)")
-    resident.set_xlabel("Program time (hours)")
+    resident.set_xlabel(f"Program time ({unit})")
     resident.grid(axis="y", alpha=0.25)
-    recorded = max([hours[-1], *(sample["seconds"] / 3600 for sample in memory)])
-    end = recorded * 1.03 if stopped is not None else max(program_hours, recorded) * 1.01
+    recorded = max([hours[-1], *(sample["seconds"] / 3600 * per_hour for sample in memory)])
+    end = recorded * 1.03 if stopped is not None else max(program_hours * per_hour, recorded) * 1.01
     for axis in (latency, resident):
         axis.spines[["top", "right"]].set_visible(False)
         axis.set_xlim(0, end)
         if stopped is not None:
-            axis.axvline(stopped["seconds"] / 3600, color="black", linestyle="--", linewidth=0.8)
-    cnots = latency.secondary_xaxis(
+            axis.axvline(stopped["seconds"] / 3600 * per_hour, color="black", linestyle="--", linewidth=0.8)
+    executed = latency.secondary_xaxis(
         "top",
         functions=(
-            lambda time: time / program_hours * program["cnots"] / 1e6,
-            lambda count: count * 1e6 / program["cnots"] * program_hours,
+            lambda time: time / (program_hours * per_hour) * operations / 1e6,
+            lambda count: count * 1e6 / operations * program_hours * per_hour,
         ),
     )
-    cnots.set_xlabel("Logical CNOTs executed (millions)")
+    executed.set_xlabel(f"Logical {operation} executed (millions)")
+    circuit = " random circuit," if program.get("circuit") == "random" else ""
     title = (
-        f"Block MWPM, W={program['width']}, p={program['probability']:.0e} "
-        f"(d={program['distance']}, {program['cnots'] / 1e6:,.4g} M CNOTs in {program['layers']:,} layers, "
+        f"Block MWPM,{circuit} W={program['width']}, p={program['probability']:.0e} "
+        f"(d={program['distance']}, {operations / 1e6:,.4g} M {operation} in {program['layers']:,} layers, "
         f"{program['block_ns'] / 1e6:g} ms blocks)"
     )
     if summary is not None:

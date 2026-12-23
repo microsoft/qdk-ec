@@ -126,7 +126,7 @@ def test_correlated_loss_sites_compile_without_splitting_joint_events():
         "",
         "COMPOSE C { G }",
         "COMPOSE Inner { G } COMPOSE C { Inner }",
-        "@REPROPAGATE COMPOSE C { G }",
+        "COMPOSE C { G } ACTION { MPAD 0 }",
     ],
 )
 def test_loss_metadata_follows_its_source_without_splitting_correlated_chains(

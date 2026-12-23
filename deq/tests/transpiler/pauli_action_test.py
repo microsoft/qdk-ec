@@ -410,6 +410,15 @@ def test_output_permutation_tracks_live_positions_across_gadgets():
     )
 
 
+def test_composition_does_not_reuse_unknown_ancilla_state():
+    action = _analyze(QUBIT + """
+        GADGET Scratch { R 8 }
+        GADGET Use { INPUT Q 0 CX 8 0 OUTPUT Q 0 }
+        COMPOSE G { INPUT Q 5 Scratch Use 5 OUTPUT Q 5 }
+    """)
+    assert action.mapping == _mapping([("X0", "X0")])
+
+
 def test_split_merge_changes_codes_on_live_wires():
     action = _analyze(QUBIT + """
         CODE Pair [[2,2]] { LOGICAL X0 Z0 LOGICAL X1 Z1 }

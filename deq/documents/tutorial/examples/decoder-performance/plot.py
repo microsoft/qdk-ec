@@ -45,7 +45,7 @@ LEGEND_ORDER = (
     "block_mwpf",
     "block",
 )
-WORKLOAD_SETTINGS = ("distance", "probability", "layers", "interval_ms", "seed")
+WORKLOAD_SETTINGS = ("distance", "probability", "layers", "feedforward", "interval_ms", "seed")
 
 
 def load_data(path: Path) -> dict:

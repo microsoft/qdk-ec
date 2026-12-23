@@ -1109,6 +1109,309 @@ fn a_waiting_patch_holds_back_only_its_own_window() {
     assert_eq!(windows.len(), usize::try_from(WAITING + 4).unwrap());
 }
 
+#[test]
+fn windows_differing_only_in_neighbour_types_share_a_template() {
+    let mut input = forward_chain(12);
+    let mut alias = input.check_model_types[0].clone();
+    alias.ctype = 3;
+    input.check_model_types.push(alias);
+    // Its extra error touches only the next gadget's check, which a window projecting it away never reads.
+    let mut wider = input.error_model_types[0].clone();
+    wider.etype = 3;
+    let mut beyond = wider.errors[0].clone();
+    beyond.checks.remove(0);
+    beyond.probability = 0.02;
+    wider.errors.push(beyond);
+    input.error_model_types.push(wider);
+    for instruction in &mut input.program {
+        match instruction.create.as_mut().unwrap() {
+            bin::instruction::Create::CheckModel(model) if model.gid > 1 => {
+                model.ctype = if model.gid % 2 == 0 { 1 } else { 3 };
+            }
+            bin::instruction::Create::ErrorModel(model) if model.etype == 1 => {
+                model.etype = if (model.eid / 2) % 2 == 0 { 1 } else { 3 };
+            }
+            _ => {}
+        }
+    }
+    let program_types = Arc::new(super::types::LibraryTypes::new(&types(&input)).unwrap());
+    let templates = super::plans::TemplateCache::default();
+    let mut planner = super::planner::Planner::new(program_types, 16, Arc::clone(&templates));
+    let mut windows = 0;
+    for instruction in input.program {
+        planner.add(instruction.create.unwrap()).unwrap();
+        planner
+            .advance(&mut |entry| {
+                if let super::planner::Entry::Window(_) = entry {
+                    windows += 1;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(windows, 12);
+    // One per own error type: windows reading checks of either alias, next to either error type, share theirs.
+    assert_eq!(templates.lock().unwrap().len(), 3);
+}
+
+/// Two merges, each of two prepared patches, whose errors flip the merge's check.
+/// The second merge's second input has an error type that also flips it with a
+/// smaller probability.
+fn two_merges() -> bin::Library {
+    let mut library = forward_chain(1);
+    library.program.clear();
+    let one = bin::gadget_type::Port {
+        ptype: 1,
+        ..Default::default()
+    };
+    library.gadget_types.push(bin::GadgetType {
+        gtype: 4,
+        inputs: vec![one.clone(), one],
+        outputs: vec![],
+        measurements: vec![bin::gadget_type::Measurement::default()],
+        correction_propagation: Some(zeros(0, 3)),
+        readout_propagation: Some(zeros(0, 3)),
+        logical_correction: Some(zeros(0, 0)),
+        physical_correction: Some(zeros(0, 1)),
+        ..Default::default()
+    });
+    let mut weaker = library.error_model_types[0].clone();
+    weaker.etype = 4;
+    let mut extra = weaker.errors[0].clone();
+    extra.checks.remove(0);
+    extra.probability = 0.001;
+    weaker.errors.push(extra);
+    library.error_model_types.push(weaker);
+    let mut push = |gid: u64, gtype: u64, connectors: &[u64], etype: u64| {
+        library.program.extend([
+            bin::Instruction {
+                create: Some(bin::instruction::Create::Gadget(bin::Gadget {
+                    gid,
+                    gtype,
+                    connectors: connectors
+                        .iter()
+                        .map(|&gid| bin::gadget::Connector { gid, port: 0 })
+                        .collect(),
+                    ..Default::default()
+                })),
+            },
+            bin::Instruction {
+                create: Some(bin::instruction::Create::CheckModel(bin::CheckModel {
+                    gid,
+                    cid: gid,
+                    ctype: 2,
+                    ..Default::default()
+                })),
+            },
+            bin::Instruction {
+                create: Some(bin::instruction::Create::ErrorModel(bin::ErrorModel {
+                    eid: gid,
+                    cid: gid,
+                    etype,
+                    ..Default::default()
+                })),
+            },
+        ]);
+    };
+    push(1, 2, &[], 1);
+    push(2, 2, &[], 1);
+    push(3, 4, &[1, 2], 2);
+    push(4, 2, &[], 1);
+    push(5, 2, &[], 4);
+    push(6, 4, &[4, 5], 2);
+    library
+}
+
+#[test]
+fn a_successors_other_predecessors_only_open_a_boundary() {
+    let input = two_merges();
+    let program_types = Arc::new(super::types::LibraryTypes::new(&types(&input)).unwrap());
+    let templates = super::plans::TemplateCache::default();
+    let mut planner = super::planner::Planner::new(program_types, 16, Arc::clone(&templates));
+    let mut windows = 0;
+    for instruction in input.program {
+        planner.add(instruction.create.unwrap()).unwrap();
+        planner
+            .advance(&mut |entry| {
+                if let super::planner::Entry::Window(_) = entry {
+                    windows += 1;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(windows, 6);
+    // Each merge's inputs share one, whichever commits first and whatever the other's
+    // error type; the second input of the second merge has its own error type, and the merges one.
+    assert_eq!(templates.lock().unwrap().len(), 3);
+}
+
+/// A prepared patch whose errors reach, through a measurement-free gadget, the
+/// two checks of the next measuring gadget, whose one error flips both.
+fn read_through() -> bin::Library {
+    let mut library = forward_chain(1);
+    library.program.clear();
+    let mut copy = zeros(1, 2);
+    append_bit(&mut copy, 0, 0);
+    let one = bin::gadget_type::Port {
+        ptype: 1,
+        ..Default::default()
+    };
+    library.gadget_types.push(bin::GadgetType {
+        gtype: 5,
+        inputs: vec![one.clone()],
+        outputs: vec![one],
+        measurements: vec![],
+        correction_propagation: Some(copy),
+        readout_propagation: Some(zeros(0, 2)),
+        logical_correction: Some(zeros(1, 0)),
+        physical_correction: Some(zeros(1, 0)),
+        ..Default::default()
+    });
+    let mut pair = library.check_model_types[1].clone();
+    pair.ctype = 5;
+    pair.checks.push(pair.checks[0].clone());
+    library.check_model_types.push(pair);
+    library.check_model_types.push(bin::CheckModelType {
+        ctype: 6,
+        ..Default::default()
+    });
+    let mut both = library.error_model_types[1].clone();
+    both.etype = 5;
+    both.errors[0].checks.push(bin::error_model_type::RemoteCheck {
+        remote_check_model: None,
+        check_index: 1,
+    });
+    library.error_model_types.push(both);
+    library.error_model_types.push(bin::ErrorModelType {
+        etype: 6,
+        ..Default::default()
+    });
+    let mut push = |gid: u64, gtype: u64, ctype: u64, etype: u64, reroute: Option<u64>| {
+        library.program.extend([
+            bin::Instruction {
+                create: Some(bin::instruction::Create::Gadget(bin::Gadget {
+                    gid,
+                    gtype,
+                    connectors: (gid > 1)
+                        .then_some(bin::gadget::Connector { gid: gid - 1, port: 0 })
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                })),
+            },
+            bin::Instruction {
+                create: Some(bin::instruction::Create::CheckModel(bin::CheckModel {
+                    gid,
+                    cid: gid,
+                    ctype,
+                    ..Default::default()
+                })),
+            },
+            bin::Instruction {
+                create: Some(bin::instruction::Create::ErrorModel(bin::ErrorModel {
+                    eid: gid,
+                    cid: gid,
+                    etype,
+                    modifier: reroute.map(|cid| bin::error_model::ErrorModelModifier {
+                        reroute_remote_check_models: vec![bin::error_model::error_model_modifier::RerouteRemoteCheckModel {
+                            remote_check_model_index: 0,
+                            value: Some(bin::error_model_type::RemoteCheckModel {
+                                absolute_cid: Some(cid),
+                                ..Default::default()
+                            }),
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            },
+        ]);
+    };
+    push(1, 2, 2, 1, Some(3));
+    push(2, 5, 6, 6, None);
+    push(3, 1, 5, 5, None);
+    library
+}
+
+#[test]
+fn errors_of_gadgets_whose_checks_a_window_reads_stay_exact() {
+    let input = read_through();
+    let program_types = Arc::new(super::types::LibraryTypes::new(&types(&input)).unwrap());
+    let mut planner = super::planner::Planner::new(program_types, 16, super::plans::TemplateCache::default());
+    let mut first = None;
+    for instruction in input.program {
+        planner.add(instruction.create.unwrap()).unwrap();
+        planner
+            .advance(&mut |entry| {
+                if let super::planner::Entry::Window(window) = entry
+                    && window.gid == 0
+                {
+                    first = window.plans.window;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let window = first.expect("the first gadget's window");
+    assert_eq!(window.checks, [0, 2]);
+    let third = window.template.starts[1] as u64;
+    // The third gadget's error is decoded as one hyperedge, not as two boundary edges.
+    assert!(
+        window
+            .template
+            .graph
+            .hyperedges
+            .iter()
+            .any(|edge| edge.vertices == [third, third + 1])
+    );
+}
+
+#[test]
+fn projected_remote_checks_preserve_their_bias() {
+    let mut input = read_through();
+    let error_type = input.error_model_types.iter_mut().find(|kind| kind.etype == 6).unwrap();
+    error_type.remote_check_models.push(bin::error_model_type::RemoteCheckModel {
+        absolute_cid: Some(3),
+        check_bias: 1,
+        ..Default::default()
+    });
+    error_type.errors.push(bin::error_model_type::Error {
+        checks: vec![bin::error_model_type::RemoteCheck {
+            remote_check_model: Some(0),
+            check_index: 0,
+        }],
+        probability: 0.123,
+        ..Default::default()
+    });
+    let program_types = Arc::new(super::types::LibraryTypes::new(&types(&input)).unwrap());
+    let mut planner = super::planner::Planner::new(program_types, 16, super::plans::TemplateCache::default());
+    let mut first = None;
+    for instruction in input.program {
+        planner.add(instruction.create.unwrap()).unwrap();
+        planner
+            .advance(&mut |entry| {
+                if let super::planner::Entry::Window(window) = entry
+                    && window.gid == 0
+                {
+                    first = window.plans.window;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let window = first.expect("the first gadget's window");
+    assert_eq!(window.checks, [0, 2]);
+    assert!(
+        window
+            .template
+            .graph
+            .hyperedges
+            .iter()
+            .any(|edge| edge.vertices == [2] && edge.probability.to_bits() == 0.123_f64.to_bits())
+    );
+}
+
 /// Like `run_paced`, but waits only until at most `in_flight` executed gadgets
 /// are undecoded, so gadgets waiting for later ones do not stall the client.
 async fn run_streamed(

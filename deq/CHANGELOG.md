@@ -49,20 +49,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rejects the JIT controller and readout histories above 2^32 readouts, and
   stops its shot at server shutdown instead of resetting. `deq simulate ler
   --coordinator block` compiles compact libraries.
-- `deq sample --fast-dem` (`deq_runtime.sample_jit`, `deq-runtime-cli
-  sample-jit`) samples a `.deq.jit` program's error model without a circuit,
-  streaming, with output independent of the thread count (`threads=0` uses
-  Rayon's default). Error rows linked by `co` are sampled as exclusive
-  alternatives, matching Stim's correlated channels in a statistical test.
-  `--fixed-gauge` zeroes free bits; `--b8 PATH[.gz]` writes Stim `b8` samples,
-  also for Stim-sampled input.
 - Offline replay: the static and JIT-static simulators decode `b8` samples
   (`samples_filepath`) on the program's schedule, with `warmup_shots`,
   `latency_series` and summaries. Static replay keeps decoded readouts in a
   bounded disk-backed store, also on Windows; a readout too far ahead fails
   its shot. `deq simulate timing JIT SAMPLES` decodes exactly a sample file's
   shots, and `deq simulate ler --fast-dem` samples each batch with the
-  fast-DEM sampler. Python samplers may return packed `bytes` shots.
+  fast-DEM sampler (`--fixed-gauge` for programs whose Pauli corrections are
+  left to post-processing). Python samplers may return packed `bytes` shots.
 - Rhai assertion scripts may define `is_logical_error(shot, readouts)`, which
   skips unpacking measurements; `deq simulate ler --fast-dem` emits it. When
   both forms are defined, the three-argument one wins.
@@ -79,8 +73,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   optional trailing `} ACTION { ... }` block, `READOUT AUTO` requests an inferred
   readout, and `READOUT _ [FLIP]` declares a constant readout. deqagram parses and
   round-trips them, the VS Code and Emacs modes highlight them, and noise
-  injection leaves ACTION blocks unchanged. Constant readouts compile; the
-  compiler rejects ACTION blocks and `READOUT AUTO` until it supports them.
+  injection leaves ACTION blocks unchanged.
+- The compiler honours `GADGET` and `COMPOSE` ACTION contracts: it keeps the
+  physical measurements and checks, synthesizes the logical frame rows (and
+  `READOUT AUTO` equations) that make the circuit implement the declared
+  Clifford channel, including signed preparations, readout correlations and
+  `PRESELECT`, and rejects the definition when no choice does. Explicit
+  `PROPAGATE` rows constrain the synthesis. ACTION qubits not declared as
+  `INPUT` are unspecified and must be reset before use; the physical circuit is
+  audited in its simulation view too when its gates or resolved `PRESELECT`
+  choices differ from the decode view. A `COMPOSE` ACTION inlines its children
+  (whose own ACTIONs are still checked) and keeps the merged checks, readouts
+  and metadata. `deq annotate` retains contracts and prints the
+  resolved readout and frame equations.
+  `build_jit_program` and program-only export skip ACTION analysis.
+- `deq logical-action` preserves validated authored actions or infers copy-paste
+  ACTION circuits for each selected GADGET or COMPOSE, without changing the
+  compiled frame convention.
+- Tutorial: an "Inspecting and Inferring Logical Actions" chapter, an ACTION
+  section in the language basics, and ACTION contracts on the tutorial and
+  Beryllium examples. The decoder-performance lattice-surgery gadgets declare
+  ACTION contracts instead of compose-level `CONDITIONAL` corrections, so their
+  frame equations change; regenerate saved samples and compiled templates.
 - `deq.misc` holds the MSB-first bit-vector helpers (`pack_bits`, `unpack_bits`,
   `split_bit_vector`, `hex_to_bits`, `parse_bits`, `bits_to_hex`, `bits_to_str`);
   `deq.cli.util` still re-exports the four it previously defined. They reject
@@ -91,11 +105,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   backend and returns `ShotSample`s whose `loss_mask` flags lost measurements.
   `deq.misc.split_sample` and `deq.runtime.Sampler.split_sample` build
   per-gadget decoder requests that keep both outcome and loss bits.
-- JIT sampler backend: `deq.sampler.JitCompiledSampler` (`Simulator.jit`)
-  samples a `.deq.jit` program's error model with `deq_runtime.sample_jit` and
-  returns `ShotSample`s like the QDK and Stim backends; `sample_to_file` streams
-  shots to a `b8` file instead. `deq sample --simulator jit` selects it, with
-  the same inputs, output, and `--fixed-gauge` option as `--fast-dem`.
+- JIT sampler: `deq sample --simulator jit` (`deq.sampler.JitCompiledSampler`,
+  `deq_runtime.sample_jit`, `deq-runtime-cli sample-jit`) samples a `.deq.jit`
+  program's error model without a circuit, streaming, with output independent
+  of the thread count (`threads=0` uses Rayon's default) and without timer
+  polling between gadgets. Error rows linked by `co` are sampled as exclusive
+  alternatives, matching Stim's correlated channels in a statistical test.
+  `--fixed-gauge` zeroes free bits; `--b8 PATH[.gz]` writes Stim `b8` samples
+  with any simulator. `JitCompiledSampler` (`Simulator.jit`) returns
+  `ShotSample`s like the QDK and Stim backends; `sample_to_file` streams shots
+  to a `b8` file instead.
+  `deq sample --fast-dem` is a deprecated alias that prints a warning on stderr
+  and cannot be combined with another `--simulator`; `deq simulate ler
+  --fast-dem` is unchanged.
 - `@CLIFFORD_PROXY` on `T` gates and other rotations by ±π/4 keeps checks that
   hold only for the exact angle, such as those of magic-state cultivation. The
   JIT sampler draws the exact native outcomes of faults that invert them, from
@@ -117,6 +139,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Monolithic decoding reuses error-model hashes across shots. In a 100-round
   distance-5 surface-code benchmark, MWPM decoded 1,000 shots ~6× faster.
+- The `block` coordinator keys decoder templates by what a window's hypergraph
+  depends on: check counts, its own error type and placement, and the
+  hyperedges neighbouring error models add, whatever their types. Error models
+  of gadgets outside the window, such as its successors' other predecessors,
+  committed or not, only open a boundary on the checks their errors touch.
+  One period of a random 256-wide merge circuit needs 100 templates instead of
+  17,347.
 - **Breaking:** static programs need non-zero instruction IDs, with gadget IDs
   in program order, and static libraries must be in execution order (gadget,
   check model, error model); recompile `.deq.bin` files.
@@ -132,6 +161,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking:** `deqagram.parse` rejects dangling decorators instead of
   warning, and keeps decorators on corrections; remove decorators that annotate
   nothing.
+- **Breaking:** `deq sample` defaults to the QDK simulator, and Stim is no
+  longer a dependency of `deq`; install `deq[stim]` for `--simulator stim` and
+  Stim-based tests. For `.deq` input, QDK applies the compiled loss model's gate
+  policies, as `deq simulate ler` does. Shots with lost measurements print a
+  second hex field, the loss mask; `--b8` rejects them, and a `SELECT`
+  requirement on a lost measurement is not satisfied.
+- **Breaking:** replace `@REPROPAGATE` with a
+  [COMPOSE ACTION contract](documents/tutorial/chapters/compose-repropagate.md#migrating-from-repropagate).
+  The compiler rejects `@REPROPAGATE` with a migration hint.
 - **Breaking (Rust API):** deqagram's `DecoratorValue::Int` and `Float` are now
   `Decimal(String)`, alongside JSON-like variants, and `CodeDefinition`
   stabilizers carry decorators; parse the spelling where a number is needed.
@@ -178,19 +216,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `deq transpile --detectors`. `ThirdPartyNotices.txt`, shipped as a license
   file, attributes the Stim-derived tables.
   Annotated `CODE` blocks may list different, equally valid destabilizers.
-- **Breaking:** `deq sample` defaults to the QDK simulator, and Stim is no
-  longer a dependency of `deq`; install `deq[stim]` for `--simulator stim` and
-  Stim-based tests. For `.deq` input, QDK applies the compiled loss model's gate
-  policies, as `deq simulate ler` does. Shots with lost measurements print a
-  second hex field, the loss mask; `--b8` rejects them, and a `SELECT`
-  requirement on a lost measurement is not satisfied.
-
-### Deprecated
-- `deq sample --fast-dem`: use `deq sample --simulator jit`. The flag still
-  works, prints a deprecation warning on stderr, and cannot be combined with
-  another `--simulator`. `deq simulate ler --fast-dem` is unchanged.
 
 ### Fixed
+- COMPOSE inlining gives each sub-gadget application fresh scratch ancillas
+  instead of reusing ids freed by earlier applications, so an unreset ancilla
+  no longer inherits another gadget's state in COMPOSE ACTION analysis,
+  annotation or exported physical circuits. Exported programs that repeat
+  composed rounds use more physical qubits (234 → 450 in the d=5 decoder-performance
+  ladder); the decoder library is unchanged.
+- The compiler rejects INPUT or OUTPUT ports with repeated or negative physical
+  qubit labels, matching ACTION inference.
+- `CODE` validation rejects a stabilizer or logical operator that repeats a
+  qubit index outside `I` terms, or uses a negative one. Validation multiplied
+  repeated terms while compilation kept only the last, so `LOGICAL X0*Z0 Z0`
+  compiled silently with both logicals equal to `Z0`. An `I` term no longer
+  clears an earlier Pauli on its qubit: `LOGICAL X0*I0 Z0` compiles as `X0`
+  instead of dropping the logical X.
+- Constant readouts are tagged `READOUT _` and `READOUT _ FLIP` instead of
+  `READOUT` and `READOUT  FLIP`. Annotation prints a composed constant readout
+  as `READOUT _` instead of an unparsable `READOUT`, and propagation comments
+  no longer repeat a `FLIP` already on the READOUT line.
 - Program Stim export maps `E`/`ELSE_CORRELATED_ERROR` loss targets (`L<q>`)
   through each gadget's qubit map, so correlated loss no longer strikes the
   gadget-local qubit index. Exports without simulated loss (`--detectors` or the
@@ -217,13 +262,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Strict-timing deliveries wake on time: async waits wake up to 500 µs early
   and yield until the deadline instead of waking at it and arriving late.
 - Simulator initialization and reset failures exit with a nonzero status.
-- `sample_jit`, and with it `--fast-dem` sampling and LER, no longer waits on
-  timer ticks between gadgets:
-  the writer and dispatcher threads now wake each other instead of polling
-  with `park_timeout`, which Windows rounds up to its ~15.6 ms timer
-  resolution. A three-gadget program took ~37 ms per shot on Windows and now
-  takes ~0.6 ms. The threads wake once per batch of gadgets, because waking
-  for each one slowed long programs by about 30% (2.4x on one CPU).
 - Check discovery and logical-correction analysis apply the sign of `M !q` and
   `MPAD 1` to later `rec[-k]` feedback, as Stim does; they previously fed back
   the unsigned outcome. Feedback without a preceding measurement raises
