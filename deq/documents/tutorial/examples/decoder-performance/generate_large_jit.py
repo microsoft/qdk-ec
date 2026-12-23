@@ -524,6 +524,7 @@ def write_program(
         "use_3aux": configuration.get("use_3aux", False),
         "noise": configuration.get("noise", "circuit"),
         "circuit": configuration["circuit"],
+        **({"random_layers": configuration["random_layers"]} if random_circuit else {}),
         "layers": layers,
         "blocks_per_layer": configuration["blocks_per_layer"],
         **({} if random_circuit else {"cnots": (width - 1) * layers}),
