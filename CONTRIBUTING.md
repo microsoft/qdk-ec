@@ -143,6 +143,23 @@ is also imported on 3.15t. Publication requires all three wheel families.
 Python 3.15 support is provisional until validated against the final release.
 WASM builds and deq-runtime's Windows ARM64 exclusion are unchanged.
 
+### deq Wheel Smoke Test
+
+When the Azure build includes deq-runtime (`buildAndTestDeqRuntime` or a
+deq-runtime Python publication), a `<platform>_deq_smoke` job on each native
+platform runs [deq/tools/check_wheels.py](deq/tools/check_wheels.py). It
+installs deq from that run's wheels into a fresh environment outside the
+checkout, taking QDK and other dependencies from the feed, then samples and
+decodes a small memory experiment with the default QDK sampler, and also with
+deq-runtime's built-in Stim sampler on every platform except Windows ARM64.
+Publication stages that depend on the build stage, including deq-runtime's
+Python wheels, wait for these jobs as they do for the QDK tests. To run it
+locally on wheels you built, pass their directories:
+
+```bash
+python deq/tools/check_wheels.py target/wheels --expect-stim
+```
+
 ## Pull Request Process
 
 1. Fork the repository and create your branch from `development`
