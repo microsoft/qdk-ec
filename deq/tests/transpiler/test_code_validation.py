@@ -392,3 +392,29 @@ def test_native_composition_validates_internal_code_algebra():
             definitions[GadgetDefinition],
             composes,
         )
+
+
+@pytest.mark.parametrize("stabilizers", ["X0*X1 Y0*Y1 Z0*Z1", "Z0*Z1 Y0*Y1 X0*X1"])
+def test_stabilizer_observables_can_have_odd_redundancy(stabilizers):
+    from deq.transpiler.jit_transpiler import derive_checks_auto
+
+    document = parse(f"""
+        CODE Redundant [[2,0]] {{ STABILIZER {stabilizers} }}
+        GADGET G {{ INPUT Redundant 0 1 OUTPUT Redundant 0 1 }}
+    """)
+    code, gadget = document.definitions
+    assert isinstance(code, CodeDefinition) and isinstance(gadget, GadgetDefinition)
+    validate_code(code)
+    build_jit_library(document, loss_model=NoLossModel())
+    build_jit_program(document)
+    checks, count = derive_checks_auto(gadget, {code.name: code})
+    assert count == 6
+    assert any(parity for _, parity in checks)
+
+
+def test_consistent_redundant_stabilizers_still_validate():
+    code = parse(
+        "CODE Valid [[3,0]] { STABILIZER Z0*Z1 Z1*Z2 Z0*Z2 Z0*Z1 }"
+    ).definitions[0]
+    assert isinstance(code, CodeDefinition)
+    validate_code(code)
