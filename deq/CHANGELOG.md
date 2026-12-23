@@ -151,6 +151,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policies, as `deq simulate ler` does. Shots with lost measurements print a
   second hex field, the loss mask; `--b8` rejects them, and a `SELECT`
   requirement on a lost measurement is not satisfied.
+- **Breaking:** `grpcio` and `grpcio-tools` are no longer installed with
+  `deq`; install `deq[grpc]` for the generated gRPC client stubs
+  (`deq.proto.*_pb2_grpc`) or to regenerate the stubs. The wheel still ships
+  the stubs, and the rest of deq does not import `grpc`. Neither package has
+  Windows ARM64 wheels, so `pip install deq` there now uses only prebuilt
+  wheels instead of compiling them.
 - **Breaking:** QDK is the default circuit sampler of `deq simulate ler`'s
   static and jit-static simulators (`"circuit_sampler": {"type": "qdk", ...}`,
   with optional `batch_size`, `loss_config` and `simulation_type`) and of

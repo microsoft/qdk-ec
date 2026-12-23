@@ -14,8 +14,8 @@ From the repository root:
 export RUSTFLAGS="-C target-cpu=native"
 (cd deq/deqagram/bindings/python && python -m maturin develop --release)
 (cd deq/deq_runtime && python -m maturin develop --release --features python_wheel,stim)
+python -m pip install -e './deq[benchmark,grpc]'
 python deq/deq/proto/compile.py
-python -m pip install -e './deq[benchmark]'
 ```
 
 `target-cpu=native` tunes the build to this machine; rebuild on every host you

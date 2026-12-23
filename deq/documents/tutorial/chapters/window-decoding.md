@@ -254,7 +254,8 @@ deq server \
 The command uses POSIX shell quoting. In Windows shells, escape the JSON quotes
 as described in the [introductory example](../README.md).
 
-In another terminal, run the [example client](../examples/window-decoding/run_circuit.py):
+In another terminal, run the [example client](../examples/window-decoding/run_circuit.py).
+It uses the generated gRPC client stubs, which need `pip install 'deq[grpc]'`:
 
 ```sh
 python run_circuit.py basic.deq.jit

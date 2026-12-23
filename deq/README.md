@@ -28,6 +28,14 @@ pip install 'deq[stim]'
 `--sampler stim` uses the Stim sampler built into `deq-runtime`, which every
 wheel except Windows ARM64 includes.
 
+The generated gRPC client stubs (`deq.proto.*_pb2_grpc`), used to talk to a
+deq server from Python, need `grpcio`. It and `grpcio-tools`, which
+regenerates the stubs, come with another optional extra:
+
+```sh
+pip install 'deq[grpc]'
+```
+
 See [Install from source](#install-from-source) below if you want a development
 build or to hack on the Rust runtime. For vs code user, it's recommended to install
 the `QDK` extension, which provides syntax highlight to deq files.
@@ -147,9 +155,10 @@ cd deq_runtime
 maturin develop --release --features python_wheel,stim
 cd ..
 
-# 2. Generate protobuf Python bindings
-python deq/proto/compile.py
+# 2. Install the deq Python package. The grpc extra installs grpcio-tools,
+#    which step 3 needs, and grpcio for the generated gRPC client stubs.
+pip install -e '.[grpc]'
 
-# 3. Install the deq Python package
-pip install -e .
+# 3. Generate protobuf Python bindings
+python deq/proto/compile.py
 ```

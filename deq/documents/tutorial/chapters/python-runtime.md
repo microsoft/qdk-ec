@@ -911,7 +911,7 @@ raw_list = await jit.batch_decode(outcomes_list, raw=True)      # opt out
 | Per-gadget measurement shots from a `.deq` program | standalone `Sampler(deq_path, program="…")` — build per-gadget `Outcomes` with `sampler.split_sample(shot)` and feed them to the coordinator |
 | External processes that also need to talk to it    | `await runtime.bind(addr)`                  |
 | A hot loop that already has serialized bytes       | the `.raw` accessor (or `RawRuntime` direct)|
-| A gRPC service not yet wrapped in Python (e.g. `StaticController`, raw decoder RPCs) | `await runtime.bind(addr)`, then a generated gRPC client against the [`.proto` files](../../../proto/) — same wire format, same semantics |
+| A gRPC service not yet wrapped in Python (e.g. `StaticController`, raw decoder RPCs) | `await runtime.bind(addr)`, then a generated gRPC client against the [`.proto` files](../../../proto/), such as deq's `deq.proto.*_pb2_grpc` stubs (`pip install 'deq[grpc]'`) — same wire format, same semantics |
 
 | Coordinator     | When `decode(outcomes)` returns                                                                |
 | --------------- | ---------------------------------------------------------------------------------------------- |
