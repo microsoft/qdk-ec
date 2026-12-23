@@ -19,4 +19,15 @@ GADGET FourCx {
     LOSS_ERROR(0.1) 0
     M 0
     OUTPUT Reg 0 1 2 3 4
+} ACTION {
+    INPUT Reg 0 1 2 3 4
+    CX 1 0
+    CX 0 2
+    CX 0 3
+    CX 4 0
+    # Dephase qubit 0 without exporting the measurement as a logical readout.
+    RX 5
+    CZ 5 0
+    R 5
+    OUTPUT Reg 0 1 2 3 4
 }

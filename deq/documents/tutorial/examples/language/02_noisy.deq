@@ -9,12 +9,18 @@ GADGET PrepareZ {
     R 0 1 2
     X_ERROR(0.01) 0 1 2
     OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET MeasureZ {
     INPUT RepetitionCode 0 1 2
     M(0.01) 0 1 2
     READOUT rec[-3] rec[-2] rec[-1]
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 PROGRAM Simulation {

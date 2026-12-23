@@ -14,7 +14,7 @@ from deq.circuit.parser import render_and_parse_file
 from deq.proto import coordinator_pb2 as coord_pb
 from deq.proto import deq_bin_pb2 as bin_pb
 from deq.proto import deq_jit_pb2 as jit_pb
-from deq.proto import util_pb2 as util_pb
+from deq.misc import pack_bits
 from deq.runtime import Runtime
 from deq.transpiler.jit_library_builder import build_jit_library
 
@@ -45,13 +45,6 @@ def make_library(probability: float):
     gadgets = {definition.name: definition for definition in parsed.definitions
                if isinstance(definition, GadgetDefinition)}
     return library, gadgets
-
-
-def pack_bits(bits: list[int]) -> util_pb.BitVector:
-    packed = bytearray((len(bits) + 7) // 8)
-    for index, bit in enumerate(bits):
-        packed[index // 8] |= bit << (7 - index % 8)
-    return util_pb.BitVector(size=len(bits), data=bytes(packed))
 
 
 class StreamingShot:

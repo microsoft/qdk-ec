@@ -701,6 +701,13 @@ The sampler also exposes:
 For in-memory ``.deq`` source text (no file on disk), use
 `Sampler.from_source(deq_source, program=...)`.
 
+Constructing the sampler compiles the physical program using only port and
+measurement/readout-count metadata. It does not validate `ACTION`, resolve
+`READOUT AUTO`, or construct decoder error/loss models. Those steps run lazily
+when you first access `sampler.library`; an invalid logical contract raises
+there even if raw sampling succeeds. CLI `transpile` and `annotate` also use
+the full, contract-checking build.
+
 ### Per-gadget decoding
 
 `sampler.split_sample(shot)` returns one `Outcomes` message per gadget in

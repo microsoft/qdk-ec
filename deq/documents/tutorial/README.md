@@ -23,6 +23,9 @@ GADGET PrepareZ {
     R 0 1 2
     X_ERROR(0.03) 0 1 2
     OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET Idle {
@@ -33,12 +36,18 @@ GADGET Idle {
     CX 2 1 4 3
     M(0.03) 1 3  # measurement error
     OUTPUT RepetitionCode 0 2 4
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET MeasureZ {
     INPUT RepetitionCode 0 1 2
     M(0.03) 0 1 2  # measurement error
     READOUT rec[-1] rec[-2] rec[-3]
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 ```
 <!-- deq-highlight-end: examples/intro/small_example.deq -->
@@ -134,6 +143,7 @@ Once you become comfortable with the basics, let's look at some advanced topics:
 - [Loss-aware simulation with the QDK backend](chapters/qdk-loss-simulation.md)
 - [Non-Clifford gates and adaptive decoding](chapters/non-clifford-gates.md)
 - [Pauli-envelope loss decoding](chapters/pauli-envelope-loss-decoding.md)
+- [Inspecting and Inferring Logical Actions](chapters/logical-action.md)
 - [Debugging your .deq program](chapters/debug-deq-program.md)
 - [Steane-style syndrome extraction](chapters/steane-style-ec.md)
 - [Speed-accuracy trade-off with .deq program]

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from deqagram import CodeDefinition, DeqFile, GadgetDefinition, PropagateStatement
 
-from deq.circuit.parser import parse, parse_file
+from deq.circuit.parser import parse, parse_file, render_and_parse_file
 from deq.transpiler.jit_annotate import annotate
 from deq.transpiler.jit_library_builder import build_jit_library
 from deq.transpiler.loss.model_none import NoLossModel
@@ -170,6 +170,33 @@ def test_lattice_surgery_declared_mzz():
         DeqFile(definitions=definitions), loss_model=NoLossModel()
     )
     assert library.gadget_types[0].base.name == "MZZ"
+
+
+@pytest.mark.parametrize("filename", ["floquet/floquet.deq"])
+def test_encoded_actions_and_annotation_roundtrip(filename):
+    path = Path(__file__).parents[2] / "documents/tutorial/examples" / filename
+    source = render_and_parse_file(path, mako_defs={"p": "0.001"})
+    source.definitions = [
+        definition
+        for definition in source.definitions
+        if isinstance(definition, (CodeDefinition, GadgetDefinition))
+    ]
+    assert all(
+        definition.action is not None
+        for definition in source.definitions
+        if isinstance(definition, GadgetDefinition)
+    )
+    library = build_jit_library(source, loss_model=NoLossModel())
+    annotated = annotate(source, loss_model=NoLossModel())
+    rebuilt = _build(annotated)
+    for original, restored in zip(
+        library.gadget_types, rebuilt.gadget_types, strict=True
+    ):
+        assert (
+            original.base.correction_propagation == restored.base.correction_propagation
+        )
+        assert original.base.physical_correction == restored.base.physical_correction
+        assert original.base.readout_propagation == restored.base.readout_propagation
 
 
 def test_readout_correlations_are_audited():
@@ -500,6 +527,48 @@ def test_negative_preparation_end_to_end(
         seed=5,
         simulator=simulator,
         loss_model="none",
+    )
+    output = capsys.readouterr().out
+    assert "Logical errors: 0" in output
+    assert "Failed shots:   0" in output
+    assert "Shots:          16" in output
+
+@pytest.mark.parametrize(
+    "filename,program",
+    [
+        ("floquet/floquet.deq", "ThreeRoundAction"),
+        ("floquet/floquet.deq", "SixRoundIdentity"),
+        (
+            "floquet/floquet.deq",
+            """
+        PrepareBlue 0
+        VIRTUAL X0*X1 0
+        Syndrome 0
+        MeasureBlue 0
+        ASSERT_EQ rec[-1] 1
+        ASSERT_EQ rec[-2] 1
+    """,
+        ),
+    ],
+)
+def test_encoded_actions_end_to_end(tmp_path, capsys, filename, program):
+    from deq.cli.simulate import simulate__ler
+
+    original = Path(__file__).parents[2] / "documents/tutorial/examples" / filename
+    source = f'IMPORT "{original.as_posix()}"\nPROGRAM Verify {{ {program} }}'
+    path = tmp_path / "encoded.deq"
+    path.write_text(source)
+    simulate__ler(
+        str(path),
+        program="Verify",
+        shots=16,
+        batch_size=16,
+        errors=1,
+        jobs=1,
+        seed=5,
+        simulator="qdk",
+        loss_model="none",
+        mako=["p=0"],
     )
     output = capsys.readouterr().out
     assert "Logical errors: 0" in output

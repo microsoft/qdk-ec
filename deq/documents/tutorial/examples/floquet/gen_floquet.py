@@ -67,8 +67,12 @@ def main() -> None:
         ("snippet_round_green.deq", "GADGET", "RoundGreen"),
         ("snippet_round_blue.deq", "GADGET", "RoundBlue"),
         ("snippet_syndrome.deq", "COMPOSE", "Syndrome"),
+        ("snippet_half_syndrome.deq", "COMPOSE", "HalfSyndrome"),
         ("snippet_prepare_blue.deq", "GADGET", "PrepareBlue"),
         ("snippet_measure_blue.deq", "GADGET", "MeasureBlue"),
+        ("snippet_measure_blue_x.deq", "GADGET", "MeasureBlueX"),
+        ("snippet_three_round_action.deq", "PROGRAM", "ThreeRoundAction"),
+        ("snippet_six_round_identity.deq", "PROGRAM", "SixRoundIdentity"),
         ("snippet_program_direct.deq", "PROGRAM", "MemoryDirect"),
     ]
     for filename, keyword, name in snippets_from_source:
@@ -84,10 +88,7 @@ def main() -> None:
         extract_block(annotated_src, "GADGET", "RoundRed"),
     )
 
-    # Just the PROPAGATE rows from the annotated Syndrome gadget, wrapped in
-    # a stub GADGET block (the full Syndrome body is huge; this snippet shows
-    # only the per-round logical-frame propagation distilled from one full
-    # R/G/B cycle).
+    # Show the six-round frame map without the large inlined physical body.
     write_snippet(
         os.path.join(THIS_DIR, "snippet_syndrome_propagate.deq"),
         extract_propagate_only(annotated_src, "Syndrome"),
