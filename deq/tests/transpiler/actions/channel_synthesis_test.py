@@ -3,8 +3,7 @@
 These tests distinguish observable equality from equality of the complete
 instrument, and verify production synthesis using independent dense outcome
 sectors and generated ACTION acceptance. Seeded numerical comparisons are not
-a formal completeness proof. The compiler does not accept ACTION blocks yet, so
-generated contracts are audited against the gadget compiled without them.
+a formal completeness proof.
 """
 
 from dataclasses import replace
@@ -34,7 +33,6 @@ from deq.transpiler.actions.channels import (
 )
 from deq.transpiler.actions.synthesis import synthesize_action_circuit
 from deq.transpiler.loss.model_none import NoLossModel
-from tests.transpiler.action_validation_test import _synthesize_free_rows
 from tests.transpiler.actions.channel_reference import (
     candidate_gadget,
     choi_matrix,
@@ -62,18 +60,12 @@ def _source(
     return gadget, {code.name: code}
 
 
-def _audit(gadget, codes, action, compiled=None):
-    """Complete the contract's unpinned frame rows as the compiler will."""
-    if compiled is None:
-        compiled = (
-            build_jit_library(
-                DeqFile(definitions=[*codes.values(), gadget]),
-                loss_model=NoLossModel(),
-            )
-            .gadget_types[0]
-            .base
-        )
-    _synthesize_free_rows(replace(gadget, action=action), codes, compiled)
+def _audit(gadget, codes, action):
+    """Compile the gadget with the contract, as the library builder does."""
+    build_jit_library(
+        DeqFile(definitions=[*codes.values(), replace(gadget, action=action)]),
+        loss_model=NoLossModel(),
+    )
 
 
 CASES = [
@@ -216,6 +208,21 @@ def test_synthesized_instrument_matches_every_dense_choi_sector(
         rtol=0,
         err_msg=name,
     )
+
+
+@pytest.mark.parametrize(
+    "name,circuit,inputs,outputs,readouts", CASES, ids=[case[0] for case in CASES]
+)
+def test_generated_action_passes_existing_full_contract_validation(
+    name, circuit, inputs, outputs, readouts
+):
+    gadget, codes = _source(circuit, inputs, outputs, readouts)
+    circuit = synthesize_action_circuit(gadget, codes, {gadget.name: gadget}, {})
+    library = build_jit_library(
+        DeqFile(definitions=[*codes.values(), replace(gadget, action=circuit)]),
+        loss_model=NoLossModel(),
+    )
+    assert len(library.gadget_types[0].base.readouts) == len(readouts), name
 
 
 def test_same_readout_observable_does_not_imply_same_retained_channel():
@@ -478,7 +485,15 @@ def test_nested_composition_preserves_the_resolved_readout_stream():
     target = instrument_choi(synthetic, codes)
     assert target.readout_count == 3
     candidate = candidate_gadget(synthetic, codes, target)
-    _audit(synthetic, codes, candidate.body, compiled)
+    definitions = [
+        (
+            replace(definition, action=candidate.body)
+            if definition.name == "G"
+            else definition
+        )
+        for definition in document.definitions
+    ]
+    build_jit_library(DeqFile(definitions=definitions), loss_model=NoLossModel())
 
 
 def test_gauge_projection_is_a_mixed_gauge_convention_not_gauge_independence():

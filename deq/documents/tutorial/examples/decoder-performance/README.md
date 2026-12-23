@@ -13,9 +13,9 @@ From the repository root:
 ```bash
 export RUSTFLAGS="-C target-cpu=native"
 (cd deq/deqagram/bindings/python && python -m maturin develop --release)
-(cd deq/deq_runtime && python -m maturin develop --release)
+(cd deq/deq_runtime && python -m maturin develop --release --features python_wheel,stim)
+python -m pip install -e './deq[benchmark,grpc]'
 python deq/deq/proto/compile.py
-python -m pip install -e './deq[benchmark]'
 ```
 
 `target-cpu=native` tunes the build to this machine; rebuild on every host you
@@ -90,7 +90,7 @@ python deq/documents/tutorial/examples/decoder-performance/evaluate_ler.py \
 ```
 
 MWPM and MWPF each run `deq simulate ler` three times: with the window
-coordinator on Stim samples and on fast-DEM samples (`--fast-dem`), and with
+coordinator on Stim samples (`--sampler stim`) and on fast-DEM samples (`--fast-dem`), and with
 the block coordinator on fast-DEM samples. Each point collects 50 logical
 errors; widths double until the whole-program error rate exceeds 80% or W
 reaches 32. Matching curves check that the fast-DEM sampler, which takes its
@@ -120,7 +120,7 @@ deq simulate timing target/gigaquop/10m/circuit.deq.jit.gz target/gigaquop/10m/s
 period, so generation never compiles the whole program. `deq sample --simulator jit`
 samples from the program's error model and its `ASSERT_EQ` values, which must
 therefore be correct, on every CPU unless `--jobs` limits it (see
-[timed simulation](../../chapters/timed-simulation.md#sampling-programs-too-large-for-stim)).
+[timed simulation](../../chapters/timed-simulation.md#sampling-programs-too-large-for-circuit-simulation)).
 Each step uses memory independent of the program's length. Drop `--untimed` and
 add `--registration-lead-seconds 0.14` to deliver measurements on schedule.
 
@@ -314,7 +314,19 @@ diagnostic runs short and compare them with an uninstrumented run.
 | `run-random-block-latency-timeline/run.py` | The timeline on a seeded random circuit of MZZ/MXX merges, resets, and idles (W=256, p=1e-5, 1,000,007 one-block layers), to measure the server's memory |
 
 The circuits themselves come from the shared
-[lattice-surgery helper](../jit-basics/lattice_surgery.py). Run the tests with:
+[lattice-surgery helper](../jit-basics/lattice_surgery.py). Every generated gadget
+and composition declares an ACTION, including signed preparations and the
+branch-preserving joint measurements. Unless built without feedforward, the timed
+CNOT program keeps its explicit corrections between gadgets; ACTION validation
+runs offline before benchmarking.
+
+Regenerate compiled templates and samples after updating the generator. Physical
+gates and timing are unchanged by these contracts, but frame equations and
+projected error models can change; saved measurements should not be mixed with
+a different compiled library. Recorded performance figures are not remeasurements
+of each source revision.
+
+Run the tests with:
 
 ```bash
 (cd deq && python -m pytest documents/tutorial/examples/decoder-performance -q)

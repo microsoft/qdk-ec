@@ -411,14 +411,14 @@ jobs:
         shell: bash
         working-directory: deq/deq_runtime
         run: |
-          maturin develop --profile ci-test
-          python -c "import deq_runtime; print('deq_runtime imported successfully')"
+          maturin develop --profile ci-test --features python_wheel,stim
+          python -c "import deq_runtime; assert deq_runtime.HAS_STIM; print('deq_runtime imported successfully')"
 
       - name: Install deq Python package
         shell: bash
         working-directory: deq
         run: |
-          pip install -e ".[stim]"
+          pip install -e ".[grpc,stim]"
 
       - name: Check tutorial examples and highlights are up to date
         if: runner.os == 'Linux'
@@ -491,7 +491,8 @@ jobs:
           python -m pip wheel --no-deps ./deq --wheel-dir "$RUNNER_TEMP/deq-wheels"
           python -m pip uninstall --yes deq
           python -m pip install "protobuf==6.33.5" "grpcio==1.81.1" "grpcio-tools==1.81.1"
-          python -m pip install --upgrade "$RUNNER_TEMP"/deq-wheels/deq-*.whl
+          wheels=("$RUNNER_TEMP"/deq-wheels/deq-*.whl)
+          python -m pip install --upgrade "${wheels[0]}[grpc]"
           cd "$RUNNER_TEMP"
           deq --help
           python -m pip install "protobuf==7.35.1" "grpcio==1.83.1" "grpcio-tools==1.83.1"

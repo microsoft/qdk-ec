@@ -88,10 +88,11 @@ knows its program would, so it can prepare its windows in advance. Add
 `--trace timing.pb` to record every readout's latency. Without
 `--strict-timing`, the program is decoded as fast as possible.
 
-## Sampling programs too large for Stim
+## Sampling programs too large for circuit simulation
 
-`deq simulate ler` samples with Stim, which first simulates the whole circuit to
-find a noiseless reference. Beyond a few thousand logical gates, that no longer
+`deq simulate ler` simulates the whole circuit for every shot, with QDK by
+default or with Stim (`--sampler stim`), which first simulates it once to find a
+noiseless reference. Beyond a few thousand logical gates, that no longer
 fits in time or memory. `deq sample --simulator jit` samples directly from the
 `.deq.jit` program instead:
 
@@ -129,8 +130,8 @@ Python as `deq.sampler.JitCompiledSampler` and `deq_runtime.sample_jit`, and as
 `deq-runtime-cli sample-jit`. The former spelling `deq sample --fast-dem` is a
 deprecated alias of `--simulator jit`.
 
-`deq simulate ler --fast-dem` samples each batch this way instead of with Stim,
-which makes timed runs of wide programs practical. `deq simulate timing`
+`deq simulate ler --fast-dem` samples each batch this way instead of with its
+circuit sampler, which makes timed runs of wide programs practical. `deq simulate timing`
 streams the program and samples (a file or a FIFO) into
 the decoder on the program's schedule, or as fast as possible with `--untimed`,
 and reports how late each shot's readouts were. The

@@ -12,6 +12,9 @@ GADGET PrepareZ {
     R ${" ".join(str(i) for i in range(d))}
     X_ERROR(${p}) ${" ".join(str(i) for i in range(d))}
     OUTPUT RepetitionCode ${" ".join(str(i) for i in range(d))}
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET Syndrome {
@@ -23,6 +26,9 @@ GADGET Syndrome {
     X_ERROR(${p}) ${" ".join(f"{2*i+1}" for i in range(d-1))}
     M ${" ".join(f"{2*i+1}" for i in range(d-1))}
     OUTPUT RepetitionCode ${" ".join(str(2*i) for i in range(d))}
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET MeasureZ {
@@ -30,6 +36,9 @@ GADGET MeasureZ {
     X_ERROR(${p}) ${" ".join(str(i) for i in range(d))}
     M ${" ".join(str(i) for i in range(d))}
     READOUT ${" ".join(f"rec[-{i}]" for i in range(1,d+1))}
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 # d rounds of syndrome extraction for fault tolerance

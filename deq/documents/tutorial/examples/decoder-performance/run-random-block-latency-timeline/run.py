@@ -89,7 +89,7 @@ def generate(case: Path, layers: int, random_layers: RandomLayers) -> dict:
     summary_file = program / "program.json"
     if summary_file.exists() and all((program / name).exists() for name in timeline.PROGRAM_FILES):
         summary = json.loads(summary_file.read_text())
-        if summary["layers"] == layers:
+        if summary["layers"] == layers and summary.get("random_layers") == vars(random_layers):
             return summary
     timeline.remove_large_files(program)
     program.mkdir(parents=True, exist_ok=True)

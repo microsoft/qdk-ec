@@ -3,6 +3,7 @@ import os
 import sys
 import deq_runtime
 from deq.cli.jit import transpile
+from deq.cli.annotate import annotate
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from snippet_utils import extract_block, write_snippet
@@ -15,6 +16,7 @@ examples = [
     "03_with_idle.deq",
     "04_manual_checks.deq",
     "05_import.deq",
+    "06_auto_readout.deq",
 ]
 
 for example in examples:
@@ -24,6 +26,11 @@ for example in examples:
     transpile(path, out=out, program="Simulation", jobs=1)
     print(f"  -> {out}")
     print(f"  -> {out}.txt")
+
+annotate(
+    os.path.join(this_dir, "06_auto_readout.deq"),
+    out=os.path.join(this_dir, "06_auto_readout.annotated.deq"),
+)
 
 
 # ── Extract snippets from source files ─────────────────────────────────

@@ -29,6 +29,9 @@ CODE Qubit [[1,1,1]] { LOGICAL X0 Z0 }
 GADGET PrepareZero {
     R 0
     OUTPUT Qubit 0
+} ACTION {
+    R 0
+    OUTPUT Qubit 0
 }
 
 @PRIVATE
@@ -42,6 +45,9 @@ GADGET FilterZero {
 COMPOSE PrepareFilteredZero {
     PrepareZero 0
     FilterZero 0
+    OUTPUT Qubit 0
+} ACTION {
+    R 0
     OUTPUT Qubit 0
 }
 ```
@@ -63,9 +69,12 @@ measurement references, port ordering, and other structural errors are still
 rejected. Every public composition is checked after recursive expansion, in
 both simulation and decoder views: operations before its last `PRESELECT` must
 not touch the composition's live input qubits. For the example, retrying
-`PrepareFilteredZero` recreates its qubit from scratch. A public wrapper that
-instead passes an existing input qubit into `FilterZero` still emits the unsafe
-retry warning. `@PRIVATE` does not by itself make preselection safe.
+`PrepareFilteredZero` repeats `PrepareZero` before filtering, so it recreates
+its qubit from scratch. The outer `ACTION` describes the complete preparation.
+`FilterZero` deliberately has no standalone action here: it postselects an
+incoming state, rather than resetting it. A public wrapper that instead passes
+an existing input qubit into `FilterZero` still emits the unsafe-retry warning.
+`@PRIVATE` does not by itself make preselection safe.
 
 ---
 
@@ -88,6 +97,9 @@ GADGET PrepareZ {
     R 0 1 2
     X_ERROR(0.01) 0 1 2
     OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 # A single gadget with 3 rounds of syndrome extraction inlined
@@ -102,12 +114,18 @@ GADGET Flat3Idle {
         M 1 3
     }
     OUTPUT RepetitionCode 0 2 4
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET MeasureZ {
     INPUT RepetitionCode 0 1 2
     M(0.01) 0 1 2
     READOUT rec[-3] rec[-2] rec[-1]
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 PROGRAM Simulation {
@@ -153,6 +171,9 @@ GADGET PrepareZ {
     #   weight distribution: { 1:2 }
     # errors: 3
     #   check-weight distribution: { 1:2, 2:1 }
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 @GTYPE(2)
@@ -217,6 +238,9 @@ GADGET Flat3Idle {
     #   weight distribution: { 2:2 }
     # errors: 15
     #   check-weight distribution: { 1:6, 2:3, 3:2, 4:3, 6:1 }
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 @GTYPE(3)
@@ -240,6 +264,9 @@ GADGET MeasureZ {
     # unfinished checks: 0
     # errors: 3
     #   check-weight distribution: { 1:2, 2:1 }
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 PROGRAM Simulation {
@@ -306,6 +333,9 @@ GADGET PrepareZ {
     R 0 1 2
     X_ERROR(0.01) 0 1 2
     OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET Idle {
@@ -317,12 +347,18 @@ GADGET Idle {
     X_ERROR(0.01) 1 3
     M 1 3
     OUTPUT RepetitionCode 0 2 4
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET MeasureZ {
     INPUT RepetitionCode 0 1 2
     M(0.01) 0 1 2
     READOUT rec[-3] rec[-2] rec[-1]
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 COMPOSE Idle3 {
@@ -401,6 +437,9 @@ GADGET PrepareZ {
     #   weight distribution: { 1:2 }
     # errors: 3
     #   check-weight distribution: { 1:2, 2:1 }
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 @GTYPE(2)
@@ -435,6 +474,9 @@ GADGET Idle {
     #   weight distribution: { 2:2 }
     # errors: 5
     #   check-weight distribution: { 1:2, 2:3 }
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 @GTYPE(3)
@@ -458,6 +500,9 @@ GADGET MeasureZ {
     # unfinished checks: 0
     # errors: 3
     #   check-weight distribution: { 1:2, 2:1 }
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 @GTYPE(4)
@@ -482,27 +527,27 @@ GADGET Idle3 {
     ERROR(0.01) C2 OUT0.LX0  # E5
     ERROR(0.01) C2 C3 OUT0.LX0  # E6
     ERROR(0.01) C3 OUT0.LX0  # E7
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 5 6
+    CX 0 5 1 6
+    CX 1 5 2 6
     @SIMULATE_ONLY
-    X_ERROR(0.01) 3 4
+    X_ERROR(0.01) 5 6
     ERROR(0.01) C2 C4  # E8
     ERROR(0.01) C3 C5  # E9
-    M 3 4
+    M 5 6
     @SIMULATE_ONLY
     X_ERROR(0.01) 0 1 2
     ERROR(0.01) C4 OUT0.LX0  # E10
     ERROR(0.01) C4 C5 OUT0.LX0  # E11
     ERROR(0.01) C5 OUT0.LX0  # E12
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 7 8
+    CX 0 7 1 8
+    CX 1 7 2 8
     @SIMULATE_ONLY
-    X_ERROR(0.01) 3 4
+    X_ERROR(0.01) 7 8
     ERROR(0.01) C4 C6  # E13
     ERROR(0.01) C5 C7  # E14
-    M 3 4
+    M 7 8
     OUTPUT RepetitionCode 0 1 2
     CHECK IN0.S0 M0
     CHECK IN0.S1 M1
@@ -560,27 +605,27 @@ GADGET Idle3 {
     ERROR(0.01) C2 OUT0.LX0  # E5
     ERROR(0.01) C2 C3 OUT0.LX0  # E6
     ERROR(0.01) C3 OUT0.LX0  # E7
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 5 6
+    CX 0 5 1 6
+    CX 1 5 2 6
     @SIMULATE_ONLY
-    X_ERROR(0.01) 3 4
+    X_ERROR(0.01) 5 6
     ERROR(0.01) C2 C4  # E8
     ERROR(0.01) C3 C5  # E9
-    M 3 4
+    M 5 6
     @SIMULATE_ONLY
     X_ERROR(0.01) 0 1 2
     ERROR(0.01) C4 OUT0.LX0  # E10
     ERROR(0.01) C4 C5 OUT0.LX0  # E11
     ERROR(0.01) C5 OUT0.LX0  # E12
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 7 8
+    CX 0 7 1 8
+    CX 1 7 2 8
     @SIMULATE_ONLY
-    X_ERROR(0.01) 3 4
+    X_ERROR(0.01) 7 8
     ERROR(0.01) C4 C6  # E13
     ERROR(0.01) C5 C7  # E14
-    M 3 4
+    M 7 8
     OUTPUT RepetitionCode 0 1 2
     CHECK IN0.S0 M0
     CHECK IN0.S1 M1
@@ -684,6 +729,9 @@ GADGET PrepareZ {
     R 0 1 2
     X_ERROR(0.01) 0 1 2
     OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET Idle {
@@ -694,12 +742,18 @@ GADGET Idle {
     CX 2 1 4 3
     M(0.01) 1 3
     OUTPUT RepetitionCode 0 2 4
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET MeasureZ {
     INPUT RepetitionCode 0 1 2
     M(0.01) 0 1 2
     READOUT rec[-3] rec[-2] rec[-1]
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 COMPOSE Idle3 {
@@ -786,6 +840,9 @@ GADGET PrepareZ {
     #   weight distribution: { 1:2 }
     # errors: 3
     #   check-weight distribution: { 1:2, 2:1 }
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 @GTYPE(2)
@@ -821,6 +878,9 @@ GADGET Idle {
     #   weight distribution: { 2:2 }
     # errors: 5
     #   check-weight distribution: { 1:2, 2:3 }
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 @GTYPE(3)
@@ -844,6 +904,9 @@ GADGET MeasureZ {
     # unfinished checks: 0
     # errors: 3
     #   check-weight distribution: { 1:2, 2:1 }
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 @GTYPE(4)
@@ -869,13 +932,13 @@ GADGET Idle3 {
     ERROR(0.01) C2 OUT0.LX0  # E5
     ERROR(0.01) C2 C3 OUT0.LX0  # E6
     ERROR(0.01) C3 OUT0.LX0  # E7
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 5 6
+    CX 0 5 1 6
+    CX 1 5 2 6
     @SIMULATE_ONLY
-    M(0.01) 3 4
+    M(0.01) 5 6
     @DECODE_ONLY
-    M 3 4
+    M 5 6
     ERROR(0.01) C2 C4  # E8
     ERROR(0.01) C3 C5  # E9
     @SIMULATE_ONLY
@@ -883,13 +946,13 @@ GADGET Idle3 {
     ERROR(0.01) C4 OUT0.LX0  # E10
     ERROR(0.01) C4 C5 OUT0.LX0  # E11
     ERROR(0.01) C5 OUT0.LX0  # E12
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 7 8
+    CX 0 7 1 8
+    CX 1 7 2 8
     @SIMULATE_ONLY
-    M(0.01) 3 4
+    M(0.01) 7 8
     @DECODE_ONLY
-    M 3 4
+    M 7 8
     ERROR(0.01) C4 C6  # E13
     ERROR(0.01) C5 C7  # E14
     OUTPUT RepetitionCode 0 1 2
@@ -936,13 +999,13 @@ GADGET Idle4 {
     ERROR(0.01) C2 OUT0.LX0  # E5
     ERROR(0.01) C2 C3 OUT0.LX0  # E6
     ERROR(0.01) C3 OUT0.LX0  # E7
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 5 6
+    CX 0 5 1 6
+    CX 1 5 2 6
     @SIMULATE_ONLY
-    M(0.01) 3 4
+    M(0.01) 5 6
     @DECODE_ONLY
-    M 3 4
+    M 5 6
     ERROR(0.01) C2 C4  # E8
     ERROR(0.01) C3 C5  # E9
     @SIMULATE_ONLY
@@ -950,13 +1013,13 @@ GADGET Idle4 {
     ERROR(0.01) C4 OUT0.LX0  # E10
     ERROR(0.01) C4 C5 OUT0.LX0  # E11
     ERROR(0.01) C5 OUT0.LX0  # E12
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 7 8
+    CX 0 7 1 8
+    CX 1 7 2 8
     @SIMULATE_ONLY
-    M(0.01) 3 4
+    M(0.01) 7 8
     @DECODE_ONLY
-    M 3 4
+    M 7 8
     ERROR(0.01) C4 C6  # E13
     ERROR(0.01) C5 C7  # E14
     @SIMULATE_ONLY
@@ -964,13 +1027,13 @@ GADGET Idle4 {
     ERROR(0.01) C6 OUT0.LX0  # E15
     ERROR(0.01) C6 C7 OUT0.LX0  # E16
     ERROR(0.01) C7 OUT0.LX0  # E17
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 9 10
+    CX 0 9 1 10
+    CX 1 9 2 10
     @SIMULATE_ONLY
-    M(0.01) 3 4
+    M(0.01) 9 10
     @DECODE_ONLY
-    M 3 4
+    M 9 10
     ERROR(0.01) C6 C8  # E18
     ERROR(0.01) C7 C9  # E19
     OUTPUT RepetitionCode 0 1 2
@@ -1031,13 +1094,13 @@ GADGET Idle4 {
     ERROR(0.01) C2 OUT0.LX0  # E5
     ERROR(0.01) C2 C3 OUT0.LX0  # E6
     ERROR(0.01) C3 OUT0.LX0  # E7
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 5 6
+    CX 0 5 1 6
+    CX 1 5 2 6
     @SIMULATE_ONLY
-    M(0.01) 3 4
+    M(0.01) 5 6
     @DECODE_ONLY
-    M 3 4
+    M 5 6
     ERROR(0.01) C2 C4  # E8
     ERROR(0.01) C3 C5  # E9
     @SIMULATE_ONLY
@@ -1045,13 +1108,13 @@ GADGET Idle4 {
     ERROR(0.01) C4 OUT0.LX0  # E10
     ERROR(0.01) C4 C5 OUT0.LX0  # E11
     ERROR(0.01) C5 OUT0.LX0  # E12
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 7 8
+    CX 0 7 1 8
+    CX 1 7 2 8
     @SIMULATE_ONLY
-    M(0.01) 3 4
+    M(0.01) 7 8
     @DECODE_ONLY
-    M 3 4
+    M 7 8
     ERROR(0.01) C4 C6  # E13
     ERROR(0.01) C5 C7  # E14
     @SIMULATE_ONLY
@@ -1059,13 +1122,13 @@ GADGET Idle4 {
     ERROR(0.01) C6 OUT0.LX0  # E15
     ERROR(0.01) C6 C7 OUT0.LX0  # E16
     ERROR(0.01) C7 OUT0.LX0  # E17
-    R 3 4
-    CX 0 3 1 4
-    CX 1 3 2 4
+    R 9 10
+    CX 0 9 1 10
+    CX 1 9 2 10
     @SIMULATE_ONLY
-    M(0.01) 3 4
+    M(0.01) 9 10
     @DECODE_ONLY
-    M 3 4
+    M 9 10
     ERROR(0.01) C6 C8  # E18
     ERROR(0.01) C7 C9  # E19
     OUTPUT RepetitionCode 0 1 2

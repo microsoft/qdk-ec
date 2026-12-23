@@ -1218,8 +1218,9 @@ def _apply_propagations(
     flow-derived row.
 
     ``PROPAGATE`` is authoritative: the user's declared XOR formula is
-    the ground truth for that output row's cp/pc contributions.  For
-    rows without an explicit ``PROPAGATE``, the flow-derived
+    installed for that output row's cp/pc contributions. If the gadget has
+    an ACTION, these rows constrain the subsequent channel synthesis and audit.
+    For rows without an explicit ``PROPAGATE``, the flow-derived
     (natural-Heisenberg + VIRTUAL + measurement-conditioned CONDITIONAL)
     entries are kept.  Readout terms (``R<k>``) are handled by
     :func:`_build_logical_correction` and never touch cp/pc.
@@ -1308,9 +1309,7 @@ def compute_correction_propagation(
     input_ports: Sequence[InputPort],
     output_ports: Sequence[OutputPort],
     unfinished_checks: Sequence[tuple[frozenset[int], bool]],
-    finished_checks: Sequence[tuple[frozenset[int], bool]] = (),
     input_virtual_count: int,
-    ov_start: int | None = None,
     propagations: dict[int, ResolvedPropagation] | None = None,
 ) -> tuple[util_pb.BitMatrix, list[tuple[int, int]]]:
     """Compute the ``correction_propagation`` matrix.
@@ -1382,14 +1381,18 @@ def compute_correction_propagation(
     # Each output logical observable is expressed as an XOR of
     # input-column observables and body measurement outcomes.  This
     # unifies handling of unitary bodies and bodies with internal
-    # measurements.
-    logical_physical, flow_cp_entries, flip_entries = _compute_pc_logical_via_flows(
-        gadget,
-        codes,
-        input_ports=input_ports,
-        output_ports=output_ports,
-        output_layout=output_layout,
-    )
+    # measurements. Authored ACTIONs solve these rows during contract
+    # validation instead.
+    if gadget.action is None:
+        logical_physical, flow_cp_entries, flip_entries = _compute_pc_logical_via_flows(
+            gadget,
+            codes,
+            input_ports=input_ports,
+            output_ports=output_ports,
+            output_layout=output_layout,
+        )
+    else:
+        logical_physical, flow_cp_entries, flip_entries = [], set(), set()
     entries ^= flow_cp_entries
     for row in flip_entries:
         entries ^= {(row, constant_col)}

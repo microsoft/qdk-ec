@@ -7,6 +7,9 @@ GADGET PrepareZ {
     R 0 1 2
     X_ERROR(0.05) 0 1 2
     OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    R 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET Idle {
@@ -18,6 +21,9 @@ GADGET Idle {
     X_ERROR(0.05) 1 3
     M 1 3
     OUTPUT RepetitionCode 0 2 4
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET MeasureZ {
@@ -25,6 +31,9 @@ GADGET MeasureZ {
     X_ERROR(0.05) 0 1 2
     M 0 1 2
     READOUT rec[-3]
+} ACTION {
+    INPUT RepetitionCode 0
+    M 0
 }
 
 GADGET TransversalCNOT {
@@ -33,6 +42,12 @@ GADGET TransversalCNOT {
     CX 0 3 1 4 2 5
     OUTPUT RepetitionCode 0 1 2
     OUTPUT RepetitionCode 3 4 5
+} ACTION {
+    INPUT RepetitionCode 0
+    INPUT RepetitionCode 1
+    CX 0 1
+    OUTPUT RepetitionCode 0
+    OUTPUT RepetitionCode 1
 }
 
 PROGRAM Basic {

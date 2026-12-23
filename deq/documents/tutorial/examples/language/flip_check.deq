@@ -6,7 +6,11 @@ CODE Trivial [[1,1,1]] {
 GADGET PrepareOne {
     R 0
     X 0
-    M !0
+    M 0
     CHECK rec[-1] FLIP
+    OUTPUT Trivial 0
+} ACTION {
+    RZ 0
+    X 0
     OUTPUT Trivial 0
 }

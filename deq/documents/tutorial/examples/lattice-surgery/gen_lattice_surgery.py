@@ -22,6 +22,15 @@ from snippet_utils import run_cli  # noqa: E402
 
 this_dir = os.path.dirname(os.path.abspath(__file__))
 
+run_cli(
+    "annotate 00_lattice_surgery_library.deq (ACTION contracts)",
+    [
+        "annotate",
+        os.path.join(this_dir, "00_lattice_surgery_library.deq"),
+        "--out",
+        os.path.join(this_dir, "00_lattice_surgery_library.annotated.deq"),
+    ],
+)
 
 run_cli(
     "annotate 01_mzz_before_conditional.deq",

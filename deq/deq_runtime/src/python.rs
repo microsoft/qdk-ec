@@ -488,13 +488,18 @@ impl PySampler {
     ///
     /// Args:
     ///   circuit: The Stim circuit source (the contents of a `.stim` file).
-    ///   simulator: Backend name. ``"stim"`` (default) uses Stim's compiled
-    ///     measurement sampler, auto-wrapping with resample-on-failure when
-    ///     the circuit has ``SELECT { ... REQUIRE ... }`` blocks.
-    ///     ``"preselect"`` uses a tableau-based sampler that natively runs
-    ///     each SELECT block with retry-from-checkpoint semantics.
-    ///   simulator_config: Optional JSON-string config for the backend.
-    ///     Currently supports ``preselect_max_attempts`` (int).
+    ///   simulator: Backend name. ``"qdk"`` (default) runs QDK's loss-aware
+    ///     stabilizer simulator through the builtin ``@qdk_sampler`` adapter
+    ///     and needs the ``qdk`` Python package. ``"stim"`` uses Stim's
+    ///     compiled measurement sampler. Both resample each shot until every
+    ///     ``SELECT { ... REQUIRE ... }`` check passes. ``"preselect"`` uses
+    ///     a tableau-based Stim sampler that natively runs each SELECT block
+    ///     with retry-from-checkpoint semantics. ``"stim"`` and
+    ///     ``"preselect"`` need a build with Stim (see ``HAS_STIM``).
+    ///   simulator_config: Optional JSON-string config for the backend. Every
+    ///     backend accepts ``preselect_max_attempts`` (int); ``"qdk"`` also
+    ///     accepts ``batch_size``, ``loss_config``, and ``simulation_type``
+    ///     (forwarded to QDK as ``type``).
     ///   seed: Optional deterministic seed. When None, a random seed is
     ///     drawn from the OS.
     ///   skip_shots: Number of initial shots to consume and discard. Useful
@@ -510,7 +515,7 @@ impl PySampler {
     ) -> PyResult<Self> {
         use crate::simulator::common::SamplerType;
         use rand::Rng;
-        let name = simulator.unwrap_or("stim");
+        let name = simulator.unwrap_or("qdk");
         let sampler_type = SamplerType::from_name(name).ok_or_else(|| {
             PyValueError::new_err(format!(
                 "unknown simulator {name:?}; valid: {:?}",
@@ -543,8 +548,7 @@ impl PySampler {
         use rand::SeedableRng;
         let inner = self.inner.clone();
         let shots: Vec<Vec<u8>> = py.detach(|| {
-            // The StimSampler backend ignores the rng (samples come from
-            // its background thread), but the trait wants one.
+            // Every backend draws from its own seeded source, but the trait wants an rng.
             let mut rng = DeterministicRng::seed_from_u64(0);
             (0..num_shots)
                 .map(|_| {

@@ -17,7 +17,6 @@ import os
 from pathlib import Path
 import sys
 
-import grpc
 import pytest
 
 from deq.circuit.parser import parse_file
@@ -25,8 +24,6 @@ from deq.proto import coordinator_pb2 as coord_pb
 from deq.proto import deq_bin_pb2 as bin_pb
 from deq.proto import deq_jit_pb2 as jit_pb
 from deq.proto import jit_controller_pb2 as jit_controller_pb
-from deq.proto.coordinator_pb2_grpc import CoordinatorStub
-from deq.proto.jit_controller_pb2_grpc import JitControllerStub
 from deq.proto import util_pb2 as util_pb
 from google.protobuf.empty_pb2 import Empty
 from deq.runtime import (
@@ -59,9 +56,20 @@ def _repetition_code_jit_library() -> jit_pb.JitLibrary:
         )
     )
 
+
+def grpc_clients():
+    """Return ``grpc`` and the client stubs, which need the ``deq[grpc]`` extra."""
+    grpc = pytest.importorskip("grpc")
+    from deq.proto.coordinator_pb2_grpc import CoordinatorStub
+    from deq.proto.jit_controller_pb2_grpc import JitControllerStub
+
+    return grpc, CoordinatorStub, JitControllerStub
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_grpc", [False, True])
 async def test_jit_execution_failure_preserves_status_until_reset(use_grpc):
+    grpc, _, JitControllerStub = grpc_clients()
     async with Runtime(
         decoder="naive", coordinator="window", controller="jit"
     ) as runtime:
@@ -100,6 +108,7 @@ async def test_jit_execution_failure_preserves_status_until_reset(use_grpc):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("locality", [False, True])
 async def test_automatic_collection_matches_traced_results_and_rejects_expired_ids(tmp_path, locality):
+    grpc, _, JitControllerStub = grpc_clients()
     decoder_config: dict[str, object] = {"parallel": 1}
     if locality:
         if sys.platform != "linux":
@@ -183,6 +192,7 @@ async def test_memory_statistics_report_automatic_collection_policy():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("coordinator", ["window", "monolithic", "naive"])
 async def test_memory_statistics_report_library_types(coordinator):
+    grpc, CoordinatorStub, JitControllerStub = grpc_clients()
     async with Runtime(decoder="naive", coordinator=coordinator, controller="jit") as runtime:
         await runtime.bind("127.0.0.1:0")
         async with grpc.aio.insecure_channel(
@@ -224,6 +234,7 @@ async def test_memory_statistics_report_library_types(coordinator):
 @pytest.mark.parametrize("use_grpc", [False, True])
 @pytest.mark.parametrize("expected_references", [1, 1 << 63, (1 << 64) - 1])
 async def test_hinted_readouts_survive_jit_collection_and_transfer_to_late_consumer(use_grpc, expected_references):
+    grpc, _, JitControllerStub = grpc_clients()
     from deq.circuit.parser import parse
 
     library = build_jit_library(parse("""
@@ -682,6 +693,7 @@ async def test_jit_controller_full_reset_allows_library_replacement(
 
 @pytest.mark.asyncio
 async def test_jit_open_frontier_and_duplicate_decodes_across_native_and_grpc():
+    grpc, _, JitControllerStub = grpc_clients()
     library = _repetition_code_jit_library()
     preparation = next(
         gadget for gadget in library.gadget_types

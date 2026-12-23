@@ -14,4 +14,7 @@ GADGET Idle {
     # unfinished checks: record output stabilizer = current measurement
     CHECK rec[-2] rec[-4]
     CHECK rec[-1] rec[-3]
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }

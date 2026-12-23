@@ -15,7 +15,7 @@ import stim
 from deq.cli.jit import _annotate_stim_with_detectors
 from deq.proto.deq_jit_pb2 import JitLibrary
 from deq.proto.simulator_pb2 import SimulatorTrace
-from lattice_surgery import PROGRAM_NAMES, circuit_source
+from lattice_surgery import PROGRAM_NAMES, RandomLayers, circuit_source
 from readout_latency import readout_samples
 from study_utils import population, run_process, save_json
 
@@ -123,6 +123,7 @@ def run_case(
                 use_3aux=configuration.get("use_3aux", False),
                 circuit=configuration.get("circuit", "brickwall"),
                 feedforward=configuration.get("feedforward", True),
+                random_layers=RandomLayers(**configuration.get("random_layers", {})),
             )
         )
     command = [

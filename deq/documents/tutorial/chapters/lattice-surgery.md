@@ -1,22 +1,16 @@
 # Lattice Surgery: The Joint-$\bar Z$ Measurement
 
-The [`CONDITIONAL` chapter](conditional-correction.md) closed with a warning
-that the reader can safely ignore for teleportation-style gadgets: **the same
-physical circuit realises many inequivalent logical actions**, and deq's
-auto-derived flow silently picks *one* of them, which may not be the one you
-intended.  For Bell-pair teleportation the choice is invisible because there
-is only one natural reading — the flow solver picks it, `@REPROPAGATE` and
-`CONDITIONAL` agree with it, and the user never has to think about the
-ambiguity.
+Lattice surgery measures a joint logical observable by temporarily joining two
+code patches. Here we measure the parity $\bar Z_A \bar Z_B$ of two surface-code
+patches and then separate them again.
 
-Lattice surgery is where the ambiguity stops being an abstraction and starts
-biting.  The joint-$\bar Z$ merge $\mathrm{MZZ}$ takes two surface-code patches
-and reads out the joint parity $\bar Z_A \bar Z_B$ — but its physical body
-(six joint-Pauli MPPs plus a destructive MX seam) is *equally consistent*
-with two different logical actions: a pure joint-Z measurement (`MZZ`), or a
-joint-Z measure-and-reset (`MRZZ`).
+A complete specification must say both **which result is reported** and
+**which state is left on the outputs**. The example uses an `ACTION` contract
+to request a joint-Z measurement that preserves its measured parity branch.
+We will build that contract, inspect its frame equations, and add repeated
+syndrome extraction to study error suppression.
 
-**`MZZ` versus `MRZZ`.**  Both readings share the same physical body:
+Two useful output conventions illustrate why the contract matters:
 
 * `MZZ`: read $\bar Z_A \bar Z_B$; leave the individual $\bar Z_A$, $\bar Z_B$
   frames alone so the post-merge state stays in whichever $\bar Z_A
@@ -26,25 +20,21 @@ joint-Z measure-and-reset (`MRZZ`).
   $+1$ eigenspace — equivalently, patch B's post-merge $\bar Z$ frame is
   always forced to agree with patch A's.
 
-Without user guidance, deq's auto-derived flow silently picks the `MRZZ`
-reading.  A hand-written `PROPAGATE OUT1.LX0 FROM IN1.LX0` row overrides
-that and pins the honest `MZZ` reading (an equivalent `CONDITIONAL R0
-OUT1.LX0` byproduct would do the same job — the two forms are derived to be
-equivalent below).  The naming mirrors Stim's single-qubit `MZ` / `MRZ`
-distinction — `M*` measures only, `MR*` measures and resets.
+`MRZZ` is shorthand in this chapter, not a separate instruction: its logical
+circuit is `MZZ 0 1` followed by `CX rec[-1] 1`. The same physical merge can
+support either convention through different Pauli-frame corrections.
+An ACTION selects the intended one and checks its correlations with the output
+state.
 
-The rest of this chapter walks through spotting the `MRZZ` pick in
-`deq annotate`'s output, deriving why the flow solver settles on it, and
-fixing it via either `PROPAGATE` or `CONDITIONAL`.  Declaring the byproduct
-makes MZZ *semantically* correct, but a single-round MZZ is not
-fault-tolerant on its own — a further refactor into repeated single-SE-round
-GADGETs at the COMPOSE level is what restores the $\mathrm{LER} \propto
-p^{(d+1)/2}$ surface-code scaling.
+Correct logical behavior and fault tolerance are separate requirements. A
+single-round merge can realize the declared action while remaining vulnerable
+to measurement errors. Repeating syndrome extraction provides the additional
+evidence needed to detect those errors.
 
-**Prerequisites.**  Read the [`CONDITIONAL` chapter](conditional-correction.md)
-first; this chapter assumes familiarity with `@REPROPAGATE`,
-`CONDITIONAL rec[-k] <pauli> <wire>`, and the COMPOSE-level Pauli-frame
-correction machinery that both feed into.
+**Prerequisites.** Familiarity with [code ports and ACTION](language-basics.md)
+and [composition](compose-repropagate.md) is sufficient. The optional
+frame-control walkthrough also uses [`CONDITIONAL`](conditional-correction.md)
+and explicit `PROPAGATE` rows.
 
 ---
 
@@ -98,6 +88,9 @@ GADGET PrepareZ {
     MPP Z6*Z7
 
     OUTPUT SurfaceCode 0 1 2 3 4 5 6 7 8
+} ACTION {
+    R 0
+    OUTPUT SurfaceCode 0
 }
 
 GADGET MeasureZ {
@@ -105,6 +98,9 @@ GADGET MeasureZ {
     I 0 1 2 3 4 5 6 7 8  # so that data-qubit error can be injected
     MZ 0 1 2 3 4 5 6 7 8
     READOUT rec[-9] rec[-6] rec[-3]
+} ACTION {
+    INPUT SurfaceCode 0
+    M 0
 }
 
 GADGET MZZ {
@@ -128,7 +124,12 @@ GADGET MZZ {
     OUTPUT SurfaceCode 0 1 2 3 4 5 6 7 8
     OUTPUT SurfaceCode 9 10 11 12 13 14 15 16 17
 
-    PROPAGATE OUT1.LX0 FROM IN1.LX0
+} ACTION {
+    INPUT SurfaceCode 0
+    INPUT SurfaceCode 1
+    MZZ 0 1
+    OUTPUT SurfaceCode 0
+    OUTPUT SurfaceCode 1
 }
 
 COMPOSE ComposeMZZ {
@@ -152,36 +153,40 @@ PROGRAM ComposeMZZMemoryZ {
 ```
 <!-- deq-highlight-end: ../examples/lattice-surgery/00_lattice_surgery_library.deq -->
 
-The body ends with the *declarative* statement this chapter is about:
+The physical body is followed by the logical contract:
 
-[`MZZ` body — READOUT, OUTPUT ports, and the declarative statement](../examples/lattice-surgery/00_lattice_surgery_library.deq#L52-L59)
-<!-- deq-highlight-begin: ../examples/lattice-surgery/00_lattice_surgery_library.deq#L52-L59 -->
 ```deq
-
     READOUT M0 M3 M4 M5
 
     OUTPUT SurfaceCode 0 1 2 3 4 5 6 7 8
     OUTPUT SurfaceCode 9 10 11 12 13 14 15 16 17
-
-    PROPAGATE OUT1.LX0 FROM IN1.LX0
+} ACTION {
+    INPUT SurfaceCode 0
+    INPUT SurfaceCode 1
+    MZZ 0 1
+    OUTPUT SurfaceCode 0
+    OUTPUT SurfaceCode 1
 }
 ```
-<!-- deq-highlight-end: ../examples/lattice-surgery/00_lattice_surgery_library.deq#L52-L59 -->
 
-That single hand-written `PROPAGATE` row tells deq *which logical action*
-this merge is supposed to represent.  Delete it and the compiler still
-accepts the gadget — it just installs the wrong (`MRZZ`, measure-and-reset)
-logical map instead of the honest (`MZZ`, measure-only) one.
+This states *which logical action* the merge must represent. The physical
+readout binds the `MZZ` result; deq finds the frame corrections needed to keep
+that result correlated with the output state. No handwritten propagation
+override is needed.
 
-The rest of this chapter explains why that line is there.
+The next section is an optional walkthrough of the frame equations. It omits
+ACTION to expose the inferred convention, then shows how explicit propagation
+rules express the same choice. For the contract-based workflow, continue with
+[declaring the operation](#declare-the-operation-with-action) and
+[error suppression](#error-suppression-making-the-mzz-fault-tolerant).
 
 ---
 
 ## The ambiguity: `MRZZ` versus `MZZ`
 
-### Spotting the problem in `deq annotate`'s naive output
+### Inspecting the frame without an ACTION
 
-Delete the hand-written `PROPAGATE` row from `MZZ` and let
+Remove the `ACTION` block (and any handwritten `PROPAGATE` rows) and let
 `deq annotate` derive everything from the physical body alone.  A minimal
 self-contained copy of that stripped body lives at
 [`01_mzz_before_conditional.deq`](../examples/lattice-surgery/01_mzz_before_conditional.deq),
@@ -417,10 +422,12 @@ evaluates `residual ^= lc · readouts` unconditionally, so Fix A's
 `R0` contribution enters at runtime while Fix B pre-computes the same
 final residual in `cp` — but the matrices carrying it are different.
 
-### Which one should you write?
+### Choosing an explicit propagation formula
 
-Both are valid.  For most cases we recommend **Fix B (direct
-`PROPAGATE` rewrite)**:
+Prefer an ACTION when the goal is to specify and verify the logical operation.
+When you need to choose the frame equations explicitly, both formulas above
+are valid. For this gadget, **Fix B (direct `PROPAGATE` rewrite)** is easier
+to inspect:
 
 * The mirror-symmetric shape (`OUT0.LX0 FROM IN0.LX0` /
   `OUT1.LX0 FROM IN1.LX0`) is self-explanatory: patch A's Z frame
@@ -435,7 +442,7 @@ Both fixes pass the same anti-correlation sanity check, and both
 un-fixed variants fail it.  With `LogicalX = VIRTUAL LX0` applied to
 patch A, the corrected-frame state is
 $|\Psi^+\rangle = (|1_L 0_L\rangle + |0_L 1_L\rangle)/\sqrt 2$; the
-honest joint measurement predicts anti-correlated individual outcomes
+branch-preserving joint measurement predicts anti-correlated individual outcomes
 $(joint, A, B) \in \{(1, 0, 1), (1, 1, 0)\}$.
 [`PROGRAM BellPairWithLogicalXJointZZ`](../../../tests/circuit/surface_code/lattice_surgery_d3.deq#L271-L281) produces
 exactly that pattern under either fix, and produces the
@@ -444,6 +451,41 @@ exactly that pattern under either fix, and produces the
 of disagreeing, exposing the silent patch-B rewrite).
 
 ---
+
+## Declare the Operation with ACTION
+
+To request the branch-preserving joint measurement, place this contract after
+the physical merge circuit and its `READOUT M0 M3 M4 M5`:
+
+```deq
+} ACTION {
+    INPUT SurfaceCode 0
+    INPUT SurfaceCode 1
+    MZZ 0 1
+    OUTPUT SurfaceCode 0
+    OUTPUT SurfaceCode 1
+}
+```
+
+These are logical qubit indices, not the eighteen physical data-qubit indices.
+The action's one measurement is bound to the physical gadget's one `READOUT`.
+It specifies a measurement that retains its parity branch: both the `+1` and
+`-1` outcomes remain correlated with the output state.
+
+deq solves the syndrome-dependent frame corrections and verifies the resulting
+joint channel against this declaration. A measure-and-reset interpretation
+does not satisfy this contract. If the physical circuit cannot implement the
+requested action, compilation names the gadget and reports the mismatch.
+
+The runnable `00_lattice_surgery_library.deq` uses this form.
+`deq annotate` retains `ACTION` and emits active synthesized `PROPAGATE`
+statements, so recompiling checks the chosen frame formulas against the
+intended operation. The `01_mzz_before_conditional.deq` example intentionally has
+no action so readers can inspect the unconstrained frame choice.
+
+For comparison, a deliberate measure-and-reset action would add
+`CX rec[-1] 1` after `MZZ 0 1`. That is a different declared operation, not a
+change the transpiler is allowed to make silently.
 
 ## Error suppression: making the MZZ fault-tolerant
 
@@ -486,8 +528,8 @@ fault-tolerant $d = 3$ protocol.  This is not a threshold-crossing problem
 that lowering $p$ (or raising $d$) would fix: a single-shot merge cannot
 produce round-to-round comparison syndromes at all, so every measurement
 error on a merge MPP feeds straight into the logical readout regardless of
-code distance.  `CONDITIONAL` and the hand-written `PROPAGATE` rows make
-the gadget *semantically* correct, but the *structure* of the physical
+code distance. An ACTION verifies the intended logical behavior, but the
+*structure* of the physical
 circuit is what determines whether it is fault-tolerant.
 
 ### Recovering fault tolerance with repeated merge rounds

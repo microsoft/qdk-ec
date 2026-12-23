@@ -21,6 +21,12 @@ GADGET TransversalCNOT {
     CX 0 3 1 4 2 5                  # transversal CX
     OUTPUT RepetitionCode 0 1 2     # control out
     OUTPUT RepetitionCode 3 4 5     # target out
+} ACTION {
+    INPUT RepetitionCode 0
+    INPUT RepetitionCode 1
+    CX 0 1
+    OUTPUT RepetitionCode 0
+    OUTPUT RepetitionCode 1
 }
 ```
 <!-- deq-highlight-end: ../examples/multi-port/snippet_cnot_gadget.deq -->
@@ -60,6 +66,12 @@ GADGET TransversalCNOT {
     CX 0 3 1 4 2 5                  # transversal CX
     OUTPUT RepetitionCode 0 1 2     # control out
     OUTPUT RepetitionCode 3 4 5     # target out
+} ACTION {
+    INPUT RepetitionCode 0
+    INPUT RepetitionCode 1
+    CX 0 1
+    OUTPUT RepetitionCode 0
+    OUTPUT RepetitionCode 1
 }
 ```
 <!-- deq-highlight-end: ../examples/multi-port/01_noiseless.deq -->
@@ -91,6 +103,12 @@ GADGET TransversalCNOT {
     # unfinished checks: 4
     #   weight distribution: { 2:2, 3:2 }
     # errors: 0
+} ACTION {
+    INPUT RepetitionCode 0
+    INPUT RepetitionCode 1
+    CX 0 1
+    OUTPUT RepetitionCode 0
+    OUTPUT RepetitionCode 1
 }
 ```
 <!-- deq-highlight-end: ../examples/multi-port/snippet_01_noiseless_cnot.deq -->
@@ -190,6 +208,12 @@ GADGET TransversalCNOT {
     #   weight distribution: { 2:2, 3:2 }
     # errors: 6
     #   check-weight distribution: { 1:2, 2:3, 4:1 }
+} ACTION {
+    INPUT RepetitionCode 0
+    INPUT RepetitionCode 1
+    CX 0 1
+    OUTPUT RepetitionCode 0
+    OUTPUT RepetitionCode 1
 }
 ```
 <!-- deq-highlight-end: ../examples/multi-port/snippet_02_noisy_cnot.deq -->

@@ -103,6 +103,7 @@ def test_random_periodic_extension_equals_direct_compilation(tmp_path: Path) -> 
     generated = jit_pb.JitLibrary.FromString((tmp_path / "generated.deq.jit").read_bytes())
     assert list(generated.program) == list(expected.program)
     assert summary["merges"] == configuration["merge_count"]
+    assert summary["random_layers"] == vars(random_layers)
     expected_triples, _ = _static_triples(static_jit_compiler(expected, compact=True))
     write_program(template, layers, tmp_path / "generated.deq.bin.gz", jobs=2, static=True)
     generated_static = bin_pb.Library.FromString(gzip.decompress((tmp_path / "generated.deq.bin.gz").read_bytes()))

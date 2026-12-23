@@ -11,4 +11,7 @@ GADGET Syndrome {
     X_ERROR(0.05) 0 2 4
     <%include file="syndrome_body.stim"/>
     OUTPUT RepetitionCode 0 2 4
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }

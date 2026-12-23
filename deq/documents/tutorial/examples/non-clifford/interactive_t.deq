@@ -10,14 +10,23 @@ CODE Trivial [[1,1,1]] {
 GADGET PrepareX {
     RX 0
     OUTPUT Trivial 0
+} ACTION {
+    RX 0
+    OUTPUT Trivial 0
 }
 
 GADGET PrepareY {
     RY 0
     OUTPUT Trivial 0
+} ACTION {
+    RY 0
+    OUTPUT Trivial 0
 }
 
 GADGET PrepareZ {
+    RZ 0
+    OUTPUT Trivial 0
+} ACTION {
     RZ 0
     OUTPUT Trivial 0
 }
@@ -26,18 +35,27 @@ GADGET MeasureX {
     INPUT Trivial 0
     MX 0
     READOUT M0
+} ACTION {
+    INPUT Trivial 0
+    MX 0
 }
 
 GADGET MeasureY {
     INPUT Trivial 0
     MY 0
     READOUT M0
+} ACTION {
+    INPUT Trivial 0
+    MY 0
 }
 
 GADGET MeasureZ {
     INPUT Trivial 0
     MZ 0
     READOUT M0
+} ACTION {
+    INPUT Trivial 0
+    MZ 0
 }
 
 GADGET PrepareTZ {
@@ -45,6 +63,8 @@ GADGET PrepareTZ {
     R_Z(0.25) 1
     DEPOLARIZE1(${p}) 1
     OUTPUT Trivial 1
+    PROPAGATE OUT0.LX0 FROM
+    PROPAGATE OUT0.LZ0 FROM
 }
 
 GADGET PrepareSZ {
@@ -52,6 +72,8 @@ GADGET PrepareSZ {
     R_Z(0.5) 1
     DEPOLARIZE1(${p}) 1
     OUTPUT Trivial 1
+    PROPAGATE OUT0.LX0 FROM
+    PROPAGATE OUT0.LZ0 FROM
 }
 
 GADGET PrepareTInvZ {
@@ -59,6 +81,8 @@ GADGET PrepareTInvZ {
     R_Z(-0.25) 1
     DEPOLARIZE1(${p}) 1
     OUTPUT Trivial 1
+    PROPAGATE OUT0.LX0 FROM
+    PROPAGATE OUT0.LZ0 FROM
 }
 
 GADGET PrepareSInvZ {
@@ -66,6 +90,8 @@ GADGET PrepareSInvZ {
     R_Z(-0.5) 1
     DEPOLARIZE1(${p}) 1
     OUTPUT Trivial 1
+    PROPAGATE OUT0.LX0 FROM
+    PROPAGATE OUT0.LZ0 FROM
 }
 
 GADGET PrepareTX {
@@ -74,6 +100,8 @@ GADGET PrepareTX {
     DEPOLARIZE1(${p}) 1
     H 1
     OUTPUT Trivial 1
+    PROPAGATE OUT0.LX0 FROM
+    PROPAGATE OUT0.LZ0 FROM
 }
 
 GADGET PrepareSX {
@@ -82,6 +110,8 @@ GADGET PrepareSX {
     DEPOLARIZE1(${p}) 1
     H 1
     OUTPUT Trivial 1
+    PROPAGATE OUT0.LX0 FROM
+    PROPAGATE OUT0.LZ0 FROM
 }
 
 GADGET PrepareTInvX {
@@ -90,6 +120,8 @@ GADGET PrepareTInvX {
     DEPOLARIZE1(${p}) 1
     H 1
     OUTPUT Trivial 1
+    PROPAGATE OUT0.LX0 FROM
+    PROPAGATE OUT0.LZ0 FROM
 }
 
 GADGET PrepareSInvX {
@@ -98,9 +130,17 @@ GADGET PrepareSInvX {
     DEPOLARIZE1(${p}) 1
     H 1
     OUTPUT Trivial 1
+    PROPAGATE OUT0.LX0 FROM
+    PROPAGATE OUT0.LZ0 FROM
 }
 
 GADGET CoupleZ {
+    INPUT Trivial 0
+    INPUT Trivial 1
+    CX 0 1
+    OUTPUT Trivial 0
+    OUTPUT Trivial 1
+} ACTION {
     INPUT Trivial 0
     INPUT Trivial 1
     CX 0 1
@@ -114,34 +154,55 @@ GADGET CoupleX {
     CX 1 0
     OUTPUT Trivial 0
     OUTPUT Trivial 1
+} ACTION {
+    INPUT Trivial 0
+    INPUT Trivial 1
+    CX 1 0
+    OUTPUT Trivial 0
+    OUTPUT Trivial 1
 }
 
 GADGET ReadZ {
     INPUT Trivial 1
     MZ 1
     READOUT M0
+} ACTION {
+    INPUT Trivial 0
+    MZ 0
 }
 
 GADGET ReadX {
     INPUT Trivial 1
     MX 1
     READOUT M0
+} ACTION {
+    INPUT Trivial 0
+    MX 0
 }
 
 GADGET CorrectX {
     INPUT Trivial 0
     OUTPUT Trivial 0
-    VIRTUAL LX0
+} ACTION {
+    INPUT Trivial 0
+    X 0
+    OUTPUT Trivial 0
 }
 
 GADGET CorrectY {
     INPUT Trivial 0
     OUTPUT Trivial 0
-    VIRTUAL LY0
+} ACTION {
+    INPUT Trivial 0
+    Y 0
+    OUTPUT Trivial 0
 }
 
 GADGET CorrectZ {
     INPUT Trivial 0
     OUTPUT Trivial 0
-    VIRTUAL LZ0
+} ACTION {
+    INPUT Trivial 0
+    Z 0
+    OUTPUT Trivial 0
 }

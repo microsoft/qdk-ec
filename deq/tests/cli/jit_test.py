@@ -316,14 +316,17 @@ class TestPrivateGadgets:
             compile_program_for_jit(build_jit_library(source), programs["Run"], programs)
 
     @pytest.mark.parametrize("builder", [build_jit_library, build_jit_program])
-    @pytest.mark.parametrize("repropagate", ["", "@REPROPAGATE"])
-    def test_unsafe_public_wrapper_still_warns(self, builder, repropagate):
+    @pytest.mark.parametrize("action", ["", "ACTION { INPUT C 0 R 0 OUTPUT C 0 }"])
+    def test_unsafe_public_wrapper_still_warns(self, builder, action):
         source = parse(_PRIVATE_HELPER_SOURCE + f"""
-            {repropagate}
-            COMPOSE Unsafe {{ INPUT C 0 FilterWrapper 0 OUTPUT C 0 }}
+            COMPOSE Unsafe {{ INPUT C 0 FilterWrapper 0 OUTPUT C 0 }} {action}
         """)
         with pytest.warns(UserWarning, match="Unsafe.*touches INPUT"):
-            builder(source)
+            if action and builder is build_jit_library:
+                with pytest.raises(ValueError, match="ACTION"):
+                    builder(source)
+            else:
+                builder(source)
 
     @pytest.mark.parametrize("instruction", ["MPP Z0", "@SIMULATE_ONLY\nX_ERROR(0.1) 0\nM 1",
                                            "@DECODE_ONLY\nX_ERROR(0.1) 0\nM 1"])
@@ -336,14 +339,15 @@ class TestPrivateGadgets:
         with pytest.warns(UserWarning, match="Unsafe.*touches INPUT"):
             build_jit_library(source)
 
-    @pytest.mark.parametrize("repropagate", ["", "@REPROPAGATE"])
-    def test_annotation_preserves_privacy(self, repropagate):
+    @pytest.mark.parametrize("action", ["", "ACTION { R 0 OUTPUT C 0 }"])
+    def test_annotation_preserves_privacy(self, action):
         from deq.cli.jit import compile_program_for_jit
         from deq.cli.strip_tags import strip_jit_library
         from deq.transpiler.jit_annotate import annotate
 
         source = parse(_PRIVATE_HELPER_SOURCE.replace(
-            "COMPOSE FilterWrapper", f"{repropagate} COMPOSE FilterWrapper"
+            "COMPOSE Factory { Prepare 0 FilterWrapper 0 OUTPUT C 0 }",
+            f"COMPOSE Factory {{ Prepare 0 FilterWrapper 0 OUTPUT C 0 }} {action}",
         ))
         annotated = parse(annotate(source))
         rebuilt = build_jit_library(annotated)
@@ -1655,7 +1659,7 @@ def _assert_gadgets_runtime_equivalent(
 
 # ---------------------------------------------------------------------------
 # Surface-code logical teleportation (d=3) — end-to-end PROGRAM
-# compilation for both @REPROPAGATE and explicit-CONDITIONAL variants.
+# compilation for both ACTION and explicit-CONDITIONAL variants.
 # ---------------------------------------------------------------------------
 
 TELEPORTATION_D3_DEQ = (
@@ -1671,8 +1675,8 @@ def teleportation_d3_setup() -> tuple[jit_pb.JitLibrary, dict[str, object]]:
     """Parse ``teleportation_d3.deq`` and build its JIT library.
 
     Returns ``(jit_library, program_defs_by_name)``.  ``program_defs``
-    keys: ``TeleportRepropagateMemoryZ``, ``TeleportConditionalMemoryZ``,
-    ``TeleportRepropagateMemoryX``, ``TeleportConditionalMemoryX``.
+    keys: ``TeleportActionMemoryZ``, ``TeleportConditionalMemoryZ``,
+    ``TeleportActionMemoryX``, ``TeleportConditionalMemoryX``.
     """
     from deqagram import ProgramDefinition
     from deq.circuit.parser import parse_file
@@ -1689,7 +1693,7 @@ class TestTeleportationD3:
     """Structural + runtime equivalence of the two logical-teleportation
     encodings in ``teleportation_d3.deq``:
 
-    * ``@REPROPAGATE`` (``TeleportRepropagate*``) infers the conditional
+    * ``ACTION`` (``TeleportAction*``) synthesizes the conditional
       teleportation correction from the inlined flat circuit.
     * Explicit ``CONDITIONAL`` (``TeleportConditional*``) emits
       synthesised identity gadgets that the canonicaliser's step-9
@@ -1700,11 +1704,11 @@ class TestTeleportationD3:
     live in :class:`TestConditionalEndToEnd`.
     """
 
-    def test_repropagate_and_conditional_emit_same_propagation(
+    def test_action_and_conditional_emit_same_propagation(
         self,
         teleportation_d3_setup: tuple[jit_pb.JitLibrary, dict[str, object]],
     ) -> None:
-        """``TeleportRepropagate`` and ``TeleportConditional`` are
+        """``TeleportAction`` and ``TeleportConditional`` are
         canonically equivalent: both compose pathways must expose the
         same compose-level signature, preserve ``MeasureBell``'s two
         logical readouts, and produce an empty ``logical_correction``
@@ -1717,7 +1721,7 @@ class TestTeleportationD3:
           ``CONDITIONAL rec[-k] <pauli> <wire>`` statements at the
           COMPOSE level; ``merge()`` then absorbs them into the
           composed matrices.
-        * ``TeleportRepropagate`` inlines the sub-gadget body and
+        * ``TeleportAction`` inlines the sub-gadget body and
           re-derives the propagation from the flat circuit's
           Heisenberg flow, naturally folding the conditional Pauli
           updates into ``correction_propagation`` /
@@ -1728,52 +1732,52 @@ class TestTeleportationD3:
         still address those classical bits.
         """
         jit_library, _ = teleportation_d3_setup
-        repro = next(
-            gt for gt in jit_library.gadget_types if gt.base.name == "TeleportRepropagate"
+        action_type = next(
+            gt for gt in jit_library.gadget_types if gt.base.name == "TeleportAction"
         )
         cond = next(
             gt for gt in jit_library.gadget_types if gt.base.name == "TeleportConditional"
         )
 
         # Same compose-level signature.
-        assert len(repro.base.inputs) == len(cond.base.inputs) == 1
-        assert len(repro.base.outputs) == len(cond.base.outputs) == 1
-        assert repro.base.inputs[0].ptype == cond.base.inputs[0].ptype
-        assert repro.base.outputs[0].ptype == cond.base.outputs[0].ptype
+        assert len(action_type.base.inputs) == len(cond.base.inputs) == 1
+        assert len(action_type.base.outputs) == len(cond.base.outputs) == 1
+        assert action_type.base.inputs[0].ptype == cond.base.inputs[0].ptype
+        assert action_type.base.outputs[0].ptype == cond.base.outputs[0].ptype
 
         # Both must have an empty logical_correction (absorbed away).
         assert len(cond.base.logical_correction.i) == 0
-        assert len(repro.base.logical_correction.i) == 0
+        assert len(action_type.base.logical_correction.i) == 0
 
         # Both pathways must preserve MeasureBell's two logical
         # readouts (m_XX, m_ZZ) at identical measurement indices.
         assert len(cond.base.readouts) == 2
-        assert len(repro.base.readouts) == 2
-        assert [list(r.measurement_indices) for r in repro.base.readouts] == [
+        assert len(action_type.base.readouts) == 2
+        assert [list(r.measurement_indices) for r in action_type.base.readouts] == [
             list(r.measurement_indices) for r in cond.base.readouts
         ]
 
 
     @pytest.mark.parametrize(
-        "cond_name,repro_name",
+        "cond_name,action_name",
         [
-            ("TeleportConditional", "TeleportRepropagate"),
-            ("DoubleTeleportConditional", "DoubleTeleportRepropagate"),
-            ("TripleTeleportConditional", "TripleTeleportRepropagate"),
+            ("TeleportConditional", "TeleportAction"),
+            ("DoubleTeleportConditional", "DoubleTeleportAction"),
+            ("TripleTeleportConditional", "TripleTeleportAction"),
         ],
     )
-    def test_conditional_and_repropagate_runtime_equivalent(
+    def test_conditional_and_action_runtime_equivalent(
         self,
         teleportation_d3_setup: tuple[jit_pb.JitLibrary, dict[str, object]],
         cond_name: str,
-        repro_name: str,
+        action_name: str,
     ) -> None:
-        """The ``CONDITIONAL`` and ``@REPROPAGATE`` encodings must
+        """The ``CONDITIONAL`` and ``ACTION`` encodings must
         produce the same runtime residual for every input observable
         pattern, at every nesting depth.
         """
         jit_library, _ = teleportation_d3_setup
-        _assert_gadgets_runtime_equivalent(jit_library, cond_name, repro_name)
+        _assert_gadgets_runtime_equivalent(jit_library, cond_name, action_name)
 
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-#![cfg(all(feature = "cli", feature = "simulator"))]
+#![cfg(all(feature = "cli", feature = "stim"))]
 
 use deq_runtime::jit::{self, JitLibrary};
 use deq_runtime::{bin, simulator::SimulatorTrace};
@@ -25,6 +25,7 @@ fn simulate_with_controller(script: &str, remote: bool, controller: &str) -> (Ou
     fs::write(&library, JitLibrary::default().encode_to_vec()).unwrap();
     let config = serde_json::json!({
         "filepath": circuit,
+        "circuit_sampler": {"type": "stim"},
         "jit_library_filepath": library,
         "shots": 1,
         "errors": 0,
@@ -134,6 +135,9 @@ fn simulate_static_library(simulator: &str, remote: bool) -> (Output, SimulatorT
         "seed": 1,
         "simulator_trace_output": simulator_trace,
     });
+    if simulator == "static" {
+        config["circuit_sampler"] = serde_json::json!({"type": "stim"});
+    }
     if simulator == "python" {
         let sampler = directory.path().join("sampler.py");
         fs::write(

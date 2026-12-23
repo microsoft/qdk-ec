@@ -4,6 +4,7 @@ Checks that stabilizers and logical operators satisfy the required
 commutation relations of a valid stabilizer code:
 
 - All stabilizer and logical operator qubit indices are within ``[0, n)``.
+- Non-identity terms within one Pauli product have distinct qubit indices.
 - All stabilizers commute pairwise.
 - All stabilizers commute with every logical operator.
 - Within each logical qubit, the X and Z operators anticommute.
@@ -105,8 +106,8 @@ def _code_location(code: CodeDefinition) -> str:
     return ""
 
 
-def _check_qubit_indices_in_range(code: CodeDefinition) -> None:
-    """Raise ``ValueError`` if any qubit index in stabilizers or logicals is >= n.
+def _validate_pauli_terms(code: CodeDefinition) -> None:
+    """Reject repeated or out-of-range non-identity Pauli terms.
 
     This catches a common authoring mistake where ``[[n,k,d]]`` does not
     match the qubit indices actually used in the ``STABILIZER`` /
@@ -127,10 +128,22 @@ def _check_qubit_indices_in_range(code: CodeDefinition) -> None:
         )
 
     max_used = -1
-    for _, op in operators:
+    for label, op in operators:
+        seen: set[int] = set()
         for term in op.terms:
             if term.pauli == "I":
                 continue
+            if term.index in seen:
+                raise ValueError(
+                    f"CODE {code.name!r}{_code_location(code)}: duplicate physical index "
+                    f"{term.index} in {label}"
+                )
+            if term.index < 0:
+                raise ValueError(
+                    f"CODE {code.name!r}{_code_location(code)}: {label} uses negative "
+                    f"qubit index {term.index}, which is out of range [0, {n})"
+                )
+            seen.add(term.index)
             if term.index > max_used:
                 max_used = term.index
 
@@ -165,7 +178,7 @@ def validate_code(code: CodeDefinition) -> None:
     # This must run before commutation checks; otherwise an out-of-range
     # index later surfaces as a bare ``IndexError`` from the JIT
     # transpiler with no hint at the offending CODE.
-    _check_qubit_indices_in_range(code)
+    _validate_pauli_terms(code)
 
     # 1. Stabilizers commute pairwise.
     stabilizers = [_to_sparse(stab) for stab in code.stabilizers]
