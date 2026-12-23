@@ -148,10 +148,11 @@ WASM builds and deq-runtime's Windows ARM64 exclusion are unchanged.
 When the Azure build includes deq-runtime (`buildAndTestDeqRuntime` or a
 deq-runtime Python publication), a `<platform>_deq_smoke` job on each native
 platform runs [deq/tools/check_wheels.py](deq/tools/check_wheels.py). It
-installs deq from that run's wheels into a fresh environment outside the
-checkout, taking QDK and other dependencies from the feed, then samples and
-decodes a small memory experiment with the default QDK sampler, and also with
-deq-runtime's built-in Stim sampler on every platform except Windows ARM64.
+installs deq, without extras, from that run's wheels into a fresh environment
+outside the checkout, taking QDK and other dependencies from the feed. It then
+samples and decodes a small memory experiment with the default QDK sampler,
+and with deq-runtime's built-in Stim sampler on every platform except Windows
+ARM64.
 Publication stages that depend on the build stage, including deq-runtime's
 Python wheels, wait for these jobs as they do for the QDK tests. To run it
 locally on wheels you built, pass their directories:

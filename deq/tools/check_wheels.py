@@ -2,11 +2,12 @@
 
 Given directories that contain built wheels (searched recursively), this
 creates a virtual environment outside the checkout and installs the deq,
-deqagram, deq-runtime, binar, and paulimer wheels found there; QDK and the
-other dependencies come from the configured package index. It then runs a
-small repetition-code memory through the public CLI and Python API with the
-default QDK sampler, and with the Stim sampler built into ``deq_runtime`` when
-the wheel is expected to include it.
+deqagram, deq-runtime, binar, and paulimer wheels found there, without extras;
+QDK and the other dependencies come from the configured package index. It then
+checks that neither the optional ``stim`` nor ``grpc`` packages were installed
+and runs a small repetition-code memory through the public CLI and Python API
+with the default QDK sampler, and with the Stim sampler built into
+``deq_runtime`` when the wheel is expected to include it.
 
 Example::
 
@@ -97,9 +98,11 @@ expected = json.loads(sys.argv[2])
 source = Path(sys.argv[3]).read_text(encoding="utf-8")
 
 import deq
+import deq.cli
+import deq.sampler
 import deq_runtime
 import deqagram
-from deq.proto import simulator_pb2
+from deq.proto import deq_jit_pb2, simulator_pb2
 from deq.runtime import Sampler
 
 for module in (deq, deq_runtime, deqagram):
@@ -110,7 +113,8 @@ for name, version in expected["versions"].items():
     assert installed == version, f"{name} {installed} is installed, expected {version}"
 assert deq.__version__ == expected["versions"]["deq"], deq.__version__
 assert deq_runtime.HAS_STIM is expected["has_stim"], f"deq_runtime.HAS_STIM is {deq_runtime.HAS_STIM}"
-assert importlib.util.find_spec("stim") is None, "the Python stim package is installed"
+for optional in ("stim", "grpc", "grpc_tools"):
+    assert importlib.util.find_spec(optional) is None, f"the optional {optional} package is installed"
 
 sampler = Sampler.from_source(source, expected["program"], seed=11)
 measurements = sum(sampler.partition)

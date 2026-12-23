@@ -453,9 +453,9 @@ stages:
                 CARGO_PROFILE_RELEASE_DEBUG: "false"
 
         # End-to-end smoke test of the Python packages on each native platform:
-        # deq/tools/check_wheels.py installs deq into a fresh environment from
-        # this run's deq, deqagram, deq-runtime, binar, and paulimer wheels (QDK
-        # and the other dependencies come from the feed), then simulates and
+        # deq/tools/check_wheels.py installs deq without extras into a fresh
+        # environment from this run's deq, deqagram, deq-runtime, binar, and
+        # paulimer wheels (QDK and the other dependencies come from the feed), then simulates and
         # decodes a small memory experiment with the default QDK sampler, and
         # with deq_runtime's built-in Stim sampler where the wheel includes it.
         - ${{ if and(eq(parameters.buildAndTest, true), eq(parameters.buildDeqRuntime, true)) }}:
@@ -494,12 +494,7 @@ stages:
                 stimExpectation: --no-expect-stim
               ${{ if not(and(eq(platform.os, 'windows'), eq(platform.arch, 'aarch64'))) }}:
                 stimExpectation: --expect-stim
-            # grpcio and grpcio-tools publish no Windows ARM64 wheels, so pip
-            # builds them from source there.
-            ${{ if and(eq(platform.os, 'windows'), eq(platform.arch, 'aarch64')) }}:
-              timeoutInMinutes: 120
-            ${{ if not(and(eq(platform.os, 'windows'), eq(platform.arch, 'aarch64'))) }}:
-              timeoutInMinutes: 30
+            timeoutInMinutes: 30
             templateContext:
               inputs:
               - input: pipelineArtifact
