@@ -58,17 +58,16 @@ fn solve_plan_reports_dependent_constraints() {
 #[test]
 fn solve_plan_pivots_on_the_sparsest_constraint() {
     let plan = SolvePlan::new(2, &[vec![0, 1], vec![1]]);
-    assert!(
-        matches!(plan.steps[..], [SolveStep::General, SolveStep::Constraint(1)]),
-        "{:?}",
-        plan.steps
-    );
+    // Measurement 1 is constraint 1 on its own, and measurement 0 the sum of both.
+    assert!(plan.others.is_empty());
+    assert_eq!(plan.combination_end, [2, 3]);
+    assert_eq!(plan.combinations[2..], [1]);
 }
 
 #[test]
 fn sparse_row_parities_add_their_columns_modulo_two() {
     let rows = SparseRows::new(Some(&matrix(2, 3, &[(0, 0), (0, 2), (1, 1), (1, 2)])), 2, 3, "rows").unwrap();
-    assert_eq!([rows.row_parity(0, &[1, 0, 1]), rows.row_parity(1, &[1, 0, 1])], [0, 1]);
+    assert_eq!([0, 1].map(|row| rows.row_parity(row, |column| [1, 0, 1][column])), [0, 1]);
 }
 
 fn assertion_metadata(rows: Vec<(Vec<f64>, bool)>) -> Vec<u8> {

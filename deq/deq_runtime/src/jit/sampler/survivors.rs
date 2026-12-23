@@ -55,7 +55,7 @@ pub fn sample_survivors(
     if plan.loss.is_some() {
         return invalid(format!("gadget {gadget} has a loss model and cannot be post-selected"));
     }
-    if !plan.input_virtual_offsets.is_empty() {
+    if !plan.inputs.is_empty() {
         return invalid(format!(
             "gadget {gadget} has input ports, so its attempts are not independent"
         ));
