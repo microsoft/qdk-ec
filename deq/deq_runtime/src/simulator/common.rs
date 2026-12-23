@@ -576,6 +576,10 @@ pub fn validate_circuit_sampler_selection(
 /// Returns an error if this build lacks the selected sampler or the sampler
 /// fails to start.
 #[cfg(feature = "simulator")]
+#[cfg_attr(
+    not(all(feature = "python", feature = "stim")),
+    allow(unused_variables, reason = "a build lacking a sampler ignores its options")
+)]
 pub fn sample_circuit_text(
     circuit_text: &std::sync::Arc<String>,
     circuit_sampler: CircuitSampler,
@@ -592,9 +596,15 @@ pub fn sample_circuit_text(
         std::borrow::Cow::Owned(text) => std::sync::Arc::new(text),
     };
     let (sampler, measurement_count) = match circuit_sampler {
-        CircuitSampler::Qdk => qdk_circuit_sampler(&sampler_text, qdk_sampler_config, seed, skip_shots)?,
-        CircuitSampler::Stim => stim_circuit_sampler(sampler_text, seed, skip_shots, strict_timing)?,
-    };
+        #[cfg(feature = "python")]
+        CircuitSampler::Qdk => qdk_circuit_sampler(&sampler_text, qdk_sampler_config, seed, skip_shots),
+        #[cfg(not(feature = "python"))]
+        CircuitSampler::Qdk => Err(QDK_UNAVAILABLE.to_owned()),
+        #[cfg(feature = "stim")]
+        CircuitSampler::Stim => Ok(stim_circuit_sampler(sampler_text, seed, skip_shots, strict_timing)),
+        #[cfg(not(feature = "stim"))]
+        CircuitSampler::Stim => Err(STIM_UNAVAILABLE.to_owned()),
+    }?;
     let sampler: Box<dyn Sampler> = if preselect_schedule.is_empty() {
         sampler
     } else {
@@ -630,41 +640,19 @@ fn qdk_circuit_sampler(
 }
 
 #[cfg(all(feature = "simulator", not(feature = "python")))]
-fn qdk_circuit_sampler(
-    _sampler_text: &str,
-    _config: &QdkSamplerConfig,
-    _seed: u64,
-    _skip_shots: usize,
-) -> Result<(Box<dyn Sampler>, usize), String> {
-    Err(
-        "the QDK circuit sampler requires the `python` feature, which this build lacks; \
-         rebuild with `--features python` or select the \"stim\" circuit sampler"
-            .into(),
-    )
-}
+const QDK_UNAVAILABLE: &str = "the QDK circuit sampler requires the `python` feature, which this build lacks; \
+     rebuild with `--features python` or select the \"stim\" circuit sampler";
 
 #[cfg(feature = "stim")]
-#[allow(clippy::unnecessary_wraps, reason = "builds without Stim return an error instead")]
 fn stim_circuit_sampler(
     sampler_text: std::sync::Arc<String>,
     seed: u64,
     skip_shots: usize,
     strict_timing: bool,
-) -> Result<(Box<dyn Sampler>, usize), String> {
+) -> (Box<dyn Sampler>, usize) {
     let sampler = StimSampler::from_text(sampler_text, seed, skip_shots, strict_timing);
     let measurement_count = sampler.measurement_count;
-    Ok((Box::new(sampler), measurement_count))
-}
-
-#[cfg(all(feature = "simulator", not(feature = "stim")))]
-#[allow(clippy::needless_pass_by_value, reason = "matches the signature of the Stim build")]
-fn stim_circuit_sampler(
-    _sampler_text: std::sync::Arc<String>,
-    _seed: u64,
-    _skip_shots: usize,
-    _strict_timing: bool,
-) -> Result<(Box<dyn Sampler>, usize), String> {
-    Err(STIM_UNAVAILABLE.into())
+    (Box::new(sampler), measurement_count)
 }
 
 #[cfg(all(feature = "simulator", not(feature = "stim")))]
@@ -1072,12 +1060,36 @@ pub fn error_set_to_shot_sample(sample: &ErrorSet) -> crate::simulator::ShotSamp
     }
 }
 
-#[cfg(all(test, feature = "simulator"))]
+/// Placeholder sampler: streamed samples are read by the streaming client.
+#[cfg(feature = "simulator")]
+pub(crate) struct StreamedSamples;
+
+#[cfg(feature = "simulator")]
+impl Sampler for StreamedSamples {
+    fn sample(&self, _rng: &mut DeterministicRng) -> ErrorSet {
+        panic!("streamed samples are read by the replaying client")
+    }
+    fn sample_single_error(&self, _index: usize) -> ErrorSet {
+        panic!("streamed samples do not support single-error iteration")
+    }
+    fn count_single_error(&self) -> usize {
+        panic!("streamed samples do not support single-error iteration")
+    }
+    fn readouts_match(&self, _actual: &crate::util::BitVector, _expected: &crate::util::BitVector) -> bool {
+        true
+    }
+    fn error_tag(&self, _marginal_index: usize, _error_index: usize) -> &str {
+        ""
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "simulator")]
 mod tests {
     use super::*;
     use rand::{Rng, SeedableRng};
 
-    /// One measurement per shot, drawn from the simulation's random number generator.
+    /// One measurement per shot: whether the simulation's next random number is even.
     struct CoinSampler;
 
     impl Sampler for CoinSampler {
@@ -1086,22 +1098,22 @@ mod tests {
                 errors: vec![],
                 measurements: BitVector {
                     size: 1,
-                    data: bit_vector::pack_bits(&[rng.next_u64() & 1 == 1]),
+                    data: bit_vector::pack_bits(&[rng.next_u64().is_multiple_of(2)]),
                 },
                 loss_mask: None,
             }
         }
         fn sample_single_error(&self, _index: usize) -> ErrorSet {
-            unimplemented!()
+            unreachable!("the tests do not iterate single errors")
         }
         fn count_single_error(&self) -> usize {
-            unimplemented!()
+            unreachable!("the tests do not iterate single errors")
         }
         fn readouts_match(&self, _actual: &BitVector, _expected: &BitVector) -> bool {
-            true
+            unreachable!("Rhai assertions judge the tests' logical errors")
         }
         fn error_tag(&self, _marginal_index: usize, _error_index: usize) -> &'static str {
-            ""
+            unreachable!("the samples have no errors to tag")
         }
     }
 
@@ -1553,27 +1565,58 @@ mod tests {
         };
         assert!(error.contains("--features python"), "{error}");
     }
-}
 
-/// Placeholder sampler: streamed samples are read by the streaming client.
-#[cfg(feature = "simulator")]
-pub(crate) struct StreamedSamples;
+    #[test]
+    fn sampler_types_are_named_by_their_backends() {
+        assert_eq!(SamplerType::variant_names(), ["qdk", "stim", "preselect"]);
+        for (name, sampler_type) in [
+            ("qdk", SamplerType::Qdk),
+            ("stim", SamplerType::Stim),
+            ("preselect", SamplerType::Preselect),
+        ] {
+            assert_eq!(SamplerType::from_name(name), Some(sampler_type));
+        }
+        assert_eq!(SamplerType::from_name("tableau"), None);
+    }
 
-#[cfg(feature = "simulator")]
-impl Sampler for StreamedSamples {
-    fn sample(&self, _rng: &mut DeterministicRng) -> ErrorSet {
-        panic!("streamed samples are read by the replaying client")
+    #[cfg(feature = "stim")]
+    #[test]
+    fn stim_circuit_sampler_reports_and_samples_the_circuit_measurements() {
+        let (sampler, measurement_count) =
+            stim_circuit_sampler(std::sync::Arc::new("X 0\nM 0 1 2\n".to_owned()), 5, 0, false);
+        assert_eq!(measurement_count, 3);
+        let measurements = sampler.sample(&mut DeterministicRng::seed_from_u64(0)).measurements;
+        assert_eq!(
+            bit_vector::unpack_bits(&measurements.data, measurements.size),
+            [true, false, false]
+        );
     }
-    fn sample_single_error(&self, _index: usize) -> ErrorSet {
-        panic!("streamed samples do not support single-error iteration")
-    }
-    fn count_single_error(&self) -> usize {
-        panic!("streamed samples do not support single-error iteration")
-    }
-    fn readouts_match(&self, _actual: &crate::util::BitVector, _expected: &crate::util::BitVector) -> bool {
-        true
-    }
-    fn error_tag(&self, _marginal_index: usize, _error_index: usize) -> &str {
-        ""
+
+    /// QDK samples when its Python package is importable; otherwise starting
+    /// the sampler fails with the reason.
+    #[cfg(feature = "python")]
+    #[test]
+    fn qdk_circuit_sampler_reports_and_samples_the_circuit_measurements() {
+        let qdk_installed = pyo3::Python::attach(|py| py.import("qdk").is_ok());
+        let result = qdk_circuit_sampler(
+            "#!rhai\n# fn is_logical_error(shot, readouts) { false }\nX 0\nM 0 1 2\n",
+            &QdkSamplerConfig::default(),
+            5,
+            0,
+        );
+        if !qdk_installed {
+            let Err(error) = result else {
+                panic!("the QDK sampler cannot start without the qdk package");
+            };
+            assert!(error.contains("needs the `qdk` Python package"), "{error}");
+            return;
+        }
+        let (sampler, measurement_count) = result.unwrap();
+        assert_eq!(measurement_count, 3);
+        let measurements = sampler.sample(&mut DeterministicRng::seed_from_u64(0)).measurements;
+        assert_eq!(
+            bit_vector::unpack_bits(&measurements.data, measurements.size),
+            [true, false, false]
+        );
     }
 }

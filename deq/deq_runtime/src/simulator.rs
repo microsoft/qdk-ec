@@ -179,3 +179,20 @@ impl DynSimulator {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(feature = "cli")]
+mod tests {
+    #[test]
+    fn config_help_lists_the_configs_of_the_available_simulators() {
+        let help = super::SimulatorType::config_help();
+        for (section, available) in [
+            ("StaticSimulatorConfig:", cfg!(feature = "simulator")),
+            ("JitStaticSimulatorConfig:", cfg!(feature = "simulator")),
+            ("PreselectSimulatorConfig:", cfg!(feature = "stim")),
+            ("PythonSimulatorConfig:", cfg!(all(feature = "simulator", feature = "python"))),
+        ] {
+            assert_eq!(help.lines().any(|line| line.starts_with(section)), available, "{section}");
+        }
+    }
+}

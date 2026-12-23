@@ -509,6 +509,43 @@ fn annotate_remote_references(library: &mut jit::JitLibrary) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn circuit_sampler_settings_need_a_sampled_circuit_file() {
+        let validate = |config: serde_json::Value| {
+            serde_json::from_value::<JitStaticSimulatorConfig>(config)
+                .unwrap()
+                .validate_circuit_sampler()
+        };
+        let circuit = serde_json::json!({"filepath": "circuit.stim", "jit_library_filepath": "unused"});
+        let with = |key: &str, value: serde_json::Value| {
+            let mut config = circuit.clone();
+            config[key] = value;
+            config
+        };
+        assert!(validate(with("circuit_sampler", "stim".into())).is_ok());
+        assert!(validate(with("qdk_sampler_config", serde_json::json!({"batch_size": 8}))).is_ok());
+        let mut stim_with_qdk_options = with("circuit_sampler", "stim".into());
+        stim_with_qdk_options["qdk_sampler_config"] = serde_json::json!({});
+        assert_eq!(
+            validate(stim_with_qdk_options),
+            Err("qdk_sampler_config requires the qdk circuit sampler")
+        );
+        let unsampled = "circuit_sampler and qdk_sampler_config apply only to sampling filepath";
+        let replay = serde_json::json!({
+            "samples_filepath": "samples.b8", "circuit_sampler": "qdk", "jit_library_filepath": "unused",
+        });
+        assert_eq!(validate(replay), Err(unsampled));
+        #[cfg(feature = "python")]
+        assert_eq!(
+            validate(serde_json::json!({
+                "python_sampler": {"sampler": "@b8_sampler"},
+                "circuit_sampler": "qdk",
+                "jit_library_filepath": "unused",
+            })),
+            Err(unsampled)
+        );
+    }
+
     #[tokio::test]
     async fn timed_jit_releases_empty_gadgets_on_registration_and_reuses_shared_origin() {
         use crate::bin;

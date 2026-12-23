@@ -44,6 +44,22 @@ steps:
           packageType: sdk
           version: "8.x"
 
+      - pwsh: |
+          $ErrorActionPreference = "Stop"
+          # mwpf's highs-sys runs bindgen, which loads libclang. Install the
+          # Windows on Arm LLVM release when the image lacks it.
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path "$llvmBin\libclang.dll")) {
+            $version = "19.1.7"
+            $installer = Join-Path $env:TEMP "LLVM-$version-woa64.exe"
+            Write-Host "Downloading LLVM $version for Windows ARM64..."
+            Invoke-WebRequest -Uri "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/LLVM-$version-woa64.exe" -OutFile $installer
+            Start-Process -FilePath $installer -ArgumentList "/S" -Wait -NoNewWindow
+          }
+          if (-not (Test-Path "$llvmBin\libclang.dll")) { throw "libclang.dll not found in $llvmBin" }
+          Write-Host "##vso[task.setvariable variable=LIBCLANG_PATH]$llvmBin"
+        displayName: Install LLVM (libclang) on Windows ARM64
+
   - ${{ if not(and(eq(parameters.platform.os, 'windows'), eq(parameters.platform.arch, 'aarch64'))) }}:
       - ${{ if not(and(eq(parameters.platform.os, 'linux'), eq(parameters.platform.arch, 'aarch64'))) }}:
         - task: UsePythonVersion@0
