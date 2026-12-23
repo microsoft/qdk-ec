@@ -334,18 +334,9 @@ def synthesize_action_circuit(
             f"the inferred ACTION does not match the compiled frame convention: {error}"
         ) from error
     verification_definitions: list[Definition] = [*selected_codes.values()]
-    # The emitted ACTION supersedes @REPROPAGATE, which cannot be combined with it.
     verification_definitions.extend(
         (
-            replace(
-                dependency,
-                action=circuit,
-                decorators=[
-                    decorator
-                    for decorator in dependency.decorators
-                    if decorator.name != "REPROPAGATE"
-                ],
-            )
+            replace(dependency, action=circuit)
             if dependency.name == definition.name
             else dependency
         )

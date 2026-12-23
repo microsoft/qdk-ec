@@ -36,13 +36,13 @@ _FLOQUET = _FIXTURES / "fixtures" / "floquet666.deq"
 # several logical readouts of which only the final, ``ASSERT_EQ``'d one is
 # deterministic; the intermediate Bell-basis readouts are individually random.
 _TELEPORT_D3 = _FIXTURES / "surface_code" / "teleportation_d3.deq"
-# The teleportation PROGRAMs, covering both the ``@REPROPAGATE`` and the
+# The teleportation PROGRAMs, covering both the ``ACTION`` and the
 # explicit-``CONDITIONAL`` correction pathways, and both COMPOSE-level and
 # PROGRAM-level ``CONDITIONAL`` placement, in the Z and X logical bases.
 _TELEPORT_PROGRAMS = [
-    "TeleportRepropagateMemoryZ",
+    "TeleportActionMemoryZ",
     "TeleportConditionalMemoryZ",
-    "TeleportRepropagateMemoryX",
+    "TeleportActionMemoryX",
     "TeleportConditionalMemoryX",
     "TeleportProgramConditionalMemoryZ",
     "TeleportProgramConditionalMemoryX",

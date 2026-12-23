@@ -29,9 +29,11 @@ COMPOSE XY {
     Y 0
 }
 
-@REPROPAGATE
 COMPOSE XYre {
     INPUT A 0
     X 0
     Y 0
+} ACTION {
+    INPUT A 0
+    MX 0
 }

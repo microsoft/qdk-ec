@@ -78,7 +78,6 @@ from deq.transpiler.compose_builder import (
     bind_composed_readouts,
     compose_to_synthetic_gadget,
     expand_compose_circuit,
-    has_repropagate,
 )
 from deq.transpiler.jit_library_builder import (
     JitGadgetArtifacts,
@@ -145,8 +144,7 @@ def annotate(qfile: DeqFile, *, loss_model: LossModel | None = None) -> str:
     }
 
     # COMPOSE definitions visible up to (and including) each compose,
-    # used by ``compose_to_synthetic_gadget`` for nested @REPROPAGATE
-    # and composite actions.
+    # used by ``compose_to_synthetic_gadget`` for nested composite actions.
     compose_so_far: dict[str, ComposeDefinition] = {}
 
     blocks: list[str] = []
@@ -166,8 +164,8 @@ def annotate(qfile: DeqFile, *, loss_model: LossModel | None = None) -> str:
                 )
             )
         elif isinstance(definition, ComposeDefinition):
-            if definition.action is not None or has_repropagate(definition):
-                # ACTION or @REPROPAGATE: render via the standard GADGET pipeline so
+            if definition.action is not None:
+                # Render through the ACTION-checked GADGET pipeline so
                 # propagation matrices and ERROR rows come from circuit
                 # flow on the inlined body, not from sub-gadget matrix
                 # composition.  The check basis, however, comes from
@@ -179,15 +177,14 @@ def annotate(qfile: DeqFile, *, loss_model: LossModel | None = None) -> str:
                 synthetic = compose_to_synthetic_gadget(
                     definition, gadget_defs, compose_so_far, codes
                 )
-                if definition.action is not None:
-                    bind_composed_readouts(
-                        synthetic,
-                        codes,
-                        readouts=jit_by_name[definition.name].base.readouts,
-                        readout_propagation=jit_by_name[
-                            definition.name
-                        ].base.readout_propagation,
-                    )
+                bind_composed_readouts(
+                    synthetic,
+                    codes,
+                    readouts=jit_by_name[definition.name].base.readouts,
+                    readout_propagation=jit_by_name[
+                        definition.name
+                    ].base.readout_propagation,
+                )
                 check_override = _check_basis_from_jit_gadget_type(
                     jit_by_name[definition.name], synthetic, codes
                 )
@@ -315,7 +312,7 @@ def _annotate_gadget(
 
     When *check_override* is provided as ``(finished, unfinished)``, it
     replaces what :func:`resolve_gadget_checks` would derive from the
-    gadget body.  Used by ``@REPROPAGATE`` and ACTION composes so the emitted
+    gadget body.  Used by action-bearing composes so the emitted
     CHECK statements match the merge-derived check basis (the same
     one the build pipeline grafts onto the flat-circuit propagation /
     error derivation).
@@ -338,7 +335,7 @@ def _annotate_gadget(
 
     # Use the plugin system to derive the final check basis,
     # respecting the gadget's @CHECKS decorator.  When the caller
-    # supplies an override (used by the @REPROPAGATE and composite ACTION paths to
+    # supplies an override (used by the composite ACTION path to
     # keep the merge-derived basis), use that instead.
     if check_override is not None:
         finished = check_override[0]

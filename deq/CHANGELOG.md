@@ -83,8 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   audited in its simulation view too when its gates or resolved `PRESELECT`
   choices differ from the decode view. A `COMPOSE` ACTION inlines its children
   (whose own ACTIONs are still checked) and keeps the merged checks, readouts
-  and metadata. A `@REPROPAGATE` COMPOSE cannot declare ACTION or inline a
-  GADGET or COMPOSE that does. `deq annotate` retains contracts and prints the
+  and metadata. `deq annotate` retains contracts and prints the
   resolved readout and frame equations.
   `build_jit_program` and program-only export skip ACTION analysis.
 - `deq.misc` holds the MSB-first bit-vector helpers (`pack_bits`, `unpack_bits`,
@@ -184,6 +183,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policies, as `deq simulate ler` does. Shots with lost measurements print a
   second hex field, the loss mask; `--b8` rejects them, and a `SELECT`
   requirement on a lost measurement is not satisfied.
+- **Breaking:** replace `@REPROPAGATE` with a
+  [COMPOSE ACTION contract](documents/tutorial/chapters/compose-repropagate.md#migrating-from-repropagate).
+  The compiler rejects `@REPROPAGATE` with a migration hint.
 
 ### Deprecated
 - `deq sample --fast-dem`: use `deq sample --simulator jit`. The flag still
@@ -193,7 +195,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - COMPOSE inlining gives each sub-gadget application fresh scratch ancillas
   instead of reusing ids freed by earlier applications, so an unreset ancilla
-  no longer inherits another gadget's state in `@REPROPAGATE` analysis,
+  no longer inherits another gadget's state in COMPOSE ACTION analysis,
   annotation or exported physical circuits. Exported programs that repeat
   composed rounds use more physical qubits (234 → 450 in the d=5 decoder-performance
   ladder); the decoder library is unchanged.

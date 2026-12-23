@@ -131,7 +131,7 @@ Once you become comfortable with the basics, let's look at some advanced topics:
   - [Codes with redundant stabilizers](chapters/codes-redundant-stabilizers.md)
   - [Logical operation with multiple inputs and outputs](chapters/multi-port-gadgets.md)
   - [Floquet codes and dynamically generated logical qubits](chapters/floquet-code.md)
-  - [Logical Teleportation in COMPOSE: the `@REPROPAGATE` Decorator](chapters/compose-repropagate.md)
+  - [Logical Actions for COMPOSE](chapters/compose-repropagate.md)
   - [Conditional Pauli Corrections: the `CONDITIONAL` Statement](chapters/conditional-correction.md)
   - [Lattice Surgery: The Joint-$\bar Z$ Measurement](chapters/lattice-surgery.md)
 - [Parametrization with Mako](chapters/mako-parametrization.md)

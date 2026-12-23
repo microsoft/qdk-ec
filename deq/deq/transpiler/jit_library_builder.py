@@ -735,7 +735,7 @@ def _build_jit_gadget_type(
     gadget body.  The propagation matrices and noise-derived ERROR
     rows are then computed against this externally supplied check basis
     so all downstream check indices remain self-consistent.  This is
-    used by the ``@REPROPAGATE`` and composite ACTION paths to graft the merge()
+    used by the composite ACTION path to graft the merge()
     pipeline's check structure onto a flat-circuit propagation /
     error derivation.
     """

@@ -1,128 +1,61 @@
-# Logical Teleportation in COMPOSE: the `@REPROPAGATE` Decorator
+# Logical Actions for COMPOSE
 
-The [COMPOSE chapter](compose-gadgets.md) showed that chaining sub-gadgets through
-`COMPOSE` keeps each sub-gadget's checks and errors **local** by construction. The
-mechanism that makes that locality work is **the JIT compiler** (the same Rust pipeline
-that the runtime decoder uses): it assembles the composed gadget from individual
-sub-gadget pieces and inherits each sub-gadget's local check structure verbatim. It is
-not tied to any particular way of computing the *propagation matrices* that go
-alongside the checks.
+`COMPOSE` lets you build a larger operation from smaller gadgets. An `ACTION`
+block specifies what that operation should do to its logical inputs and which
+classical measurement results it should return. deq then checks that the
+implementation, together with its Pauli-frame corrections, realizes that
+specification.
 
-By default the COMPOSE pipeline computes those propagation matrices by **matrix
-composition** of the sub-gadgets' individual propagation matrices. That is the natural
-choice because it mirrors what happens at runtime: the runtime decoder chains the
-same matrices step by step as instances of these gadgets stream in. But matrix
-composition has one blind spot: it cannot invent classical feed-forward. If the
-intended logical channel depends on a mid-circuit measurement outcome being XOR'd
-back into the output Pauli frame, no chain of sub-gadget matrices — none of which
-individually sees both the measurement *and* the output — can ever record that
-dependence. Matrix composition happily returns *a* propagation row for the affected
-output logical, but the row is **missing the classical correction**, and the composed
-gadget silently implements the wrong channel.
+This chapter builds a teleportation operation step by step, explains how to
+describe its random readout, and shows how to verify the result. It builds on
+the wiring rules in [Composing Gadgets with COMPOSE](compose-gadgets.md).
 
-The textbook example is **logical teleportation**: the input state is recovered on a
-different code block only after a classical-feed-forward Pauli correction conditioned
-on a mid-circuit measurement. Without an explicit `CONDITIONAL` in the COMPOSE body
-or an `@REPROPAGATE` decorator that re-derives propagation from the flat inlined
-circuit, matrix composition drops that correction and the resulting binary is *not*
-the intended logical identity.
+## Separate the Implementation from Its Logical Action
 
-Crucially, `deq annotate` does not fail on the broken COMPOSE.
-The bug is only visible if you **read the emitted `PROPAGATE` rows**. An empty
-right-hand side on an output-logical row that should preserve its input observable is
-the diagnostic. This chapter walks through that pattern: the plain-COMPOSE
-teleportation, what its emitted `PROPAGATE` reveals, and how `@REPROPAGATE` (or an
-explicit `CONDITIONAL`) restores the missing dependence.
+The `COMPOSE` body selects child gadgets and connects their code-block wires.
+The `ACTION` body is an ideal circuit on logical qubits. It describes the
+operation's meaning without repeating its physical implementation.
 
----
+Without an outer `ACTION`, composition preserves the children's existing
+propagation and corrections. With one, deq analyzes the complete physical
+implementation and synthesizes propagation satisfying the composite contract.
+It preserves the merged check structure and the complete child readout stream.
 
-## A logical teleportation COMPOSE
+For measurement-based operations, specify both the reported result and the
+state left on the output. For example, a physical joint-Z measurement can
+support either of these logical actions:
 
-A [[4,1,2]] code block can be initialised in $|0\rangle_L$ by `PrepareZero`
-(initialise the data qubits in $|0\rangle$, then measure the code stabilizer
-$X_0 X_1 X_2 X_3$).  Composing that with a transversal `CNOT` and an `X`-basis
-measurement of the first block implements logical teleportation from port 0 to
-port 1:
+| Intended behavior | Logical instructions in ACTION |
+| ----------------- | ------------------------------ |
+| Measure parity and retain the measured output branch | `MZZ 0 1` |
+| Measure parity, then correct the output to the positive-parity branch | `MZZ 0 1` followed by `CX rec[-1] 1` |
 
-[Teleportation COMPOSE — without `@REPROPAGATE`](../examples/compose-repropagate/01_teleport_logical.deq)
-<!-- deq-highlight-begin: ../examples/compose-repropagate/01_teleport_logical.deq -->
-```deq
-# Logical teleportation, attempted with the default COMPOSE build path.
-#
-# ***This file is a NEGATIVE example.***  It compiles and annotates
-# without error, but the resulting composed gadget is not actually a
-# logical identity from port 0 to port 1: matrix composition drops the
-# classical feed-forward that teleportation requires.  Compare the
-# `PROPAGATE OUT0.LZ0 FROM` (empty) row emitted for `Teleport` in
-# `01_teleport_logical.annotated.deq` with the informative
-# `PROPAGATE OUT0.LZ0 FROM IN0.LZ0 M1 M3` row emitted for the
-# `@REPROPAGATE` variant in `02_teleport_repropagate.annotated.deq`.
-#
-# Code layout:  4 physical qubits per logical qubit.
-#     0   1
-#   Z   X   Z
-#     2   3
+Both report a parity measurement, but their output states have different
+correlations with that result. The author chooses the intended behavior by
+writing its action. The [lattice-surgery chapter](lattice-surgery.md#declare-the-operation-with-action)
+develops this example in detail.
 
-CODE Code [[4,1,2]] {
-    LOGICAL X0*X2 Z0*Z1
-    STABILIZER Z0*Z2 Z1*Z3 X0*X1*X2*X3
-}
+To specify a composite operation:
 
-GADGET PrepareZero {
-    R 0 1 2 3
-    MPP X0*X1*X2*X3
-    OUTPUT Code 0 1 2 3
-}
+1. The author declares the quantum operation and classical results.
+2. deq synthesizes compatible propagation and frame corrections.
+3. deq checks the corrected joint channel, including signs, output stabilizers,
+   and readout correlations.
+4. An incompatible implementation fails instead of silently adopting a
+   different logical operation.
 
-GADGET CNOT {
-    INPUT Code 0 1 2 3
-    INPUT Code 4 5 6 7
-    CX 0 4 1 5 2 6 3 7
-    OUTPUT Code 0 1 2 3
-    OUTPUT Code 4 5 6 7
-}
+## Example: Teleport a Logical State
 
-GADGET MeasureX {
-    INPUT Code 0 1 2 3
-    MX 0 1 2 3
-    READOUT M0 M2
-}
+The runnable [teleportation example](../examples/compose-repropagate/02_teleport_action.deq)
+uses a `[[4,1,2]]` code. It prepares a second block in logical
+$|0\rangle$, applies a transversal CNOT from the input to that block, then
+measures the input block in X.
 
-# Logical teleportation: |psi> in port 0, |0_L> prepared on port 1,
-# transversal CNOT, measure X on port 0 -> the input logical state
-# should end up on port 1 (possibly up to a conditional logical Z).
-#
-# Without @REPROPAGATE (or an explicit CONDITIONAL), the COMPOSE
-# pipeline composes the propagation matrices of the sub-gadgets.
-# Matrix composition cannot invent classical feed-forward, so the
-# composed row for `OUT0.LZ0` comes out empty: no input logical
-# operator (and no measurement bit) propagates to the output LZ.
-# Since the LZ operator is what flips the X observable, the input's
-# X observable correction is discarded rather than teleported.  The `LX`
-# operator still propagates cleanly (input LX -> output LX, both
-# flip the Z observable), so the Z observable correction does survive — but
-# a gadget that only teleports one basis is not the identity.
-#
-# See 02_teleport_repropagate.deq for the @REPROPAGATE fix.
-COMPOSE Teleport {
-    INPUT Code 0
-    PrepareZero 1
-    CNOT 0 1
-    MeasureX 0
-    OUTPUT Code 1
-}
+The output contains the input state up to a logical Z correction conditioned
+on the measurement result. Simply composing preparation, CNOT, and measurement
+does not specify that additional correction.
 
-PROGRAM Simulation {
-    PrepareZero 0
-    Teleport 0
-    MeasureX 0
-}
-```
-<!-- deq-highlight-end: ../examples/compose-repropagate/01_teleport_logical.deq -->
-
-The COMPOSE block on its own is what we care about:
-
-[Teleport COMPOSE block](../examples/compose-repropagate/snippet_teleport_compose.deq)
+[Plain composition, intentionally without an outer contract](../examples/compose-repropagate/snippet_teleport_compose.deq)
 <!-- deq-highlight-begin: ../examples/compose-repropagate/snippet_teleport_compose.deq -->
 ```deq
 COMPOSE Teleport {
@@ -135,242 +68,171 @@ COMPOSE Teleport {
 ```
 <!-- deq-highlight-end: ../examples/compose-repropagate/snippet_teleport_compose.deq -->
 
-| Step          | Effect                                                              |
-| ------------- | ------------------------------------------------------------------- |
-| `INPUT Code 0`   | Logical state $|\psi\rangle_L$ arrives on code block 0           |
-| `PrepareZero 1`  | Prepare $|+\rangle_L$ on code block 1                            |
-| `CNOT 0 1`       | Transversal CNOT — entangles the two blocks                      |
-| `MeasureX 0`     | Measure code block 0 in the $X$ basis (Bell-style projection)    |
-| `OUTPUT Code 1`  | Logical output is now on code block 1                            |
+The children's own `ACTION` blocks remain valid, but they do not assert that
+the whole protocol is identity. To see the missing correction, prepare logical
+$|+\rangle$ and measure X after teleportation. A Z byproduct changes
+$|+\rangle$ to $|-\rangle$, so the expected-zero assertion can fail even without
+noise. The [uncontracted example](../examples/compose-repropagate/01_teleport_logical.deq)
+includes this test in its `Simulation` program.
 
-Mathematically this implements $\bar{I}$ from port 0 to port 1, but the equality is
-*conditional*: depending on the parity of the `MeasureX 0` outcome, the output state on
-port 1 may differ from the input by a logical $\bar{Z}$. In a real quantum circuit you
-either apply a corrective $\bar{Z}$ classically or absorb it into the Pauli frame. Either
-way, the relationship between input and output observables is not pure matrix
-composition — it depends on a measurement outcome that only the composed circuit, not
-any individual sub-gadget, has access to. Matrix composition of the three sub-gadgets'
-propagation matrices can still produce *a* propagation row (the runtime would compute
-it the same way), but the resulting row no longer matches what static analysis of the
-inlined flat circuit would derive. The next section shows exactly that mismatch.
+Declare the intended channel instead:
 
----
-
-## What goes wrong
-
-Run the annotator on this file:
-
-```sh
-deq annotate 01_teleport_logical.deq
-```
-
-There is no error. The command silently writes
-`01_teleport_logical.annotated.deq`, and re-transpilation confirms round-trip
-equivalence. But the annotated output for the composed `Teleport` gadget contains
-the diagnostic:
-
-[Annotated Teleport GADGET — plain COMPOSE](../examples/compose-repropagate/snippet_teleport_plain_annotated.deq)
-<!-- deq-highlight-begin: ../examples/compose-repropagate/snippet_teleport_plain_annotated.deq -->
+[Identity with the retained random readout](../examples/compose-repropagate/snippet_teleport_compose_action.deq)
+<!-- deq-highlight-begin: ../examples/compose-repropagate/snippet_teleport_compose_action.deq -->
 ```deq
-@GTYPE(4)
-@CHECKS("manual", verify=0)
-GADGET Teleport {
-    INPUT Code 0 1 2 3
-    R 4 5 6 7
-    MPP X4*X5*X6*X7
-    CX 0 4 1 5 2 6 3 7
-    MX 0 1 2 3
-    OUTPUT Code 4 5 6 7
-    CHECK IN0.S2 M0 M1 M2 M3 M4
-    CHECK IN0.S0 OUT0.S0
-    CHECK IN0.S1 OUT0.S1
-    CHECK M0 OUT0.S2
-    READOUT M1 M3  # IN0.LZ0
-    PROPAGATE OUT0.LZ0 FROM
-    PROPAGATE OUT0.LX0 FROM IN0.LX0
-
-    # --- statistics ---
-    # finished checks: 1
-    #   weight distribution: { 6:1 }
-    # unfinished checks: 3
-    #   weight distribution: { 1:3 }
-    # errors: 0
-}
-```
-<!-- deq-highlight-end: ../examples/compose-repropagate/snippet_teleport_plain_annotated.deq -->
-
-Look at the two `PROPAGATE` rows.  A `PROPAGATE` row traces the *forward
-Heisenberg propagation of an input logical Pauli operator through the gadget*.
-`PROPAGATE OUT0.LX0 FROM IN0.LX0` says the input logical $\bar{X}$ operator
-propagates through the gadget to reappear as the output logical $\bar{X}$
-operator (both are the operator that flips their frame's $\bar{Z}$ observable) —
-so the $\bar{Z}$ observable on port 1 tracks the input's $\bar{Z}$ observable on
-port 0 and that half of the teleport works.
-
-But **`PROPAGATE OUT0.LZ0 FROM` has an empty right-hand side**: no input operator
-(and no XOR with any mid-circuit measurement bit) propagates to the output logical
-$\bar{Z}$ operator. Because $\bar{Z}$ is the operator that flips the frame's
-$\bar{X}$ observable, the runtime has no expression for the output $\bar{X}$
-observable in terms of the input — the input's $\bar{X}$ correction is discarded
-rather than teleported.
-
-To confirm, look at the compiled `correction_propagation` (cp) and
-`physical_correction` (pc) matrix rows for `OUT0.LZ0` in the two variants:
-
-| Variant                                 | cp row (input logical operators) | pc row (mid-circuit measurements) |
-| --------------------------------------- | -------------------------------- | --------------------------------- |
-| Plain `COMPOSE` (this file)             | `{}` (empty)                     | `{}` (empty)                      |
-| `@REPROPAGATE COMPOSE` (see next file)  | `{IN0.LZ0}`                      | `{M1, M3}`                        |
-
-The `@REPROPAGATE` version records the correct propagation
-`OUT0.LZ0 = IN0.LZ0 ⊕ M1 ⊕ M3`: the input $\bar{Z}$ operator propagates to the
-output $\bar{Z}$ operator, up to a classical XOR with the parity of two
-mid-circuit measurements — exactly the feed-forward correction that teleportation
-requires. The plain version records nothing on either side.
-
-Why does matrix composition produce the empty row? Trace the sub-gadgets:
-
-* `PrepareZero 1` initialises port 1 in $|0\rangle_L$ (a +1 eigenstate of $\bar{Z}$).
-  It has no INPUT ports, so its propagation matrix has *no* $\bar{Z}$-operator
-  source at all — nothing to feed into an output $\bar{Z}$ column.
-* `CNOT 0 1` propagates $\bar{Z}_1 \to \bar{Z}_1$ (Z on target stays on target),
-  so any $\bar{Z}$ operator at port 1's output can only come from port 1's *input*
-  $\bar{Z}$ operator — which `PrepareZero` never supplied.
-* `MeasureX 0` reads out port 0 but has no output port, so nothing propagates
-  through it either.
-
-Nowhere in this chain does port 0's input $\bar{Z}$ operator meet port 1's output
-$\bar{Z}$ operator except via the mid-circuit measurement outcome — and that
-meeting is exactly the classical-feed-forward step that matrix composition cannot
-invent.
-
-**The reader's tool for spotting this bug is the annotated `PROPAGATE` row.**
-Whenever your COMPOSE is supposed to preserve some input logical operator on some
-output port, the emitted `PROPAGATE OUT<p>.L<P>` should list that input operator
-on its right-hand side (possibly XOR'd with some `M<i>` bits for the classical
-correction). An empty right-hand side on a row whose input operator should have
-propagated forward means matrix composition has quietly dropped a classical
-correction.
-
-Two ways to add the correction back:
-
-1. `@REPROPAGATE` — swap the propagation strategy to circuit-flow analysis on the
-   flat inlined body. The next section shows this in full.
-2. Write an explicit `CONDITIONAL rec[-k] <pauli> <wire>` inside the COMPOSE body.
-   The canonicalizer's merge pass (step 9) folds that CONDITIONAL into
-   cp/pc, producing the same binary as `@REPROPAGATE`. Concretely, replacing the
-   plain COMPOSE with
-
-   ```text
-   COMPOSE Teleport {
-       INPUT Code 0
-       PrepareZero 1
-       CNOT 0 1
-       MeasureX 0
-       CONDITIONAL rec[-1] Z0 1
-       OUTPUT Code 1
-   }
-   ```
-
-   makes the emitted `PROPAGATE OUT0.LZ0` show `FROM IN0.LZ0 M1 M3` too. The
-   trade-off: `CONDITIONAL` requires you to name every classical correction
-   yourself; `@REPROPAGATE` derives them from the flat circuit automatically.
-
----
-
-## The fix: `@REPROPAGATE`
-
-The corrected file adds a single decorator line on top of the COMPOSE block:
-
-[Teleport COMPOSE block — with `@REPROPAGATE`](../examples/compose-repropagate/snippet_teleport_compose_repropagate.deq)
-<!-- deq-highlight-begin: ../examples/compose-repropagate/snippet_teleport_compose_repropagate.deq -->
-```deq
-@REPROPAGATE
 COMPOSE Teleport {
     INPUT Code 0
     PrepareZero 1
     CNOT 0 1
     MeasureX 0
     OUTPUT Code 1
-}
-```
-<!-- deq-highlight-end: ../examples/compose-repropagate/snippet_teleport_compose_repropagate.deq -->
-
-Full file:
-
-[Teleportation COMPOSE — with `@REPROPAGATE`](../examples/compose-repropagate/02_teleport_repropagate.deq)
-<!-- deq-highlight-begin: ../examples/compose-repropagate/02_teleport_repropagate.deq -->
-```deq
-# Logical teleportation realised with a COMPOSE block — fixed version.
-#
-# Identical to 01_teleport_logical.deq except that ``@REPROPAGATE`` is
-# attached to the COMPOSE block.  The decorator tells the transpiler to
-# recompute the propagation matrices from circuit flow on the inlined
-# body so the conditional logical Pauli that teleportation implies can
-# be derived automatically.  ``deq annotate`` then verifies cleanly.
-#
-# Code layout:  4 physical qubits per logical qubit.
-#     0   1
-#   Z   X   Z
-#     2   3
-
-CODE Code [[4,1,2]] {
-    LOGICAL X0*X2 Z0*Z1
-    STABILIZER Z0*Z2 Z1*Z3 X0*X1*X2*X3
-}
-
-GADGET PrepareZero {
-    R 0 1 2 3
-    MPP X0*X1*X2*X3
-    OUTPUT Code 0 1 2 3
-}
-
-GADGET CNOT {
-    INPUT Code 0 1 2 3
-    INPUT Code 4 5 6 7
-    CX 0 4 1 5 2 6 3 7
-    OUTPUT Code 0 1 2 3
-    OUTPUT Code 4 5 6 7
-}
-
-GADGET MeasureX {
-    INPUT Code 0 1 2 3
-    MX 0 1 2 3
-    READOUT M0 M2
-}
-
-@REPROPAGATE
-COMPOSE Teleport {
+} ACTION {
     INPUT Code 0
-    PrepareZero 1
-    CNOT 0 1
-    MeasureX 0
-    OUTPUT Code 1
-}
-
-PROGRAM Simulation {
-    PrepareZero 0
-    Teleport 0
-    MeasureX 0
+    RX 1
+    M 1
+    OUTPUT Code 0
 }
 ```
-<!-- deq-highlight-end: ../examples/compose-repropagate/02_teleport_repropagate.deq -->
+<!-- deq-highlight-end: ../examples/compose-repropagate/snippet_teleport_compose_action.deq -->
 
-`deq annotate` now succeeds:
+Here `RX 1; M 1` produces one fair random bit on an auxiliary qubit. It
+describes the classical result of the child `MeasureX`, while input and output
+logical qubit 0 have identity action. The auxiliary is part of the
+specification, not an extra physical operation.
+
+The two bodies use different index spaces. `OUTPUT Code 1` in the composition
+selects the second code-block wire, where the teleported state ends up.
+`OUTPUT Code 0` in the action names the same logical qubit that entered its
+`INPUT Code 0`: the contract is identity, independent of the physical route.
+For a `[[n,k]]` code, each action port binds k logical indices, not n physical
+indices or a COMPOSE wire label.
+
+deq finds the required measurement-dependent Pauli-frame correction and checks
+the full quantum/classical channel. If the physical implementation cannot
+satisfy the declaration, compilation fails rather than selecting another
+logical operation.
+
+## Specify Random Results as Part of the Operation
+
+The teleportation contract is unambiguous even though its readout is random.
+It specifies **identity on the data together with a fair random classical bit
+independent of that data**. The measurement results may vary from shot to shot;
+the intended quantum/classical behavior does not depend on a solver's default
+propagation choice.
+
+Nor does a contract necessarily select a unique matrix representation.
+Different physical parities or frame formulas can implement the same ideal
+channel, for example when they differ by a valid check parity. `ACTION`
+constrains the semantics; active `PROPAGATE` rows in the annotated gadget pin
+the selected frame formulas and are checked against that action on recompilation.
+An authored `READOUT` pins its parity apart from a possible constant sign
+correction; `READOUT AUTO` explicitly asks the tool to find one.
+
+This separation is intentional: write the action to describe what the gadget
+or composition means, and pin lower-level equations when you need control over
+the particular implementation.
+
+## Readout Count and Order Do Not Change
+
+`COMPOSE` returns all child readouts in their existing order, with or without
+an `ACTION`. The outer action must produce the same number of measurement
+results. It does not hide readouts or change `rec[-k]` indexing.
+
+A child may use [`READOUT AUTO`](language-basics.md#choosing-or-inferring-a-readout)
+to infer its local equation from its own action. That equation is resolved
+before composition. The parent retains it, including earlier frame dependencies,
+rather than treating the child placeholder as a fresh inference request.
+
+Inherited linear readout equations are preserved as well. A later child's logical
+readout may include physical outcomes from an earlier child's frame update;
+it is not necessarily just the later child's local measurement parity.
+As with gadget actions, constant frame and readout sign corrections may change
+to implement the declared outer channel.
+
+Use the action circuit to describe the actual joint behavior:
+
+| Classical results | Action on an unused auxiliary qubit |
+| ----------------- | ------------------------------------ |
+| One deterministic zero | `MPAD 0` |
+| One fair random bit | `RX 6; M 6` |
+| Two independent fair bits | `REPEAT 2 { R 6 MX 6 }` |
+| Two equal fair bits | `RX 6; M 6; M 6` |
+| Three results `(a, b, b)` with independent fair `a, b` | `R 6; MX 6; M 6; M 6` |
+
+These are contracts, not padding. The verifier rejects equal readout counts
+with incorrect correlations. A measurement carrying information about logical
+data, such as `MZZ`, must be modeled as that measurement rather than an
+independent random bit.
+
+For Bell-pair teleportation, the corrected quantum channel is identity and the
+two Bell outcomes are independent fair bits:
+
+```deq
+ACTION {
+    INPUT SurfaceCode 0
+    REPEAT 2 {
+        R 1
+        MX 1
+    }
+    OUTPUT SurfaceCode 0
+}
+```
+
+Port declarations use logical qubit indices, just as in gadget actions.
+Auxiliary indices must not collide with data indices.
+
+## Understand the Composite Boundary
+
+| Aspect | Plain `COMPOSE` | `COMPOSE` with `ACTION` |
+| ------ | --------------- | ---------------------- |
+| Physical circuit and port wiring | Child implementations | Same |
+| Finished and unfinished checks | Merged child checks | Same merged check basis |
+| Readout number, order, and inherited linear equations | Preserved | Preserved and checked against the contract |
+| Propagation and frame corrections | Matrix composition | Synthesized for the whole contract |
+| Circuit-noise and loss footprints | Composed child models | Reprojected using the new propagation |
+
+Children may have their own actions, and compositions may nest. Child contracts
+are still checked. An outer contract is authoritative at its own boundary:
+it can choose additional or different frame corrections, rather than pinning
+every child propagation row. This is how it expresses teleportation identity
+without requiring a manual `CONDITIONAL`.
+
+Explicit `ERROR` and `LOSS` models lack physical fault-site information.
+They can be retained when synthesis leaves the linear propagation unchanged
+(constant frame shifts are harmless). If they would need reprojection, deq
+reports an error instead of silently dropping them. Use circuit-level noise
+for that synthesis, or plain composition to retain the abstract model.
+
+## Verify the Contract and Inspect the Frame
+
+Use a full decoder build (`deq transpile`, `deq annotate`, or
+`build_jit_library`) to check logical contracts. Program-only construction
+and raw `Sampler` initialization export the physical circuit without ACTION
+analysis. Accessing `sampler.library` performs the deferred full build.
+Successful raw sampling alone is not evidence that an action was verified.
+
+From `examples/compose-repropagate/`:
 
 ```sh
-deq annotate 02_teleport_repropagate.deq
-# Wrote 02_teleport_repropagate.annotated.deq
-# Verifying annotated output is equivalent to original (pass --no-verify to skip)...
-# Verification passed.
+deq transpile 02_teleport_action.deq --program Simulation
+deq annotate 02_teleport_action.deq
+deq simulate ler 02_teleport_action.deq --program Simulation \
+    --simulator qdk --shots 32 --batch-size 32 --jobs 1
 ```
 
-The annotated COMPOSE renders as a flat `GADGET Teleport` block:
+The noiseless simulation should report zero logical errors. Its logical
+$|+\rangle$ input and X readout are important: testing only $|0\rangle$ with
+a Z readout would miss the absent Z-frame correction. Use assertions that
+exercise the intended logical operation, alongside noisy error-rate experiments.
 
-[Annotated Teleport GADGET](../examples/compose-repropagate/snippet_teleport_annotated.deq)
+Annotation renders the composition as a flat gadget, retains its `ACTION`,
+and emits active `PROPAGATE` rows. Those rows pin the chosen implementation;
+recompilation checks them against the action:
+
+[Annotated composite contract](../examples/compose-repropagate/snippet_teleport_annotated.deq)
 <!-- deq-highlight-begin: ../examples/compose-repropagate/snippet_teleport_annotated.deq -->
 ```deq
-@GTYPE(4)
+@GTYPE(5)
 @CHECKS("manual", verify=0)
 GADGET Teleport {
     INPUT Code 0 1 2 3
@@ -378,7 +240,7 @@ GADGET Teleport {
     MPP X4*X5*X6*X7
     CX 0 4 1 5 2 6 3 7
     MX 0 1 2 3
-    READOUT rec[-4] rec[-2]  # IN0.LZ0
+    READOUT M1 M3  # IN0.LZ0
     CHECK M4 M3 M2 M1 M0 IN0.S2
     OUTPUT Code 4 5 6 7
     CHECK OUT0.S0 IN0.S0
@@ -393,92 +255,34 @@ GADGET Teleport {
     # unfinished checks: 3
     #   weight distribution: { 2:3 }
     # errors: 0
+} ACTION {
+    INPUT Code 0
+    RX 1
+    M 1
+    OUTPUT Code 0
 }
 ```
 <!-- deq-highlight-end: ../examples/compose-repropagate/snippet_teleport_annotated.deq -->
 
-The decisive line is
+The generated checks retain their original indices and round-to-round
+structure. Recompiling the annotated file verifies the same contract and
+preserves its decoding model.
 
-```text
-PROPAGATE OUT0.LZ0 FROM IN0.LZ0 M1 M3
-```
+For deliberately explicit frame updates, `CONDITIONAL` remains available in
+plain compositions and programs. See the
+[conditional-correction chapter](conditional-correction.md) for that style and
+[lattice surgery](lattice-surgery.md#declare-the-operation-with-action) for
+distinguishing measurement from measure-and-reset.
 
-The `IN0.LZ0` token is what was missing from the plain-COMPOSE emission — the
-row now says the input logical $\bar{Z}$ operator *does* propagate forward to
-the output logical $\bar{Z}$ operator, so the input state is preserved rather
-than discarded. The trailing `M1 M3` are internal-measurement references that
-encode the conditional correction: when the parity of those two measurements is
-$1$, the propagated output $\bar{Z}$ operator is flipped in the Pauli frame.
-`@REPROPAGATE` derives all three tokens directly from the inlined circuit (it
-can see the `MX 0 1 2 3` and trace the resulting Pauli frame forwards) — the
-same derivation the verifier would also run, so the emitted `PROPAGATE` rows
-come out as the natural-Heisenberg form of the composed body.
+## Migrating from `@REPROPAGATE`
 
----
+For an older composition using the removed decorator:
 
-## What `@REPROPAGATE` keeps vs. changes
+1. Remove `@REPROPAGATE`, keeping the child calls and port wiring.
+2. Add an `ACTION` after the closing brace that describes the intended logical
+   operation and every child readout in order, including their correlations.
+3. Rebuild, inspect the annotation, and run a noiseless program with assertions
+   for that operation.
 
-A common worry: "if `@REPROPAGATE` recompiles from a flat circuit, do I lose the
-structural benefits that made me choose `COMPOSE` in the first place?" No. The check
-structure is produced by the JIT compiler regardless of which propagation strategy is
-in use; `@REPROPAGATE` only swaps the propagation-derivation strategy on the *side*,
-from matrix composition to circuit-flow analysis. The local check structure — the
-exact reason to use `COMPOSE` over a flat GADGET, as the
-[COMPOSE chapter](compose-gadgets.md) explains in detail — is preserved verbatim.
-
-| Aspect                                             | Plain `COMPOSE`                       | `@REPROPAGATE COMPOSE`                  |
-| -------------------------------------------------- | ------------------------------------- | --------------------------------------- |
-| Finished / unfinished `CHECK`s                     | From the JIT compiler                 | Same — from the JIT compiler           |
-| Measurements, readouts, input/output ports         | From the JIT compiler                 | Same — from the JIT compiler           |
-| `correction_propagation`, `physical_correction`    | Matrix-composed from sub-gadgets      | **Recomputed from inlined circuit flow** |
-| `ERROR(p) ...` rows derived from noise             | From the JIT compiler                 | **Recomputed against the new propagation** |
-
-Only the bottom two rows change. The JIT compiler's check structure encodes the
-sub-gadget composition — e.g., for multi-round syndrome extraction it produces the
-weight-2 round-to-round comparison checks decoders rely on, not those non-local
-checks. `@REPROPAGATE` keeps those checks verbatim and only patches the
-propagation/error side, which is the side that could not handle the conditional Pauli.
-
----
-
-## When to reach for it
-
-Reach for `@REPROPAGATE` whenever a COMPOSE block implements a logical operation
-that **depends on a measurement outcome via classical feed-forward**, including:
-
-- logical teleportation (the example above);
-- lattice surgery with conditional logical Pauli corrections;
-- any other pattern where the input→output Pauli flow has a row that is only
-  determined after looking at internal measurement outcomes.
-
-Because `deq annotate` does **not** raise an error when the classical correction is
-missing, the reliable diagnostic recipe is to inspect the emitted `PROPAGATE` rows:
-
-1. Write the `COMPOSE` block first, **without** `@REPROPAGATE`.
-2. Run `deq annotate` and open the resulting `.annotated.deq`.
-3. Locate the `GADGET <ComposeName>` block. For every output logical operator
-   your COMPOSE is supposed to preserve, check that the corresponding
-   `PROPAGATE OUT<p>.L<P>` line has the matching input operator on its
-   right-hand side. Also check that any classical corrections you expect are
-   reflected as `M<i>` tokens.
-4. If a state-preserving row has an empty (or otherwise unexpected) right-hand
-   side, matrix composition has dropped a classical correction. Add
-   `@REPROPAGATE` to the COMPOSE, or write the correction explicitly as a
-   compose-level `CONDITIONAL rec[-k] <pauli> <wire>` statement. Either choice
-   folds the correction back into cp/pc; the two produce canonically equivalent
-   binaries.
-
----
-
-## Summary
-
-| Concept                            | Purpose                                                                                       |
-| ---------------------------------- | --------------------------------------------------------------------------------------------- |
-| Check locality in `COMPOSE`        | Comes from the **JIT compiler**, independent of how propagation matrices are derived          |
-| Default propagation strategy       | Matrix composition of sub-gadget propagation matrices (mirrors runtime composition)           |
-| Matrix composition's blind spot    | Cannot invent classical feed-forward — a missing correction shows up as an empty (or unexpected) `PROPAGATE` row in the annotated GADGET |
-| `@REPROPAGATE COMPOSE Name { ... }` | Swap the propagation strategy to circuit-flow analysis on the inlined body                   |
-| Compose-level `CONDITIONAL rec[-k] <pauli> <wire>` | Alternative fix: name the correction explicitly; canonicalizer folds it into cp/pc  |
-| What changes with `@REPROPAGATE`   | Only `correction_propagation`, `physical_correction`, and the noise-derived `ERROR` rows      |
-| What stays the same                | Checks, measurements, readouts, ports — all still produced by the JIT compiler               |
-| How to diagnose a broken COMPOSE   | Read the emitted `PROPAGATE OUT<p>.L<P>` rows; if an input logical operator that should propagate forward is missing from the corresponding right-hand side, matrix composition dropped a classical correction |
+Choose the action from the protocol's intended behavior; there is no universal
+replacement action for the decorator.

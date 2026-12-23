@@ -1,0 +1,21 @@
+# Variant 1: a checked identity channel with two independent Bell readouts.
+
+IMPORT "00_teleportation_library.deq"
+
+COMPOSE TeleportAction {
+    INPUT SurfaceCode 0
+    PrepareBell 1 2
+    MeasureBell 0 1
+    OUTPUT SurfaceCode 2
+} ACTION {
+    INPUT SurfaceCode 0
+    REPEAT 2 { R 1 MX 1 }
+    OUTPUT SurfaceCode 0
+}
+
+PROGRAM TeleportActionMemoryZ {
+    PrepareZ 0
+    TeleportAction 0
+    MeasureZ 0
+    ASSERT_EQ rec[-1] 0
+}

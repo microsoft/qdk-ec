@@ -1,5 +1,7 @@
 """Composite logical contracts preserve readout interfaces and merged checks."""
 
+import re
+
 import pytest
 
 from deq.cli.strip_tags import strip_jit_library
@@ -94,11 +96,19 @@ class TestComposeActionPresence:
         assert compose.action is None
 
 
-class TestRepropagateWithAction:
+class TestRemovedRepropagate:
+    @pytest.mark.parametrize(
+        "decorator,action",
+        [
+            ("@REPROPAGATE", ""),
+            ('@REPROPAGATE("yes")', ""),
+            ("@GTYPE(9)\n@REPROPAGATE", ""),
+            ("@REPROPAGATE", _TELEPORT_ACTION),
+        ],
+    )
     @pytest.mark.parametrize("builder", [build_jit_library, build_jit_program])
-    def test_combination_is_rejected(self, builder) -> None:
-        src = _TELEPORTATION_SOURCE + """
-            @REPROPAGATE
+    def test_migration_error(self, decorator, action, builder) -> None:
+        src = _TELEPORTATION_SOURCE + decorator + """
             COMPOSE C {
                 INPUT Code 0
                 PrepareZero 1
@@ -106,36 +116,19 @@ class TestRepropagateWithAction:
                 MeasureX 0
                 OUTPUT Code 1
             }
-            """ + _TELEPORT_ACTION
-        with pytest.raises(
-            ValueError, match="COMPOSE 'C': @REPROPAGATE cannot be combined with ACTION"
+            """ + action
+        with (
+            pytest.warns(UserWarning, match="unrecognized decorator @REPROPAGATE"),
+            pytest.raises(
+                ValueError,
+                match=re.escape(
+                    "COMPOSE 'C': @REPROPAGATE was removed in 0.9; append ACTION { ... } "
+                    "to declare the composite logical operation, including all child "
+                    "readouts in their existing order"
+                ),
+            ),
         ):
             builder(parse(src))
-
-
-    @pytest.mark.parametrize("builder", [build_jit_library, build_jit_program])
-    @pytest.mark.parametrize(
-        "children,inlined",
-        [
-            ("", "GADGET 'Bit'"),
-            ("COMPOSE Inner { Bit }", "GADGET 'Bit'"),
-            ("COMPOSE Inner { Plain } ACTION { RX 0 M 0 }", "COMPOSE 'Inner'"),
-        ],
-    )
-    def test_descendant_actions_are_rejected(self, builder, children, inlined) -> None:
-        child = "Inner" if children else "Bit"
-        source = f"""
-            GADGET Bit {{ RX 0 M 0 READOUT AUTO }} ACTION {{ RX 0 M 0 }}
-            GADGET Plain {{ RX 0 M 0 READOUT M0 }}
-            {children}
-            @REPROPAGATE COMPOSE C {{ {child} }}
-        """
-        with pytest.raises(
-            ValueError,
-            match=f"COMPOSE 'C': @REPROPAGATE cannot inline {inlined}, which declares "
-            "ACTION.*replace @REPROPAGATE with an ACTION",
-        ):
-            builder(parse(source))
 
 
 class TestComposeActionBuildPath:

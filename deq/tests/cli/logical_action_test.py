@@ -424,18 +424,3 @@ def test_cli_infers_the_child_logical_action_not_its_raw_implementation(
     logical_action(str(path), gadgets=["G"])
     (result,) = _results(capsys)
     assert result["action"] == "ACTION {\n    INPUT Q 0\n    X 0\n    OUTPUT Q 0\n}"
-
-
-def test_cli_emits_an_action_for_a_repropagated_composition(tmp_path, capsys):
-    path = tmp_path / "source.deq"
-    path.write_text(
-        QUBIT + """
-        GADGET Identity { INPUT Q 0 OUTPUT Q 0 }
-        @REPROPAGATE COMPOSE G { INPUT Q 0 Identity 0 OUTPUT Q 0 }
-    """,
-        encoding="utf-8",
-    )
-    logical_action(str(path), gadgets=["G"])
-    captured = capsys.readouterr()
-    assert captured.err == ""
-    assert captured.out == "# G\nACTION {\n    INPUT Q 0\n    OUTPUT Q 0\n}\n\n"
