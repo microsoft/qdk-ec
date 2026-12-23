@@ -30,6 +30,7 @@ use super::types::{LibraryTypes, PortLayout};
 use crate::bin;
 use hashbrown::HashMap;
 use prost::Message;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -722,11 +723,13 @@ impl Planner {
         };
         let mut templates = self.templates.lock().unwrap();
         let mut projected = Vec::new();
-        for &owner in owners.iter().filter(|&&owner| owner != gid) {
+        for &owner in owners {
             let touches_own = record.touched_by.contains(&owner);
-            // Earlier error models touching its own checks were committed.
-            if owner < gid && touches_own {
-                continue;
+            match owner.cmp(&gid) {
+                Ordering::Equal => continue,
+                // Earlier error models touching its own checks were committed.
+                Ordering::Less if touches_own => continue,
+                Ordering::Less | Ordering::Greater => {}
             }
             // Error models of gadgets outside the window, such as its successors' other
             // predecessors, committed or not, only open a boundary of the checks it reads,
