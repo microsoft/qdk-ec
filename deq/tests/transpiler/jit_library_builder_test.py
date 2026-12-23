@@ -2326,13 +2326,15 @@ def test_build_jit_program_drives_compile_program_for_jit() -> None:
 
 
 @pytest.mark.parametrize("last_gate", ["I", "X", "H"])
-def test_logical_correction_rows_are_signed_stim_flows(last_gate):
+@pytest.mark.parametrize("measurement", ["MX 0", "MX !0"])
+@pytest.mark.parametrize("feedback", ["", "CZ rec[-1] 1"])
+def test_logical_correction_rows_are_signed_stim_flows(last_gate, measurement, feedback):
     from deq.transpiler.jit_noise_builder import _compute_pc_logical_via_flows
     from deq.transpiler.jit_transpiler import PortColumnLayout
 
     # One-bit teleportation: the surviving qubit carries the input frame,
     # with a correction controlled by the random X measurement.
-    body = f"RX 1\nCZ 0 1\nMX 0\n{last_gate} 1"
+    body = f"RX 1\nCZ 0 1\n{measurement}\n{feedback}\n{last_gate} 1"
     code, gadget = parse(f"""
         CODE C [[1,1,1]] {{ LOGICAL X0 Z0 }}
         GADGET Transfer {{ INPUT C 0
