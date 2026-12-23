@@ -345,3 +345,14 @@ def test_row_space_tester_handles_dependencies_parity_and_combinations() -> None
     assert tester.test(C(0, 1, 2, parity=True))
     assert not tester.test(C(2))
     assert not tester.test(C(0, 1, parity=True))
+
+
+def test_rref_combines_the_donor_blocks_that_a_target_touches() -> None:
+    # Columns 0-3 are connected through three donors, and columns 4 and 5 through another.
+    donors = [({0, 1}, False), ({1, 2}, True), ({4, 5}, True), ({2, 3}, False)]
+    targets = [({0, 3, 4, 6}, False), ({5, 7}, True)]
+    rref_reduce_check_targets(
+        targets, donors=donors, input_virtual_count=0, ov_start=6
+    )
+    # 0 + 3 is odd; the second target has no lighter form.
+    assert targets == [({4, 6}, True), ({5, 7}, True)]

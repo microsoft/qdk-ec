@@ -297,6 +297,44 @@ def rref_reduce_with_marker(
     return None
 
 
+class _DonorBlocks:
+    """Groups of donors connected through shared non-output-virtual members.
+
+    Replacing a donor by its sum with others of its block keeps the grouping
+    valid, although it may then be coarser than necessary.
+    """
+
+    def __init__(self, donors: Sequence[tuple[set[int], bool]], ov_start: int) -> None:
+        self._parent: dict[int, int] = {}
+        member_of: list[int | None] = []
+        for members, _parity in donors:
+            columns = [idx for idx in members if idx < ov_start]
+            for idx in columns:
+                self._parent.setdefault(idx, idx)
+            for idx in columns[1:]:
+                self._parent[self._root(idx)] = self._root(columns[0])
+            member_of.append(columns[0] if columns else None)
+        self._columns: dict[int, set[int]] = {}
+        for idx in self._parent:
+            self._columns.setdefault(self._root(idx), set()).add(idx)
+        self._donors: dict[int, list[int]] = {}
+        for d_idx, member in enumerate(member_of):
+            if member is not None:
+                self._donors.setdefault(self._root(member), []).append(d_idx)
+
+    def _root(self, idx: int) -> int:
+        while self._parent[idx] != idx:
+            self._parent[idx] = self._parent[self._parent[idx]]
+            idx = self._parent[idx]
+        return idx
+
+    def touching(self, columns: Iterable[int]) -> tuple[list[int], set[int]]:
+        """Donors, in list order, and columns of every block that contains one of *columns*."""
+        roots = {self._root(idx) for idx in columns if idx in self._parent}
+        donors = sorted(d_idx for root in roots for d_idx in self._donors[root])
+        return donors, set().union(*(self._columns[root] for root in roots))
+
+
 def rref_reduce_check_targets(
     targets: list[tuple[set[int], bool]],
     *,
@@ -316,6 +354,9 @@ def rref_reduce_check_targets(
 
     When ``donors is targets``, each target is reduced against the
     other rows only, so the basis keeps its rank.
+
+    Elimination splits into independent blocks of donors that share no
+    column, so each target is reduced only against the blocks it touches.
 
     Public API: deterministic — column ordering is fixed by sorted
     iteration over the target's set bits.
@@ -338,9 +379,7 @@ def rref_reduce_check_targets(
 
     donor_masks = [_nonov_mask(members, parity) for members, parity in donors]
 
-    nonov_cols = list(range(ov_start))
-    iv_cols = list(range(input_virtual_count))
-    physical_cols = list(range(input_virtual_count, ov_start))
+    blocks = _DonorBlocks(donors, ov_start)
 
     for t_idx, (t_members, t_parity) in enumerate(targets):
         t_w = _weight(t_members, input_virtual_count, ov_start)
@@ -352,11 +391,15 @@ def rref_reduce_check_targets(
         t_iv = [idx for idx in t_nonov if idx < input_virtual_count]
         t_physical = [idx for idx in t_nonov if idx >= input_virtual_count]
 
+        near_donors, near_cols = blocks.touching(t_nonov)
+        if donors_are_targets:
+            near_donors = [d_idx for d_idx in near_donors if d_idx != t_idx]
+        rest = sorted(near_cols.difference(t_nonov))
         col_order = (
             t_iv
-            + [idx for idx in iv_cols if idx not in t_members]
+            + [idx for idx in rest if idx < input_virtual_count]
             + t_physical
-            + [idx for idx in physical_cols if idx not in t_members]
+            + [idx for idx in rest if idx >= input_virtual_count]
         )
 
         t_mask = 1 << marker_col
@@ -366,16 +409,14 @@ def rref_reduce_check_targets(
             t_mask |= parity_bit
 
         result_mask = rref_reduce_with_priority(
-            donor_masks[:t_idx] + donor_masks[t_idx + 1 :]
-            if donors_are_targets
-            else donor_masks,
+            [donor_masks[d_idx] for d_idx in near_donors],
             t_mask,
             col_order=col_order,
             parity_col=parity_col,
             marker_col=marker_col,
         )
         if result_mask is not None:
-            new_nonov = {idx for idx in nonov_cols if result_mask & (1 << idx)}
+            new_nonov = {idx for idx in col_order if result_mask & (1 << idx)}
             new_parity = bool(result_mask & parity_bit)
             new_members = new_nonov | t_ov
             new_w = _weight(new_members, input_virtual_count, ov_start)
