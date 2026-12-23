@@ -1367,6 +1367,51 @@ fn errors_of_gadgets_whose_checks_a_window_reads_stay_exact() {
     );
 }
 
+#[test]
+fn projected_remote_checks_preserve_their_bias() {
+    let mut input = read_through();
+    let error_type = input.error_model_types.iter_mut().find(|kind| kind.etype == 6).unwrap();
+    error_type.remote_check_models.push(bin::error_model_type::RemoteCheckModel {
+        absolute_cid: Some(3),
+        check_bias: 1,
+        ..Default::default()
+    });
+    error_type.errors.push(bin::error_model_type::Error {
+        checks: vec![bin::error_model_type::RemoteCheck {
+            remote_check_model: Some(0),
+            check_index: 0,
+        }],
+        probability: 0.123,
+        ..Default::default()
+    });
+    let program_types = Arc::new(super::types::LibraryTypes::new(&types(&input)).unwrap());
+    let mut planner = super::planner::Planner::new(program_types, 16, super::plans::TemplateCache::default());
+    let mut first = None;
+    for instruction in input.program {
+        planner.add(instruction.create.unwrap()).unwrap();
+        planner
+            .advance(&mut |entry| {
+                if let super::planner::Entry::Window(window) = entry
+                    && window.gid == 0
+                {
+                    first = window.plans.window;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let window = first.expect("the first gadget's window");
+    assert_eq!(window.checks, [0, 2]);
+    assert!(
+        window
+            .template
+            .graph
+            .hyperedges
+            .iter()
+            .any(|edge| edge.vertices == [2] && edge.probability.to_bits() == 0.123_f64.to_bits())
+    );
+}
+
 /// Like `run_paced`, but waits only until at most `in_flight` executed gadgets
 /// are undecoded, so gadgets waiting for later ones do not stall the client.
 async fn run_streamed(
