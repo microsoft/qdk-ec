@@ -214,7 +214,7 @@ def _extraction_round_3aux(
 
     ancillas = list(range(max(data.values()) + 1, next_ancilla))
     active = set(data.values()) | set(ancillas)
-    # COMPOSE reuses scratch qubits; match each gadget's initial auxiliary state.
+    # Initialize scratch qubits explicitly, independent of their incoming state.
     if measurement_probability is None:
         measurement_probability = probability
     lines = reset(ancillas, "Z", probability)
@@ -240,12 +240,25 @@ def _extraction_round_3aux(
     return lines, syndromes
 
 
+def action_block(
+    input_codes: list[str], body: list[str], output_codes: list[str]
+) -> str:
+    """Render a logical contract for the library's one-logical-qubit codes."""
+    return "\n".join(
+        ["ACTION {"]
+        + [f"    INPUT {code} {index}" for index, code in enumerate(input_codes)]
+        + [f"    {line}" for line in body]
+        + [f"    OUTPUT {code} {index}" for index, code in enumerate(output_codes)]
+        + ["}"]
+    )
+
+
 def gadget(
     name: str,
     inputs: list[list[int]],
     body: list[str],
     outputs: list[list[int]],
-    propagation: tuple[str, ...] = (),
+    action: list[str],
     *,
     input_code: str = "SurfaceCode",
     output_code: str = "SurfaceCode",
@@ -258,19 +271,22 @@ def gadget(
     lines.extend(f"    INPUT {input_code} {targets(port)}" for port in inputs)
     lines.extend(f"    {line}" for line in body)
     lines.extend(f"    OUTPUT {output_code} {targets(port)}" for port in outputs)
-    lines.extend(f"    {line}" for line in propagation)
     lines.append("}")
-    return "\n".join(lines)
+    return "\n".join(lines) + " " + action_block(
+        [input_code] * len(inputs), action, [output_code] * len(outputs)
+    )
 
 
-def compose(name: str, body: list[str], inputs: int, outputs: int) -> str:
+def compose(
+    name: str, body: list[str], inputs: int, outputs: int, action: list[str]
+) -> str:
     return "\n".join(
         [f"COMPOSE {name} {{"]
         + [f"    INPUT SurfaceCode {port}" for port in range(inputs)]
         + [f"    {line}" for line in body]
         + [f"    OUTPUT SurfaceCode {port}" for port in range(outputs)]
         + ["}"]
-    )
+    ) + " " + action_block(["SurfaceCode"] * inputs, action, ["SurfaceCode"] * outputs)
 
 
 def seconds_to_ns(seconds: float) -> int:
@@ -340,8 +356,9 @@ def surgery_library(
     measure the CNOT ancilla inside the merges, and a two-block ``CNOT``;
     ``circuit="random"`` adds neither, and no ``CNOT``.
 
-    ``feedforward=False`` (ladder and random only) drops the classical
-    feedforward, the ``CONDITIONAL`` Pauli corrections of the CNOT and merges. With them, each XX readout of a
+    ``feedforward=False`` (ladder and random only) drops the CNOT's classical
+    feedforward, its ``CONDITIONAL`` Pauli corrections; the random circuit has
+    no CNOT, and its merges' ACTIONs need no corrections. With them, each XX readout of a
     ladder layer waits for the next CNOT's XX readout, whose correction it
     reads, so one slow readout stalls every CNOT before it along the ladder.
     Every correction is a Pauli and the circuit is Clifford, so a client can
@@ -385,9 +402,9 @@ def surgery_library(
         measurement_probability=probability,
     )
     parts.append(
-        gadget("SyndromeRound", [first], round_body, [first], syndrome_checks=not use_3aux)
+        gadget("SyndromeRound", [first], round_body, [first], [], syndrome_checks=not use_3aux)
     )
-    parts.append(compose("Syndrome", ["SyndromeRound 0"] * distance, 1, 1))
+    parts.append(compose("Syndrome", ["SyndromeRound 0"] * distance, 1, 1, []))
     for basis in ("Z", "X"):
         logical = first[:distance] if basis == "Z" else first[::distance]
         for bit in (0, 1):
@@ -395,13 +412,13 @@ def surgery_library(
             if bit:
                 body.append(f"{'X' if basis == 'Z' else 'Z'} {targets(logical)}")
                 body.extend(noise_line("DEPOLARIZE1", gate_probability, logical))
-            declared_sign = (
-                (f"VIRTUAL L{'X' if basis == 'Z' else 'Z'}0",) if bit else ()
-            )
+            action = [f"R{basis} 0"]
+            if bit:
+                action.append(f"{'X' if basis == 'Z' else 'Z'} 0")
             name = f"Prepare{basis}{bit}"
             parts.append(
                 gadget(
-                    f"{name}Begin", [], body + round_body, [first], declared_sign,
+                    f"{name}Begin", [], body + round_body, [first], action,
                     syndrome_checks=not use_3aux,
                 )
             )
@@ -411,6 +428,7 @@ def surgery_library(
                     [f"{name}Begin 0"] + ["SyndromeRound 0"] * (distance - 1),
                     0,
                     1,
+                    action,
                 )
             )
         readout = first[::distance] if basis == "Z" else first[:distance]
@@ -419,7 +437,7 @@ def surgery_library(
             f"READOUT {' '.join(f'rec[-{count - qubit}]' for qubit in readout)}",
         ]
         parts.append(
-            gadget(f"Measure{basis}", [first], body, [], syndrome_checks=False)
+            gadget(f"Measure{basis}", [first], body, [], [f"M{basis} 0"], syndrome_checks=False)
         )
 
     parts.append(
@@ -428,6 +446,7 @@ def surgery_library(
             [],
             reset(first, "X", gate_probability) + round_body,
             [first],
+            ["RX 0"],
             syndrome_checks=not use_3aux,
         )
     )
@@ -496,14 +515,15 @@ def surgery_library(
         body = reset(seam, seam_basis, gate_probability)
         body += merged_round
         body += [parity_readout]
-        correcting_pauli = "X" if basis == "Z" else "Z"
         merged_port = list(range(rows * columns))
+        merge_cnot = "CX 0 1" if basis == "Z" else "CX 1 0"
         parts.append(
             gadget(
                 f"{code_name}Begin",
                 [first, second],
                 body,
                 [merged_port],
+                [merge_cnot, f"M{basis} 1"],
                 output_code=code_name,
                 syndrome_checks=not use_3aux,
             )
@@ -514,6 +534,7 @@ def surgery_library(
                 [merged_port],
                 merged_round,
                 [merged_port],
+                [],
                 input_code=code_name,
                 output_code=code_name,
                 syndrome_checks=not use_3aux,
@@ -525,6 +546,7 @@ def surgery_library(
                 [merged_port],
                 [f"M{seam_basis}({probability}) {targets(seam)}"],
                 [first, second],
+                [f"R{basis} 1", merge_cnot],
                 input_code=code_name,
                 syndrome_checks=False,
             )
@@ -536,10 +558,10 @@ def surgery_library(
                     f"{code_name}Begin 0 1",
                     *([f"{code_name}Round 0"] * (distance - 1)),
                     f"{code_name}End 0 1",
-                    *([f"CONDITIONAL rec[-1] {correcting_pauli}0 1"] if feedforward else []),
                 ],
                 2,
                 2,
+                [f"M{basis}{basis} 0 1"],
             )
         )
         if circuit != "ladder":
@@ -556,6 +578,7 @@ def surgery_library(
                         parity_readout,
                     ],
                     [merged_port],
+                    ["RX 1", "CX 0 1", "MZ 1"],
                     output_code=code_name,
                     syndrome_checks=not use_3aux,
                 )
@@ -567,10 +590,10 @@ def surgery_library(
                         f"RX1_{code_name}Begin 0",
                         *([f"{code_name}Round 0"] * (distance - 1)),
                         f"{code_name}End 0 1",
-                        *(["CONDITIONAL rec[-1] X0 1"] if feedforward else []),
                     ],
                     1,
                     2,
+                    ["RX 1", "MZZ 0 1"],
                 )
             )
         else:
@@ -586,6 +609,7 @@ def surgery_library(
                         f"READOUT {' '.join(f'rec[-{count - qubit}]' for qubit in ancilla_z)}",
                     ],
                     [second],
+                    ["RX 1", "MZ 1"],
                     input_code=code_name,
                     syndrome_checks=False,
                 )
@@ -597,10 +621,10 @@ def surgery_library(
                         f"{code_name}Begin 0 1",
                         *([f"{code_name}Round 0"] * (distance - 1)),
                         f"{code_name}End_MZ0 0",
-                        *(["CONDITIONAL rec[-2] Z0 0"] if feedforward else []),
                     ],
                     2,
                     1,
+                    ["MXX 0 1", "MZ 0", "CX rec[-1] 1", "SWAP 0 1"],
                 )
             )
 

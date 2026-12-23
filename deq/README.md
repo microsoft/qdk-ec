@@ -17,6 +17,13 @@ See the **[Tutorial](https://github.com/microsoft/qdk-ec/blob/main/deq/documents
 pip install deq
 ```
 
+`deq sample` uses the QDK simulator by default. To sample with Stim's native
+sampler (`deq sample --simulator stim`), install the optional extra:
+
+```sh
+pip install 'deq[stim]'
+```
+
 See [Install from source](#install-from-source) below if you want a development
 build or to hack on the Rust runtime. For vs code user, it's recommended to install
 the `QDK` extension, which provides syntax highlight to deq files.
@@ -35,6 +42,9 @@ Here is an example deq program:
 <span class="line"><span style="color:#795E26">    R</span><span style="color:#098658"> 0</span><span style="color:#098658"> 1</span><span style="color:#098658"> 2</span></span>
 <span class="line"><span style="color:#795E26">    X_ERROR</span><span style="color:#000000">(</span><span style="color:#098658">0.03</span><span style="color:#000000">) </span><span style="color:#098658">0</span><span style="color:#098658"> 1</span><span style="color:#098658"> 2</span></span>
 <span class="line"><span style="color:#0000FF">    OUTPUT</span><span style="color:#267F99"> RepetitionCode</span><span style="color:#098658"> 0</span><span style="color:#098658"> 1</span><span style="color:#098658"> 2</span></span>
+<span class="line"><span style="color:#000000">}</span> <span style="color:#AF00DB">ACTION</span><span style="color:#000000"> {</span></span>
+<span class="line"><span style="color:#795E26">    RZ</span><span style="color:#098658"> 0</span></span>
+<span class="line"><span style="color:#0000FF">    OUTPUT</span><span style="color:#267F99"> RepetitionCode</span><span style="color:#098658"> 0</span></span>
 <span class="line"><span style="color:#000000">}</span></span>
 <span class="line"></span>
 <span class="line"><span style="color:#AF00DB">GADGET</span><span style="color:#795E26"> Idle</span><span style="color:#000000"> {</span></span>
@@ -45,12 +55,18 @@ Here is an example deq program:
 <span class="line"><span style="color:#795E26">    CX</span><span style="color:#098658"> 2</span><span style="color:#098658"> 1</span><span style="color:#098658"> 4</span><span style="color:#098658"> 3</span></span>
 <span class="line"><span style="color:#795E26">    M</span><span style="color:#000000">(</span><span style="color:#098658">0.03</span><span style="color:#000000">) </span><span style="color:#098658">1</span><span style="color:#098658"> 3</span><span style="color:#008000">  # measurement error</span></span>
 <span class="line"><span style="color:#0000FF">    OUTPUT</span><span style="color:#267F99"> RepetitionCode</span><span style="color:#098658"> 0</span><span style="color:#098658"> 2</span><span style="color:#098658"> 4</span></span>
+<span class="line"><span style="color:#000000">}</span> <span style="color:#AF00DB">ACTION</span><span style="color:#000000"> {</span></span>
+<span class="line"><span style="color:#0000FF">    INPUT</span><span style="color:#267F99"> RepetitionCode</span><span style="color:#098658"> 0</span></span>
+<span class="line"><span style="color:#0000FF">    OUTPUT</span><span style="color:#267F99"> RepetitionCode</span><span style="color:#098658"> 0</span></span>
 <span class="line"><span style="color:#000000">}</span></span>
 <span class="line"></span>
 <span class="line"><span style="color:#AF00DB">GADGET</span><span style="color:#795E26"> MeasureZ</span><span style="color:#000000"> {</span></span>
 <span class="line"><span style="color:#0000FF">    INPUT</span><span style="color:#267F99"> RepetitionCode</span><span style="color:#098658"> 0</span><span style="color:#098658"> 1</span><span style="color:#098658"> 2</span></span>
 <span class="line"><span style="color:#795E26">    M</span><span style="color:#000000">(</span><span style="color:#098658">0.03</span><span style="color:#000000">) </span><span style="color:#098658">0</span><span style="color:#098658"> 1</span><span style="color:#098658"> 2</span><span style="color:#008000">  # measurement error</span></span>
 <span class="line"><span style="color:#0000FF">    READOUT</span><span style="color:#001080"> rec[-1]</span><span style="color:#001080"> rec[-2]</span><span style="color:#001080"> rec[-3]</span></span>
+<span class="line"><span style="color:#000000">}</span> <span style="color:#AF00DB">ACTION</span><span style="color:#000000"> {</span></span>
+<span class="line"><span style="color:#0000FF">    INPUT</span><span style="color:#267F99"> RepetitionCode</span><span style="color:#098658"> 0</span></span>
+<span class="line"><span style="color:#795E26">    MZ</span><span style="color:#098658"> 0</span></span>
 <span class="line"><span style="color:#000000">}</span></span>
 <span class="line"></span>
 <span class="line"><span style="color:#008000"># a logical circuit with criteria of logical error</span></span>

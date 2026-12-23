@@ -109,7 +109,7 @@ Stim does not scale to millions of CNOTs. Three streaming steps do:
 ```bash
 python deq/documents/tutorial/examples/decoder-performance/generate_large_jit.py \
     --directory target/gigaquop/10m --width 2048 --layers 4886
-deq sample target/gigaquop/10m/circuit.deq.jit.gz --fast-dem \
+deq sample target/gigaquop/10m/circuit.deq.jit.gz --simulator jit \
     --b8 target/gigaquop/10m/samples.b8 --seed 2026
 deq simulate timing target/gigaquop/10m/circuit.deq.jit.gz target/gigaquop/10m/samples.b8 \
     --untimed --decoder-config '{"parallel": 22}' \
@@ -117,7 +117,7 @@ deq simulate timing target/gigaquop/10m/circuit.deq.jit.gz target/gigaquop/10m/s
 ```
 
 `generate_large_jit.py` compiles a short template and repeats its one-layer
-period, so generation never compiles the whole program. `deq sample --fast-dem`
+period, so generation never compiles the whole program. `deq sample --simulator jit`
 samples from the program's error model and its `ASSERT_EQ` values, which must
 therefore be correct, on every CPU unless `--jobs` limits it (see
 [timed simulation](../../chapters/timed-simulation.md#sampling-programs-too-large-for-stim)).
@@ -314,7 +314,19 @@ diagnostic runs short and compare them with an uninstrumented run.
 | `run-random-block-latency-timeline/run.py` | The timeline on a seeded random circuit of MZZ/MXX merges, resets, and idles (W=256, p=1e-5, 1,000,007 one-block layers), to measure the server's memory |
 
 The circuits themselves come from the shared
-[lattice-surgery helper](../jit-basics/lattice_surgery.py). Run the tests with:
+[lattice-surgery helper](../jit-basics/lattice_surgery.py). Every generated gadget
+and composition declares an ACTION, including signed preparations and the
+branch-preserving joint measurements. Unless built without feedforward, the timed
+CNOT program keeps its explicit corrections between gadgets; ACTION validation
+runs offline before benchmarking.
+
+Regenerate compiled templates and samples after updating the generator. Physical
+gates and timing are unchanged by these contracts, but frame equations and
+projected error models can change; saved measurements should not be mixed with
+a different compiled library. Recorded performance figures are not remeasurements
+of each source revision.
+
+Run the tests with:
 
 ```bash
 (cd deq && python -m pytest documents/tutorial/examples/decoder-performance -q)

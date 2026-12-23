@@ -1,4 +1,5 @@
-"""Statistical and exact checks of ``deq_runtime.sample_jit`` and ``deq sample --fast-dem``."""
+"""Statistical and exact checks of ``deq_runtime.sample_jit``, ``JitCompiledSampler`` and
+``deq sample --simulator jit``."""
 
 import gzip
 import json
@@ -18,6 +19,8 @@ from deq.circuit.parser import parse_file
 from deq.cli.simulate import simulate__ler, simulate__timing
 from deq.cli.jit import _annotate_stim_with_detectors, _stim_path_for, jit_compile_program_to_file
 from deq.cli.util import parse_bits
+from deq.misc import pack_bits
+from deq.sampler import JitCompiledSampler
 from deq.transpiler.jit_library_builder import build_jit_library
 
 REP_DEQ = Path(__file__).resolve().parents[1] / "circuit" / "repetition_code" / "repetition_code_d3.deq"
@@ -234,20 +237,106 @@ def test_missing_program_is_rejected(tmp_path: Path) -> None:
         deq_runtime.sample_jit(jit_path, tmp_path / "out.b8", seed=1)
 
 
+def runtime_shots(path: Path, jit_path: str, num_measurements: int, **options) -> list:
+    """The shots ``deq_runtime.sample_jit`` writes with ``options``, packed like ``ShotSample`` outcomes."""
+    deq_runtime.sample_jit(jit_path, path, **options)
+    rows = stim.read_shot_data_file(path=str(path), format="b8", num_measurements=num_measurements)
+    return [pack_bits(row.tolist()) for row in rows]
+
+
+def test_jit_sampler_batches_match_the_runtime_samples_of_successive_seeds(tmp_path: Path) -> None:
+    jit_path, circuit = compile_program(tmp_path, 0.05)
+    count = circuit.num_measurements
+    sampler = JitCompiledSampler(jit_path, 5)
+    for seed in (5, 6):
+        expected = runtime_shots(tmp_path / f"{seed}.b8", jit_path, count, seed=seed, shots=20)
+        shots = sampler.sample(20)
+        assert [shot.outcomes for shot in shots] == expected
+        assert not any(shot.HasField("loss_mask") for shot in shots)
+    assert sampler.sample(0) == []
+
+
+def test_jit_sampler_matches_deprecated_fast_dem_cli_output(tmp_path: Path) -> None:
+    jit_path, _ = compile_program(tmp_path, 0.05)
+    printed = run_sample_cli(jit_path, "--fast-dem", "--seed", 5, "--shots", 20).split()
+    assert printed == ["0x" + shot.outcomes.data.hex() for shot in JitCompiledSampler(jit_path, 5).sample(20)]
+
+
+COIN_FLIPS = """GADGET Coins {
+R 0 1 2 3 4 5 6 7
+MX 0 1 2 3 4 5 6 7
+READOUT rec[-1]
+}
+PROGRAM CoinFlips {
+Coins ()
+}"""
+
+
+def test_jit_sampler_fixed_gauge_zeroes_free_measurements(tmp_path: Path) -> None:
+    jit_path, _ = compile_source(tmp_path, COIN_FLIPS, "CoinFlips")
+    random_gauge = JitCompiledSampler(jit_path, 8).sample(20)
+    fixed_gauge = JitCompiledSampler(jit_path, 8, fixed_gauge=True).sample(20)
+    assert {shot.outcomes.size for shot in random_gauge + fixed_gauge} == {8}
+    assert any(shot.outcomes.data != b"\x00" for shot in random_gauge)
+    assert all(shot.outcomes.data == b"\x00" for shot in fixed_gauge)
+
+
+def test_jit_sampler_threads_do_not_change_the_samples(tmp_path: Path) -> None:
+    jit_path, circuit = compile_program(tmp_path, 0.05)
+    count = circuit.num_measurements
+    expected = runtime_shots(tmp_path / "reference.b8", jit_path, count, seed=8, shots=20)
+    for threads in (0, 1, 3):
+        sampler = JitCompiledSampler(jit_path, 8, threads=threads)
+        assert [shot.outcomes for shot in sampler.sample(20)] == expected
+
+    sampler = JitCompiledSampler(Path(jit_path), 8, threads=2)
+    output = tmp_path / "samples.b8.gz"
+    summary = sampler.sample_to_file(output, 20)
+    assert summary["seed"] == 8
+    assert summary["shots"] == 20
+    assert summary["measurements_per_shot"] == count
+    assert gzip.decompress(output.read_bytes()) == (tmp_path / "reference.b8").read_bytes()
+
+
+@pytest.mark.parametrize(("seed", "next_seed"), [(0, 1), (2**64 - 1, 0)])
+def test_jit_sampler_batch_seeds_wrap_around(tmp_path: Path, seed: int, next_seed: int) -> None:
+    jit_path, _ = compile_program(tmp_path, 0)
+    sampler = JitCompiledSampler(jit_path, seed)
+    seeds = [sampler.sample_to_file(tmp_path / f"{batch}.b8", 1)["seed"] for batch in range(2)]
+    assert seeds == [seed, next_seed]
+
+
+def test_jit_sampler_without_a_seed_draws_fresh_batches(tmp_path: Path) -> None:
+    jit_path, _ = compile_program(tmp_path, 0)
+    sampler = JitCompiledSampler(jit_path, None)
+    seeds = {sampler.sample_to_file(tmp_path / f"{batch}.b8", 1)["seed"] for batch in range(2)}
+    assert len(seeds) == 2
+
+
+@pytest.mark.parametrize("seed", [-1, 2**64])
+def test_jit_sampler_rejects_seeds_outside_the_runtime_range(seed: int) -> None:
+    with pytest.raises(ValueError, match=r"between 0 and 2\*\*64 - 1"):
+        JitCompiledSampler("circuit.deq.jit", seed)
+
+
 def run_sample_cli(*arguments: object) -> str:
+    return run_sample_process(*arguments).stdout
+
+
+def run_sample_process(*arguments: object) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-m", "deq", "sample", *map(str, arguments)],
         check=True,
         capture_output=True,
         text=True,
-    ).stdout
+    )
 
 
 def parse_hex_rows(printed: str, num_measurements: int) -> np.ndarray:
     return np.array([parse_bits(row, num_measurements) for row in printed.split()], dtype=bool)
 
 
-def test_fast_dem_cli_streams_gzip_library_to_b8_and_hex(tmp_path: Path) -> None:
+def test_jit_simulator_cli_streams_gzip_library_to_b8_and_hex(tmp_path: Path) -> None:
     jit_path, circuit = compile_program(tmp_path, 0.05)
     compressed = tmp_path / "circuit.deq.jit.gz"
     compressed.write_bytes(gzip.compress(Path(jit_path).read_bytes()))
@@ -255,31 +344,50 @@ def test_fast_dem_cli_streams_gzip_library_to_b8_and_hex(tmp_path: Path) -> None
     deq_runtime.sample_jit(jit_path, reference, seed=5, shots=100)
 
     output = tmp_path / "cli.b8"
-    summary = json.loads(run_sample_cli(compressed, "--fast-dem", "--b8", output, "--seed", 5, "--shots", 100))
+    summary = json.loads(run_sample_cli(compressed, "--simulator", "jit", "--b8", output, "--seed", 5, "--shots", 100))
     assert summary["shots"] == 100
     assert output.read_bytes() == reference.read_bytes()
 
-    printed = run_sample_cli(compressed, "--fast-dem", "--seed", 5, "--shots", 100)
+    printed = run_sample_cli(compressed, "--simulator", "jit", "--seed", 5, "--shots", 100)
     expected = stim.read_shot_data_file(
         path=str(reference), format="b8", num_measurements=circuit.num_measurements
     )
     assert np.array_equal(parse_hex_rows(printed, circuit.num_measurements), expected)
 
 
-def test_fast_dem_cli_writes_compressed_fixed_gauge_samples(tmp_path: Path) -> None:
+def test_jit_simulator_cli_writes_compressed_fixed_gauge_samples(tmp_path: Path) -> None:
     jit_path, _ = compile_program(tmp_path, 0.05)
     reference = tmp_path / "reference.b8"
     deq_runtime.sample_jit(jit_path, reference, seed=5, shots=100, fixed_gauge=True)
     output = tmp_path / "cli.b8.gz"
-    run_sample_cli(jit_path, "--fast-dem", "--fixed-gauge", "--b8", output, "--seed", 5, "--shots", 100)
+    run_sample_cli(jit_path, "--simulator", "jit", "--fixed-gauge", "--b8", output, "--seed", 5, "--shots", 100)
     assert gzip.decompress(output.read_bytes()) == reference.read_bytes()
 
 
-def test_fast_dem_cli_compiles_deq_input(tmp_path: Path) -> None:
+@pytest.mark.parametrize("output_options", [(), ("--b8", "{output}")])
+def test_deprecated_fast_dem_flag_samples_like_the_jit_simulator(tmp_path: Path, output_options) -> None:
+    jit_path, _ = compile_program(tmp_path, 0.05)
+    results = {}
+    for name, flags in {
+        "jit": ("--simulator", "jit"),
+        "alias": ("--fast-dem",),
+        "both": ("--fast-dem", "--simulator", "jit"),
+    }.items():
+        output = tmp_path / f"{name}.b8"
+        options = [option.format(output=output) for option in output_options]
+        completed = run_sample_process(jit_path, *flags, *options, "--seed", 3, "--shots", 20)
+        written = output.read_bytes() if options else None
+        results[name] = (completed.stdout, written)
+        deprecated = "--fast-dem is deprecated; use --simulator jit" in completed.stderr
+        assert deprecated == (name != "jit"), completed.stderr
+    assert results["jit"] == results["alias"] == results["both"]
+
+
+def test_jit_simulator_cli_compiles_deq_input(tmp_path: Path) -> None:
     _, circuit = compile_program(tmp_path, 0)
     output = tmp_path / "samples.b8"
     run_sample_cli(
-        tmp_path / "circuit.deq", "--program", "MemoryExperiment", "--fast-dem",
+        tmp_path / "circuit.deq", "--program", "MemoryExperiment", "--simulator", "jit",
         "--b8", output, "--seed", 2, "--shots", 16, "--jobs", 1,
     )
     measurements = stim.read_shot_data_file(
@@ -306,15 +414,48 @@ def test_b8_output_of_stim_input_matches_printed_samples(tmp_path: Path) -> None
     assert gzip.decompress(compressed.read_bytes()) == output.read_bytes()
 
 
+def test_jit_and_qdk_b8_do_not_require_python_stim(tmp_path: Path) -> None:
+    jit_path, circuit = compile_program(tmp_path, 0)
+    circuit_path = tmp_path / "padding.stim"
+    circuit_path.write_text("MPAD 1 0 1\n", encoding="utf-8")
+    output = tmp_path / "padding.b8"
+    script = """
+import builtins
+import sys
+original_import = builtins.__import__
+def blocked(name, *args, **kwargs):
+    if name == "stim" or name.startswith("stim."):
+        raise ImportError("stim intentionally unavailable")
+    return original_import(name, *args, **kwargs)
+builtins.__import__ = blocked
+from deq.cli.sample import sample
+from deq.misc import parse_bits
+records = sample(sys.argv[1], simulator="jit", shots=2, seed=3, jobs=1)
+assert len(records) == 2
+assert all(len(parse_bits(record, int(sys.argv[2]))) == int(sys.argv[2]) for record in records)
+sample(sys.argv[3], shots=2, seed=3, b8=sys.argv[4])
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, jit_path, str(circuit.num_measurements), str(circuit_path), str(output)],
+        check=True, capture_output=True, text=True,
+    )
+    assert output.read_bytes() == b"\x05\x05"
+
+
 @pytest.mark.parametrize(
     ("files", "options", "message"),
     [
-        (("circuit.deq.jit.gz",), {}, "--fast-dem"),
-        (("circuit.deq.jit",), {"fast_dem": True, "noiseless": True}, "--noiseless"),
-        (("circuit.stim",), {"fixed_gauge": True}, "--fixed-gauge"),
+        (("circuit.deq.jit.gz",), {}, "sample it with --simulator jit"),
+        (("circuit.deq.jit",), {"simulator": "jit", "noiseless": True}, "--noiseless cannot .* --simulator jit"),
+        (("circuit.deq.jit",), {"simulator": "jit", "bin_": "circuit.deq.bin"}, "--bin cannot .* --simulator jit"),
+        (("circuit.stim",), {"fixed_gauge": True}, "--fixed-gauge requires --simulator jit"),
+        (("circuit.stim",), {"simulator": "stim", "fixed_gauge": True}, "--fixed-gauge requires --simulator jit"),
+        (("circuit.stim",), {"simulator": "jit"}, "not .stim"),
         (("circuit.stim",), {"fast_dem": True}, "not .stim"),
-        (("circuit.deq.jit",), {"fast_dem": True, "program": "Main"}, "embeds its program"),
-        (("circuit.deq",), {"fast_dem": True}, "--program is required"),
+        (("circuit.deq.jit",), {"fast_dem": True, "simulator": "qdk"}, "cannot be combined with --simulator qdk"),
+        (("circuit.deq.jit",), {"fast_dem": True, "simulator": "stim"}, "cannot be combined with --simulator stim"),
+        (("circuit.deq.jit",), {"simulator": "jit", "program": "Main"}, "embeds its program"),
+        (("circuit.deq",), {"simulator": "jit"}, "--program is required"),
         (("circuit.stim",), {"interpret": True, "b8": "out.b8"}, "--interpret cannot"),
     ],
 )
@@ -355,7 +496,9 @@ def test_fast_dem_ler_evaluates_readout_only_assertions(tmp_path: Path, capsys, 
         str(tmp_path / "circuit.deq"), program="MemoryExperiment", fast_dem=True, decoder="naive",
         shots=40, errors=100, batch_size=40, jobs=1, seed=4, loss_model="none",
     )
-    printed = capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert "deprecated" not in captured.err
+    printed = captured.out
     shots = re.search(r"Shots:\s+(\d+)", printed)
     errors = re.search(r"Logical errors:\s+(\d+)", printed)
     assert shots and errors, printed

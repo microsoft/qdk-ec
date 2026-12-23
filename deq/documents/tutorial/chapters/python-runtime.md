@@ -669,10 +669,14 @@ messages, one per shot. Each carries:
 
 - `outcomes: util_pb2.BitVector` — the physical measurement outcomes
   in order, packed into bytes.
+- Optional `loss_mask: util_pb2.BitVector` — one flag per measurement. A set
+  flag marks an unreliable outcome placeholder. Stim-native samplers omit it;
+  loss-aware QDK samplers use the same `ShotSample` representation.
 
 Pass `raw=True` to skip the proto parse and get a `list[bytes]` instead —
-handy when you're forwarding the shots to a socket or to
-`runtime.coordinator.raw.decode(...)` without ever needing the typed view.
+useful for storage or transport. These are serialized `ShotSample` messages,
+not decoder requests: decoding requires per-gadget `Outcomes` messages with
+gadget IDs. Use the loss-preserving splitter below to construct them.
 
 The sampler also exposes:
 
@@ -688,19 +692,28 @@ The sampler also exposes:
   `instructions` order. The shape the runtime uses to slice each shot's
   flat `outcomes` record.
 - `sampler.split_outcomes(bv)` — slices a flat `BitVector` into per-gadget
-  chunks (byte-identical to what `decode` expects).
+  chunks. This low-level helper handles only the supplied vector.
+- `sampler.split_sample(shot)` — produces decoder-ready `Outcomes` messages,
+  carrying both outcome bits and optional loss flags for every gadget.
 - `sampler.circuit` — the transpiled Stim circuit string. Exposed
   for inspection / debugging.
 
 For in-memory ``.deq`` source text (no file on disk), use
 `Sampler.from_source(deq_source, program=...)`.
 
+Constructing the sampler compiles the physical program using only port and
+measurement/readout-count metadata. It does not validate `ACTION`, resolve
+`READOUT AUTO`, or construct decoder error/loss models. Those steps run lazily
+when you first access `sampler.library`; an invalid logical contract raises
+there even if raw sampling succeeds. CLI `transpile` and `annotate` also use
+the full, contract-checking build.
+
 ### Per-gadget decoding
 
-`sampler.split_outcomes(shot.outcomes)` returns one `BitVector`
-per gadget (in `sampler.instructions` order), each byte-identical to what
-`decode` expects — same MSB-first `BitVector` layout the rest of the
-runtime uses. The natural pairing is the JIT controller, because
+`sampler.split_sample(shot)` returns one `Outcomes` message per gadget in
+`sampler.instructions` order, with its gadget ID, measurement bits, and any loss
+mask. This avoids dropping loss information when partitioning a shot.
+The natural pairing is the JIT controller, because
 `sampler.instructions` are already `JitInstruction`s ready for
 `batch_execute`, and `batch_decode` handles the streaming-pipeline
 requirement the [previous section](#decoding-is-streaming-not-call-and-return)
@@ -709,7 +722,6 @@ before it commits any of them — `batch_decode` submits them all
 together):
 
 ```python
-from deq.proto import coordinator_pb2 as coord_pb
 from deq.runtime import Runtime, Sampler
 
 sampler = Sampler("program.deq", program="Simulation", seed=42)
@@ -727,11 +739,7 @@ async with Runtime(
         await jit.reset()
         await jit.batch_execute(instructions)
 
-        chunks = sampler.split_outcomes(shot.outcomes)
-        readouts = await jit.batch_decode([
-            coord_pb.Outcomes(gid=instr.gadget.gid, outcomes=chunk)
-            for instr, chunk in zip(instructions, chunks)
-        ])
+        readouts = await jit.batch_decode(sampler.split_sample(shot))
 ```
 
 If you'd rather drive the coordinator directly: it has no
@@ -899,7 +907,7 @@ raw_list = await jit.batch_decode(outcomes_list, raw=True)      # opt out
 | Known-ahead-of-time batch of instructions          | `runtime.jit_controller.batch_execute`      |
 | Many outcomes to decode concurrently               | `runtime.jit_controller.batch_decode` (or `asyncio.gather` on individual `decode`s) |
 | A pending decode you don't want to await yet       | `asyncio.create_task(jit.decode(...))` and feed in the other gadgets' outcomes before you `await` it |
-| Per-gadget measurement shots from a `.deq` program | standalone `Sampler(deq_path, program="…")` — slice `shot.outcomes` with `sampler.split_outcomes(…)` and feed each chunk to the coordinator |
+| Per-gadget measurement shots from a `.deq` program | standalone `Sampler(deq_path, program="…")` — build per-gadget `Outcomes` with `sampler.split_sample(shot)` and feed them to the coordinator |
 | External processes that also need to talk to it    | `await runtime.bind(addr)`                  |
 | A hot loop that already has serialized bytes       | the `.raw` accessor (or `RawRuntime` direct)|
 | A gRPC service not yet wrapped in Python (e.g. `StaticController`, raw decoder RPCs) | `await runtime.bind(addr)`, then a generated gRPC client against the [`.proto` files](../../../proto/) — same wire format, same semantics |

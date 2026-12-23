@@ -1,4 +1,4 @@
-"""Replay the shots of a Stim ``b8`` file, such as one from ``deq sample --fast-dem``.
+"""Replay the shots of a Stim ``b8`` file, such as one from ``deq sample --simulator jit``.
 
 Each call to ``sample`` returns the next shot's measurements, packed eight per
 byte with the first measurement in the least significant bit, which is both the

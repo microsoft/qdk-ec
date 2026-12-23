@@ -51,7 +51,6 @@ This module provides:
 from dataclasses import dataclass
 from typing import Iterable, Iterator, Literal, Sequence
 
-import stim
 from binar import BitMatrix, EchelonForm, null_space
 from paulimer import OutcomeCompleteSimulation, SparsePauli
 
@@ -71,11 +70,14 @@ from deqagram import (
     OutputPort,
     PhysicalMeasurementTarget,
     PropagateStatement,
+    ReadoutStatement,
     ReadoutTarget,
+    ReadoutTargetItem,
     VirtualLogicalStatement,
 )
 from deq.transpiler.circuits.lowering import (
     DecomposedBody,
+    apply_decomposed_instructions,
     build_decomposed_body,
     flatten_body,
     max_qubit_index,
@@ -92,8 +94,6 @@ from deq.spec.common import bitmatrix_from_sparse
 from deq.transpiler.jit_transpiler import (
     Check,
     PortColumnLayout,
-    _apply_decomposed_instructions,
-    _BuildState,
     resolve_measurement_ref_global,
     select_stabilizer_generators,
 )
@@ -103,11 +103,10 @@ from deq.transpiler.circuits.metadata import (
     NOISE_INSTRUCTIONS_ALL,
     PASSTHROUGH_NOISE_INSTRUCTIONS,
     instruction_num_measurements,
-    pauli_pair_to_stim,
-    pauli_product_to_stim,
-    pauli_string_to_sparse,
-    pauli_terms_to_stim,
-    single_pauli_to_stim,
+    pauli_pair_as_sparse,
+    pauli_product_as_sparse,
+    pauli_terms_as_sparse,
+    single_pauli_as_sparse,
 )
 from deq.transpiler.circuits.metadata import qubit_indices as _qubit_indices
 
@@ -140,7 +139,7 @@ def enumerate_noise_mechanisms(
     num_qubits: int,
     *,
     else_chain_remaining: float = 1.0,
-) -> list[tuple[stim.PauliString, float]]:
+) -> list[tuple[SparsePauli, float]]:
     """Decompose a stim noise instruction into independent Pauli mechanisms.
 
     Each returned ``(pauli, prob)`` pair represents one independent
@@ -189,7 +188,7 @@ def enumerate_noise_mechanisms(
         prob = float(args[0])
         pauli = name[0]
         return [
-            (single_pauli_to_stim(pauli, q, num_qubits), prob)
+            (single_pauli_as_sparse(pauli, q, num_qubits), prob)
             for q in qubits
             if prob > 0
         ]
@@ -206,10 +205,10 @@ def enumerate_noise_mechanisms(
         prob = (1.0 - (1.0 - 4.0 * p / 3.0) ** 0.5) / 2.0
         if prob <= 0:
             return []
-        out: list[tuple[stim.PauliString, float]] = []
+        out: list[tuple[SparsePauli, float]] = []
         for q in qubits:
             for pauli in ("X", "Y", "Z"):
-                out.append((single_pauli_to_stim(pauli, q, num_qubits), prob))
+                out.append((single_pauli_as_sparse(pauli, q, num_qubits), prob))
         return out
 
     if name == "DEPOLARIZE2":
@@ -233,7 +232,7 @@ def enumerate_noise_mechanisms(
                     if p1 == "I" and p2 == "I":
                         continue
                     out.append(
-                        (pauli_pair_to_stim(p1, q1, p2, q2, num_qubits), prob)
+                        (pauli_pair_as_sparse(p1, q1, p2, q2, num_qubits), prob)
                     )
         return out
 
@@ -248,7 +247,7 @@ def enumerate_noise_mechanisms(
         for q in qubits:
             for pauli, prob in probs.items():
                 if prob > 0:
-                    out.append((single_pauli_to_stim(pauli, q, num_qubits), prob))
+                    out.append((single_pauli_as_sparse(pauli, q, num_qubits), prob))
         return out
 
     if name == "PAULI_CHANNEL_2":
@@ -284,7 +283,7 @@ def enumerate_noise_mechanisms(
                     continue
                 out.append(
                     (
-                        pauli_pair_to_stim(
+                        pauli_pair_as_sparse(
                             label[0], q1, label[1], q2, num_qubits
                         ),
                         prob,
@@ -301,7 +300,7 @@ def enumerate_noise_mechanisms(
         if prob <= 0:
             return []
         # Targets are Pauli targets like X3 Y4 Z5 (parsed as PauliTarget).
-        # Build a single PauliString from them.
+        # Build a single Pauli product from them.
         terms: list[tuple[int, str]] = []
         for target in instr.targets:
             if isinstance(target, LossTarget):
@@ -317,7 +316,7 @@ def enumerate_noise_mechanisms(
                     f"gadget body only references qubits 0..{num_qubits - 1}"
                 )
             terms.append((index, pauli))
-        return [(pauli_terms_to_stim(terms, num_qubits), prob)] if terms else []
+        return [(pauli_terms_as_sparse(terms, num_qubits), prob)] if terms else []
 
     raise ValueError(f"Unsupported noise instruction: {name}")
 
@@ -468,19 +467,18 @@ def _compute_pc_logical_via_flows(
     measured_inputs: list[SparsePauli] = []
     input_outcomes: list[int] = []
     for pauli, slot in zip(input_frame_column_paulis, reference_slots):
-        observable = pauli_string_to_sparse(pauli)
+        observable = pauli
         if slot is not None:
             observable = observable * reference(slot)
         measured_inputs.append(observable)
         input_outcomes.append(sim.measure(observable))
 
-    state = _BuildState(sim=sim)
-    _apply_decomposed_instructions(state, decomposed.instructions)
-    measurement_outcomes = state.real_measurements
+    outcomes = apply_decomposed_instructions(sim, decomposed.instructions)
+    measurement_outcomes = list(outcomes.measurement_outcomes)
     n_meas = len(measurement_outcomes)
 
     # Candidates: output frame observables, then reference X/Z per logical.
-    candidates = [pauli_string_to_sparse(p) for p in output_frame_column_paulis]
+    candidates = list(output_frame_column_paulis)
     candidates += [reference(slot) for slot in range(2 * logical_count)]
     encoder = sim.clifford
     x_parts: list[list[int]] = []
@@ -596,8 +594,6 @@ def _compute_pc_logical_via_flows(
         for j in sorted(u):
             input_product = input_product * measured_inputs[j]
         sign ^= _sign_bit(input_product.phase)
-        for m in w:
-            sign ^= int(state.real_measurement_inverted[m])
         return sign
 
     flip_rhs_column = n_in + n_meas
@@ -726,7 +722,7 @@ def link_exclusive_errors(
     ``co`` set to the index of the next member in ``errors``, so following
     the links from the first member visits the whole group in order. Rows
     without the key are independent. The links only guide physical sampling
-    (``deq sample --fast-dem``); decoders and tools may drop them, but must not keep
+    (``deq sample --simulator jit``); decoders and tools may drop them, but must not keep
     them after reordering or merging rows.
     """
     members: dict[int, list[int]] = {}
@@ -753,7 +749,7 @@ class _NoiseMechanism:
 
     body_index: int
     walk_start: int
-    pauli: stim.PauliString
+    pauli: SparsePauli
     probability: float
     site_name: str
     exclusive_group: int | None = None
@@ -950,7 +946,7 @@ def _build_measurement_flip_error(
     """Project a result flip after propagating its downstream feedback effects."""
     error_row = build_error_row_from_flips(
         site_name="M_FLIP",
-        site_pauli=stim.PauliString(),
+        site_pauli=SparsePauli.identity(),
         probability=probability,
         flips=flips,
         context=context,
@@ -1222,8 +1218,9 @@ def _apply_propagations(
     flow-derived row.
 
     ``PROPAGATE`` is authoritative: the user's declared XOR formula is
-    the ground truth for that output row's cp/pc contributions.  For
-    rows without an explicit ``PROPAGATE``, the flow-derived
+    installed for that output row's cp/pc contributions. If the gadget has
+    an ACTION, these rows constrain the subsequent channel synthesis and audit.
+    For rows without an explicit ``PROPAGATE``, the flow-derived
     (natural-Heisenberg + VIRTUAL + measurement-conditioned CONDITIONAL)
     entries are kept.  Readout terms (``R<k>``) are handled by
     :func:`_build_logical_correction` and never touch cp/pc.
@@ -1263,7 +1260,7 @@ def _build_input_port_paulis(
     input_ports: Sequence[InputPort],
     codes: dict[str, CodeDefinition],
     num_qubits: int,
-) -> list[stim.PauliString]:
+) -> list[SparsePauli]:
     """Return the anticommuting Pauli for every input frame column.
 
     For each frame column, returns the operator that anticommutes **only** with
@@ -1276,7 +1273,7 @@ def _build_input_port_paulis(
     This means every walk result records at its own column index
     (no symplectic-partner remapping needed).
     """
-    paulis: list[stim.PauliString] = []
+    paulis: list[SparsePauli] = []
     for port in input_ports:
         code = codes[port.code_name]
         local_to_global = {
@@ -1285,22 +1282,23 @@ def _build_input_port_paulis(
         }
         for logical in code.logicals:
             paulis.append(
-                pauli_product_to_stim(
+                pauli_product_as_sparse(
                     logical.z_operator, num_qubits, local_to_global
                 )
             )
             paulis.append(
-                pauli_product_to_stim(
+                pauli_product_as_sparse(
                     logical.x_operator, num_qubits, local_to_global
                 )
             )
         sel = select_stabilizer_generators(code)
         for j in range(len(sel.generator_indices)):
             destab = sel.destabilizer_paulis[j]
-            ps = stim.PauliString(num_qubits)
-            for q in destab.pauli_indices():
-                ps[local_to_global[q]] = destab[q]
-            paulis.append(ps)
+            paulis.append(
+                SparsePauli(
+                    {local_to_global[qubit]: destab[qubit] for qubit in destab.support}
+                )
+            )
     return paulis
 
 
@@ -1311,9 +1309,7 @@ def compute_correction_propagation(
     input_ports: Sequence[InputPort],
     output_ports: Sequence[OutputPort],
     unfinished_checks: Sequence[tuple[frozenset[int], bool]],
-    finished_checks: Sequence[tuple[frozenset[int], bool]] = (),
     input_virtual_count: int,
-    ov_start: int | None = None,
     propagations: dict[int, ResolvedPropagation] | None = None,
 ) -> tuple[util_pb.BitMatrix, list[tuple[int, int]]]:
     """Compute the ``correction_propagation`` matrix.
@@ -1385,14 +1381,18 @@ def compute_correction_propagation(
     # Each output logical observable is expressed as an XOR of
     # input-column observables and body measurement outcomes.  This
     # unifies handling of unitary bodies and bodies with internal
-    # measurements.
-    logical_physical, flow_cp_entries, flip_entries = _compute_pc_logical_via_flows(
-        gadget,
-        codes,
-        input_ports=input_ports,
-        output_ports=output_ports,
-        output_layout=output_layout,
-    )
+    # measurements. Authored ACTIONs solve these rows during contract
+    # validation instead.
+    if gadget.action is None:
+        logical_physical, flow_cp_entries, flip_entries = _compute_pc_logical_via_flows(
+            gadget,
+            codes,
+            input_ports=input_ports,
+            output_ports=output_ports,
+            output_layout=output_layout,
+        )
+    else:
+        logical_physical, flow_cp_entries, flip_entries = [], set(), set()
     entries ^= flow_cp_entries
     for row in flip_entries:
         entries ^= {(row, constant_col)}
@@ -1540,3 +1540,55 @@ def compute_implicit_readout_propagation(
             if len(meas_set & flips.flipped_real) % 2 == 1:
                 contributions[row].add(col)
     return contributions
+
+
+def resolved_readout_statements(
+    gadget: GadgetDefinition,
+    codes: dict[str, CodeDefinition],
+    readouts: Sequence[pb.GadgetType.Readout],
+    propagation: util_pb.BitMatrix,
+) -> list[ReadoutStatement]:
+    """Render resolved readout equations without duplicating implicit frame terms."""
+    layout = PortColumnLayout(gadget.input_ports, codes)
+    implicit = compute_implicit_readout_propagation(
+        gadget,
+        codes,
+        input_ports=gadget.input_ports,
+        readout_measurement_sets=[
+            set(readout.measurement_indices) for readout in readouts
+        ],
+    )
+    columns: list[set[int]] = [set() for _ in readouts]
+    for row, column in zip(propagation.i, propagation.j):
+        columns[row].add(column)
+    statements = []
+    for index, readout in enumerate(readouts):
+        targets: list[ReadoutTargetItem] = [
+            PhysicalMeasurementTarget(measurement)
+            for measurement in readout.measurement_indices
+        ]
+        explicit = (columns[index] - {layout.num_columns}) ^ implicit[index]
+        for column in sorted(explicit):
+            if column in layout.logical_columns:
+                observable, is_x = layout.col_to_obs[column]
+                port, logical = layout.obs_to_port[observable]
+                targets.append(
+                    LogicalPauliTarget(
+                        pauli="Z" if is_x else "X",
+                        index=logical,
+                        port_kind="IN",
+                        port_index=port,
+                    )
+                )
+            else:
+                port, stabilizer = layout.generator_map[column]
+                targets.append(
+                    DestabilizerTarget(port_index=port, stab_index=stabilizer)
+                )
+        statements.append(
+            ReadoutStatement(
+                targets=targets,
+                flip=layout.num_columns in columns[index],
+            )
+        )
+    return statements

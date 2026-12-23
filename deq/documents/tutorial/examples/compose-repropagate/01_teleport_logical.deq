@@ -7,7 +7,7 @@
 # `PROPAGATE OUT0.LZ0 FROM` (empty) row emitted for `Teleport` in
 # `01_teleport_logical.annotated.deq` with the informative
 # `PROPAGATE OUT0.LZ0 FROM IN0.LZ0 M1 M3` row emitted for the
-# `@REPROPAGATE` variant in `02_teleport_repropagate.annotated.deq`.
+# ACTION variant in `02_teleport_action.annotated.deq`.
 #
 # Code layout:  4 physical qubits per logical qubit.
 #     0   1
@@ -23,6 +23,18 @@ GADGET PrepareZero {
     R 0 1 2 3
     MPP X0*X1*X2*X3
     OUTPUT Code 0 1 2 3
+} ACTION {
+    R 0
+    OUTPUT Code 0
+}
+
+GADGET PreparePlus {
+    RX 0 1 2 3
+    MPP Z0*Z2 Z1*Z3
+    OUTPUT Code 0 1 2 3
+} ACTION {
+    RX 0
+    OUTPUT Code 0
 }
 
 GADGET CNOT {
@@ -31,19 +43,28 @@ GADGET CNOT {
     CX 0 4 1 5 2 6 3 7
     OUTPUT Code 0 1 2 3
     OUTPUT Code 4 5 6 7
+} ACTION {
+    INPUT Code 0
+    INPUT Code 1
+    CX 0 1
+    OUTPUT Code 0
+    OUTPUT Code 1
 }
 
 GADGET MeasureX {
     INPUT Code 0 1 2 3
     MX 0 1 2 3
     READOUT M0 M2
+} ACTION {
+    INPUT Code 0
+    MX 0
 }
 
 # Logical teleportation: |psi> in port 0, |0_L> prepared on port 1,
 # transversal CNOT, measure X on port 0 -> the input logical state
 # should end up on port 1 (possibly up to a conditional logical Z).
 #
-# Without @REPROPAGATE (or an explicit CONDITIONAL), the COMPOSE
+# Without an outer ACTION (or an explicit CONDITIONAL), the COMPOSE
 # pipeline composes the propagation matrices of the sub-gadgets.
 # Matrix composition cannot invent classical feed-forward, so the
 # composed row for `OUT0.LZ0` comes out empty: no input logical
@@ -54,7 +75,7 @@ GADGET MeasureX {
 # flip the Z observable), so the Z observable correction does survive — but
 # a gadget that only teleports one basis is not the identity.
 #
-# See 02_teleport_repropagate.deq for the @REPROPAGATE fix.
+# See 02_teleport_action.deq for the checked identity contract.
 COMPOSE Teleport {
     INPUT Code 0
     PrepareZero 1
@@ -64,7 +85,8 @@ COMPOSE Teleport {
 }
 
 PROGRAM Simulation {
-    PrepareZero 0
+    PreparePlus 0
     Teleport 0
     MeasureX 0
+    ASSERT_EQ rec[-1] 0
 }

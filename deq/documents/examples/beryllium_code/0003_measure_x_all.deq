@@ -687,4 +687,7 @@ GADGET MeasureXAll {
     READOUT rec[-7] rec[-10] rec[-12] rec[-13] rec[-14] rec[-15] rec[-26] rec[-51] rec[-52] rec[-54]
     READOUT rec[-8] rec[-9] rec[-10] rec[-11] rec[-26] rec[-27] rec[-28] rec[-29]
 
+} ACTION {
+    INPUT BerylliumCode 0 1 2 3 4 5
+    MX 0 1 2 3 4 5
 }
