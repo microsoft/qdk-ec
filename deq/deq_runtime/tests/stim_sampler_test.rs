@@ -1,4 +1,4 @@
-#![cfg(feature = "simulator")]
+#![cfg(feature = "stim")]
 
 use deq_runtime::misc::bit_vector;
 use deq_runtime::simulator::DeterministicRng;

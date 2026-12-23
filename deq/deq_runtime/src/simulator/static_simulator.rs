@@ -1,7 +1,9 @@
 #[cfg(feature = "cli")]
 use crate::coordinator;
 use crate::simulator::DeterministicRng;
-use crate::simulator::common::{CommonSimulatorConfig, DelayBatch, Sampler, load_stim_circuit};
+use crate::simulator::common::{
+    CircuitSampler, CommonSimulatorConfig, DelayBatch, Sampler, load_circuit, validate_circuit_sampler_selection,
+};
 #[cfg(feature = "cli")]
 use crate::simulator::common::{DecoderClient, ErrorSet, run_simulation_loop};
 use rand::{Rng, SeedableRng};
@@ -24,9 +26,18 @@ mod replay;
 #[cfg_attr(feature = "cli", derive(StructDoc))]
 #[serde(deny_unknown_fields)]
 pub struct StaticSimulatorConfig {
-    /// the filepath to a Stim circuit file; unused with `samples_filepath`
+    /// the filepath to a Stim-format circuit file, sampled by
+    /// `circuit_sampler`; unused with `samples_filepath`
     #[serde(default)]
     pub filepath: String,
+    /// the sampler of `filepath`: `{"type": "qdk"}` (default; QDK's
+    /// loss-aware simulator through the builtin `@qdk_sampler` Python adapter,
+    /// needing the `python` feature and the `qdk` Python package), with
+    /// optional `batch_size`, `loss_config`, and `simulation_type`; or
+    /// `{"type": "stim"}` (needing the `stim` feature)
+    #[serde(default)]
+    #[cfg_attr(feature = "cli", structdoc(leaf = "JSON object"))]
+    pub circuit_sampler: Option<CircuitSampler>,
     /// Stim `b8` measurements of consecutive shots (a file or FIFO; a `.gz`
     /// name is decompressed), for example from `deq sample --simulator jit --b8`.
     /// When set, the shots are replayed instead of sampled, streaming the
@@ -112,10 +123,18 @@ impl StaticSimulatorConfig {
         Ok(())
     }
 
-    /// Check the registration lead, that replay settings come with
-    /// `samples_filepath`, and that replay settings are consistent.
+    /// Check the registration lead, the circuit sampler selection, that replay
+    /// settings come with `samples_filepath`, and that replay settings are consistent.
     fn validate_replay(&self) -> Result<(), &'static str> {
         self.validate_registration_timing()?;
+        #[cfg(feature = "python")]
+        let python_sampling = self.python_sampler.is_some();
+        #[cfg(not(feature = "python"))]
+        let python_sampling = false;
+        validate_circuit_sampler_selection(
+            self.circuit_sampler.as_ref(),
+            self.samples_filepath.is_none() && !python_sampling,
+        )?;
         if self.latency_series_readouts == 0 {
             return Err("latency_series_readouts must be positive");
         }
@@ -203,11 +222,16 @@ impl StaticSimulator {
             not(feature = "python"),
             allow(
                 clippy::unnecessary_literal_unwrap,
-                reason = "only Python sampling replaces the Stim circuit"
+                reason = "only Python sampling replaces the circuit sampler"
             )
         )]
         let (sampler, delay_schedule, embedded_rhai_script) = python_sampling.unwrap_or_else(|| {
-            load_stim_circuit(&config.filepath, seed, config.common.skip_shots, config.common.strict_timing)
+            load_circuit(
+                &config.filepath,
+                &config.circuit_sampler.clone().unwrap_or_default(),
+                seed,
+                &config.common,
+            )
         });
         Self {
             config,

@@ -13,10 +13,12 @@ import math
 
 import pytest
 
+import deq_runtime
 from deq.proto import simulator_pb2 as simulator_pb
 from deq.cli.simulate import (
     _LerResult,
     _batch_trace_path,
+    _circuit_sampler,
     _configure_loss_imputation,
     _merge_simulator_traces,
     _parse_server_output,
@@ -24,8 +26,12 @@ from deq.cli.simulate import (
     simulate__ler,
 )
 
+requires_stim = pytest.mark.skipif(
+    not deq_runtime.HAS_STIM, reason="deq_runtime was built without Stim"
+)
 
-def test_qdk_backend_uses_embedded_python_sampler(monkeypatch):
+
+def _record_runtime_commands(monkeypatch) -> list[list[str]]:
     from types import SimpleNamespace
 
     commands = []
@@ -37,15 +43,108 @@ def test_qdk_backend_uses_embedded_python_sampler(monkeypatch):
         )
 
     monkeypatch.setattr("deq.cli.simulate.subprocess.run", run)
+    return commands
+
+
+def _simulator_config(command: list[str]) -> dict:
+    return json.loads(command[command.index("--simulator-config") + 1])
+
+
+def test_circuit_sampler_defaults_to_qdk_with_the_batch_loss_configuration():
+    assert _circuit_sampler(None, 2, {"cz": "SKIP"}) == {
+        "type": "qdk", "batch_size": 3, "loss_config": {"cz": "SKIP"},
+    }
+    assert _circuit_sampler("qdk", 2, None) == {"type": "qdk", "batch_size": 3, "loss_config": None}
+    assert _circuit_sampler("stim", 2, {"cz": "SKIP"}) == {"type": "stim"}
+
+
+@pytest.mark.parametrize("simulator", ["static", "jit-static"])
+def test_circuit_sampling_options_apply_when_the_circuit_is_sampled(monkeypatch, simulator):
+    commands = _record_runtime_commands(monkeypatch)
+    sampling = {"circuit_sampler": {"type": "stim"}}
+    _run_batch("input.bin", "input.stim", "input.jit", 2, 10,
+               "black-box-tesseract", None, "monolithic", None, 17, None,
+               simulator=simulator, circuit_sampling=sampling)
+    command = commands[0]
+    assert command[command.index("--simulator") + 1] == simulator
+    config = _simulator_config(command)
+    assert config["filepath"] == "input.stim"
+    assert config["circuit_sampler"] == {"type": "stim"}
+
+
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        ({"simulator": "static"}, {"type": "qdk", "batch_size": 2, "loss_config": {}}),
+        pytest.param({"simulator": "jit-static", "sampler": "stim"}, {"type": "stim"}, marks=requires_stim),
+        ({"simulator": "qdk"}, None),
+    ],
+)
+def test_simulate_passes_each_batch_its_circuit_sampler(tmp_path, monkeypatch, options, expected):
+    batches = []
+
+    def run_batch(**kwargs):
+        batches.append(kwargs)
+        return {"shots": kwargs["batch_size"], "logical_errors": 0, "failed_shots": 0}
+
+    source = tmp_path / "circuit.deq"
+    source.write_text(_TEST_PROGRAM_DEQ)
+    monkeypatch.setattr("deq.cli.simulate._run_batch", run_batch)
+    simulate__ler(
+        str(source), program="TestProgram", shots=1, errors=2, jobs=1, batch_size=1,
+        loss_model="none", simulation_loss_model="{}", **options,
+    )
+    sampling = batches[0]["circuit_sampling"]
+    assert (sampling and sampling["circuit_sampler"]) == expected
+
+
+def test_replayed_samples_select_no_circuit_sampler(monkeypatch):
+    commands = _record_runtime_commands(monkeypatch)
+    _run_batch("", "", "input.jit", 2, 10,
+               "black-box-tesseract", None, "window", None, None, None,
+               simulator="jit-static", strict_timing=True, samples_path="samples.b8",
+               circuit_sampling={"circuit_sampler": {"type": "qdk"}})
+    config = _simulator_config(commands[0])
+    assert config["samples_filepath"] == "samples.b8"
+    assert not {"filepath", "circuit_sampler"} & config.keys()
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"sampler": "tableau"}, "--sampler must be qdk or stim"),
+        ({"sampler": "qdk", "simulator": "qdk"}, "--sampler selects"),
+        ({"sampler": "stim", "simulator": "preselect"}, "--sampler selects"),
+        ({"sampler": "qdk", "fast_dem": True}, "--sampler selects"),
+    ],
+)
+def test_simulate_rejects_meaningless_sampler_options_before_compilation(tmp_path, options, message):
+    with pytest.raises(ValueError, match=message):
+        simulate__ler(str(tmp_path / "missing.deq"), program="Main", **options)
+
+
+@pytest.mark.skipif(deq_runtime.HAS_STIM, reason="deq_runtime was built with Stim")
+@pytest.mark.parametrize(
+    "options, flag",
+    [({"sampler": "stim"}, "--sampler stim"), ({"simulator": "preselect"}, "--simulator preselect")],
+)
+def test_simulate_explains_how_to_enable_stim(tmp_path, options, flag):
+    with pytest.raises(ValueError, match=f"{flag} needs Stim.*--features stim"):
+        simulate__ler(str(tmp_path / "missing.deq"), program="Main", **options)
+
+
+def test_qdk_backend_uses_embedded_python_sampler(monkeypatch):
+    commands = _record_runtime_commands(monkeypatch)
     _run_batch("input.bin", "input.stim", "input.jit", 2, 10,
                "black-box-tesseract", None, "monolithic", None, 17, None,
                simulator="qdk", loss_config={"cz": "SKIP"})
     command = commands[0]
     assert command[command.index("--simulator") + 1] == "python"
-    config = json.loads(command[command.index("--simulator-config") + 1])
+    config = _simulator_config(command)
     assert config["sampler"] == "@qdk_sampler"
     assert config["seed"] == 17
     assert config["py_config"] == {"batch_size": 3, "loss_config": {"cz": "SKIP"}}
+    assert "circuit_sampler" not in config
 
 
 @pytest.mark.parametrize(
@@ -354,8 +453,11 @@ def test_block_coordinator_compiles_the_compact_static_library(tmp_path: Path) -
     assert compiled != static_jit_compiler(library)
 
 
-@pytest.mark.parametrize("simulator", ["static", "jit-static"])
-def test_simulate_ler_does_not_panic(tmp_path: Path, simulator: str) -> None:
+@pytest.mark.parametrize(
+    "simulator, sampler",
+    [("static", None), ("jit-static", None), pytest.param("static", "stim", marks=requires_stim)],
+)
+def test_simulate_ler_does_not_panic(tmp_path: Path, simulator: str, sampler: str | None) -> None:
     """Both simulators must run the same program to completion without panicking."""
     deq_path = tmp_path / "trivial.deq"
     deq_path.write_text(_TEST_PROGRAM_DEQ)
@@ -370,6 +472,7 @@ def test_simulate_ler_does_not_panic(tmp_path: Path, simulator: str) -> None:
         batch_size=10,
         jobs=1,
         simulator=simulator,
+        sampler=sampler,
         seed=42,
     )
     assert not list(output_dir.glob(".simulator-trace-*.pb"))
@@ -437,7 +540,9 @@ def test_simulator_trace_output_can_record_hard_only_trace(tmp_path: Path) -> No
     assert not list((tmp_path / "out").glob(".simulator-trace-*.pb"))
 
 
-@pytest.mark.parametrize("simulator", ["static", "jit-static", "preselect"])
+@pytest.mark.parametrize(
+    "simulator", ["static", "jit-static", pytest.param("preselect", marks=requires_stim)]
+)
 @pytest.mark.parametrize("coordinator", ["window", "monolithic"])
 def test_simulator_trace_preserves_statistics_for_postprocessing(
     tmp_path: Path, capsys, simulator: str, coordinator: str

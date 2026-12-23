@@ -472,14 +472,21 @@ class Sampler:
             are resolved relative to the file.
         program: Name of the ``PROGRAM`` block to sample. Raises
             :class:`KeyError` if no program by that name exists in the file.
-        simulator: Backend name. ``"stim"`` (default) uses Stim's compiled
-            measurement sampler, auto-wrapping with resample-on-failure
-            when the circuit has ``SELECT { ... REQUIRE ... }`` blocks
-            (QDK v1.30+ preselection syntax).  ``"preselect"`` uses a
-            tableau-based sampler that natively runs each SELECT block
-            with retry-from-checkpoint semantics.
+        simulator: Backend name. ``"qdk"`` (default) runs QDK's loss-aware
+            stabilizer simulator through the builtin ``@qdk_sampler``
+            adapter and needs the ``qdk`` Python package; lost
+            measurements are flagged in each shot's ``loss_mask``.
+            ``"stim"`` uses Stim's compiled measurement sampler. Both
+            resample each shot until every ``SELECT { ... REQUIRE ... }``
+            block passes (QDK v1.30+ preselection syntax). ``"preselect"``
+            uses a tableau-based Stim sampler that natively runs each SELECT
+            block with retry-from-checkpoint semantics. ``"stim"`` and
+            ``"preselect"`` need a ``deq_runtime`` built with Stim
+            (``deq_runtime.HAS_STIM``).
         simulator_config: Optional JSON string or mapping with backend
-            options (currently ``preselect_max_attempts``).
+            options: ``preselect_max_attempts`` for every backend, plus
+            ``batch_size``, ``loss_config``, and ``simulation_type`` (QDK's
+            ``type``) for ``"qdk"``.
         seed: Optional deterministic seed. When omitted, a random seed is
             drawn from the OS.
         skip_shots: Number of initial shots to consume and discard. Useful
@@ -508,8 +515,9 @@ class Sampler:
                 await jit.batch_execute(instructions)
                 readouts = await jit.batch_decode(sampler.split_sample(shot))
 
-    Sampling is synchronous and CPU-bound; the call releases the GIL while
-    the background thread produces the next batch.
+    Sampling is synchronous and CPU-bound. The Stim backends release the
+    GIL while their background thread produces the next batch; the QDK
+    backend holds it while QDK draws each batch.
 
     Attributes
     ----------

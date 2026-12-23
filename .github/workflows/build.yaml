@@ -411,8 +411,8 @@ jobs:
         shell: bash
         working-directory: deq/deq_runtime
         run: |
-          maturin develop --profile ci-test
-          python -c "import deq_runtime; print('deq_runtime imported successfully')"
+          maturin develop --profile ci-test --features python_wheel,stim
+          python -c "import deq_runtime; assert deq_runtime.HAS_STIM; print('deq_runtime imported successfully')"
 
       - name: Install deq Python package
         shell: bash

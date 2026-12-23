@@ -107,6 +107,33 @@ fn default_class_name() -> String {
     "Sampler".to_string()
 }
 
+/// Load the compile-time-embedded sampler adapter `name` (without the
+/// leading `@`) as a Python module, reusing it once loaded.
+fn load_builtin_sampler<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+    let (fname, source) = builtin_samplers::lookup(name).ok_or_else(|| {
+        let known = builtin_samplers::names()
+            .iter()
+            .map(|n| format!("@{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        PyValueError::new_err(format!("unknown builtin sampler '@{name}'.  Known builtins: {known}"))
+    })?;
+    get_or_load_module_from_source(py, fname, source)
+}
+
+/// Return the compile-time-embedded sampler adapter `name` (for example
+/// ``"qdk_sampler"``) as a Python module, so Python code can reuse its
+/// helpers, such as ``lower_for_qdk``, without a copy.
+///
+/// # Errors
+/// Returns an error for an unknown name or if the module fails to load.
+#[cfg(feature = "python_binding")]
+#[pyfunction]
+#[pyo3(name = "builtin_sampler")]
+pub fn py_builtin_sampler<'py>(py: Python<'py>, name: &str) -> PyResult<Bound<'py, PyAny>> {
+    load_builtin_sampler(py, name)
+}
+
 /// A sampler that forwards each shot request to a Python ``sample()`` method.
 ///
 /// The Python object is held behind a [`Mutex`] so the sampler can implement
@@ -143,6 +170,22 @@ impl PythonSampler {
         skip_shots: usize,
         num_measurements: usize,
     ) -> Self {
+        Self::try_new(circuit_text, config, seed, skip_shots, num_measurements).expect("failed to construct Python sampler")
+    }
+
+    /// Construct a new Python sampler, returning the Python exception if the
+    /// sampler cannot be loaded or constructed.
+    ///
+    /// # Errors
+    /// Returns an error if `py_config` is not a JSON object, the sampler
+    /// module cannot be loaded, or its constructor raises.
+    pub fn try_new(
+        circuit_text: &str,
+        config: &PythonSamplerConfig,
+        seed: u64,
+        skip_shots: usize,
+        num_measurements: usize,
+    ) -> PyResult<Self> {
         let mut py_cfg_json = config.py_config.clone().unwrap_or_else(|| serde_json::json!({}));
         if let serde_json::Value::Object(ref mut map) = py_cfg_json {
             map.entry("seed".to_string()).or_insert(serde_json::json!(seed));
@@ -150,20 +193,14 @@ impl PythonSampler {
             map.entry("num_measurements".to_string())
                 .or_insert(serde_json::json!(num_measurements));
         } else {
-            panic!("py_config must be a JSON object, got: {py_cfg_json}");
+            return Err(PyValueError::new_err(format!(
+                "py_config must be a JSON object, got: {py_cfg_json}"
+            )));
         }
 
         let instance = Python::attach(|py| -> PyResult<Py<PyAny>> {
             let module = if let Some(builtin_name) = config.sampler.strip_prefix('@') {
-                let (fname, source) = builtin_samplers::lookup(builtin_name).ok_or_else(|| {
-                    let known = builtin_samplers::names()
-                        .iter()
-                        .map(|n| format!("@{n}"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    PyValueError::new_err(format!("unknown builtin sampler '@{builtin_name}'.  Known builtins: {known}"))
-                })?;
-                get_or_load_module_from_source(py, fname, source)?
+                load_builtin_sampler(py, builtin_name)?
             } else {
                 get_or_load_module(py, &config.sampler)?
             };
@@ -171,13 +208,12 @@ impl PythonSampler {
             let py_cfg = json_value_to_py(py, &py_cfg_json)?;
             let inst = sampler_class.call1((circuit_text, py_cfg))?;
             Ok(inst.unbind())
-        })
-        .expect("failed to construct Python sampler");
+        })?;
 
-        Self {
+        Ok(Self {
             instance: Mutex::new(instance),
             num_measurements,
-        }
+        })
     }
 
     fn next_shot(&self) -> PythonShot {

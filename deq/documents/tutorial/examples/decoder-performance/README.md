@@ -13,7 +13,7 @@ From the repository root:
 ```bash
 export RUSTFLAGS="-C target-cpu=native"
 (cd deq/deqagram/bindings/python && python -m maturin develop --release)
-(cd deq/deq_runtime && python -m maturin develop --release)
+(cd deq/deq_runtime && python -m maturin develop --release --features python_wheel,stim)
 python deq/deq/proto/compile.py
 python -m pip install -e './deq[benchmark]'
 ```
@@ -90,7 +90,7 @@ python deq/documents/tutorial/examples/decoder-performance/evaluate_ler.py \
 ```
 
 MWPM and MWPF each run `deq simulate ler` three times: with the window
-coordinator on Stim samples and on fast-DEM samples (`--fast-dem`), and with
+coordinator on Stim samples (`--sampler stim`) and on fast-DEM samples (`--fast-dem`), and with
 the block coordinator on fast-DEM samples. Each point collects 50 logical
 errors; widths double until the whole-program error rate exceeds 80% or W
 reaches 32. Matching curves check that the fast-DEM sampler, which takes its
@@ -120,7 +120,7 @@ deq simulate timing target/gigaquop/10m/circuit.deq.jit.gz target/gigaquop/10m/s
 period, so generation never compiles the whole program. `deq sample --simulator jit`
 samples from the program's error model and its `ASSERT_EQ` values, which must
 therefore be correct, on every CPU unless `--jobs` limits it (see
-[timed simulation](../../chapters/timed-simulation.md#sampling-programs-too-large-for-stim)).
+[timed simulation](../../chapters/timed-simulation.md#sampling-programs-too-large-for-circuit-simulation)).
 Each step uses memory independent of the program's length. Drop `--untimed` and
 add `--registration-lead-seconds 0.14` to deliver measurements on schedule.
 

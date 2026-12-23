@@ -114,6 +114,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `deq interpret` accepts a loss mask, as a second measurement field or
   `--loss-mask`, and prints `?` for checks and readouts that depend on a lost
   measurement.
+- A Windows ARM64 `deq-runtime` wheel, built without Stim, whose simulators
+  sample circuits with QDK. `deq_runtime.HAS_STIM` reports whether a build
+  includes Stim, and `deq_runtime.builtin_sampler(name)` returns an embedded
+  sampler adapter, such as `qdk_sampler`, whose `lower_for_qdk` both QDK
+  samplers share.
 
 ### Changed
 - Monolithic decoding reuses error-model hashes across shots. In a 100-round
@@ -146,6 +151,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policies, as `deq simulate ler` does. Shots with lost measurements print a
   second hex field, the loss mask; `--b8` rejects them, and a `SELECT`
   requirement on a lost measurement is not satisfied.
+- **Breaking:** QDK is the default circuit sampler of `deq simulate ler`'s
+  static and jit-static simulators (`"circuit_sampler": {"type": "qdk", ...}`,
+  with optional `batch_size`, `loss_config` and `simulation_type`) and of
+  `deq.runtime.Sampler`, so seeded runs draw different shots, and `LOSS_ERROR`
+  is sampled with the loss model's gate policies. `--sampler stim`,
+  `"circuit_sampler": {"type": "stim"}`, or
+  `simulator="stim"` restore Stim.
 - **Breaking:** replace `@REPROPAGATE` with a
   [COMPOSE ACTION contract](documents/tutorial/chapters/compose-repropagate.md#migrating-from-repropagate).
   The compiler rejects `@REPROPAGATE` with a migration hint.
@@ -170,6 +182,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking (Rust API):** `StaticController::library` is an
   `Arc<bin::Library>`, and `StimSampler::new` panics on an invalid circuit
   instead of the first sample; validate circuits before constructing it.
+- **Breaking (Rust API):** the `simulator` feature no longer enables Stim;
+  enable `stim` for `StimSampler`, the preselect simulator and sampler, and
+  Stim circuit sampling. `load_stim_circuit` is replaced by `load_circuit`.
+  The new `python_wheel` feature holds the wheel's features; since maturin's
+  `--features` replaces them, build with `--features python_wheel,stim`.
 - Simulators call the controller in process unless
   `--simulator-use-remote-client` is given.
 - Static strict-timing latency is measured from the last delivery deadline
