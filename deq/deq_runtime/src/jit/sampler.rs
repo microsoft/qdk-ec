@@ -1272,6 +1272,19 @@ struct Event {
     total: f64,
 }
 
+/// How to pick the error of an event that fires, without a visit to the [`Event`].
+#[derive(Clone, Copy)]
+enum Choice {
+    Single(u32),
+    /// Consecutive errors from `first` on, with the cumulative probabilities of a [`TypePlan::shapes`].
+    Consecutive {
+        first: u32,
+        shape: u32,
+    },
+    /// The members of an event.
+    Event(u32),
+}
+
 /// Back-substitution program for local measurements.
 ///
 /// Constraint `k < finished.len()` is finished check `k`; the rest are
@@ -1460,12 +1473,18 @@ impl WordPlan {
         plan
     }
 
-    /// Toggle the bits that an error flips.
-    fn apply_error(&self, error: u32, state: &mut [u64]) {
-        let start = self.footprint_of_error[error as usize] as usize;
-        let length = self.footprints[start] as usize;
-        for &bit in &self.footprints[start + 1..=start + length] {
-            linear::toggle(state, bit as usize);
+    /// Toggle the bits that errors flip. `ranges` is a buffer.
+    fn apply_errors(&self, errors: &[u32], ranges: &mut Vec<(u32, u32)>, state: &mut [u64]) {
+        // Most footprints are not in the cache; finding all of them first lets their loads overlap.
+        ranges.clear();
+        ranges.extend(errors.iter().map(|&error| {
+            let start = self.footprint_of_error[error as usize];
+            (start + 1, start + 1 + self.footprints[start as usize])
+        }));
+        for &(start, end) in &*ranges {
+            for &bit in &self.footprints[start as usize..end as usize] {
+                linear::toggle(state, bit as usize);
+            }
         }
     }
 
@@ -1721,9 +1740,10 @@ struct TypePlan {
     clifford_proxy: Option<clifford_proxy::CliffordProxy>,
     error_probabilities: Vec<f64>,
     events: Vec<Event>,
-    /// `(global class, choices)` pairs. A choice below `errors.len()` is that error row, on its own; any other
-    /// is `errors.len()` plus the index of an event with several members.
-    classes: Vec<(usize, Vec<u32>)>,
+    /// `(global class, choices)` pairs, one choice for each event of the class.
+    classes: Vec<(usize, Vec<Choice>)>,
+    /// The distinct cumulative probabilities of events with consecutive members.
+    shapes: Vec<Vec<f64>>,
     /// Optional compiled Pauli-envelope loss model for approximate loss sampling.
     loss: Option<LossPlan>,
 }
@@ -1768,15 +1788,26 @@ impl SamplerLibrary {
         let mut has_loss = false;
         for gadget_type in gadget_types {
             let mut plan = TypePlan::new(gadget_type, &ports)?;
-            let mut by_class: HashMap<usize, Vec<u32>> = HashMap::new();
+            let mut by_class: HashMap<usize, Vec<Choice>> = HashMap::new();
+            let mut shapes: HashMap<Vec<u64>, u32> = HashMap::new();
             for (index, event) in plan.events.iter().enumerate() {
                 let class = *classes.entry(event.total.to_bits()).or_insert_with(|| {
                     class_log_complements.push((-event.total).ln_1p());
                     class_log_complements.len() - 1
                 });
-                let choice = match event.members[..] {
-                    [error] => error,
-                    _ => (plan.errors.len() + index) as u32,
+                let first = event.members[0];
+                let is_consecutive = event.members.iter().zip(first..).all(|(&member, next)| member == next);
+                let choice = if event.members.len() == 1 {
+                    Choice::Single(first)
+                } else if is_consecutive {
+                    let bits = event.cumulative.iter().map(|cumulative| cumulative.to_bits());
+                    let shape = *shapes.entry(bits.collect()).or_insert_with(|| {
+                        plan.shapes.push(event.cumulative.clone());
+                        plan.shapes.len() as u32 - 1
+                    });
+                    Choice::Consecutive { first, shape }
+                } else {
+                    Choice::Event(index as u32)
                 };
                 by_class.entry(class).or_default().push(choice);
             }
@@ -2208,6 +2239,7 @@ impl TypePlan {
             error_probabilities,
             events,
             classes: vec![],
+            shapes: vec![],
             loss,
         })
     }
@@ -2504,6 +2536,7 @@ struct Scratch {
     readout_values: Vec<u64>,
     measured: Vec<u64>,
     fired: Vec<u32>,
+    footprints: Vec<(u32, u32)>,
     words: Vec<u64>,
     loss_words: Vec<u64>,
 }
@@ -2650,13 +2683,22 @@ impl ShotState<'_> {
             let mut remaining = choices.iter();
             let mut skip = geometric(rng, log_complement);
             while let Some(&choice) = remaining.nth(usize::try_from(skip).unwrap_or(usize::MAX)) {
-                let member = if let Some(event) = (choice as usize).checked_sub(plan.errors.len()) {
-                    let event = &plan.events[event];
-                    let draw = uniform(rng) * event.total;
-                    let chosen = event.cumulative.partition_point(|&cumulative| cumulative <= draw);
-                    event.members.get(chosen).copied().unwrap_or(*event.members.last().unwrap())
-                } else {
-                    choice
+                let mut pick = |cumulative: &[f64], total: f64| {
+                    let draw = uniform(rng) * total;
+                    // Without a branch, unlike a binary search, whose branches nobody can predict.
+                    let chosen: usize = cumulative.iter().map(|&cumulative| usize::from(cumulative <= draw)).sum();
+                    chosen.min(cumulative.len() - 1)
+                };
+                let member = match choice {
+                    Choice::Single(error) => error,
+                    Choice::Consecutive { first, shape } => {
+                        let cumulative = &plan.shapes[shape as usize];
+                        first + pick(cumulative, cumulative[cumulative.len() - 1].min(1.0)) as u32
+                    }
+                    Choice::Event(event) => {
+                        let event = &plan.events[event as usize];
+                        event.members[pick(&event.cumulative, event.total)]
+                    }
                 };
                 fired.push(member);
                 skip = geometric(rng, log_complement);
@@ -2856,6 +2898,7 @@ impl ShotState<'_> {
             readout_values,
             measured,
             fired,
+            footprints,
             words,
             loss_words,
         } = scratch;
@@ -2920,7 +2963,7 @@ impl ShotState<'_> {
             }
             state.clear();
             state.extend_from_slice(&compiled.constants);
-            fired.iter().for_each(|&error| compiled.apply_error(error, state));
+            compiled.apply_errors(fired, footprints, state);
             let rotation_effects = plan
                 .clifford_proxy
                 .as_ref()
