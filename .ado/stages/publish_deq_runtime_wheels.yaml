@@ -31,7 +31,7 @@ stages:
         # Collect deq-runtime wheels from every platform. These are produced
         # by the dedicated `${{ platform.name }}_deq_runtime` job in the build
         # stage (separate from the binar/paulimer wheels artifact so each
-        # build job gets its own 120-min timeout budget). The Windows ARM64
+        # build job gets its own timeout budget). The Windows ARM64
         # wheels are built without the `stim` feature (stim-cxx is x86-only)
         # and sample circuits with QDK.
         - ${{ each platform in parameters.platforms }}:

@@ -255,11 +255,11 @@ stages:
             condition: and(eq(variables['Agent.OS'], 'Linux'), eq(variables['arch'], 'x86_64'))
 
         # deq-runtime is built in its own per-platform job so its expensive
-        # wheel matrix (stim C++ + LTO) gets its own 120-min budget rather
-        # than competing with the binar/paulimer build+test job. Every
-        # platform enables the `stim` feature except Windows ARM64, where
-        # `stim-cxx` vendors MSVC x86-only intrinsics (_umul128 etc); that
-        # wheel samples circuits with QDK only.
+        # wheel matrix (stim C++ + LTO, built without debuginfo) gets its own
+        # time budget (120 minutes; 180 on native Windows ARM64) rather than
+        # competing with the binar/paulimer build+test job. Every platform enables the `stim` feature except
+        # Windows ARM64, where `stim-cxx` vendors MSVC x86-only intrinsics
+        # (_umul128 etc); that wheel samples circuits with QDK only.
         - ${{ if eq(parameters.buildDeqRuntime, true) }}:
           - job: ${{ platform.name }}_deq_runtime
             displayName: Build deq-runtime ${{ platform.name }}
@@ -287,7 +287,14 @@ stages:
                 rustflagsPortable: "-C target-feature=+aes"
               ${{ else }}:
                 rustflagsPortable: "-C target-cpu=x86-64-v3"
-            timeoutInMinutes: 120
+            # Native Windows ARM64 agents build each wheel far slower: the abi3
+            # and cp314t wheels took 58 and 26 minutes, so three wheels plus
+            # setup exceed 120 minutes even without release debuginfo, which
+            # saves under 10% of the compile.
+            ${{ if and(eq(platform.os, 'windows'), eq(platform.arch, 'aarch64')) }}:
+              timeoutInMinutes: 180
+            ${{ else }}:
+              timeoutInMinutes: 120
             templateContext:
               outputs:
               - output: pipelineArtifact
@@ -383,6 +390,11 @@ stages:
                 # (~5-10%) runtime penalty.
                 CARGO_PROFILE_RELEASE_LTO: "thin"
                 CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+                # `.cargo/config.toml` enables release debuginfo for local
+                # profiling. The wheels are stripped anyway, so debuginfo only
+                # slows the compile and thin-LTO link, which pushed the native
+                # Windows ARM64 job past its time budget.
+                CARGO_PROFILE_RELEASE_DEBUG: "false"
 
             - pwsh: |
                 $ErrorActionPreference = "Stop"
@@ -436,6 +448,8 @@ stages:
                 # (parallel codegen) on every platform.
                 CARGO_PROFILE_RELEASE_LTO: "thin"
                 CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+                # See the Unix step: the stripped wheels need no debuginfo.
+                CARGO_PROFILE_RELEASE_DEBUG: "false"
 
     # Pyodide / PyEmscripten (WASM) wheels for binar + paulimer. These are
     # cross-compiled (not per-host), so a single Linux x86_64 job emits both
