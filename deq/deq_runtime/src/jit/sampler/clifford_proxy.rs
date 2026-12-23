@@ -23,6 +23,8 @@ type ParseResult<T> = Result<T, String>;
 /// A rotation axis with measured value `branches . r + parity` for uniformly random bits `r`.
 struct Axis {
     footprint: ErrorEffect,
+    /// Numbers of the parities that the footprint flips.
+    parities: Vec<usize>,
     branches: BitRow,
     parity: bool,
 }
@@ -33,6 +35,9 @@ pub(super) struct CliffordProxy {
     /// The Pauli frame after which an odd number of quarter turns of the output is compared.
     odd_turn_frame: Option<ErrorEffect>,
     branch_count: usize,
+    /// How many parities the axes flip in total, and the one of the output's own rotation.
+    parity_count: usize,
+    output_parity: usize,
     /// The rotations inverted by each error row.
     inverted_by_error: Vec<Vec<u32>>,
 }
@@ -96,6 +101,12 @@ impl CliffordProxy {
             .flat_map(|(_, branches, _)| branches)
             .max()
             .map_or(0, |&branch| branch as usize + 1);
+        let mut numbers: BTreeMap<(usize, u32), usize> = BTreeMap::new();
+        let mut number = |parity| {
+            let next = numbers.len();
+            *numbers.entry(parity).or_insert(next)
+        };
+        let output_parity = number((RESIDUAL, X_COLUMN));
         let axes: Vec<Axis> = parsed
             .into_iter()
             .map(|(footprint, branches, parity)| {
@@ -104,6 +115,7 @@ impl CliffordProxy {
                     row.set(branch as usize);
                 }
                 Axis {
+                    parities: flipped_parities(&footprint).map(&mut number).collect(),
                     footprint,
                     branches: row,
                     parity,
@@ -122,6 +134,8 @@ impl CliffordProxy {
             axes,
             odd_turn_frame,
             branch_count,
+            parity_count: numbers.len(),
+            output_parity,
             inverted_by_error,
         }))
     }
@@ -220,47 +234,86 @@ impl CliffordProxy {
     /// together by some parity of checks and multiply to a stabilizer of the proxy state.
     fn constraints(&self, rotations: &[usize]) -> Constraints {
         let output_marker = self.branch_count + rotations.len();
-        let mut parities: BTreeMap<(usize, u32), BitRow> = BTreeMap::new();
+        let stride = output_marker / 64 + 1;
+        let toggle = |row: &mut [u64], column: usize| row[column / 64] ^= 1 << (column % 64);
+        // One row per flipped parity, all in `rows`.
+        let mut rows: Vec<u64> = vec![];
+        let mut row_of_parity = vec![usize::MAX; self.parity_count];
+        let mut row = |parity: usize, rows: &mut Vec<u64>| {
+            if row_of_parity[parity] == usize::MAX {
+                row_of_parity[parity] = rows.len();
+                rows.resize(rows.len() + stride, 0);
+            }
+            row_of_parity[parity]..row_of_parity[parity] + stride
+        };
         if self.odd_turn_frame.is_some() {
-            let mut output = BitRow::new(output_marker + 1);
-            output.set(output_marker);
-            parities.insert((RESIDUAL, X_COLUMN), output);
+            let output = row(self.output_parity, &mut rows);
+            toggle(&mut rows[output], output_marker);
         }
         for (position, &rotation) in rotations.iter().enumerate() {
             let axis = &self.axes[rotation];
-            for flipped in flipped_parities(&axis.footprint) {
-                let row = parities.entry(flipped).or_insert_with(|| BitRow::new(output_marker + 1));
-                row.xor(&axis.branches);
-                row.set(self.branch_count + position);
+            for &parity in &axis.parities {
+                let range = row(parity, &mut rows);
+                let row = &mut rows[range];
+                row.iter_mut()
+                    .zip(&axis.branches.0)
+                    .for_each(|(word, branches)| *word ^= branches);
+                toggle(row, self.branch_count + position);
             }
         }
-        let mut rows: Vec<BitRow> = parities.into_values().collect();
-        let mut rank = 0;
-        for column in 0..output_marker {
-            let Some(found) = (rank..rows.len()).find(|&row| rows[row].get(column)) else {
-                continue;
-            };
-            let pivot = rows.swap_remove(found);
-            rows.iter_mut().filter(|row| row.get(column)).for_each(|row| row.xor(&pivot));
-            rows.insert(rank, pivot);
-            rank += 1;
-        }
+        reduce(&mut rows, stride, output_marker);
         let mut constraints = Constraints {
             offsets: vec![false; rotations.len()],
             fixes_output: false,
         };
-        for row in &rows {
-            if row.ones().next().is_none_or(|first| first < self.branch_count) {
+        for row in rows.chunks_exact(stride) {
+            let mut ones = ones(row);
+            let Some(pivot) = ones.next().filter(|&first| first >= self.branch_count) else {
                 continue;
+            };
+            let fixes_output = row[output_marker / 64] >> (output_marker % 64) & 1 != 0;
+            if pivot < output_marker {
+                let members = 1 + ones.count() - usize::from(fixes_output);
+                constraints.offsets[pivot - self.branch_count] = members % 4 == 2;
             }
-            let members: Vec<usize> = row.ones().filter(|&column| column < output_marker).collect();
-            if let Some(pivot) = members.first() {
-                constraints.offsets[pivot - self.branch_count] = members.len() % 4 == 2;
-            }
-            constraints.fixes_output |= row.get(output_marker);
+            constraints.fixes_output |= fixes_output;
         }
         constraints
     }
+}
+
+/// Bring rows of `stride` words into reduced echelon form on their first `columns` bits.
+fn reduce(rows: &mut [u64], stride: usize, columns: usize) {
+    let mut start = 0;
+    for column in 0..columns {
+        let (word, bit) = (column / 64, column % 64);
+        let is_set = |row: &[u64]| row[word] >> bit & 1 != 0;
+        let Some(found) = rows[start..].chunks_exact(stride).position(is_set) else {
+            continue;
+        };
+        for offset in 0..stride {
+            rows.swap(start + offset, start + found * stride + offset);
+        }
+        let (above, rest) = rows.split_at_mut(start);
+        let (pivot, below) = rest.split_at_mut(stride);
+        for row in above.chunks_exact_mut(stride).chain(below.chunks_exact_mut(stride)) {
+            if is_set(row) {
+                row.iter_mut().zip(&*pivot).for_each(|(word, other)| *word ^= other);
+            }
+        }
+        start += stride;
+    }
+}
+
+fn ones(words: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    words.iter().enumerate().flat_map(|(index, &word)| {
+        let mut rest = word;
+        std::iter::from_fn(move || {
+            let bit = rest.trailing_zeros() as usize;
+            rest &= rest.wrapping_sub(1);
+            (bit < 64).then_some(index * 64 + bit)
+        })
+    })
 }
 
 /// The affine space of flips that a set of inverted rotations can cause.
