@@ -212,6 +212,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `deq transpile --detectors`. `ThirdPartyNotices.txt`, shipped as a license
   file, attributes the Stim-derived tables.
   Annotated `CODE` blocks may list different, equally valid destabilizers.
+- Require `paulimer>=0.2.11`, whose `Circuit` and `action_of` the transpiler
+  uses to compute gadget actions and lower circuits.
 
 ### Fixed
 - COMPOSE inlining gives each sub-gadget application fresh scratch ancillas
