@@ -587,12 +587,11 @@ impl Simulation for OutcomeCompleteSimulation {
 
     fn is_stabilizer_with_conditional_sign(&self, observable: &SparsePauli, outcomes: &[crate::OutcomeId]) -> bool {
         let preimage = self.clifford.preimage(observable);
-        if preimage.x_bits().is_zero() && preimage.xz_phase_exponent().is_even() {
-            self.core
+        preimage.x_bits().is_zero()
+            && preimage.xz_phase_exponent().is_even()
+            && self
+                .core
                 .is_stabilizer_with_conditional_sign_from_preimage(&preimage, outcomes)
-        } else {
-            false
-        }
     }
 
     fn measure(&mut self, observable: &SparsePauli) -> usize {
