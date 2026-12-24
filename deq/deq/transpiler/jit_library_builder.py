@@ -28,6 +28,7 @@ smallest available id.
 """
 
 from dataclasses import dataclass
+import sys
 from typing import Sequence
 
 import deq.proto.deq_bin_pb2 as pb
@@ -112,6 +113,10 @@ from deq.transpiler.circuits.metadata import (
     instruction_num_measurements,
 )
 from deq.transpiler.circuits.gates import GateData, gate_data, split_pauli_targets
+
+# ProcessPoolExecutor rejects more workers on Windows, where it waits on its
+# workers with WaitForMultipleObjects.
+WINDOWS_MAX_PROCESS_WORKERS = 61
 
 
 @dataclass(frozen=True)
@@ -252,7 +257,9 @@ def build_jit_library_artifacts(
     jobs:
         Number of parallel worker processes for GADGET type construction.
         ``1`` (default) runs sequentially with no subprocess overhead.
-        Values > 1 use :class:`~concurrent.futures.ProcessPoolExecutor`.
+        Values > 1 use :class:`~concurrent.futures.ProcessPoolExecutor`
+        with at most one worker per gadget, and at most
+        ``WINDOWS_MAX_PROCESS_WORKERS`` on Windows.
     """
     if loss_model is None:
         loss_model = NeutralAtomLossModel()
@@ -592,7 +599,10 @@ def _build_gadget_types_parallel(
         )
         for g in gadgets
     ]
-    with ProcessPoolExecutor(max_workers=jobs) as pool:
+    workers = min(jobs, len(args))
+    if sys.platform == "win32":
+        workers = min(workers, WINDOWS_MAX_PROCESS_WORKERS)
+    with ProcessPoolExecutor(max_workers=workers) as pool:
         return list(pool.map(_build_jit_gadget_type_worker, args))
 
 

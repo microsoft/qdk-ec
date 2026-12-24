@@ -241,8 +241,11 @@ deq-runtime-cli thread-plan
 - On a uniform CPU, the cores are split in half.
 
 Configurations that say `"auto"` (decoder `pools`, block coordinator `cpus`)
-use this plan; copy it from the output to adjust it. The plan reads the job's
-cpuset, so check what the job may use (`grep Cpus_allowed_list /proc/self/status`)
+use this plan; copy it from the output to adjust it. Block coordinator decoders
+without `pools` or `parallel` default to `"pools": "auto"` on Linux; pools are
+Linux only, so elsewhere they default to a `parallel` Rayon pool. The plan
+reads the job's cpuset, so check what the job may use
+(`grep Cpus_allowed_list /proc/self/status`)
 and allocate it the frontend and the pools together. Keep each pool within one
 NUMA node, and use one worker per physical core.
 

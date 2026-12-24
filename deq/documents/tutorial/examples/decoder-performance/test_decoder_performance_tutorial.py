@@ -493,6 +493,7 @@ def test_host_tuning_reaches_jobs_and_guards_resume(tmp_path, monkeypatch):
     assert runner.parse_cpus("0-2,5") == {0, 1, 2, 5}
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="CPU-pinned decoder pools require Linux")
 def test_tuned_block_run_uses_given_placement(tmp_path: Path):
     settings = runner.Settings(threads=2, distance=3, layers=2, interval_ms=2)
     job = {

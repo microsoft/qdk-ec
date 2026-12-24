@@ -49,9 +49,9 @@ def _actions(
             document = load_deq_files(
                 deq_files, mako=mako, skip_mako_warning=skip_mako_warning
             )
-    except ValueError as error:
+    except (OSError, SyntaxError, ValueError) as error:
         print(error, file=sys.stderr)
-        return
+        raise SystemExit(1) from error
     index = DefinitionIndex.from_file(document)
     codes, gadget_defs, compose_defs = index.codes, index.gadgets, index.composes
     requested = {name.strip() for name in gadgets} if gadgets else None

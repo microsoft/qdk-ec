@@ -1,8 +1,10 @@
 """Run capacity or circuit post-selection studies with local or remote Dask."""
 
 import argparse
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
-import fcntl
+import errno
 from functools import wraps
 import json
 import os
@@ -10,6 +12,7 @@ from pathlib import Path
 import socket
 import sys
 import time
+from typing import IO
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
@@ -182,11 +185,41 @@ def serialized_batch(function):
     def locked(root, build, name, start, *arguments, **options):
         lock_path = root / name / "locks" / f"{start:09d}.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        with lock_path.open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            return function(root, build, name, start, *arguments, _lock_fd=lock.fileno(), **options)
+        with lock_path.open("a") as lock, exclusive_lock(lock):
+            # A POSIX child inherits the lock, so it stays held until the child exits.
+            lock_descriptor = None if os.name == "nt" else lock.fileno()
+            return function(root, build, name, start, *arguments, _lock_fd=lock_descriptor, **options)
 
     return locked
+
+
+@contextmanager
+def exclusive_lock(stream: IO, *, blocking: bool = True) -> Iterator[None]:
+    """Hold an OS lock on an open file; raise ``BlockingIOError`` when it is busy and not ``blocking``."""
+    if os.name == "nt":
+        import msvcrt
+
+        stream.seek(0)
+        while True:
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError as error:
+                if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                if not blocking:
+                    raise BlockingIOError(error.errno, f"{stream.name} is locked") from error
+                time.sleep(0.1)
+        try:
+            yield
+        finally:
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(stream, fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
 
 
 @serialized_batch
@@ -500,9 +533,9 @@ def load_completed_batches(root: Path, parameters: dict) -> tuple[dict, dict]:
 def recover_summary(root: Path) -> dict:
     """Rebuild stopped progress from committed traces without running decoders."""
     root = root.resolve()
-    with (root / "runner.lock").open("a") as lock:
+    with (root / "runner.lock").open("a") as lock, ExitStack() as held:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held.enter_context(exclusive_lock(lock, blocking=False))
         except BlockingIOError:
             return json.loads((root / "summary.json").read_text())
         parameters = json.loads((root / "manifest.json").read_text())["parameters"]
@@ -664,8 +697,7 @@ def run(
             selection_scope="Final 2 asserted logical Z readouts",
             syndrome_sectors="Z sector for X-error memory; nine independent checks",
         )
-    with (root / "runner.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with (root / "runner.lock").open("a") as lock, exclusive_lock(lock, blocking=False):
         manifest_path = root / "manifest.json"
         if manifest_path.exists():
             manifest = json.loads(manifest_path.read_text())

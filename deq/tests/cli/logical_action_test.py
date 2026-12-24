@@ -33,18 +33,20 @@ def _results(capsys):
     return _parse_blocks(capsys.readouterr().out)
 
 
-def _run_cli(*arguments):
+def _run_cli(*arguments, check=True):
     return subprocess.run(
         [sys.executable, "-m", "deq", "logical-action", *arguments],
         cwd=Path(__file__).parents[2],
         capture_output=True,
         text=True,
-        check=True,
+        check=check,
     )
 
 
 def test_empty_files_and_code_free_scalar_channels(tmp_path, capsys):
-    logical_action()
+    with pytest.raises(SystemExit) as exit_info:
+        logical_action()
+    assert exit_info.value.code == 1
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == "at least one .deq file is required\n"
@@ -151,10 +153,27 @@ def test_invalid_definition_reports_error_and_continues(tmp_path, capsys):
     }
 
 
-def test_command_is_registered_and_can_run_without_inputs():
-    completed = _run_cli()
+def test_command_is_registered_and_rejects_missing_inputs():
+    completed = _run_cli(check=False)
+    assert completed.returncode == 1
     assert completed.stdout == ""
     assert completed.stderr == "at least one .deq file is required\n"
+
+
+def test_duplicate_definitions_report_the_parser_error_and_fail(tmp_path):
+    code = (
+        "CODE RepetitionCode [[3,1,1]] { LOGICAL X0*X1*X2 Z0*Z1*Z2 "
+        "STABILIZER Z0*Z1 Z1*Z2 }\n"
+    )
+    first = tmp_path / "a.deq"
+    second = tmp_path / "b.deq"
+    first.write_text(code, encoding="utf-8")
+    second.write_text(code, encoding="utf-8")
+    completed = _run_cli(str(first), str(second), check=False)
+    assert completed.returncode == 1
+    assert completed.stdout == ""
+    assert "Traceback" not in completed.stderr
+    assert "RepetitionCode" in completed.stderr
 
 
 def test_real_cli_parses_mako_and_name_options(tmp_path):
@@ -326,10 +345,26 @@ def test_invalid_mako_argument_uses_the_shared_loader_error(tmp_path, capsys):
     path.write_text(QUBIT, encoding="utf-8")
     with pytest.raises(ValueError) as error:
         transpile(str(path), mako=["invalid"], jobs=1)
-    logical_action(str(path), mako=["invalid"])
+    with pytest.raises(SystemExit):
+        logical_action(str(path), mako=["invalid"])
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == f"{error.value}\n"
+
+
+@pytest.mark.parametrize("missing", ["input", "import"])
+def test_missing_files_exit_with_a_diagnostic(tmp_path, capsys, missing):
+    path = tmp_path / "source.deq"
+    if missing == "import":
+        path.write_text('IMPORT "absent.deq"\n' + QUBIT, encoding="utf-8")
+    with pytest.raises(SystemExit) as exit_info:
+        logical_action(str(path))
+    assert exit_info.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    expected_name = "absent.deq" if missing == "import" else path.name
+    assert expected_name in captured.err
+    assert "Traceback" not in captured.err
 
 
 def test_encoded_measurements_emit_short_copyable_mpp_actions(capsys):
