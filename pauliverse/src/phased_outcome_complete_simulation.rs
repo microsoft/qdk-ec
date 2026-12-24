@@ -434,7 +434,7 @@ impl PhasedOutcomeCompleteSimulation {
     }
 
     /// Deprecated alias for [`Self::branch_bit_count`].
-    #[deprecated(note = "use branch_bit_count")]
+    #[deprecated(since = "0.1.8", note = "use branch_bit_count")]
     #[must_use]
     pub fn random_outcome_count(&self) -> usize {
         self.branch_bit_count()
@@ -447,7 +447,7 @@ impl PhasedOutcomeCompleteSimulation {
     }
 
     /// Deprecated alias for [`Self::outcome_introduces_branch_bit`].
-    #[deprecated(note = "use outcome_introduces_branch_bit")]
+    #[deprecated(since = "0.1.8", note = "use outcome_introduces_branch_bit")]
     #[must_use]
     pub fn random_outcome_indicator(&self) -> &[bool] {
         self.outcome_introduces_branch_bit()
