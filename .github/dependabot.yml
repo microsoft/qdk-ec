@@ -7,10 +7,6 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
-    # crc32fast > 1.5.0 needs codegen that the release pipeline's UTC toolchain
-    # lacks; see deq/deq_runtime/Cargo.toml.
-    ignore:
-      - dependency-name: "crc32fast"
     groups:
       cargo:
         patterns:
