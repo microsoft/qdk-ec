@@ -150,7 +150,7 @@ async fn a_cold_waiter_cannot_consume_a_cached_requests_wakeup() {
     hot.cache_inserted(hot_key);
     hot.initialized();
     let constructing = pools.reserve(CacheKey { decoder: 1, graph: 2 }).await;
-    let mut cold_waiter = Box::pin(pools.reserve(CacheKey { decoder: 1, graph: 3 }));
+    let mut cold_waiter = std::pin::pin!(pools.reserve(CacheKey { decoder: 1, graph: 3 }));
     let mut hot_waiter = Box::pin(pools.reserve(hot_key));
     assert!(cold_waiter.as_mut().now_or_never().is_none());
     assert!(hot_waiter.as_mut().now_or_never().is_none());
