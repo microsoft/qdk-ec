@@ -111,7 +111,7 @@ pub(super) type TemplateCache = Arc<Mutex<Templates>>;
 
 impl Templates {
     /// The number of templates built.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "mwpm"))]
     pub(super) fn len(&self) -> usize {
         self.windows.len()
     }

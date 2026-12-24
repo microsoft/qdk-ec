@@ -96,12 +96,17 @@ fn validate_gap_decoder_config(config: serde_json::Value) -> Result<serde_json::
 
 impl ServerConfigs {
     /// Check that the selected services can work together and fill in the
-    /// defaults their combination implies: block coordinator decoders with neither
-    /// `pools` nor `parallel` use `"pools": "auto"`.
+    /// defaults their combination implies: on Linux, block coordinator decoders
+    /// with neither `pools` nor `parallel` use `"pools": "auto"`; elsewhere they
+    /// keep the default `parallel` Rayon pool.
     ///
     /// # Errors
-    /// Returns a description of the first incompatible combination.
+    /// Returns a description of the first incompatible combination, including
+    /// decoder `pools` off Linux.
     pub fn validate(&mut self) -> Result<(), String> {
+        if !cfg!(target_os = "linux") && self.decoder_config.get("pools").is_some() {
+            return Err("decoder 'pools' require Linux; use 'parallel' in the decoder configuration instead".into());
+        }
         if self.coordinator == coordinator::CoordinatorType::Block {
             if self.controller == controller::ControllerType::Jit {
                 return Err(
@@ -110,7 +115,8 @@ impl ServerConfigs {
                         .into(),
                 );
             }
-            if let Some(object) = self.decoder_config.as_object_mut()
+            if cfg!(target_os = "linux")
+                && let Some(object) = self.decoder_config.as_object_mut()
                 && !object.contains_key("pools")
                 && !object.contains_key("parallel")
             {
@@ -817,7 +823,7 @@ mod tests {
 
     #[cfg(feature = "relay-bp")]
     #[test]
-    fn block_coordinator_decoders_default_to_automatic_pools() {
+    fn block_coordinator_decoder_defaults_depend_on_the_platform() {
         let validated = |arguments: &[&str]| {
             let mut config = ServerConfigs::try_parse_from(arguments).unwrap();
             config.validate().unwrap();
@@ -825,10 +831,12 @@ mod tests {
         };
         let block = ["server", "--coordinator", "block", "--controller", "static"];
         let with = |extra: &[&'static str]| [block.as_slice(), extra].concat();
-        assert_eq!(
-            validated(&with(&["--decoder", "black-box-relay-bp"])),
+        let default_config = if cfg!(target_os = "linux") {
             json!({"pools": "auto"})
-        );
+        } else {
+            json!({})
+        };
+        assert_eq!(validated(&with(&["--decoder", "black-box-relay-bp"])), default_config);
         assert_eq!(
             validated(&with(&[
                 "--decoder",
@@ -838,7 +846,41 @@ mod tests {
             ])),
             json!({"parallel": 2})
         );
-        assert_eq!(validated(&with(&["--decoder", "mock"])), json!({"pools": "auto"}));
+        assert_eq!(validated(&with(&["--decoder", "mock"])), default_config);
         assert_eq!(validated(&["server", "--decoder", "black-box-relay-bp"]), json!({}));
+    }
+
+    #[test]
+    fn default_block_configuration_constructs_its_decoders() {
+        let mut config = ServerConfigs::try_parse_from(["server", "--coordinator", "block", "--decoder", "mock"]).unwrap();
+        config.validate().unwrap();
+        let (hard, gap) = config.create_decoders();
+        assert!(gap.is_none());
+        let executor = hard.executor().unwrap();
+        if cfg!(target_os = "linux") {
+            assert!(matches!(executor.as_ref(), decoder::DecoderExecutor::PinnedPools(_)));
+        } else {
+            assert!(matches!(executor.as_ref(), decoder::DecoderExecutor::Rayon(_)));
+        }
+    }
+
+    #[test]
+    fn decoder_pools_require_linux() {
+        for coordinator in ["block", "naive"] {
+            let mut config = ServerConfigs::try_parse_from([
+                "server",
+                "--coordinator",
+                coordinator,
+                "--decoder-config",
+                "{\"pools\":\"auto\"}",
+            ])
+            .unwrap();
+            let result = config.validate();
+            if cfg!(target_os = "linux") {
+                assert!(result.is_ok());
+            } else {
+                assert!(result.unwrap_err().contains("'parallel'"));
+            }
+        }
     }
 }

@@ -17,5 +17,6 @@ Cargo.lock
 mutants.out*/
 *.pyc
 *.pyd
+*.pdb
 *.bin
 *.egg-info

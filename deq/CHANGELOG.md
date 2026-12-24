@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-24
+
+### Changed
+- `block` coordinator decoders without `pools` or `parallel` default to
+  `"pools": "auto"` only on Linux; elsewhere they use the default `parallel`
+  Rayon pool instead of failing to start. Decoder `pools` off Linux are
+  rejected as an invalid server configuration, raised as `ValueError` by
+  `deq.runtime.Runtime`, suggesting `parallel`.
+
+### Fixed
+- `deq transpile`, `deq sample` and `deq simulate` with the default `--jobs` no
+  longer fail on Windows hosts with more than 63 logical CPUs: GADGET types are
+  built by at most one worker per gadget, and at most 61 on Windows.
+- `deq logical-action` reports input that cannot be loaded, such as duplicate
+  definitions across files, without a traceback and exits with status 1, as it
+  now also does for no files and invalid Mako arguments.
+- Tutorial tools run on Windows: `generate_large_jit.py` uses the platform's
+  process start method, and the post-selection runner locks its files with
+  `msvcrt` there. Its tests skip only the CPU-pinned decoder pools, which
+  require Linux.
+
 ## [0.9.0] - 2026-12-24
 
 ### Added

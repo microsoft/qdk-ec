@@ -569,6 +569,21 @@ def test_runtime_rejects_independent_gap_locality_pools(runtime_class):
         )
 
 
+@pytest.mark.skipif(sys.platform == "linux", reason="decoder pools are available on Linux")
+@pytest.mark.parametrize("runtime_class", [Runtime, RawRuntime])
+def test_runtime_rejects_decoder_pools_off_linux(runtime_class):
+    import json
+
+    configuration = {"pools": "auto"}
+    with pytest.raises(ValueError, match="pools.*Linux.*parallel"):
+        runtime_class(
+            coordinator="block",
+            decoder_config=(
+                configuration if runtime_class is Runtime else json.dumps(configuration)
+            ),
+        )
+
+
 @pytest.mark.asyncio
 async def test_jit_controller_unavailable_when_not_configured():
     async with Runtime(decoder="black-box-naive", coordinator="naive") as runtime:

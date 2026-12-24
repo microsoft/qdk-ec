@@ -70,8 +70,9 @@ def run_case(
     samples: they absorb one-time costs such as building each decoder.
     The ``window`` coordinator uses ``threads`` decoder workers. The
     ``block`` coordinator requires the static simulator and takes its workers
-    and decoder pools from the runtime's automatic thread plan unless
-    ``coordinator_config`` and a ``pools`` decoder setting place them.
+    and, on Linux, decoder pools from the runtime's automatic thread plan unless
+    ``coordinator_config`` and a ``pools`` decoder setting place them; elsewhere
+    its decoders use a Rayon pool.
     ``environment`` adds variables to the CLI process, such as an allocator
     preload.
     """

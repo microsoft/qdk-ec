@@ -436,6 +436,15 @@ jobs:
             exit 1
           }
 
+      - name: Test tutorial examples
+        if: runner.os == 'Linux'
+        shell: bash
+        working-directory: deq
+        run: |
+          source ../qdk_env/bin/activate
+          python -m pip install psutil pytest-xdist
+          pytest documents -n auto
+
       - name: Run stubtest for binar
         shell: bash
         working-directory: binar/bindings/python
@@ -554,6 +563,7 @@ jobs:
           # The tutorial depends on deq-runtime; apply pedantic only to selected packages.
           cargo clippy --profile ci-test --workspace --exclude deq-runtime --all-targets --all-features --no-deps -- -D clippy::pedantic
           cargo clippy --profile ci-test --package deq-runtime --all-targets --all-features -- -D warnings
+          cargo clippy --profile ci-test --package deq-runtime --all-targets --no-deps -- -D warnings
           cargo clippy --locked --manifest-path qodec/Cargo.toml --profile ci-test --workspace --all-targets --all-features -- -D clippy::pedantic
 
       - name: Build benchmarks
