@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "deq"
 dynamic = []
-version = "0.9.0.dev4"
+version = "0.9.0"
 description = "deq: quantum error correction decoding system."
 readme = "README.md"
 license = { text = "MIT" }
@@ -30,8 +30,8 @@ dependencies = [
     # grpcio-tools 1.83.1 through 1.86.1 emit gencode 7.35.1.
     # See https://protobuf.dev/support/cross-version-runtime-guarantee.
     "protobuf>=7.35.1,<8",
-    "deqagram==0.9.0.dev4",
-    "deq-runtime==0.9.0.dev4",
+    "deqagram==0.9.0",
+    "deq-runtime==0.9.0",
     "mako",
     "networkx",
     "binar>=0.1.7,<0.2",
