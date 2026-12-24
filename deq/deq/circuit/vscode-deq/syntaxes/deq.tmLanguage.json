@@ -31,6 +31,9 @@
       "include": "#gadget-definition"
     },
     {
+      "include": "#action-block"
+    },
+    {
       "include": "#compose-definition"
     },
     {
@@ -333,6 +336,28 @@
         }
       ]
     },
+    "action-block": {
+      "begin": "\\b(ACTION)\\s*(\\{)",
+      "beginCaptures": {
+        "1": {
+          "name": "keyword.control.deq"
+        },
+        "2": {
+          "name": "punctuation.bracket.deq"
+        }
+      },
+      "end": "(\\})",
+      "endCaptures": {
+        "1": {
+          "name": "punctuation.bracket.deq"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#gadget-body"
+        }
+      ]
+    },
     "compose-definition": {
       "begin": "\\b(COMPOSE)\\s+((?:[a-zA-Z][a-zA-Z0-9_]*|\\$\\{[^}]*\\})+)\\s*(\\{)",
       "beginCaptures": {
@@ -609,7 +634,7 @@
           "include": "#mako-expression"
         },
         {
-          "match": "\\b(FLIP)\\b",
+          "match": "\\b(AUTO|FLIP)\\b|(?<!\\w)_(?!\\w)",
           "name": "keyword.directive.deq"
         },
         {

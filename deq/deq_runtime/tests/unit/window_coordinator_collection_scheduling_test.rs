@@ -343,10 +343,8 @@ async fn duplicate_outcomes_do_not_overwrite_pending_measurements_or_seed() {
 #[tokio::test]
 async fn dropping_a_reserved_decode_cancels_the_shot_instead_of_stranding_followers() {
     let mock = Arc::new(MockDecoder::new());
-    let coordinator = Arc::new(WindowCoordinator::new(
-        serde_json::json!({"buffer_radius": 0}),
-        DynDecoder::Mock(Arc::clone(&mock)),
-    ));
+    let coordinator =
+        WindowCoordinator::new(serde_json::json!({"buffer_radius": 0}), DynDecoder::Mock(Arc::clone(&mock))).into_shared();
     load_empty_gadget(&coordinator).await;
     register_empty_gadget(&coordinator).await;
     coordinator

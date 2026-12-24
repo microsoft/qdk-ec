@@ -38,6 +38,8 @@ four gadget types:
 `Idle` performs a round of syndrome extraction, rather than doing nothing.
 `TransversalCNOT` acts between two encoded qubits without extracting a new
 syndrome. `PrepareZ` prepares the data qubits directly in the Z basis.
+Each gadget declares an `ACTION` contract so its intended logical behavior is
+validated independently of the inferred default propagation.
 
 In the figures, each row (`Q0`, `Q1`, ...) is a **logical wire**, not one physical
 data qubit. Boxes show gadget instances: `P` for preparation, `I` for syndrome
@@ -252,7 +254,8 @@ deq server \
 The command uses POSIX shell quoting. In Windows shells, escape the JSON quotes
 as described in the [introductory example](../README.md).
 
-In another terminal, run the [example client](../examples/window-decoding/run_circuit.py):
+In another terminal, run the [example client](../examples/window-decoding/run_circuit.py).
+It uses the generated gRPC client stubs, which need `pip install 'deq[grpc]'`:
 
 ```sh
 python run_circuit.py basic.deq.jit

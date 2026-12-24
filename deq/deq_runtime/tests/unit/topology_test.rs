@@ -41,6 +41,7 @@ fn numa_hosts_reserve_one_node_for_the_frontend_and_pool_the_others() {
     };
     let plan = topology.plan();
     assert_eq!(format_cpus(&plan.frontend_cpus), "0-29");
+    assert_eq!(plan.block_worker_threads, 24);
     assert_eq!(plan.tokio_worker_threads, 2);
     assert_eq!(
         pools(&plan),
@@ -60,6 +61,7 @@ fn hybrid_hosts_put_the_frontend_on_performance_cores() {
     cores.extend((8..24).map(|cpu| core(cpu, 0, cpu / 4 * 4, 0, 723)));
     let plan = Topology { cores }.plan();
     assert_eq!(format_cpus(&plan.frontend_cpus), "0-7");
+    assert_eq!(plan.block_worker_threads, 5);
     assert_eq!(pools(&plan), vec![("efficiency", "8-23", 2, DEDICATED_IDLE_SPIN_US)]);
 }
 
@@ -73,6 +75,7 @@ fn homogeneous_hosts_split_cores_and_skip_smt_siblings() {
         .collect();
     let plan = Topology { cores }.plan();
     assert_eq!(format_cpus(&plan.frontend_cpus), "0-7");
+    assert_eq!(plan.block_worker_threads, 5);
     assert_eq!(pools(&plan), vec![("decoder", "8-15", 2, DEDICATED_IDLE_SPIN_US)]);
 
     let tiny = Topology {
@@ -80,6 +83,7 @@ fn homogeneous_hosts_split_cores_and_skip_smt_siblings() {
     }
     .plan();
     assert_eq!(tiny.frontend_cpus, vec![0]);
+    assert_eq!(tiny.block_worker_threads, 1);
     assert_eq!(pools(&tiny), vec![("shared", "0", 1, 0)]);
 }
 
@@ -188,4 +192,22 @@ fn cgroup_cpusets_come_from_the_nearest_ancestor_defining_one() {
     let undefined = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(undefined.path().join("leaf")).unwrap();
     assert_eq!(cgroup_cpus("0::/leaf\n", undefined.path()), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn threads_bind_only_to_nonempty_supported_cpu_sets() {
+    std::thread::spawn(|| {
+        let cpu = usize::try_from(unsafe { libc::sched_getcpu() }).unwrap();
+        let outside = usize::try_from(libc::CPU_SETSIZE).unwrap();
+        for rejected in [&[][..], &[cpu, outside][..]] {
+            let error = bind_current_thread(rejected).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.raw_os_error().is_none(), "{rejected:?} reached the kernel");
+        }
+        bind_current_thread(&[cpu]).unwrap();
+        assert_eq!(usize::try_from(unsafe { libc::sched_getcpu() }).unwrap(), cpu);
+    })
+    .join()
+    .unwrap();
 }

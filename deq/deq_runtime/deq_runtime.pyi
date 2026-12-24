@@ -8,7 +8,19 @@ bytes; the higher-level wrapper in `deq.runtime` adds typed conversions on
 top.
 """
 
+import os
+import types
 from typing import Optional
+
+
+HAS_STIM: bool
+"""Whether this build includes Stim (the ``stim`` Cargo feature).
+
+Without Stim, the ``"stim"`` and ``"preselect"`` :class:`Sampler` backends,
+the ``preselect`` simulator, and the ``"stim"`` circuit sampler of the static
+and jit-static simulators are unavailable; QDK sampling still works. Windows
+ARM64 wheels are built without Stim.
+"""
 
 
 def static_jit_compile(jit_library: bytes) -> bytes:
@@ -22,6 +34,16 @@ def static_jit_compile_compact(jit_library: bytes) -> bytes:
 
 
 def cli_run(*args: str, **kwargs: str) -> None: ...
+
+
+def builtin_sampler(name: str) -> types.ModuleType:
+    """Return the compile-time-embedded sampler adapter ``name`` as a module.
+
+    For example, ``builtin_sampler("qdk_sampler").lower_for_qdk`` is the
+    lowering the ``"qdk"`` sampler applies before QDK compiles a circuit.
+    Raises :class:`ValueError` for an unknown name.
+    """
+    ...
 
 
 class DecodingHypergraph:
@@ -211,6 +233,42 @@ class Runtime:
         ...
 
 
+def sample_jit(
+    jit_path: str | os.PathLike[str],
+    output_path: str | os.PathLike[str],
+    *,
+    seed: Optional[int] = None,
+    shots: int = 1,
+    fixed_gauge: bool = False,
+    threads: int = 0,
+) -> dict[str, int]:
+    """Stream physical measurement samples of a ``.deq.jit`` program to a file.
+
+    The program is read and the samples are written incrementally, so memory
+    does not grow with the program. ``jit_path`` may be gzip-compressed. Errors are drawn from the gadgets' JIT
+    error rows (rows linked by ``metadata["co"]`` are mutually exclusive), and
+    measurement values are solved from the sampled check flips. Logical
+    readouts take the values fixed by the program's ``ASSERT_EQ`` statements
+    and are uniform random otherwise, so an incorrect assertion produces
+    unphysical samples. The output uses Stim's ``b8`` format: measurements in
+    program order, LSB first, each shot padded to a whole byte.
+
+    With ``fixed_gauge``, measurements and readouts left free by the checks
+    and assertions are 0 instead of random; the sampled errors of a seed are
+    unchanged. An ``output_path`` ending in ``.gz`` is gzip-compressed.
+
+    Gadgets are sampled on ``threads`` threads (0 uses every available CPU)
+    as soon as their inputs are ready; each gadget draws from its own random
+    streams, so the samples of a seed do not depend on ``threads``.
+
+    Returns ``seed``, ``shots``, ``gadgets_per_shot``,
+    ``measurements_per_shot``, ``readouts_per_shot``, ``errors`` (sampled
+    error events over all shots), ``bytes_written`` (uncompressed), and
+    ``stored_bytes`` (the output file's size).
+    """
+    ...
+
+
 class Sampler:
     """Low-level Rust binding for the measurement sampler.
 
@@ -219,11 +277,19 @@ class Sampler:
     mirroring the decoder/coordinator/controller selection on
     :class:`Runtime`. Recognized backends:
 
-    * ``"stim"`` (default) — Stim's compiled measurement sampler,
-      auto-wrapped with resample-on-failure when the circuit has
-      ``PREPARE { ... REQUIRE ... }`` blocks (QDK v1.30+).
-    * ``"preselect"`` — Tableau-based sampler with retry-from-checkpoint
-      semantics; runs each PREPARE block natively.
+    * ``"qdk"`` (default) — QDK's loss-aware stabilizer simulator through
+      the builtin ``@qdk_sampler`` adapter; needs the ``qdk`` Python
+      package. Accepts ``batch_size``, ``loss_config``, and
+      ``simulation_type`` (QDK's ``type``). Lowers ``MPAD`` and heralded
+      channels, which QDK 1.32 lacks, without changing measurement indices.
+    * ``"stim"`` — Stim's compiled measurement sampler.
+    * ``"preselect"`` — Tableau-based Stim sampler with
+      retry-from-checkpoint semantics; runs each SELECT block natively.
+
+    ``"qdk"`` and ``"stim"`` resample each shot until every
+    ``SELECT { ... REQUIRE ... }`` block passes (QDK v1.30+). Every backend
+    accepts ``preselect_max_attempts``. ``"stim"`` and ``"preselect"`` need
+    a build with Stim (:data:`HAS_STIM`).
 
     The high-level :class:`deq.runtime.Sampler` wraps this class — it
     transpiles ``.deq`` programs to Stim before delegating sampling here.
@@ -244,7 +310,8 @@ class Sampler:
     def sample(self, num_shots: int) -> list[bytes]:
         """Sample ``num_shots`` shots. Returns a list of protobuf-serialized
         :class:`deq.proto.simulator_pb2.ShotSample` byte strings, each
-        carrying only the flat ``outcomes`` field. Callers that want
+        carrying the flat ``outcomes`` field and, for ``"qdk"``, the
+        ``loss_mask``. Callers that want
         per-gadget chunks should slice it themselves (see
         :meth:`deq.runtime.Sampler.split_outcomes`).
         """

@@ -12,6 +12,10 @@ from google.protobuf.struct_pb2 import Struct
 MetadataValue = Union[None, bool, str, int, float, list["MetadataValue"], dict[str, "MetadataValue"]]
 METADATA_DECORATORS = frozenset({"METADATA", "METADATA_OVERRIDE"})
 COMPILER_METADATA_KEYS = frozenset({"loss_strategy", "private_gadgets"})
+#: Links an error row to the next mutually exclusive alternative of the same fault.
+EXCLUSIVE_LINK_KEY = "co"
+#: Keys that regular ``@METADATA`` rejects; annotation renders them with ``@METADATA_OVERRIDE``.
+PROTECTED_METADATA_KEYS = COMPILER_METADATA_KEYS | {EXCLUSIVE_LINK_KEY}
 _UNQUOTED_INTEGER_ERROR = "@METADATA integers beyond 2**53 must be quoted to preserve precision"
 
 
@@ -73,7 +77,7 @@ def metadata_from(decorators: Sequence[Decorator]) -> dict[str, MetadataValue]:
             key = argument.key
             if not isinstance(key, str) or not key:
                 raise ValueError("@METADATA requires a nonempty string key")
-            if decorator.name == "METADATA" and key in COMPILER_METADATA_KEYS:
+            if decorator.name == "METADATA" and key in PROTECTED_METADATA_KEYS:
                 raise ValueError(
                     f"@METADATA key {key!r} is compiler-owned; use @METADATA_OVERRIDE "
                     "only to intentionally replace compiler configuration"
@@ -87,7 +91,7 @@ def metadata_from(decorators: Sequence[Decorator]) -> dict[str, MetadataValue]:
 def _decorators(values: dict[str, MetadataValue]) -> list[Decorator]:
     return [
         Decorator(
-            "METADATA_OVERRIDE" if key in COMPILER_METADATA_KEYS else "METADATA",
+            "METADATA_OVERRIDE" if key in PROTECTED_METADATA_KEYS else "METADATA",
             (KeywordArg(key, _literal(value)),),
         )
         for key, value in values.items()

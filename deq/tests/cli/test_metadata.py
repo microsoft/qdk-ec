@@ -52,8 +52,10 @@ PROGRAM Sub {
 PROGRAM Main {
     @METADATA(tools_scope="loop")
     @METADATA(tools_loop=["repeated"])
+    @START(at=0.1)
     REPEAT 2 {
         @METADATA(tools_scope="call")
+        @DELAY(0.1)
         Sub()
     }
     @METADATA(tools_instance=null)
@@ -93,9 +95,10 @@ def check_outputs(library, compiled):
     assert annotations(gadgets[-1])["tools_instance"] is None
 
 
-def test_metadata_survives_nested_calls_repeats_and_composition():
+@pytest.mark.parametrize("compact", [False, True])
+def test_metadata_survives_nested_calls_repeats_and_composition(compact):
     artifacts = transpile_program(parse(SOURCE), "Main")
-    check_outputs(artifacts.library, static_jit_compiler(artifacts.library))
+    check_outputs(artifacts.library, static_jit_compiler(artifacts.library, compact=compact))
 
 
 def test_override_decorator_is_supported_on_all_metadata_targets():
@@ -116,13 +119,51 @@ def test_annotation_roundtrip_retains_custom_metadata():
     check_outputs(artifacts.library, static_jit_compiler(artifacts.library))
 
 
+def test_action_auto_readouts_and_composed_checks_preserve_metadata():
+    from deq.transpiler.jit_annotate import annotate
+
+    source = parse('''
+CODE Q [[1,1]] { LOGICAL X0 Z0 }
+@CHECKS("manual")
+GADGET Child {
+    INPUT Q 0
+    @METADATA(measure="z")
+    M 0 0
+    @METADATA(readout="logical-z")
+    READOUT AUTO
+    @METADATA(check="repeat-z")
+    CHECK M0 M1
+    OUTPUT Q 0
+} ACTION { INPUT Q 0 M 0 OUTPUT Q 0 }
+@METADATA(type="outer")
+COMPOSE Outer {
+    @METADATA(port="input")
+    INPUT Q 0
+    Child 0
+    @METADATA(port="output")
+    OUTPUT Q 0
+} ACTION { INPUT Q 0 M 0 OUTPUT Q 0 }
+''')
+    for document in (source, parse(annotate(source, loss_model=NoLossModel()))):
+        library = build_jit_library(document, loss_model=NoLossModel())
+        kinds = {item.base.name: item for item in library.gadget_types}
+        for name in ("Child", "Outer"):
+            gadget = kinds[name]
+            assert annotations(gadget.base.readouts[0]) == {"readout": "logical-z"}
+            assert annotations(gadget.finished_checks[0].base) == {"check": "repeat-z"}
+            assert all(annotations(item) == {"measure": "z"} for item in gadget.base.measurements)
+        assert annotations(kinds["Outer"].base) == {"type": "outer"}
+        assert annotations(kinds["Outer"].base.inputs[0]) == {"port": "input"}
+        assert annotations(kinds["Outer"].base.outputs[0]) == {"port": "output"}
+
+
 def test_metadata_reaches_cli_output_files(tmp_path: Path):
     source = tmp_path / "source.deq"
     source.write_text(SOURCE)
     simulate__ler(
         str(source), program="Main", save=str(tmp_path / "output"),
         shots=1, errors=2, jobs=1, batch_size=1, simulator="static",
-        loss_model="none", seed=17,
+        strict_timing=True, loss_model="none", seed=17,
     )
     library = jit_pb.JitLibrary.FromString((tmp_path / "output/Main.deq.jit").read_bytes())
     compiled = pb.Library.FromString((tmp_path / "output/Main.deq.bin").read_bytes())
@@ -369,7 +410,8 @@ GADGET G {
     with pytest.raises(ValueError, match="annotated CHECK was transformed or removed"):
         build_jit_library(source, jobs=1, loss_model=NoLossModel())
 
-def test_static_export_preserves_distinct_error_annotations():
+@pytest.mark.parametrize("compact,error_model_types", [(False, 4), (True, 2)])
+def test_static_export_preserves_distinct_error_annotations(compact, error_model_types):
     artifacts = transpile_program(parse('''
 @CHECKS("manual", verify=0)
 GADGET A { R 0 M 0 CHECK M0 @METADATA(label="a") ERROR(0.1) C0 }
@@ -377,8 +419,8 @@ GADGET A { R 0 M 0 CHECK M0 @METADATA(label="a") ERROR(0.1) C0 }
 GADGET B { R 0 M 0 CHECK M0 @METADATA(label="b") ERROR(0.1) C0 }
 PROGRAM Main { REPEAT 2 { A() B() } }
 '''), "Main")
-    compiled = static_jit_compiler(artifacts.library)
-    assert len(compiled.error_model_types) == 4
+    compiled = static_jit_compiler(artifacts.library, compact=compact)
+    assert len(compiled.error_model_types) == error_model_types
     labels = {model.etype: annotations(model.errors[0])["label"] for model in compiled.error_model_types}
     assert [
         labels[item.error_model.etype] for item in compiled.program
@@ -451,6 +493,42 @@ GADGET G { R 0 M 0 }
 PROGRAM Main { G() }
 ''')
     with pytest.raises(ValueError, match="loss_strategy.*METADATA_OVERRIDE"):
+        transpile_program(source, "Main")
+
+
+EXCLUSIVE_LINK_SOURCE = '''
+@CHECKS("manual", verify=0)
+GADGET G {{
+    R 0
+    M 0
+    CHECK M0
+    {decorator}(co=1)
+    ERROR(0.1) C0
+    ERROR(0.2) C0
+}}
+'''
+
+
+def test_exclusive_error_links_require_explicit_override():
+    with pytest.raises((ValueError, SyntaxError), match="'co'.*METADATA_OVERRIDE"):
+        build_jit_library(parse(EXCLUSIVE_LINK_SOURCE.format(decorator="@METADATA")), jobs=1)
+    errors = build_jit_library(
+        parse(EXCLUSIVE_LINK_SOURCE.format(decorator="@METADATA_OVERRIDE")), jobs=1
+    ).gadget_types[0].errors
+    assert [MessageToDict(error.base.metadata) for error in errors] == [{"co": 1}, {}]
+
+
+@pytest.mark.parametrize("decorator", ["@METADATA", "@METADATA_OVERRIDE"])
+def test_assertion_metadata_is_reserved_for_assert_eq(decorator):
+    source = parse(f'''
+GADGET G {{ R 0 M 0 READOUT M0 }}
+PROGRAM Main {{
+    {decorator}(assertions=[])
+    G()
+    ASSERT_EQ rec[-1] 0
+}}
+''')
+    with pytest.raises(ValueError, match="'assertions' is reserved for ASSERT_EQ"):
         transpile_program(source, "Main")
 
 
@@ -555,6 +633,8 @@ def test_metadata_requires_an_output_record(source):
 
 @pytest.mark.parametrize("annotation, message", [
     ("@METADATA(key=1)", "no output record"),
+    ("@START(at=1)", "START and DELAY apply only"),
+    ("@DELAY(1)", "START and DELAY apply only"),
 ])
 @pytest.mark.parametrize("statement", ["VIRTUAL X0 0", "CONDITIONAL rec[-1] X0 0"])
 def test_deq_consumers_validate_correction_decorators(annotation, message, statement):

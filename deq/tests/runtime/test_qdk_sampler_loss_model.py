@@ -83,6 +83,17 @@ def test_non_clifford_seed_replay_and_skip_across_refills():
     assert shots[17:] == [skipped.sample() for _ in range(63)]
 
 
+def test_adjacent_run_seeds_draw_distinct_refills():
+    """``deq simulate ler`` seeds successive batches with consecutive seeds;
+    their QDK refills must not reuse each other's seeded shots."""
+
+    def refills(seed):
+        sampler = _SAMPLER.Sampler("H 0\nM 0", {"seed": seed, "batch_size": 64})
+        return ["".join(sampler.sample() for _ in range(64)) for _ in range(4)]
+
+    assert not set(refills(42)) & set(refills(43))
+
+
 def test_non_clifford_branching_with_many_qubits():
     targets = " ".join(str(qubit) for qubit in range(65))
     sampler = _SAMPLER.Sampler(
@@ -277,7 +288,7 @@ def test_fire_ice_preselection_isolated_from_live_data():
         LossTarget, PauliTarget, PreselectStatement, QubitTarget,
     )
     from deq.circuit.parser import parse, render_and_parse_file
-    from deq.transpiler.circuit_lowering import flatten_body
+    from deq.transpiler.circuits.lowering import flatten_body
     from deq.transpiler.compose_builder import expand_compose_circuit
     from deq.transpiler.jit_annotate import annotate
 
@@ -334,7 +345,7 @@ def test_fire_ice_two_sx_rotations_with_tx_decoder(tmp_path, monkeypatch, capsys
     from deq.circuit.parser import render_and_parse_file
     from deq.cli.simulate import simulate__ler
     from deq.proto.deq_jit_pb2 import JitLibrary
-    from deq.transpiler.circuit_lowering import flatten_body
+    from deq.transpiler.circuits.lowering import flatten_body
 
     deq_root = Path(__file__).resolve().parents[2]
     source_path = deq_root / "tests/circuit/fixtures/fire_ice_rotations.deq"
@@ -390,7 +401,7 @@ def test_fire_ice_two_sx_rotations_with_tx_decoder(tmp_path, monkeypatch, capsys
 def test_iceberg_quarter_turn_logical_x_rotation(kind):
     from deqagram import GadgetDefinition, Instruction
     from deq.circuit.parser import render_and_parse_file
-    from deq.transpiler.circuit_lowering import flatten_body
+    from deq.transpiler.circuits.lowering import flatten_body
 
     deq_root = Path(__file__).resolve().parents[2]
     source = render_and_parse_file(

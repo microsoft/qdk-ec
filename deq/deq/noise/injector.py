@@ -18,7 +18,7 @@ from .common import (
     strip_comment,
     strip_parens,
 )
-from deq.transpiler.stim_constants import (
+from deq.transpiler.circuits.metadata import (
     NON_CLIFFORD_PRODUCT_GATES,
     NON_CLIFFORD_THREE_QUBIT_GATES,
     ONE_QUBIT_GATES,
@@ -82,7 +82,12 @@ def inject_noise(text: str, emitter: NoiseEmitter) -> str:
 
     for line in lines:
         opens, closes = count_braces(line)
-        block_kind_match = BLOCK_OPEN_RE.match(strip_comment(line)) if opens else None
+        code = strip_comment(line).lstrip()
+        while code.startswith("}"):
+            if block_stack:
+                block_stack.pop()
+            code = code[1:].lstrip()
+        block_kind_match = BLOCK_OPEN_RE.match(code) if opens else None
 
         if opens:
             if block_kind_match:
@@ -100,7 +105,7 @@ def inject_noise(text: str, emitter: NoiseEmitter) -> str:
 
         in_gadget = bool(block_stack) and block_stack[-1]
 
-        for _ in range(closes):
+        for _ in range(code.count("}")):
             if block_stack:
                 block_stack.pop()
 
@@ -131,7 +136,7 @@ def inject_noise(text: str, emitter: NoiseEmitter) -> str:
                 f"GADGET block.  {emitter.model_name()} noise injection does "
                 f"not know how to handle this instruction.  If this is a "
                 f"valid Stim gate, please update the gate classification in "
-                f"deq/transpiler/stim_constants.py."
+                f"deq/transpiler/circuits/metadata.py."
             )
 
         targets = extract_targets(after)

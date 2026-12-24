@@ -132,16 +132,23 @@ that byte equivalence for every example below.
 
 ## Example 1: one qubit, one gate, one herald
 
-Start with a loss, a Hadamard, and a measurement:
+Prepare a qubit in $|0\rangle$, then apply loss, a Hadamard, and a measurement.
+The reset is explicit in both the implementation and its ACTION; neither
+assumes an initial state for an undeclared qubit.
 
 [Single-qubit loss source](../examples/pauli-envelope-loss/01_single_qubit.deq)
 <!-- deq-highlight-begin: ../examples/pauli-envelope-loss/01_single_qubit.deq -->
 ```deq
 GADGET SingleQubitLoss {
+    R 0
     LOSS_ERROR(0.1) 0
     H 0
     M 0
     READOUT rec[-1]
+} ACTION {
+    R 0
+    H 0
+    M 0
 }
 ```
 <!-- deq-highlight-end: ../examples/pauli-envelope-loss/01_single_qubit.deq -->
@@ -161,6 +168,7 @@ deq annotate \
 @GTYPE(1)
 @CHECKS("manual", verify=0)
 GADGET SingleQubitLoss {
+    R 0
     @SIMULATE_ONLY
     LOSS_ERROR(0.1) 0
     LOSS(0.1) SE0 CE0 M0  # L0
@@ -175,6 +183,10 @@ GADGET SingleQubitLoss {
     # unfinished checks: 0
     # errors: 1
     #   check-weight distribution: { 0:1 }
+} ACTION {
+    R 0
+    H 0
+    M 0
 }
 ```
 <!-- deq-highlight-end: ../examples/pauli-envelope-loss/01_single_qubit.annotated.deq -->
@@ -197,20 +209,27 @@ decoder.
 
 ## Example 2: the platform model changes the envelope
 
-The next circuit loses qubit 0 before a `CZ`. It measures the lost operand in Z
-and the surviving operand in X, making a residual Z on the survivor visible in
-readout `R1`.
+The next circuit prepares two qubits in $|0\rangle$ and loses qubit 0 before a
+`CZ`. It measures the lost operand in Z and the surviving operand in X. In the
+annotation, a residual Z on the survivor contributes to readout `R1`'s error
+footprint.
 
 [Platform-dependent CZ example](../examples/pauli-envelope-loss/02_platform_cz.deq)
 <!-- deq-highlight-begin: ../examples/pauli-envelope-loss/02_platform_cz.deq -->
 ```deq
 GADGET PlatformCz {
+    R 0 1
     LOSS_ERROR(0.1) 0
     CZ 0 1
     M 0
     MX 1
     READOUT rec[-2]
     READOUT rec[-1]
+} ACTION {
+    R 0 1
+    CZ 0 1
+    M 0
+    MX 1
 }
 ```
 <!-- deq-highlight-end: ../examples/pauli-envelope-loss/02_platform_cz.deq -->
@@ -236,10 +255,11 @@ deq annotate \
   --out documents/tutorial/examples/pauli-envelope-loss/02_platform_cz.trapped_ion.annotated.deq
 ```
 
-[Neutral-atom annotation excerpt](../examples/pauli-envelope-loss/02_platform_cz.neutral_atom.annotated.deq#L3-L17)
-<!-- deq-highlight-begin: ../examples/pauli-envelope-loss/02_platform_cz.neutral_atom.annotated.deq#L3-L17 -->
+[Neutral-atom annotation excerpt](../examples/pauli-envelope-loss/02_platform_cz.neutral_atom.annotated.deq#L3-L18)
+<!-- deq-highlight-begin: ../examples/pauli-envelope-loss/02_platform_cz.neutral_atom.annotated.deq#L3-L18 -->
 ```deq
 GADGET PlatformCz {
+    R 0 1
     @SIMULATE_ONLY
     LOSS_ERROR(0.1) 0
     LOSS(0.1) SE0 CE1 M0  # L0
@@ -255,7 +275,7 @@ GADGET PlatformCz {
 
     # --- statistics ---
 ```
-<!-- deq-highlight-end: ../examples/pauli-envelope-loss/02_platform_cz.neutral_atom.annotated.deq#L3-L17 -->
+<!-- deq-highlight-end: ../examples/pauli-envelope-loss/02_platform_cz.neutral_atom.annotated.deq#L3-L18 -->
 
 Under the neutral-atom model, a CZ with a missing operand is skipped. The loss
 remains on qubit 0, so `M0` is the only loss herald. No partner-only error row is
@@ -280,6 +300,7 @@ measurement's continuation insertion whether its check is compiled as `CX d a`,
 <!-- deq-highlight-begin: ../examples/pauli-envelope-loss/02_platform_cz.trapped_ion.annotated.deq#L3-L18 -->
 ```deq
 GADGET PlatformCz {
+    R 0 1
     @SIMULATE_ONLY
     LOSS_ERROR(0.1) 0
     LOSS(0.1) SE0 CE1 CE2 M0  # L0
@@ -294,7 +315,6 @@ GADGET PlatformCz {
     ERROR(0.0) C0 R0  # E1
     ERROR(0.0) R1  # E2
 
-    # --- statistics ---
 ```
 <!-- deq-highlight-end: ../examples/pauli-envelope-loss/02_platform_cz.trapped_ion.annotated.deq#L3-L18 -->
 
@@ -349,10 +369,11 @@ deq annotate \
   --out documents/tutorial/examples/pauli-envelope-loss/02_platform_cz.custom.annotated.deq
 ```
 
-[Custom propagation-model annotation excerpt](../examples/pauli-envelope-loss/02_platform_cz.custom.annotated.deq#L3-L18)
-<!-- deq-highlight-begin: ../examples/pauli-envelope-loss/02_platform_cz.custom.annotated.deq#L3-L18 -->
+[Custom propagation-model annotation excerpt](../examples/pauli-envelope-loss/02_platform_cz.custom.annotated.deq#L3-L19)
+<!-- deq-highlight-begin: ../examples/pauli-envelope-loss/02_platform_cz.custom.annotated.deq#L3-L19 -->
 ```deq
 GADGET PlatformCz {
+    R 0 1
     @SIMULATE_ONLY
     LOSS_ERROR(0.1) 0
     LOSS(0.1) SE0 CE1 CE2 M0 M1  # L0
@@ -369,7 +390,7 @@ GADGET PlatformCz {
 
     # --- statistics ---
 ```
-<!-- deq-highlight-end: ../examples/pauli-envelope-loss/02_platform_cz.custom.annotated.deq#L3-L18 -->
+<!-- deq-highlight-end: ../examples/pauli-envelope-loss/02_platform_cz.custom.annotated.deq#L3-L19 -->
 
 The custom annotation contains the same partner envelope edge as the trapped-ion
 case, but it also lists `M1`: the physical loss branch itself now reaches qubit
@@ -423,6 +444,9 @@ GADGET Start {
     LOSS_ERROR(0.1) 0
     H 0
     OUTPUT Qubit 0
+} ACTION {
+    RX 0
+    OUTPUT Qubit 0
 }
 
 GADGET Finish {
@@ -430,6 +454,9 @@ GADGET Finish {
     H 0
     M 0
     READOUT rec[-1]
+} ACTION {
+    INPUT Qubit 0
+    MX 0
 }
 
 PROGRAM Run {
@@ -447,9 +474,11 @@ deq annotate \
   --out documents/tutorial/examples/pauli-envelope-loss/03_cross_gadget.annotated.deq
 ```
 
-[Generated `Start` metadata](../examples/pauli-envelope-loss/03_cross_gadget.annotated.deq#L8-L26)
-<!-- deq-highlight-begin: ../examples/pauli-envelope-loss/03_cross_gadget.annotated.deq#L8-L26 -->
+[Generated `Start` metadata](../examples/pauli-envelope-loss/snippet_cross_start.deq)
+<!-- deq-highlight-begin: ../examples/pauli-envelope-loss/snippet_cross_start.deq -->
 ```deq
+@GTYPE(1)
+@CHECKS("manual", verify=0)
 GADGET Start {
     R 0
     @SIMULATE_ONLY
@@ -468,13 +497,18 @@ GADGET Start {
     # unfinished checks: 0
     # errors: 2
     #   check-weight distribution: { 0:2 }
+} ACTION {
+    RX 0
+    OUTPUT Qubit 0
 }
 ```
-<!-- deq-highlight-end: ../examples/pauli-envelope-loss/03_cross_gadget.annotated.deq#L8-L26 -->
+<!-- deq-highlight-end: ../examples/pauli-envelope-loss/snippet_cross_start.deq -->
 
-[Generated `Finish` metadata](../examples/pauli-envelope-loss/03_cross_gadget.annotated.deq#L30-L45)
-<!-- deq-highlight-begin: ../examples/pauli-envelope-loss/03_cross_gadget.annotated.deq#L30-L45 -->
+[Generated `Finish` metadata](../examples/pauli-envelope-loss/snippet_cross_finish.deq)
+<!-- deq-highlight-begin: ../examples/pauli-envelope-loss/snippet_cross_finish.deq -->
 ```deq
+@GTYPE(2)
+@CHECKS("manual", verify=0)
 GADGET Finish {
     INPUT Qubit 0
     H 0
@@ -490,9 +524,12 @@ GADGET Finish {
     # unfinished checks: 0
     # errors: 1
     #   check-weight distribution: { 0:1 }
+} ACTION {
+    INPUT Qubit 0
+    MX 0
 }
 ```
-<!-- deq-highlight-end: ../examples/pauli-envelope-loss/03_cross_gadget.annotated.deq#L30-L45 -->
+<!-- deq-highlight-end: ../examples/pauli-envelope-loss/snippet_cross_finish.deq -->
 
 The [complete annotation](../examples/pauli-envelope-loss/03_cross_gadget.annotated.deq)
 also shows the code, propagation matrices, and statistics.
@@ -532,6 +569,11 @@ time ->  L0 --CX-- L1 --CX-- L2 --CX-- L3 --CX-- L4 --M0
 Only one site can be the true first loss. The chain records the five alternatives
 and their shared suffix without treating them as five independent atoms.
 
+The output register still contains qubit 0, but its measurement is not exported
+as a logical readout. Its `ACTION` therefore declares Z dephasing, using an
+auxiliary qubit that is reset and discarded. This preserves qubit 0's Z
+population rather than silently resetting its logical value.
+
 [Four-CX paper example](../examples/pauli-envelope-loss/04_four_cx.deq)
 <!-- deq-highlight-begin: ../examples/pauli-envelope-loss/04_four_cx.deq -->
 ```deq
@@ -555,6 +597,17 @@ GADGET FourCx {
     CX 4 0
     LOSS_ERROR(0.1) 0
     M 0
+    OUTPUT Reg 0 1 2 3 4
+} ACTION {
+    INPUT Reg 0 1 2 3 4
+    CX 1 0
+    CX 0 2
+    CX 0 3
+    CX 4 0
+    # Dephase qubit 0 without exporting the measurement as a logical readout.
+    RX 5
+    CZ 5 0
+    R 5
     OUTPUT Reg 0 1 2 3 4
 }
 ```
@@ -622,7 +675,8 @@ The continuation insertions sit where the lost qubit's coupling axis changes:
 randomize the qubit there. Both insertions share footprint `E2`.
 
 For this five-qubit circuit, the offline transpiler projects the generator basis
-into 13 distinct output-residual footprints. That is still a generator basis,
+into 14 distinct output-residual footprints, including output-Z residuals
+retained by the declared dephasing action. This is a generator basis,
 not an enumeration of its exponentially many products. The structured backend
 also retains the child chain and direct herald identities, allowing a loss-aware
 decoder to distinguish causally conflicting starts from independent branches.
@@ -786,12 +840,17 @@ GADGET Start {
     R 0
     LOSS_ERROR(1) 0  # Deterministic loss for backend-contract inspection.
     OUTPUT FixedZero 0
+} ACTION {
+    OUTPUT FixedZero
 }
 
 GADGET Finish {
     INPUT FixedZero 0
     M 0
     READOUT rec[-1]
+} ACTION {
+    INPUT FixedZero
+    MPAD 0
 }
 
 PROGRAM Run {
@@ -882,8 +941,8 @@ decoder configuration with the embedded reference implementation:
 Both commands use the same compiled platform model and deterministic loss
 condition. They do not set the simulator's `--seed`, so treat them as request-
 shape examples rather than paired statistical runs. For reproducible QDK
-sampling, pass `--seed`: deq forwards a 32-bit seed to QDK and uses
-`seed + batch_index` for successive sampler refills. Pin
+sampling, pass `--seed`: deq hashes the seed with each sampler refill's index
+into a 32-bit QDK seed. Pin
 `loss_random_imputation_seed` separately to fix the coordinator's replacement-
 bit stream. The coordinator advances one shared imputation RNG as loss-bearing
 outcomes arrive, so exact replay also requires the same outcome-processing

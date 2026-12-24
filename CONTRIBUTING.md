@@ -78,10 +78,13 @@ features, and the Python bindings to skip. Results are written to
 `mutants.out/`. `--in-place` reuses your `target/` build, and edits your
 checkout while it runs, then restores it; do not edit files during the run.
 
-CI tests every Rust mutant, split across eight parallel `Rust mutants` jobs:
-shard `k` runs `--shard k/8 --sharding round-robin`, and each shard uploads
-its own report. Add those options to reproduce one shard's run. A mutant that
-makes the tests time out counts as caught; any missed mutant fails the check.
+CI tests every Rust mutant, split across parallel `Rust mutants` jobs. A
+planning job counts the pull request's mutants and starts one shard per 50,
+between 1 and 32 shards, so large diffs finish within the job time limit.
+Shard `k` of `n` runs `--shard k/n --sharding round-robin`, and each shard
+uploads its own report; the planning job's log shows `n`. Add those options
+to reproduce one shard's run. A mutant that makes the tests time out counts as
+caught; any missed mutant fails the check.
 
 Python runs the full package test suite for each mutant it checks and requires
 a 100% score on the scored mutants. pytestmut's diff mode caps each package at
@@ -139,6 +142,24 @@ each package's minimum ABI; Python requirements are unchanged. The 3.15 wheel
 is also imported on 3.15t. Publication requires all three wheel families.
 Python 3.15 support is provisional until validated against the final release.
 WASM builds and deq-runtime's Windows ARM64 exclusion are unchanged.
+
+### deq Wheel Smoke Test
+
+When the Azure build includes deq-runtime (`buildAndTestDeqRuntime` or a
+deq-runtime Python publication), a `<platform>_deq_smoke` job on each native
+platform runs [deq/tools/check_wheels.py](deq/tools/check_wheels.py). It
+installs deq, without extras, from that run's wheels into a fresh environment
+outside the checkout, taking QDK and other dependencies from the feed. It then
+samples and decodes a small memory experiment with the default QDK sampler,
+and with deq-runtime's built-in Stim sampler on every platform except Windows
+ARM64.
+Publication stages that depend on the build stage, including deq-runtime's
+Python wheels, wait for these jobs as they do for the QDK tests. To run it
+locally on wheels you built, pass their directories:
+
+```bash
+python deq/tools/check_wheels.py target/wheels --expect-stim
+```
 
 ## Pull Request Process
 

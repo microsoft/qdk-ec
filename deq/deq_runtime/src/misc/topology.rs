@@ -1,8 +1,8 @@
 //! Discover the CPU topology available to this process and derive a default
 //! placement of runtime threads.
 //!
-//! The plan separates latency-critical frontend work (Tokio, input delivery)
-//! from decoder workers:
+//! The plan separates latency-critical frontend work (block coordinator CPU
+//! workers, Tokio, input delivery) from decoder workers:
 //!
 //! - With several NUMA nodes, the frontend owns one node and every other node
 //!   hosts one decoder pool, leaving a fifth of each decoder node unassigned.
@@ -55,6 +55,7 @@ pub struct ThreadPlan {
     #[serde(serialize_with = "serialize_cpus")]
     pub frontend_cpus: Vec<usize>,
     pub tokio_worker_threads: usize,
+    pub block_worker_threads: usize,
     pub decoder_pools: Vec<DecoderPoolConfig>,
 }
 
@@ -225,11 +226,13 @@ impl Topology {
             }
         };
         let frontend_cpus: Vec<usize> = frontend.iter().map(|core| core.cpu).collect();
+        // Workers and the dataflow owner spin; keep two more CPUs for Tokio and input delivery.
+        let reserve = (frontend_cpus.len() / 5).max(3);
         let decoder_pools = decoders
             .into_iter()
             .map(|(name, cores)| {
-                // Pools on CPUs of their own poll for work; a pool sharing a
-                // frontend CPU sleeps at once.
+                // Pools on CPUs of their own poll like the block workers; a
+                // pool sharing a frontend CPU sleeps at once.
                 let dedicated = cores.iter().all(|core| !frontend_cpus.contains(&core.cpu));
                 DecoderPoolConfig {
                     name,
@@ -240,6 +243,7 @@ impl Topology {
             })
             .collect();
         ThreadPlan {
+            block_worker_threads: frontend_cpus.len().saturating_sub(reserve).max(1),
             frontend_cpus,
             tokio_worker_threads: 2,
             decoder_pools,
@@ -309,6 +313,42 @@ fn caches(directory: &Path) -> io::Result<(Option<usize>, Option<usize>)> {
         llc = llc.max(Some((level, lowest)));
     }
     Ok((l2, llc.map(|(_, lowest)| lowest)))
+}
+
+/// Restrict the calling thread to `cpus`.
+///
+/// # Errors
+/// Fails for CPUs outside the supported mask or when the kernel rejects the set.
+pub fn bind_current_thread(cpus: &[usize]) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let size = usize::try_from(libc::CPU_SETSIZE).unwrap_or(0);
+        if cpus.is_empty() || cpus.iter().any(|&cpu| cpu >= size) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CPU set is empty or exceeds the supported affinity mask",
+            ));
+        }
+        // cpu_set_t is a plain bitset; CPU_SET is only called with in-range indices.
+        let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        let result = unsafe {
+            libc::CPU_ZERO(&mut mask);
+            for &cpu in cpus {
+                libc::CPU_SET(cpu, &mut mask);
+            }
+            libc::sched_setaffinity(0, std::mem::size_of_val(&mask), &raw const mask)
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cpus;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "CPU affinity requires Linux"))
+    }
 }
 
 /// The plan for the current process, if its topology can be detected.

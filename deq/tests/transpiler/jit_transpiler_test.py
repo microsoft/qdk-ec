@@ -12,8 +12,10 @@ from deqagram import (
     PauliProduct,
     PauliTerm,
 )
+from paulimer import SparsePauli
 from deq.circuit.parser import parse, parse_file
 from deq.transpiler.jit_transpiler import (
+    _pauli_product_to_sparse,
     checks_equivalent,
     derive_checks_auto,
     is_decode_only,
@@ -89,6 +91,54 @@ def test_select_stabilizer_generators_skips_dependent_stabilizers() -> None:
         [2],
         [0, 1, 2],
     ]
+
+
+def _anticommutes(first: SparsePauli, second: SparsePauli) -> bool:
+    return not first.commutes_with(second)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "CODE C [[4,2,2]] { LOGICAL X0*X1 Z0*Z2 LOGICAL X0*X2 Z0*Z1 "
+        "STABILIZER X0*X1*X2*X3 STABILIZER Z0*Z1*Z2*Z3 }",
+        "CODE C [[5,1,3]] { LOGICAL X0*X1*X2*X3*X4 Z0*Z1*Z2*Z3*Z4 "
+        "STABILIZER X0*Z1*Z2*X3 STABILIZER X1*Z2*Z3*X4 STABILIZER X0*X2*Z3*Z4 "
+        "STABILIZER Z0*X1*X3*Z4 }",
+        "CODE C [[3,1]] { LOGICAL X0*X1*X2 Z0 STABILIZER Z0*Z1 STABILIZER Z1*Z2 "
+        "STABILIZER Z0*Z2 }",
+    ],
+)
+def test_destabilizers_flip_only_their_generator(source: str) -> None:
+    (code,) = parse(source).definitions
+    assert isinstance(code, CodeDefinition)
+    identity = {qubit: qubit for qubit in range(code.n)}
+    selected = select_stabilizer_generators(code)
+    generators = [
+        _pauli_product_to_sparse(code.stabilizers[index], identity)
+        for index in selected.generator_indices
+    ]
+    logicals = [
+        _pauli_product_to_sparse(operator, identity)
+        for logical in code.logicals
+        for operator in (logical.x_operator, logical.z_operator)
+    ]
+    assert len(selected.destabilizer_paulis) == len(generators)
+    for index, destabilizer in enumerate(selected.destabilizer_paulis):
+        assert destabilizer.phase == 1
+        assert [
+            _anticommutes(destabilizer, generator) for generator in generators
+        ] == [position == index for position in range(len(generators))]
+        assert not any(
+            _anticommutes(destabilizer, logical) for logical in logicals
+        )
+
+
+def test_destabilizer_requires_logicals_independent_of_stabilizers() -> None:
+    (code,) = parse("CODE C [[2,1]] { LOGICAL X0 Z0 STABILIZER Z0 }").definitions
+    assert isinstance(code, CodeDefinition)
+    with pytest.raises(ValueError, match="stabilizer 0 of code 'C' has no logical-commuting"):
+        select_stabilizer_generators(code)
 
 
 def _load_definitions() -> (

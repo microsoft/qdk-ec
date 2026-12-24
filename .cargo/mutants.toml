@@ -8,3 +8,6 @@ exclude_globs = [
     "paulimer/bindings/python/**",
     "deq/deqagram/bindings/python/**",
 ]
+# The no-op tracing shims are compiled only without the `cli` feature, so
+# all-features test builds can never catch their mutants.
+exclude_re = ['deq/deq_runtime/src/misc/fastrace\.rs:\d+:\d+: replace Span::']

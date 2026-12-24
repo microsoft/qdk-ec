@@ -23,6 +23,9 @@ GADGET PrepareZ {
     R 0 1 2
     X_ERROR(0.03) 0 1 2
     OUTPUT RepetitionCode 0 1 2
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET Idle {
@@ -33,12 +36,18 @@ GADGET Idle {
     CX 2 1 4 3
     M(0.03) 1 3  # measurement error
     OUTPUT RepetitionCode 0 2 4
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 GADGET MeasureZ {
     INPUT RepetitionCode 0 1 2
     M(0.03) 0 1 2  # measurement error
     READOUT rec[-1] rec[-2] rec[-3]
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 ```
 <!-- deq-highlight-end: examples/intro/small_example.deq -->
@@ -122,16 +131,19 @@ Once you become comfortable with the basics, let's look at some advanced topics:
   - [Codes with redundant stabilizers](chapters/codes-redundant-stabilizers.md)
   - [Logical operation with multiple inputs and outputs](chapters/multi-port-gadgets.md)
   - [Floquet codes and dynamically generated logical qubits](chapters/floquet-code.md)
-  - [Logical Teleportation in COMPOSE: the `@REPROPAGATE` Decorator](chapters/compose-repropagate.md)
+  - [Logical Actions for COMPOSE](chapters/compose-repropagate.md)
   - [Conditional Pauli Corrections: the `CONDITIONAL` Statement](chapters/conditional-correction.md)
   - [Lattice Surgery: The Joint-$\bar Z$ Measurement](chapters/lattice-surgery.md)
 - [Parametrization with Mako](chapters/mako-parametrization.md)
 - [Plug in your own decoder in Python](chapters/python-decoder.md)
 - [Plug in your own coordinator in Rust](chapters/custom-coordinator.md)
 - [Driving the runtime from Python](chapters/python-runtime.md)
+- [Timed simulation for decoder speed evaluation](chapters/timed-simulation.md)
+- [How decoder choices and configurations affect performance](chapters/decoder-performance.md)
 - [Loss-aware simulation with the QDK backend](chapters/qdk-loss-simulation.md)
 - [Non-Clifford gates and adaptive decoding](chapters/non-clifford-gates.md)
 - [Pauli-envelope loss decoding](chapters/pauli-envelope-loss-decoding.md)
+- [Inspecting and Inferring Logical Actions](chapters/logical-action.md)
 - [Debugging your .deq program](chapters/debug-deq-program.md)
 - [Steane-style syndrome extraction](chapters/steane-style-ec.md)
 - [Speed-accuracy trade-off with .deq program]

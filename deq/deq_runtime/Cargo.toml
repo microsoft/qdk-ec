@@ -1,6 +1,6 @@
 [package]
 name = "deq-runtime"
-version = "0.9.0-dev.2"
+version = "0.9.0-dev.4"
 edition = "2024"
 authors = ["Microsoft Corporation"]
 description = "deq: Real-time Quantum Error Correction Decoding System"
@@ -14,6 +14,8 @@ readme = "README.md"
 include = [
     "src/**/*",
     "tests/**/*",
+    "benches/**/*",
+    "examples/**/*",
     "Cargo.toml",
     "build.rs",
     "cpp/tesseract/**/*",
@@ -50,23 +52,41 @@ mwpm = ["dep:fusion-blossom"] # enable Fusion Blossom MWPM and union-find decode
 mwpf = ["dep:mwpf"] # enable MWPF and hypergraph union-find decoders
 relay-bp = ["dep:relay-bp", "dep:ndarray", "dep:sprs"] # opt-in native Relay-BP decoders
 simulator = [
-    "dep:stim",
     "dep:rhai",
     "dep:flate2",
-] # enable simulation (Stim sampling + Rhai scripting) and gzip program files
+] # enable simulation (Rhai scripting, QDK sampling with `python`) and gzip program/sample files
+# Stim circuit sampling and the preselect simulator; Stim's vendored C++ does
+# not build for Windows ARM64
+stim = ["simulator", "dep:stim"]
 python_all = [
     "python_binding",
     "simulator",
+    "stim",
     "cli",
     "mwpm",
     "mwpf",
     "tesseract",
     "relay-bp",
 ]
+# features of the published Python wheels (pyproject.toml [tool.maturin]).
+# maturin's `--features` replaces that list, so builds with Stim pass
+# `--features python_wheel,stim`.
+python_wheel = [
+    "python_binding",
+    "cli",
+    "mwpm",
+    "mwpf",
+    "simulator",
+    "tesseract",
+    "dylib",
+    "relay-bp",
+]
 # load decoder plugins from binary-only shared libraries at runtime via the
 # stable C ABI (deq-decoder-abi). Default-off; the .so path comes from trusted
 # local config only.
 dylib = ["dep:deq-decoder-abi"]
+# Unstable harness for benchmarking crate-private JIT compilation without a coordinator.
+bench-internals = []
 
 [dependencies]
 bitflags = "2.13.0"
@@ -124,6 +144,7 @@ mwpf = { version = "0.2.16", default-features = false, features = ["f64_weight"]
 rangemap = "1.7.1"
 lru = "0.19"
 flate2 = { version = "1", optional = true }
+async-lock = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
@@ -136,7 +157,17 @@ cxx-build = "1.0"
 
 [dev-dependencies]
 tempfile = "3"
+criterion = { version = "0.5", features = ["html_reports"] }
 flate2 = "1"
+
+[[bench]]
+name = "jit_compiler"
+harness = false
+required-features = ["bench-internals"]
+
+[[test]]
+name = "jit_benchmark_test"
+required-features = ["bench-internals"]
 
 [[test]]
 name = "dyn_lib_decoder_test"

@@ -381,6 +381,33 @@ def test_build_library_rejects_invalid_pin() -> None:
     with pytest.raises(ValueError, match="positive integer"):
         build_jit_library(parse(source))
 
+
+@pytest.mark.parametrize(
+    "source,action",
+    [
+        ("GADGET G { R 0 }", " ACTION { R 0 }"),
+        ("GADGET G { R 0 } COMPOSE C { G }", " ACTION {}"),
+        (
+            "CODE Q [[1,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Q 0 H 0 OUTPUT Q 0 }",
+            " ACTION { INPUT Q 0 H 0 OUTPUT Q 0 }",
+        ),
+    ],
+)
+def test_action_matching_the_default_frames_compiles_identically(
+    source: str, action: str
+) -> None:
+    from deq.cli.strip_tags import strip_jit_library
+
+    contracted = build_jit_library(parse(source + action), jobs=1)
+    plain = build_jit_library(parse(source), jobs=1)
+    assert strip_jit_library(contracted)[0] == strip_jit_library(plain)[0]
+
+
+def test_readout_auto_without_action_is_rejected() -> None:
+    with pytest.raises(ValueError, match="GADGET 'G': READOUT AUTO requires ACTION"):
+        build_jit_library(parse("GADGET G { M 0 REPEAT 1 { READOUT AUTO } }"), jobs=1)
+
+
 @pytest.mark.parametrize("literal", ["1.5", "-1", "1e999", "18446744073709551616", '"2"', "true"])
 def test_id_conversion_is_validated_by_the_builder(literal):
     source = parse(f"@GTYPE({literal}) GADGET G {{ R 0 M 0 }}")
@@ -1392,7 +1419,7 @@ def test_compose_rejects_non_gtype_decorator() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with pytest.raises(
-            ValueError, match="only @GTYPE, @REPROPAGATE, @PRIVATE, @METADATA and @METADATA_OVERRIDE are supported"
+            ValueError, match="only @GTYPE, @PRIVATE, @METADATA and @METADATA_OVERRIDE are supported"
         ):
             build_jit_library(parse(source))
 
@@ -1490,9 +1517,23 @@ def test_unrecognized_compose_decorator_raises() -> None:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with pytest.raises(
-            ValueError, match="only @GTYPE, @REPROPAGATE, @PRIVATE, @METADATA and @METADATA_OVERRIDE are supported"
+            ValueError, match="only @GTYPE, @PRIVATE, @METADATA and @METADATA_OVERRIDE are supported"
         ):
             build_jit_library(parse(source))
+
+
+def test_supported_compose_decorators_do_not_warn() -> None:
+    source = """
+    CODE C [[1,1]] { LOGICAL X0 Z0 }
+    GADGET Prep { R 0\n OUTPUT C 0 }
+    @GTYPE(7)
+    @PRIVATE
+    @METADATA(note="kept")
+    COMPOSE Foo { Prep 0\n OUTPUT C 0 }
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        build_jit_library(parse(source))
 
 
 # ---------------------------------------------------------------------------
@@ -2285,13 +2326,15 @@ def test_build_jit_program_drives_compile_program_for_jit() -> None:
 
 
 @pytest.mark.parametrize("last_gate", ["I", "X", "H"])
-def test_logical_correction_rows_are_signed_stim_flows(last_gate):
+@pytest.mark.parametrize("measurement", ["MX 0", "MX !0"])
+@pytest.mark.parametrize("feedback", ["", "CZ rec[-1] 1"])
+def test_logical_correction_rows_are_signed_stim_flows(last_gate, measurement, feedback):
     from deq.transpiler.jit_noise_builder import _compute_pc_logical_via_flows
     from deq.transpiler.jit_transpiler import PortColumnLayout
 
     # One-bit teleportation: the surviving qubit carries the input frame,
     # with a correction controlled by the random X measurement.
-    body = f"RX 1\nCZ 0 1\nMX 0\n{last_gate} 1"
+    body = f"RX 1\nCZ 0 1\n{measurement}\n{feedback}\n{last_gate} 1"
     code, gadget = parse(f"""
         CODE C [[1,1,1]] {{ LOGICAL X0 Z0 }}
         GADGET Transfer {{ INPUT C 0

@@ -1,8 +1,8 @@
 //! The controller of a static program: it executes the program in every shot
 //! and splits each batch of measurements into its gadgets' decode requests.
 //!
-//! Static programs are prepared offline, as the static compiler writes them,
-//! and executed as they are:
+//! Static programs are prepared offline, as the static compiler and
+//! `generate_large_jit.py --static` write them, and executed as they are:
 //! - in file order, each gadget followed by its check model, then that check
 //!   model's error model, the order the coordinators expect;
 //! - with every instruction ID, gadgets numbered by their position in the

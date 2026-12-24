@@ -16,17 +16,20 @@ deq transpile tests/circuit/repetition_code/repetition_code_d3.deq \
 
 ## Running simulations
 
-Once the `.deq.jit` and `.stim` files are generated, start a simulation:
+Once the `.deq.jit` and `.stim` files are generated, start a simulation. The
+QDK circuit sampler (the default) runs through embedded Python and needs the
+`python` feature and the `qdk` package; this example selects Stim instead:
 
 ```sh
 # JIT controller + JIT-static simulator (recommended)
-cargo run --features simulator,cli -- server \
+cargo run --features cli,stim -- server \
     --coordinator monolithic \
     --controller jit \
     --controller-config '{"filepath":"bin/repetition_code.deq.jit"}' \
     --simulator jit-static \
     --simulator-config '{
         "filepath":"bin/repetition_code.stim",
+        "circuit_sampler":{"type":"stim"},
         "jit_library_filepath":"bin/repetition_code.deq.jit",
         "shots": 10000,
         "seed": 123

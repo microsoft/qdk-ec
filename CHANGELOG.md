@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## binar [0.1.10], paulimer [0.2.11], pauliverse [0.1.9] - 2026-12-23
+
+### Added
+- `Circuit`, `CircuitAction`, `SignedPauli`, and `action_of` in the paulimer Python bindings. A `Circuit` records unitaries, Pauli exponentials, conditional Paulis, permutations, Cliffords, measurements, and random bits; its `action` returns the stabilizers, observables, and signed Choi-state generators of the circuit's action, with the linear map from random bits to outcomes.
+- `CircuitAction::outcome_matrix` and `CircuitAction::outcome_shift` in pauliverse expose that map.
+
+### Changed
+- `Circuit::qubit_count` in pauliverse is constant time; circuits track their qubit count as instructions are recorded instead of rescanning them.
+- Measurements with random outcomes in `OutcomeSpecificSimulation`, `OutcomeFreeSimulation`, and `OutcomeCompleteSimulation` pivot on the candidate that was the pivot most recently, which needs fewer row updates: 5–33% faster on the new `measurement_benchmark`. Outcomes and random bits are unchanged, but the rows of `state_encoder()` can differ. `PhasedOutcomeCompleteSimulation` keeps the first candidate.
+- `FramePropagator::apply_clifford` in pauliverse iterates the support of each Clifford image instead of testing every entry and allocating buffers for each target qubit.
+- The minimal transvection decomposition in paulimer computes symplectic duals a word at a time.
+- `BitVec::from_aligned` in binar resizes its storage to the given length and clears padding bits. `BitView::from_aligned` and `BitViewMut::from_aligned` trim excess blocks, and panic if the storage is too short or has set padding bits. `BitMatrix::from_aligned` and `From<AlignedBitMatrix>` clear padding bits.
+- The optional `python` features of binar and paulimer use PyO3 0.30.
+
+### Fixed
+- `BitVec::selected_from` and `AlignedBitVec::selected_from` pack the selected bits contiguously from index 0, as documented; they previously wrote each bit at its source index.
+- `AlignedBitMatrix::from_words` and `from_bytes` clear trailing padding bits.
+- Hashing an `AlignedBitMatrix` or `BitMatrix` includes its shape and ignores padding bits, so equal matrices hash equally.
+- Hashing a Rust `CliffordUnitary` no longer panics; it hashes the tableau and phases, consistently with equality.
+- `OutcomeSpecificSimulation::reserve_outcomes` no longer panics when the branch-bit capacity exceeds the outcome capacity.
+
 ## binar [0.1.9], paulimer [0.2.10], pauliverse [0.1.8] - 2026-11-18
 
 ### Added

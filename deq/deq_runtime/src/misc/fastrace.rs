@@ -111,7 +111,6 @@ mod inner {
             });
         }
 
-        #[cfg(any(feature = "simulator", test))]
         pub(crate) fn event_at(&mut self, name: &str, instant: std::time::Instant) {
             let record = self.record.as_mut().unwrap();
             let offset = u64::try_from(instant.duration_since(self.started).as_nanos()).unwrap();
@@ -919,6 +918,10 @@ pub struct Span;
 
 #[cfg(not(feature = "cli"))]
 impl Span {
+    #[inline]
+    pub fn noop() -> Self {
+        Self
+    }
     #[inline]
     pub fn root(_name: &'static str, _context: SpanContext) -> Self {
         Self

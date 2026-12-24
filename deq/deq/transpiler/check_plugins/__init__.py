@@ -158,7 +158,7 @@ def _load_builtin(name: str) -> None:
 # Known decorator names per definition type.
 _KNOWN_GADGET_DECORATORS = frozenset({"GTYPE", "CHECKS", "PRIVATE"}) | METADATA_DECORATORS
 _KNOWN_CODE_DECORATORS = frozenset({"PTYPE"}) | METADATA_DECORATORS
-_KNOWN_COMPOSE_DECORATORS = frozenset({"GTYPE", "REPROPAGATE", "PRIVATE"}) | METADATA_DECORATORS
+_KNOWN_COMPOSE_DECORATORS = frozenset({"GTYPE", "PRIVATE"}) | METADATA_DECORATORS
 
 
 def warn_unrecognized_decorators(

@@ -17,6 +17,25 @@ See the **[Tutorial](https://github.com/microsoft/qdk-ec/blob/main/deq/documents
 pip install deq
 ```
 
+`deq sample` uses the QDK simulator by default. To sample with Stim's native
+sampler (`deq sample --simulator stim`), install the optional extra:
+
+```sh
+pip install 'deq[stim]'
+```
+
+`deq simulate ler` also samples circuits with QDK by default. Its
+`--sampler stim` uses the Stim sampler built into `deq-runtime`, which every
+wheel except Windows ARM64 includes.
+
+The generated gRPC client stubs (`deq.proto.*_pb2_grpc`), used to talk to a
+deq server from Python, need `grpcio`. It and `grpcio-tools`, which
+regenerates the stubs, come with another optional extra:
+
+```sh
+pip install 'deq[grpc]'
+```
+
 See [Install from source](#install-from-source) below if you want a development
 build or to hack on the Rust runtime. For vs code user, it's recommended to install
 the `QDK` extension, which provides syntax highlight to deq files.
@@ -35,6 +54,9 @@ Here is an example deq program:
 <span class="line"><span style="color:#795E26">    R</span><span style="color:#098658"> 0</span><span style="color:#098658"> 1</span><span style="color:#098658"> 2</span></span>
 <span class="line"><span style="color:#795E26">    X_ERROR</span><span style="color:#000000">(</span><span style="color:#098658">0.03</span><span style="color:#000000">) </span><span style="color:#098658">0</span><span style="color:#098658"> 1</span><span style="color:#098658"> 2</span></span>
 <span class="line"><span style="color:#0000FF">    OUTPUT</span><span style="color:#267F99"> RepetitionCode</span><span style="color:#098658"> 0</span><span style="color:#098658"> 1</span><span style="color:#098658"> 2</span></span>
+<span class="line"><span style="color:#000000">}</span> <span style="color:#AF00DB">ACTION</span><span style="color:#000000"> {</span></span>
+<span class="line"><span style="color:#795E26">    RZ</span><span style="color:#098658"> 0</span></span>
+<span class="line"><span style="color:#0000FF">    OUTPUT</span><span style="color:#267F99"> RepetitionCode</span><span style="color:#098658"> 0</span></span>
 <span class="line"><span style="color:#000000">}</span></span>
 <span class="line"></span>
 <span class="line"><span style="color:#AF00DB">GADGET</span><span style="color:#795E26"> Idle</span><span style="color:#000000"> {</span></span>
@@ -45,12 +67,18 @@ Here is an example deq program:
 <span class="line"><span style="color:#795E26">    CX</span><span style="color:#098658"> 2</span><span style="color:#098658"> 1</span><span style="color:#098658"> 4</span><span style="color:#098658"> 3</span></span>
 <span class="line"><span style="color:#795E26">    M</span><span style="color:#000000">(</span><span style="color:#098658">0.03</span><span style="color:#000000">) </span><span style="color:#098658">1</span><span style="color:#098658"> 3</span><span style="color:#008000">  # measurement error</span></span>
 <span class="line"><span style="color:#0000FF">    OUTPUT</span><span style="color:#267F99"> RepetitionCode</span><span style="color:#098658"> 0</span><span style="color:#098658"> 2</span><span style="color:#098658"> 4</span></span>
+<span class="line"><span style="color:#000000">}</span> <span style="color:#AF00DB">ACTION</span><span style="color:#000000"> {</span></span>
+<span class="line"><span style="color:#0000FF">    INPUT</span><span style="color:#267F99"> RepetitionCode</span><span style="color:#098658"> 0</span></span>
+<span class="line"><span style="color:#0000FF">    OUTPUT</span><span style="color:#267F99"> RepetitionCode</span><span style="color:#098658"> 0</span></span>
 <span class="line"><span style="color:#000000">}</span></span>
 <span class="line"></span>
 <span class="line"><span style="color:#AF00DB">GADGET</span><span style="color:#795E26"> MeasureZ</span><span style="color:#000000"> {</span></span>
 <span class="line"><span style="color:#0000FF">    INPUT</span><span style="color:#267F99"> RepetitionCode</span><span style="color:#098658"> 0</span><span style="color:#098658"> 1</span><span style="color:#098658"> 2</span></span>
 <span class="line"><span style="color:#795E26">    M</span><span style="color:#000000">(</span><span style="color:#098658">0.03</span><span style="color:#000000">) </span><span style="color:#098658">0</span><span style="color:#098658"> 1</span><span style="color:#098658"> 2</span><span style="color:#008000">  # measurement error</span></span>
 <span class="line"><span style="color:#0000FF">    READOUT</span><span style="color:#001080"> rec[-1]</span><span style="color:#001080"> rec[-2]</span><span style="color:#001080"> rec[-3]</span></span>
+<span class="line"><span style="color:#000000">}</span> <span style="color:#AF00DB">ACTION</span><span style="color:#000000"> {</span></span>
+<span class="line"><span style="color:#0000FF">    INPUT</span><span style="color:#267F99"> RepetitionCode</span><span style="color:#098658"> 0</span></span>
+<span class="line"><span style="color:#795E26">    MZ</span><span style="color:#098658"> 0</span></span>
 <span class="line"><span style="color:#000000">}</span></span>
 <span class="line"></span>
 <span class="line"><span style="color:#008000"># a logical circuit with criteria of logical error</span></span>
@@ -87,8 +115,9 @@ Build the runtime with the `dylib` feature (off by default), then select the
 plugin by path:
 
 ```sh
-# build deq_runtime with plugin loading enabled
-cd deq_runtime && maturin develop --release --features dylib && cd ..
+# build deq_runtime with plugin loading enabled (`python_wheel`, the
+# pyproject.toml feature set, includes `dylib`)
+cd deq_runtime && maturin develop --release && cd ..
 
 # decode with a plugin. `library` is the path to the shared object and
 # `parallel` is deq's worker count; plugin-specific parameters go in the
@@ -117,14 +146,19 @@ using its header [`deq_decoder.h`](deq_decoder_abi/include/deq_decoder.h)
 ### Steps
 
 ```sh
-# 1. Build and install the Rust runtime (deq_runtime)
+# 1. Build and install the Rust runtime (deq_runtime). The `stim` feature adds
+#    Stim sampling (`--sampler stim`, `--simulator preselect`); use plain
+#    `maturin develop --release` where Stim does not build, such as Windows
+#    ARM64. QDK is the default sampler. `--features` replaces the wheel
+#    features of pyproject.toml, which `python_wheel` repeats.
 cd deq_runtime
-maturin develop --release
+maturin develop --release --features python_wheel,stim
 cd ..
 
-# 2. Generate protobuf Python bindings
-python deq/proto/compile.py
+# 2. Install the deq Python package. The grpc extra installs grpcio-tools,
+#    which step 3 needs, and grpcio for the generated gRPC client stubs.
+pip install -e '.[grpc]'
 
-# 3. Install the deq Python package
-pip install -e .
+# 3. Generate protobuf Python bindings
+python deq/proto/compile.py
 ```

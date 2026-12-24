@@ -72,6 +72,9 @@ GADGET SteaneSyndrome {
     MZ(${pm}) 7 8 9 10 11 12 13
 
     OUTPUT SteaneCode 14 15 16 17 18 19 20
+} ACTION {
+    INPUT SteaneCode 0
+    OUTPUT SteaneCode 0
 }
 ```
 <!-- deq-highlight-end: ../examples/steane-ec/snippet_syndrome_gadget.deq -->
@@ -146,6 +149,9 @@ GADGET SteaneSyndrome {
     # unfinished checks: 6
     #   weight distribution: { 1:6 }
     # errors: 0
+} ACTION {
+    INPUT SteaneCode 0
+    OUTPUT SteaneCode 0
 }
 ```
 <!-- deq-highlight-end: ../examples/steane-ec/snippet_syndrome_annotated.deq -->
@@ -243,6 +249,9 @@ GADGET MeasureZ {
 
     M 0 1 2 3 4 5 6
     READOUT rec[-7] rec[-6] rec[-5]
+} ACTION {
+    INPUT SteaneCode 0
+    MZ 0
 }
 ```
 <!-- deq-highlight-end: ../examples/steane-ec/snippet_measure_phantom.deq -->

@@ -31,5 +31,7 @@ Repository = "https://github.com/microsoft/qdk-ec"
 "Bug Tracker" = "https://github.com/microsoft/qdk-ec/issues"
 
 [tool.maturin]
-features = ["python_binding", "cli", "mwpm", "mwpf", "simulator", "tesseract", "dylib", "relay-bp"]
+# `python_wheel` lists the wheel features; it omits `stim`, which the wheel
+# builds add (`--features python_wheel,stim`) on every platform but Windows ARM64.
+features = ["python_wheel"]
 bindings = "pyo3"

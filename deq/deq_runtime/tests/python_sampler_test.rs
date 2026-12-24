@@ -15,6 +15,56 @@ use std::io::Write;
 
 const TEST_CIRCUIT: &str = "H 0\nCNOT 0 1\nM 0 1\n";
 
+#[test]
+fn packed_bytes_preserve_measurement_order_without_a_loss_mask() {
+    let body = r#"
+class Sampler:
+    def __init__(self, circuit_text, config):
+        pass
+    def sample(self):
+        return bytes([0x81, 0x05])
+"#;
+    let (_file, sampler) = make_sampler(body, 11);
+    let sample = sampler.sample(&mut DeterministicRng::seed_from_u64(0));
+    assert_eq!(
+        bit_vector::unpack_bits(&sample.measurements.data, sample.measurements.size),
+        vec![true, false, false, false, false, false, false, true, true, false, true]
+    );
+    assert!(sample.loss_mask.is_none());
+}
+
+#[test]
+fn whole_packed_bytes_have_no_padding_to_check() {
+    let body = r#"
+class Sampler:
+    def __init__(self, circuit_text, config):
+        pass
+    def sample(self):
+        return bytes([0x00, 0x80])
+"#;
+    let (_file, sampler) = make_sampler(body, 16);
+    let sample = sampler.sample(&mut DeterministicRng::seed_from_u64(0));
+    let bits = bit_vector::unpack_bits(&sample.measurements.data, sample.measurements.size);
+    assert_eq!(bits.iter().filter(|&&bit| bit).count(), 1);
+    assert!(bits[15]);
+}
+
+#[test]
+fn malformed_packed_bytes_are_rejected() {
+    for (length, value) in [(9, "bytes([1])"), (9, "bytes([0, 2])"), (0, "bytes([0])")] {
+        let body = format!(
+            "class Sampler:\n    def __init__(self, circuit_text, config): pass\n    def sample(self): return {value}\n"
+        );
+        let (_file, sampler) = make_sampler(&body, length);
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sampler.sample(&mut DeterministicRng::seed_from_u64(0))
+            }))
+            .is_err()
+        );
+    }
+}
+
 /// Write a Python sampler module to a tempfile and return both the
 /// tempfile (kept alive for the duration of the test) and its path.
 fn write_python_sampler(body: &str) -> (tempfile::NamedTempFile, String) {
@@ -225,4 +275,32 @@ class Sampler:
     };
     let _sampler = PythonSampler::new(TEST_CIRCUIT, &config, 99, 3, 2);
     drop(file);
+}
+
+#[test]
+fn the_builtin_b8_sampler_replays_packed_shots_after_skipping() {
+    let mut file = tempfile::Builder::new().suffix(".b8").tempfile().expect("create tempfile");
+    file.write_all(&[0x01, 0x00, 0x81, 0x05]).expect("write tempfile");
+    let config = PythonSamplerConfig {
+        sampler: "@b8_sampler".to_string(),
+        name: "Sampler".to_string(),
+        py_config: Some(serde_json::json!({"path": file.path().to_string_lossy()})),
+    };
+    let sampler = PythonSampler::new("", &config, 0, 1, 11);
+    let sample = sampler.sample(&mut DeterministicRng::seed_from_u64(0));
+    assert_eq!(
+        bit_vector::unpack_bits(&sample.measurements.data, sample.measurements.size),
+        vec![true, false, false, false, false, false, false, true, true, false, true]
+    );
+}
+
+#[test]
+#[should_panic(expected = "Known builtins: @qdk_sampler, @b8_sampler")]
+fn unknown_builtin_samplers_list_the_known_ones() {
+    let config = PythonSamplerConfig {
+        sampler: "@missing_sampler".to_string(),
+        name: "Sampler".to_string(),
+        py_config: None,
+    };
+    let _ = PythonSampler::new("", &config, 0, 0, 1);
 }

@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 from pathlib import Path
+import sys
 
-import grpc
 import pytest
 
 from deq.circuit.parser import parse_file
@@ -23,8 +24,6 @@ from deq.proto import coordinator_pb2 as coord_pb
 from deq.proto import deq_bin_pb2 as bin_pb
 from deq.proto import deq_jit_pb2 as jit_pb
 from deq.proto import jit_controller_pb2 as jit_controller_pb
-from deq.proto.coordinator_pb2_grpc import CoordinatorStub
-from deq.proto.jit_controller_pb2_grpc import JitControllerStub
 from deq.proto import util_pb2 as util_pb
 from google.protobuf.empty_pb2 import Empty
 from deq.runtime import (
@@ -57,9 +56,20 @@ def _repetition_code_jit_library() -> jit_pb.JitLibrary:
         )
     )
 
+
+def grpc_clients():
+    """Return ``grpc`` and the client stubs, which need the ``deq[grpc]`` extra."""
+    grpc = pytest.importorskip("grpc")
+    from deq.proto.coordinator_pb2_grpc import CoordinatorStub
+    from deq.proto.jit_controller_pb2_grpc import JitControllerStub
+
+    return grpc, CoordinatorStub, JitControllerStub
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_grpc", [False, True])
 async def test_jit_execution_failure_preserves_status_until_reset(use_grpc):
+    grpc, _, JitControllerStub = grpc_clients()
     async with Runtime(
         decoder="naive", coordinator="window", controller="jit"
     ) as runtime:
@@ -96,7 +106,19 @@ async def test_jit_execution_failure_preserves_status_until_reset(use_grpc):
 # ── Runtime lifecycle ──────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_automatic_collection_matches_traced_results_and_rejects_expired_ids(tmp_path):
+@pytest.mark.parametrize("locality", [False, True])
+async def test_automatic_collection_matches_traced_results_and_rejects_expired_ids(tmp_path, locality):
+    grpc, _, JitControllerStub = grpc_clients()
+    decoder_config: dict[str, object] = {"parallel": 1}
+    if locality:
+        if sys.platform != "linux":
+            pytest.skip("CPU-local decoder pools require Linux")
+        decoder_config = {
+            "pools": [
+                {"name": f"test-{index}", "cpus": str(cpu)}
+                for index, cpu in enumerate(sorted(os.sched_getaffinity(0))[:2])
+            ]
+        }
     library = _repetition_code_jit_library()
     preparation = next(gadget for gadget in library.gadget_types if not gadget.base.inputs and gadget.base.outputs)
     idle = next(gadget for gadget in library.gadget_types if gadget.base.name == "Syndrome")
@@ -105,7 +127,7 @@ async def test_automatic_collection_matches_traced_results_and_rejects_expired_i
     comparisons = []
     for collect in [False, True]:
         async with Runtime(
-            decoder="black-box-relay-bp", decoder_config={"parallel": 1},
+            decoder="black-box-relay-bp", decoder_config=decoder_config,
             coordinator="window",
             coordinator_config={
                 "buffer_radius": 3, "lookahead_radius": 0, "persistent_decoder": False,
@@ -170,6 +192,7 @@ async def test_memory_statistics_report_automatic_collection_policy():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("coordinator", ["window", "monolithic", "naive"])
 async def test_memory_statistics_report_library_types(coordinator):
+    grpc, CoordinatorStub, JitControllerStub = grpc_clients()
     async with Runtime(decoder="naive", coordinator=coordinator, controller="jit") as runtime:
         await runtime.bind("127.0.0.1:0")
         async with grpc.aio.insecure_channel(
@@ -211,6 +234,7 @@ async def test_memory_statistics_report_library_types(coordinator):
 @pytest.mark.parametrize("use_grpc", [False, True])
 @pytest.mark.parametrize("expected_references", [1, 1 << 63, (1 << 64) - 1])
 async def test_hinted_readouts_survive_jit_collection_and_transfer_to_late_consumer(use_grpc, expected_references):
+    grpc, _, JitControllerStub = grpc_clients()
     from deq.circuit.parser import parse
 
     library = build_jit_library(parse("""
@@ -447,6 +471,7 @@ async def test_coordinator_concurrent_decodes():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("coordinator", ["monolithic", "window"])
+@pytest.mark.parametrize("locality", [False, True])
 @pytest.mark.parametrize(
     "gap_decoder,gap_config",
     [
@@ -458,8 +483,13 @@ async def test_coordinator_concurrent_decodes():
     ],
 )
 async def test_forced_gap_with_competing_readout_errors(
-    coordinator: str, gap_decoder, gap_config
+    coordinator: str, gap_decoder, gap_config, locality
 ):
+    decoder_config: dict[str, object] = {"parallel": 1}
+    if locality:
+        if sys.platform != "linux":
+            pytest.skip("CPU-local decoder pools require Linux")
+        decoder_config = {"pools": [{"cpus": str(min(os.sched_getaffinity(0)))}]}
     fixture = Path(__file__).resolve().parents[1] / "circuit/fixtures/forced_gap.deq"
     library = build_jit_library(parse_file(fixture))
     assert len(library.gadget_types) == 1
@@ -478,7 +508,7 @@ async def test_forced_gap_with_competing_readout_errors(
 
     async with Runtime(
         decoder="black-box-tesseract",
-        decoder_config={"parallel": 1},
+        decoder_config=decoder_config,
         gap_decoder=gap_decoder,
         gap_decoder_config=gap_config,
         coordinator=coordinator,
@@ -521,6 +551,20 @@ def test_runtime_rejects_gap_pool_size(runtime_class, gap_decoder, parallel):
             gap_decoder=gap_decoder,
             gap_decoder_config=(
                 gap_config if runtime_class is Runtime else json.dumps(gap_config)
+            ),
+        )
+
+
+@pytest.mark.parametrize("runtime_class", [Runtime, RawRuntime])
+def test_runtime_rejects_independent_gap_locality_pools(runtime_class):
+    import json
+
+    configuration = {"pools": [{"cpus": "0"}]}
+    with pytest.raises(ValueError, match="pools.*decoder-config"):
+        runtime_class(
+            decoder="relay-bp",
+            gap_decoder_config=(
+                configuration if runtime_class is Runtime else json.dumps(configuration)
             ),
         )
 
@@ -649,6 +693,7 @@ async def test_jit_controller_full_reset_allows_library_replacement(
 
 @pytest.mark.asyncio
 async def test_jit_open_frontier_and_duplicate_decodes_across_native_and_grpc():
+    grpc, _, JitControllerStub = grpc_clients()
     library = _repetition_code_jit_library()
     preparation = next(
         gadget for gadget in library.gadget_types

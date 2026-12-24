@@ -121,13 +121,13 @@ lines is highlighted by `deq-mako-python-mode', like Org source blocks."
   (or "CODE" "GADGET" "COMPOSE" "PROGRAM"))
 
 (defconst deq--control-keywords
-  '("IMPORT" "REPEAT")
+  '("IMPORT" "REPEAT" "ACTION")
   "Control-flow / file-level keywords.")
 
 (defconst deq--statement-keywords
   '("INPUT" "OUTPUT"
     "LOGICAL" "STABILIZER"
-    "READOUT" "OBSERVABLE_INCLUDE"
+    "READOUT" "OBSERVABLE_INCLUDE" "AUTO"
     "CHECK" "DETECTOR"
     "ERROR" "LOSS"
     "CONDITIONAL" "PRESELECT"
