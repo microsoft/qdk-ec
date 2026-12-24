@@ -462,8 +462,10 @@ fn live_field(object: &Bound<'_, PyAny>, field: &str) -> bool {
         )
     } else if object.is_instance_of::<PyCircuit>() {
         matches!(field, "instruction_set" | "source" | "format")
+    } else if object.is_instance_of::<PyEncoding>() {
+        matches!(field, "code" | "support" | "block_types")
     } else {
-        object.is_instance_of::<PyEncoding>() && matches!(field, "code" | "support" | "block_types")
+        false
     }
 }
 

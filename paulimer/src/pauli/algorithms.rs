@@ -59,12 +59,15 @@ pub fn are_the_same_group_up_to_phases<PauliLike1: Pauli, PauliLike2: Pauli>(
     let left_rank_profile = matrix_left.echelonize();
     let right_rank_profile = matrix_right.echelonize();
     let rank = left_rank_profile.len();
-    rank == right_rank_profile.len()
-        && matrix_left
+    if rank == right_rank_profile.len() {
+        matrix_left
             .rows()
             .take(rank)
             .zip(matrix_right.rows().take(rank))
             .all(|(row_left, row_right)| row_left == row_right)
+    } else {
+        false
+    }
 }
 
 fn indexes_of_paulis_where<Observable: Pauli, PauliLike: Pauli>(
