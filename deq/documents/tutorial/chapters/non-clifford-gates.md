@@ -279,9 +279,23 @@ This analysis is exact, so DEQ rejects gadgets that it does not cover:
 - The gadget has no `INPUT` port and no qubit loss. It may have one `OUTPUT` port
   with one logical qubit, which must hold $T|+\rangle$ up to a logical Pauli.
   Later Clifford gadgets then receive the state with its random Pauli frame.
-- The gadget may declare `ACTION { RX 0  T 0  OUTPUT Code 0 }`. This is the only
-  ACTION that DEQ can verify for it, because the analysis certifies exactly this
-  state. A `COMPOSE` that contains the gadget must declare it.
+- A `COMPOSE` that contains the gadget must declare an ACTION.
+
+The gadget may declare an ACTION, such as `ACTION { RX 0  T 0  OUTPUT Code 0 }`. DEQ
+verifies it on the native circuit, not on the proxy. It simulates the gadget and the
+ACTION separately with a
+[phased outcome-complete simulation](https://arxiv.org/abs/2603.24717), and adds up
+both branches of every rotation at the exact angle. The results are the expectation
+values of all products of logical Paulis and readouts, without rounding. They must
+agree up to one Pauli frame, which becomes the frame of the output. The measurements
+must also determine every stabilizer of the output. The ACTION may contain rotations
+by $\pm\pi/4$, measurements, and corrections. It must reset every qubit before use, and
+its output must be a pure state for given measurement outcomes.
+A mismatch names the expectation value that differs:
+
+```text
+GADGET 'Cultivate' ACTION: the gadget has <LX0> = 0.7071, but the ACTION has <LX0> = 0
+```
 
 The method follows the
 [extended detector error model](https://arxiv.org/abs/2612.09313).

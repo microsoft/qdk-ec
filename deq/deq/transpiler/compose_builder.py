@@ -1383,7 +1383,7 @@ def _build_merge_compose(
     if compose.action is None and any(PROXY_ROTATIONS_KEY in jt.base.metadata for jt in sub_jits):
         raise ValueError(
             f"COMPOSE {compose.name!r} merges a gadget with @CLIFFORD_PROXY rotations; "
-            f"append ACTION {{ RX 0  T 0  OUTPUT ... }} to analyze them in the composed circuit"
+            f"append an ACTION to analyze them in the composed circuit"
         )
     mock_base = max((jt.base.gtype for jt in sub_jits), default=0) + 100
     out_mock_gt = mock_base + len(inputs)

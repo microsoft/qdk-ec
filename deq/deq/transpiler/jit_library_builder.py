@@ -28,7 +28,7 @@ smallest available id.
 """
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Collection, Sequence
 
 import deq.proto.deq_bin_pb2 as pb
 import deq.proto.deq_jit_pb2 as jit_pb
@@ -99,7 +99,8 @@ from deq.transpiler.loss.transpiler import transpile_inferred_loss_model
 from deq.transpiler.loss.api import LossModel
 from deq.transpiler.loss.model_neutral_atom import NeutralAtomLossModel
 from deq.transpiler.loss.model_none import NoLossModel
-from deq.transpiler.clifford_proxy import analyze_clifford_proxy, validate_magic_action
+from deq.transpiler.clifford_proxy import analyze_clifford_proxy
+from deq.transpiler.actions.rotations import verify_native_action
 from deq.transpiler.actions.validation import automatic_readouts, synthesize_action
 from deq.transpiler.loss.syntax import transpile_declared_loss_model
 
@@ -890,6 +891,14 @@ def _build_jit_gadget_type(
     # rows are installed verbatim. With ACTION they constrain synthesis;
     # without ACTION they retain their legacy override semantics.
 
+    noiseless_output_frame: Collection[int] | None = None
+    if clifford_proxy is not None and gadget.action is None:
+        noiseless_output_frame = clifford_proxy.noiseless_output_frame
+    elif clifford_proxy is not None:
+        output_stabilizers = [(sorted(members - {ov_start + k}), parity) for k, (members, parity) in enumerate(unfinished)]
+        noiseless_output_frame = verify_native_action(
+            gadget, codes, readouts_pb, readout_propagation_pb, output_stabilizers
+        )
     correction_propagation_pb, logical_physical_entries = (
         compute_correction_propagation(
             gadget,
@@ -899,7 +908,7 @@ def _build_jit_gadget_type(
             unfinished_checks=unfinished,
             input_virtual_count=input_virtual_count,
             propagations=propagations,
-            noiseless_output_frame=clifford_proxy.noiseless_output_frame if clifford_proxy is not None else None,
+            noiseless_output_frame=noiseless_output_frame,
         )
     )
     logical_correction_pb = _build_logical_correction(
@@ -928,9 +937,7 @@ def _build_jit_gadget_type(
         physical_conditionals=resolved_physical_conditionals,
         logical_physical_entries=logical_physical_entries,
     )
-    if gadget.action is not None and clifford_proxy is not None:
-        validate_magic_action(gadget)
-    elif gadget.action is not None:
+    if gadget.action is not None and clifford_proxy is None:
         (
             correction_propagation_pb,
             physical_correction_pb,

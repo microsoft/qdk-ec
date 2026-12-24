@@ -35,13 +35,8 @@ from paulimer import OutcomeCompleteSimulation, SparsePauli
 import deq.proto.deq_jit_pb2 as jit_pb
 from deqagram import (
     CodeDefinition,
-    ConditionalStatement,
     GadgetDefinition,
     Instruction,
-    OutputPort,
-    PropagateStatement,
-    ReadoutStatement,
-    VirtualLogicalStatement,
 )
 from deq.circuit.metadata import PROXY_ROTATIONS_KEY, PROXY_OUTPUT_KEY, MetadataValue
 from deq.transpiler.circuits.faults import (
@@ -51,6 +46,7 @@ from deq.transpiler.circuits.faults import (
     build_port_paulis,
     propagate_pauli_mechanisms,
 )
+from deq.transpiler.circuits.gauss_sum import bits, gauss_sum
 from deq.transpiler.circuits.lowering import (
     DecomposedBody,
     apply_decomposed_instructions,
@@ -74,10 +70,6 @@ class _Outcome:
 
     def __xor__(self, other: _Outcome) -> _Outcome:
         return _Outcome(self.branches ^ other.branches, self.parity ^ other.parity)
-
-
-def _bits(mask: int) -> list[int]:
-    return [index for index in range(mask.bit_length()) if mask >> index & 1]
 
 
 def _simulate(
@@ -104,48 +96,12 @@ def _simulate(
     return outcomes(axes), outcomes(records), outcomes(finals)
 
 
-def _gauss_sum_sign(phases: list[int], couplings: list[int], half_power: int) -> bool | None:
-    """Whether ``sum(i**q(x)) == -2**(half_power/2)``; ``None`` unless it is ``+-`` that value.
-
-    ``q(x) = sum(phases[j] x_j) + 2 sum(couplings[j]>>k & 1 for j < k with x_j = x_k = 1)``
-    over all bit vectors ``x``. Each step sums over one or two variables exactly.
-    """
-    phases, couplings = list(phases), list(couplings)
-    remaining = set(range(len(phases)))
-    eighth_turns = 0
-    while remaining:
-        first = max(remaining, key=lambda index: phases[index] % 2)
-        remaining.remove(first)
-        if phases[first] % 2:
-            turn = 1 if phases[first] == 1 else -1
-            half_power -= 1
-            eighth_turns += turn
-            neighbors = couplings[first]
-            for index in _bits(neighbors):
-                phases[index] = (phases[index] - turn) % 4
-                couplings[index] ^= neighbors ^ (1 << index) ^ (1 << first)
-            continue
-        half_power -= 2
-        if not couplings[first]:
-            if phases[first]:
-                return None
-            continue
-        second = couplings[first].bit_length() - 1
-        remaining.remove(second)
-        pair = 1 << first | 1 << second
-        first_neighbors, second_neighbors = couplings[first] & ~pair, couplings[second] & ~pair
-        eighth_turns += phases[first] * phases[second]
-        for index in _bits(first_neighbors | second_neighbors):
-            in_first, in_second = first_neighbors >> index & 1, second_neighbors >> index & 1
-            phases[index] = (
-                phases[index] + in_second * phases[first] + in_first * phases[second] + 2 * in_first * in_second
-            ) % 4
-            couplings[index] &= ~pair
-            couplings[index] ^= in_first * second_neighbors ^ in_second * first_neighbors
-            couplings[index] &= ~(1 << index)
-    if half_power or eighth_turns % 4:
+def _gauss_sum_sign(phases: Sequence[int], couplings: Sequence[int], half_power: int) -> bool | None:
+    """Whether the :func:`gauss_sum` is ``-2**(half_power/2)``; ``None`` unless it is ``+-`` that value."""
+    total = gauss_sum(phases, couplings)
+    if total is None or total[0] % 4 or total[1] != half_power:
         return None
-    return eighth_turns % 8 == 4
+    return total[0] == 4
 
 
 def _native_flip(axes: Sequence[_Outcome]) -> bool | None:
@@ -154,7 +110,7 @@ def _native_flip(axes: Sequence[_Outcome]) -> bool | None:
     ``None`` if the native value of that parity is random.
     """
     branch_count = max((axis.branches.bit_length() for axis in axes), default=0)
-    branches = BitMatrix.from_sparse_rows([_bits(axis.branches) for axis in axes], len(axes), branch_count)
+    branches = BitMatrix.from_sparse_rows([bits(axis.branches) for axis in axes], len(axes), branch_count)
     stabilizers = [set(row) for row in null_space(branches.T).sparse_rows()]
     return _gauss_sum_sign(
         [(len(row) + 2 * sum(axes[index].parity for index in row)) % 4 for row in stabilizers],
@@ -213,7 +169,7 @@ def _rotation_metadata(axis: _Outcome, row: jit_pb.JitGadgetType.Error | None) -
         "unfinished": list(row.unfinished_checks),
         "readouts": list(row.base.readout_flips),
         "residual": list(row.base.residual),
-        "branches": [*_bits(axis.branches)],
+        "branches": [*bits(axis.branches)],
         "parity": axis.parity,
     }
 
@@ -284,31 +240,6 @@ class CliffordProxyAnalysis:
                 "odd_turn_frame": [*self.output.odd_turn_frame],
             }
         return metadata
-
-
-def validate_magic_action(gadget: GadgetDefinition) -> None:
-    """Check that the ACTION of a gadget with ``@CLIFFORD_PROXY`` rotations declares what its analysis certifies.
-
-    :func:`analyze_clifford_proxy` only accepts an output port that holds ``T|+>`` in the Pauli frame that it
-    returns. That is the channel ``RX 0  T 0``, so no other ACTION can be verified.
-    """
-    assert gadget.action is not None
-    for statement in flatten_body(list(gadget.body)):
-        if isinstance(statement, (ReadoutStatement, VirtualLogicalStatement, ConditionalStatement, PropagateStatement)):
-            raise ValueError(
-                f"GADGET {gadget.name!r} ACTION: {str(statement)!r} cannot be verified with @CLIFFORD_PROXY rotations"
-            )
-    match flatten_body(gadget.action):
-        case [Instruction() as reset, Instruction() as rotation, OutputPort() as port] if (
-            [str(reset), str(rotation)] == [f"{name} {port.qubit_indices[0]}" for name in ("RX", "T")]
-            and len(port.qubit_indices) == 1
-            and [port.code_name] == [physical.code_name for physical in gadget.output_ports]
-        ):
-            return
-    raise ValueError(
-        f"GADGET {gadget.name!r} ACTION: with @CLIFFORD_PROXY rotations, only the preparation of a magic state "
-        f"can be verified: RX 0  T 0  OUTPUT <code> 0"
-    )
 
 
 def analyze_clifford_proxy(gadget: GadgetDefinition, codes: dict[str, CodeDefinition]) -> CliffordProxyAnalysis | None:

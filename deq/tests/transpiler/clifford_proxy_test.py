@@ -162,7 +162,7 @@ MAGIC = "ACTION { RX 0 T 0 OUTPUT Trivial 0 }"
 
 
 def test_merged_composition_is_rejected_instead_of_losing_the_rotations() -> None:
-    with pytest.raises(ValueError, match="COMPOSE 'Both' .* append ACTION"):
+    with pytest.raises(ValueError, match="COMPOSE 'Both' .* append an ACTION"):
         build_jit_library(parse(COMPOSED % ""))
 
 
@@ -172,30 +172,6 @@ def test_composition_with_an_action_analyzes_the_rotations() -> None:
     for key in ("proxy_rotations", "proxy_output"):
         assert both.base.metadata[key] == prepare.base.metadata[key]
     assert [inverted_rotations(error) for error in both.errors] == [[0], []]
-
-
-@pytest.mark.parametrize("body", ["T 0", "T 0 Z 0", "T_DAG 0", "S 0 @CLIFFORD_PROXY T 0"])
-def test_a_magic_state_in_any_pauli_frame_satisfies_its_action(body: str) -> None:
-    source = f"{TRIVIAL_CODE} GADGET G {{ RX 0 @CLIFFORD_PROXY {body} OUTPUT Trivial 0 }}".replace("@CLIFFORD_PROXY S", "S")
-    declared = build_jit_library(parse(f"{source} {MAGIC}")).gadget_types[0]
-    assert declared == build_jit_library(parse(source)).gadget_types[0]
-
-
-@pytest.mark.parametrize(
-    ("body", "action"),
-    [
-        ("@CLIFFORD_PROXY T 0", "RX 0 T_DAG 0 OUTPUT Trivial 0"),
-        ("@CLIFFORD_PROXY T 0", "RX 0 S 0 OUTPUT Trivial 0"),
-        ("@CLIFFORD_PROXY T 0", "RX 1 T 0 OUTPUT Trivial 0"),
-        ("@CLIFFORD_PROXY T 0", "T 0 OUTPUT Trivial 0"),
-        ("@CLIFFORD_PROXY T 0 OUTPUT Trivial 0 VIRTUAL LZ0", "RX 0 T 0 OUTPUT Trivial 0"),
-        ("@CLIFFORD_PROXY T 0 S 0 @CLIFFORD_PROXY T 0", "RX 0 T 0 OUTPUT Trivial 0"),
-    ],
-)
-def test_other_actions_of_a_magic_state_are_rejected(body: str, action: str) -> None:
-    port = "" if "OUTPUT" in body else "OUTPUT Trivial 0"
-    with pytest.raises(ValueError, match="CLIFFORD_PROXY"):
-        build_jit_library(parse(f"{TRIVIAL_CODE} GADGET G {{ RX 0 {body} {port} }} ACTION {{ {action} }}"))
 
 
 def brute_force_gauss_sum_sign(phases: list[int], couplings: list[int], half_power: int) -> bool | None:

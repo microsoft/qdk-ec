@@ -122,8 +122,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hold only for the exact angle, such as those of magic-state cultivation. The
   JIT sampler draws the exact native outcomes of faults that invert them, from
   the compiler-owned metadata keys `inverted_rotations`, `proxy_rotations` and
-  `proxy_output`. A gadget that outputs a magic state may declare it as
-  `ACTION { RX 0  T 0  OUTPUT Code 0 }`, which the analysis verifies.
+  `proxy_output`. The gadget may declare an ACTION. DEQ verifies it on the native
+  circuit, for all measurement outcomes, from exact expectation values that it
+  gets from the phased outcome-complete simulation of paulimer.
 - `deq_runtime.sample_survivors` counts the attempts of a post-selected gadget
   that pass every check, by their logical flips, without synthesizing
   measurements.

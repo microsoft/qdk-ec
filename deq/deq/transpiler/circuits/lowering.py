@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from math import remainder
 
-from paulimer import Circuit, OutcomeCompleteSimulation, SparsePauli, UnitaryOpcode
+from paulimer import Circuit, OutcomeCompleteSimulation, PhasedOutcomeCompleteSimulation, SparsePauli, UnitaryOpcode
 
 from deqagram import (
     CheckStatement,
@@ -76,7 +76,8 @@ def is_decode_only(stmt: GadgetStatement) -> bool:
     )
 
 
-def _is_quarter_pi_rotation(instruction: Instruction) -> bool:
+def is_quarter_pi_rotation(instruction: Instruction) -> bool:
+    """True for a Pauli rotation by ``pi/4`` or ``-pi/4``, such as ``T``."""
     if instruction.name.upper() in {"T", "T_DAG", "TPP", "TPP_DAG"}:
         return True
     return instruction.name.upper().startswith("R_") and [abs(angle) for angle in instruction.arguments] == [0.25]
@@ -107,7 +108,7 @@ def _validate_instruction_decorators(stmt: GadgetStatement) -> None:
             f"instruction '{stmt.name}' has both @SIMULATE_ONLY and "
             f"@DECODE_ONLY; these are mutually exclusive"
         )
-    if "CLIFFORD_PROXY" in names and not _is_quarter_pi_rotation(stmt):
+    if "CLIFFORD_PROXY" in names and not is_quarter_pi_rotation(stmt):
         raise ValueError(
             f"@CLIFFORD_PROXY applies only to rotations by pi/4 or -pi/4: T, T_DAG, TPP, TPP_DAG, "
             f"and R_X, R_Y, R_Z, R_XX, R_YY, R_ZZ, R_PAULI with angle 0.25 or -0.25; got '{stmt}'"
@@ -277,6 +278,12 @@ def _rotation_axes(instruction: Instruction) -> list[SparsePauli]:
     ]
 
 
+def quarter_pi_rotations(instruction: Instruction) -> list[tuple[SparsePauli, bool]]:
+    """The signed axis of each rotation, and whether its angle is ``-pi/4`` instead of ``pi/4``."""
+    is_inverse = instruction.name.upper().endswith("_DAG") or any(angle < 0 for angle in instruction.arguments)
+    return [(axis, is_inverse) for axis in _rotation_axes(instruction)]
+
+
 def _pauli_product_targets(products: Sequence[SparsePauli]) -> list[Target]:
     targets: list[Target] = []
     for product in products:
@@ -338,7 +345,7 @@ def resolve_record_outcome(outcomes: Sequence[int], offset: int) -> int:
 
 
 def apply_decomposed_instructions(
-    circuit: Circuit | OutcomeCompleteSimulation,
+    circuit: Circuit | OutcomeCompleteSimulation | PhasedOutcomeCompleteSimulation,
     instructions: Sequence[PrimitiveInstruction],
     previous_measurements: Sequence[int] = (),
 ) -> CircuitOutcomes:
@@ -441,12 +448,11 @@ def build_decomposed_body(
         gate_body_indices.append(body_index)
         gate_starts.append(len(instructions))
         if is_clifford_proxy(statement):
-            is_inverse = name.endswith("_DAG") or any(angle < 0 for angle in statement.arguments)
-            axes = _rotation_axes(statement)
-            proxy_rotations.extend(ProxyRotation(len(instructions), axis, is_inverse) for axis in axes)
-            lowered = decompose_instruction(
-                Instruction(name="SPP_DAG" if is_inverse else "SPP", targets=_pauli_product_targets(axes))
-            )
+            rotations = quarter_pi_rotations(statement)
+            proxy_rotations.extend(ProxyRotation(len(instructions), axis, is_inverse) for axis, is_inverse in rotations)
+            is_inverse = rotations[0][1]
+            targets = _pauli_product_targets([axis for axis, _ in rotations])
+            lowered = decompose_instruction(Instruction(name="SPP_DAG" if is_inverse else "SPP", targets=targets))
         elif name in NON_CLIFFORD_INSTRUCTIONS:
             qubit_count = auxiliary_qubit + 1
             lowered = non_clifford_dephasing_circuit(statement, auxiliary_qubit)
