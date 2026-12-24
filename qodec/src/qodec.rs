@@ -471,15 +471,12 @@ impl Qodec {
 
     /// All code definitions keyed by code name.
     ///
-    /// Includes explicit layer bindings and gadget input/output encodings.
-    /// Codes remain available after removing gadgets when the layer binds them.
+    /// Includes codes bound to declared layer block types, even when no gadget uses them.
     #[must_use]
     pub fn codes(&self) -> BTreeMap<String, Arc<Code>> {
         let mut codes = BTreeMap::new();
-        for layer in &self.layers {
-            for code in layer.code_bindings().into_values() {
-                codes.entry(code.name.clone()).or_insert(code);
-            }
+        for (_, code) in self.layers.iter().flat_map(Layer::code_bindings) {
+            codes.entry(code.name.clone()).or_insert_with(|| Arc::clone(code));
         }
         codes
     }
@@ -555,8 +552,8 @@ impl Qodec {
         }
         let mut layers = self.layers[start..stop].to_vec();
         if let Some(last) = layers.last_mut() {
-            last.codes = last.code_bindings();
-            last.gadgets = BTreeMap::new();
+            last.codes.retain(|name, _| last.instruction_set.declares_block(name));
+            last.gadgets.clear();
         }
         let mut sliced = Self::new(self.manifest.name.clone(), self.manifest.description.clone(), layers);
         sliced.manifest.metadata.clone_from(&self.manifest.metadata);
@@ -635,10 +632,14 @@ mod tests {
         if let Some(idle) = gadgets.get("idle") {
             assert_eq!(idle.implements.mnemonic, "idle");
             assert_eq!(idle.inputs.len(), 1);
-            assert_eq!(idle.inputs[0].code.name, "repetition3");
+            assert_eq!(idle.inputs[0].name, "repetition3");
             assert_ne!(idle.checks, [] as [Vec<crate::ParityTerm>; 0]);
-            assert_eq!(idle.inputs[0].block_types, vec!["qubit".to_owned(); 3]);
-            assert_eq!(idle.outputs[0].block_types, vec!["qubit".to_owned(); 3]);
+            let wires = ["0", "1", "2"].map(|label| crate::Wire {
+                label: label.to_owned(),
+                block: "qubit".to_owned(),
+            });
+            assert_eq!(idle.circuit.inputs, wires);
+            assert_eq!(idle.circuit.outputs, wires);
         }
     }
 
@@ -688,21 +689,18 @@ mod tests {
                 std::sync::Arc::make_mut(&mut circuit.instruction_set).name = "other".to_owned();
             }),
             ("conflicting codes", |layers| {
-                let code = &mut layers[0].gadgets.get_mut("idle").unwrap().outputs[0].code;
+                let code = &mut layers[0].gadgets.get_mut("idle").unwrap().outputs[0];
                 std::sync::Arc::make_mut(code).description.push_str(" changed");
             }),
             ("bound to different codes", |layers| {
-                let code = &mut layers[0].gadgets.get_mut("idle").unwrap().outputs[0].code;
+                let code = &mut layers[0].gadgets.get_mut("idle").unwrap().outputs[0];
                 std::sync::Arc::make_mut(code).name = "other".to_owned();
             }),
-            ("input encodings for", |layers| {
+            ("input codes for", |layers| {
                 layers[0].gadgets.get_mut("idle").unwrap().inputs.clear();
             }),
-            ("different support and block-type lengths", |layers| {
-                layers[0].gadgets.get_mut("idle").unwrap().inputs[0].block_types.pop();
-            }),
             ("undeclared circuit block type", |layers| {
-                layers[0].gadgets.get_mut("idle").unwrap().inputs[0].block_types[0] = "missing".to_owned();
+                layers[0].gadgets.get_mut("idle").unwrap().circuit.inputs[0].block = "missing".to_owned();
             }),
             ("inconsistent position or flag role", |layers| {
                 layers[0].gadgets.get_mut("measure_z").unwrap().readouts[0].position = 1;
@@ -727,15 +725,15 @@ mod tests {
     #[test]
     fn algebraically_invalid_code_can_validate_and_round_trip() {
         let mut qodec = Qodec::load("examples/repetition3/repetition3.qodec.yaml").expect("load example");
-        let mut code = qodec.layers()[0].gadgets["idle"].inputs[0].code.as_ref().clone();
+        let mut code = qodec.layers()[0].gadgets["idle"].inputs[0].as_ref().clone();
         code.z.clone_from(&code.x);
         let code = std::sync::Arc::new(code);
         qodec.layers_mut()[0]
             .codes
             .insert("repetition3".to_owned(), code.clone());
         for gadget in qodec.layers_mut()[0].gadgets.values_mut() {
-            for encoding in gadget.inputs.iter_mut().chain(&mut gadget.outputs) {
-                encoding.code = code.clone();
+            for entry in gadget.inputs.iter_mut().chain(&mut gadget.outputs) {
+                *entry = code.clone();
             }
         }
         qodec.validate().expect("code algebra is an analysis concern");
@@ -954,9 +952,9 @@ mod tests {
 
     #[test]
     fn current_schema_version_is_accepted() {
-        let protocol = Qodec::from_bundle_str("qodec.yaml:\n  schema_version: 1\n  layers: []\n").unwrap();
-        assert_eq!(crate::CURRENT_SCHEMA_VERSION, 1);
-        assert_eq!(protocol.schema_version(), Some(1));
+        let protocol = Qodec::from_bundle_str("qodec.yaml:\n  schema_version: 2\n  layers: []\n").unwrap();
+        assert_eq!(crate::CURRENT_SCHEMA_VERSION, 2);
+        assert_eq!(protocol.schema_version(), Some(2));
     }
 
     #[test]
@@ -964,7 +962,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         write(dir.path(), "a.isa.yaml", &minimal_instruction_set("A", "op"));
         write(dir.path(), "b.isa.yaml", &minimal_instruction_set("B", "op"));
-        for version in [0, crate::CURRENT_SCHEMA_VERSION + 1, u32::MAX] {
+        for version in [0, 1, crate::CURRENT_SCHEMA_VERSION + 1, u32::MAX] {
             let manifest = format!(
                 "schema_version: {version}\nlayers:\n  - instruction_set: a.isa.yaml\n  - instruction_set: b.isa.yaml\n"
             );

@@ -39,12 +39,7 @@ circuit:
   - measure_z_all: [3]
   - measure_z_all: [4]
   - measure_z_all: [5]
-  in: {"0": c4c6_block, "1": c4c6_block, "2": c4c6_block}
-  out: {"6": c4c6_block, "7": c4c6_block, "8": c4c6_block}
-in:
-- c4c6_block: [0, 1, 2]
-out:
-- c4c6_block: [6, 7, 8]
+  out: [6, 7, 8]
 frames:
   "out[0].x[0]": ["circuit.readouts[7]", "circuit.readouts[8]"]
   "out[0].x[1]": ["circuit.readouts[6]", "circuit.readouts[8]", "circuit.readouts[9]"]

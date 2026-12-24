@@ -84,6 +84,10 @@ blocks: {carbon: 2}
 
 This says: the carbon block type encodes 2 logical qubits per block. Instructions operate on blocks, meaning named instances of a block type, not individual qubits. The ISA lives at the logical level, so how a block is physically implemented is irrelevant.
 
+The empty string is a valid block type name. Quote it in YAML: `blocks: {"": 1}`
+declares the type, `in: [""]` names it in an instruction, and `out: [{"0": ""}]`
+uses it for circuit wire `"0"`.
+
 Blocks play the part registers play in a classical ISA: the named things instructions read and write, addressed by the instruction rather than by hardware location. The difference is lifetime. A register file is fixed, whereas blocks are created by a preparation and destroyed by a measurement, so an instruction's `in`/`out` lists have to say which blocks survive it.
 
 The `blocks` section is deliberately minimal: a name and a qubit count. The ISA trusts the author's action definitions. Verifying that a Clifford tableau actually corresponds to a valid transversal gate on a specific code requires the [code definition](code.md) (stabilizers, logical operators), which is a separate artifact.

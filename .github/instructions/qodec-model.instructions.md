@@ -87,27 +87,32 @@ in [validation.rs](../../qodec/src/validation.rs).
   in [parity.rs](../../qodec/src/parity.rs) for the reference grammar and readout roles.
   Equations are flat lists of references to bits and signs relative to the gadget
   root; an equation does not by itself assert that its parity is zero.
-- Encoding references are positional, for example `in[0].stabilizers[1]`.
-  Never author the rejected named-operand form `in.target.stabilizers[0]` or
-  `in: {target: ...}`. Reference slices and unions expand to multiple atoms.
+- Operand-code references are positional, for example `in[0].stabilizers[1]`.
+  Never author the rejected named-operand form `in.target.stabilizers[0]`.
+  Optional gadget-level `in` / `out` lists contain code paths relative to
+  the gadget, checked against layer bindings in operand order. Preserve their
+  presence independently on save. `circuit.in` and `circuit.out` list ordered
+  wires instead. Reference slices and unions expand to multiple atoms.
 - `Reference` is a general owner-independent model address, not a parity descriptor.
   Its `segments` expose Field, Key, Index, Slice, and Union (Rust `ReferenceSegment`;
   immutable nested Python `Reference` types). Do not restore parity-specific
   reference attributes. Parity consumers interpret permitted segment patterns;
   Rust `ParityTerm::validate` and Python gadget assignment enforce parity syntax.
-  Equality/hashing ignore authored spelling and normalize encoding-operator aliases
-  in gadget-local and root layer/gadget paths. Other roots need model context;
-  selection shape/order/duplicates stay significant. Python equality is Reference-only,
-  while ReferenceLike input boundaries explicitly convert strings. Authored path text
-  and serialization remain unchanged. Expansion canonicalizes spelling and aliases
-  and expands only the final selector. Persistence must compare serialized documents
-  when deciding artifact reuse so spelling-only edits are not lost.
+  Equality/hashing ignore authored spelling while preserving selection
+  shape/order/duplicates. Python equality is Reference-only, while ReferenceLike
+  input boundaries explicitly convert strings. Authored path text and
+  serialization remain unchanged. Expansion canonicalizes spelling and expands
+  only the final selector. Persistence must compare serialized documents when
+  deciding artifact reuse so spelling-only edits are not lost.
 - Before changing `Qodec.resolve`, `Node`, or source locations, read
   [paths.md](../../qodec/docs/concepts/paths.md). Model navigation follows resolved
   declarations and never implicitly parses circuits. `Qodec.resolve`,
   `Node.resolve`, and `Gadget.resolve` accept strings or `Reference` values.
-  Paths use `in`/`out`, not `inputs`/`outputs`; encoding operators are directly
-  addressable. General model addresses remain invalid as parity terms or frame
+  Paths use `in`/`out`, not `inputs`/`outputs`; `Gadget` `in[k]` / `out[k]`
+  select operand `Code` declarations directly. Circuit inputs and outputs are
+  ordered `Wire` values with a `label` and a resolved `block`. Only the
+  on-disk `WireSpec` can omit the type. Model paths such as `circuit.in["0"]`
+  select the block type by label. General model addresses remain invalid as parity terms or frame
   keys. Selections preserve order and duplicates and fail on any missing member.
   Standalone gadget nodes use gadget identity and have no source locations.
   Keep `Node` opaque, with no collection dunders; Python truth tests raise.
@@ -121,10 +126,16 @@ in [validation.rs](../../qodec/src/validation.rs).
 
 ## Validation Boundaries
 
+- Only `Layer.codes` binds block types to codes. Do not infer bindings from
+  gadget operands. In Python, attaching a gadget or editing the layer's codes
+  rebinds inputs and outputs independently. A missing binding leaves the whole
+  affected side unbound; validation and saving reject incomplete bindings.
+  Infer omitted circuit wires once per side when its codes determine the
+  layout. Rebinding or unbinding operand codes does not change existing wires.
 - Keep field/reference syntax, code Pauli syntax needed for dimensions, map-name
-  uniqueness, resolved artifacts, layer bindings, encoding alignment, and derived
-  readout roles as operation-specific guards. Bottom-layer gadgets require a
-  target layer.
+  uniqueness, resolved artifacts, layer bindings, operand-code alignment,
+  circuit wire block-type declarations, and derived readout roles as
+  operation-specific guards. Bottom-layer gadgets require a target layer.
 - Empty/single-layer drafts, unequal X/Z lists, partial readouts, out-of-bounds
   parity references, invalid parameter uses/actions, and invalid circuit text
   can persist. Algebra and protocol correctness belong to `qdk.ec.audit`.

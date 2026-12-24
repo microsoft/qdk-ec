@@ -20,6 +20,7 @@ class Block:
     """Declare a kind of quantum block in an instruction set architecture (ISA).
 
     This describes a block type, not a particular block in a circuit.
+    The empty string is a valid block type name.
     ``encodes`` is the number of logical qubits in each block of this type.
     Instances are read-only; construct a new block to change either value.
     """

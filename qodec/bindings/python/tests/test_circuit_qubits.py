@@ -57,12 +57,12 @@ def test_an_empty_circuit_names_no_blocks(c4c6: qodec.Qodec) -> None:
 
 
 def test_a_circuit_need_not_touch_every_encoded_qubit() -> None:
-    """Support is not a subset of circuit blocks: a circuit may leave qubits idle."""
+    """Boundary wires are not a subset of circuit blocks: a circuit may leave qubits idle."""
     protocol = qodec.Qodec.load(EXAMPLES / "repetition3" / "repetition3.qodec.yaml")
     gadget = protocol.layers[0].gadgets["rotate_z"]
-    support = {label for encoding in gadget.inputs for label in encoding.support}
+    wires = {label for label, _ in gadget.circuit.inputs}
     assert gadget.circuit.blocks == ["0"]
-    assert not support <= set(gadget.circuit.blocks)
+    assert not wires <= set(gadget.circuit.blocks)
 
 
 def test_multiqubit_blocks_are_not_expanded() -> None:

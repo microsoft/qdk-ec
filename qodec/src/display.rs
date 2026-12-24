@@ -1,9 +1,6 @@
-use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::{
-    BlockName, BlockOperand, Circuit, CircuitSpec, Encoding, EncodingSpec, Gadget, GadgetSpec, Readout, Sourced,
-};
+use crate::{Circuit, CircuitSpec, Gadget, GadgetSpec, Readout, Sourced, WireSpec};
 
 /// Render `value` as YAML, or an explanatory comment when it cannot be serialized.
 /// A `Display` impl that returns `fmt::Error` makes `to_string()` and `format!` panic,
@@ -14,10 +11,6 @@ fn yaml_or_reason<T: serde::Serialize>(value: &T) -> String {
         Err(error) => format!("# this value cannot be written as YAML: {error}\n"),
     }
 }
-
-/// Names an encoding whose position has no operand on the implemented instruction,
-/// which happens only in a draft. A code name here would read as a block type.
-const UNBOUND_BLOCK_TYPE: &str = "?";
 
 macro_rules! yaml_display {
     ($($type:ty),+ $(,)?) => {
@@ -44,36 +37,14 @@ yaml_display!(
 
 fn circuit_spec(circuit: &Circuit) -> CircuitSpec {
     CircuitSpec {
+        instruction_set: None,
         source: Sourced::inline(circuit.source.clone()),
         format: Some(circuit.effective_format().to_owned()),
-        ..CircuitSpec::default()
+        inputs: (!circuit.inputs.is_empty())
+            .then(|| WireSpec::from_resolved(&circuit.inputs, &circuit.instruction_set)),
+        outputs: (!circuit.outputs.is_empty())
+            .then(|| WireSpec::from_resolved(&circuit.outputs, &circuit.instruction_set)),
     }
-}
-
-fn encoding_specs(boundary: &[Encoding], operands: &[BlockOperand]) -> Vec<EncodingSpec> {
-    boundary
-        .iter()
-        .enumerate()
-        .map(|(index, encoding)| EncodingSpec {
-            block_type: operands
-                .get(index)
-                .map_or_else(|| UNBOUND_BLOCK_TYPE.to_owned(), |operand| operand.block.clone()),
-            support: encoding.support.iter().cloned().map(BlockName).collect(),
-        })
-        .collect()
-}
-
-fn boundary_types(boundary: &[Encoding]) -> BTreeMap<String, String> {
-    boundary
-        .iter()
-        .flat_map(|encoding| {
-            encoding
-                .support
-                .iter()
-                .cloned()
-                .zip(encoding.block_types.iter().cloned())
-        })
-        .collect()
 }
 
 /// A layer-relative YAML snippet with verbatim source, without parsing or validation.
@@ -86,14 +57,11 @@ impl fmt::Display for Circuit {
 /// A layer-relative YAML snippet; parent instruction-set and code definitions are not expanded.
 impl fmt::Display for Gadget {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut circuit = circuit_spec(&self.circuit);
-        circuit.inputs = boundary_types(&self.inputs);
-        circuit.outputs = boundary_types(&self.outputs);
         let spec = GadgetSpec {
             implements: None,
-            circuit,
-            inputs: encoding_specs(&self.inputs, &self.implements.inputs),
-            outputs: encoding_specs(&self.outputs, &self.implements.outputs),
+            inputs: None,
+            outputs: None,
+            circuit: circuit_spec(&self.circuit),
             checks: Sourced::inline(self.checks.clone()),
             readouts: Sourced::inline(self.readouts.iter().map(Readout::to_spec).collect()),
             frames: self.frames.clone(),
@@ -136,28 +104,27 @@ mod tests {
     }
 
     #[test]
-    fn gadget_display_retains_equations_and_boundaries() {
+    fn gadget_display_retains_equations_and_circuit_wires() {
         let gadget = gadget();
         let displayed: GadgetSpec = serde_yaml::from_str(&gadget.to_string()).unwrap();
         assert!(displayed.implements.is_none());
         assert_eq!(displayed.checks, Sourced::inline(gadget.checks.clone()));
-        assert_eq!(displayed.inputs.len(), gadget.inputs.len());
-        assert_eq!(displayed.outputs.len(), gadget.outputs.len());
-        assert_eq!(displayed.circuit.inputs, boundary_types(&gadget.inputs));
-        assert_eq!(displayed.circuit.outputs, boundary_types(&gadget.outputs));
-        assert_eq!(displayed.inputs[0].block_type, gadget.implements.inputs[0].block);
+        assert_eq!(
+            displayed.circuit.inputs,
+            Some(WireSpec::from_resolved(
+                &gadget.circuit.inputs,
+                &gadget.circuit.instruction_set
+            ))
+        );
+        assert_eq!(
+            displayed.circuit.outputs,
+            Some(WireSpec::from_resolved(
+                &gadget.circuit.outputs,
+                &gadget.circuit.instruction_set
+            ))
+        );
         assert_eq!(displayed.parameter_bindings, gadget.parameter_bindings);
         assert_eq!(displayed.metadata, gadget.metadata);
-    }
-
-    #[test]
-    fn unmatched_draft_encoding_is_marked_rather_than_named_after_its_code() {
-        let mut gadget = gadget();
-        gadget.implements.inputs.clear();
-        let displayed: GadgetSpec = serde_yaml::from_str(&gadget.to_string()).unwrap();
-        assert_eq!(displayed.inputs.len(), gadget.inputs.len());
-        assert_eq!(displayed.inputs[0].block_type, UNBOUND_BLOCK_TYPE);
-        assert_ne!(displayed.inputs[0].block_type, gadget.inputs[0].code.name);
     }
 
     #[test]

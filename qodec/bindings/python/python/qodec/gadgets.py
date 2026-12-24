@@ -1,22 +1,28 @@
-"""Circuits, encodings, and parity equations for :class:`qodec.Gadget`.
+"""Circuits and parity equations for :class:`qodec.Gadget`.
 
-Use :class:`qodec.Reference` for path syntax, :data:`circuit`, :data:`inputs`,
-:data:`outputs`, and :data:`readouts` to construct typed parity references,
-:class:`Circuit` for parsed calls and their output bits, and :class:`Readout`
-for gadget output equations.
+Use :class:`Circuit` for parsed calls, input and output wires, and output bits,
+and :class:`Readout` for gadget output equations. Use :class:`qodec.Reference`
+for path syntax or :data:`circuit`, :data:`inputs`, :data:`outputs`, and
+:data:`readouts` to construct typed parity references.
 """
 from collections.abc import Mapping, Sequence
-from typing import Literal, Union, final
+from typing import Literal, NamedTuple, Union, final
 from . import Reference as _Reference, ReferenceLike as _ReferenceLike
 
 from ._native import (
     Circuit,
-    Encoding,
     Flag,
     Gadget,
     Outcome,
     Readout,
 )
+
+
+class Wire(NamedTuple):
+    """An input or output wire with its circuit label and resolved block type."""
+
+    label: str
+    block: str
 
 
 def _require_index(value: object) -> int:
@@ -60,7 +66,7 @@ class _ParityField:
 
 
 @final
-class _EncodingBuilder:
+class _OperandBuilder:
     __slots__ = ("_prefix",)
 
     def __init__(self, prefix: str) -> None:
@@ -68,17 +74,17 @@ class _EncodingBuilder:
 
     @property
     def stabilizers(self) -> _ParityField:
-        """Select stabilizer generator signs on this encoding."""
+        """Select stabilizer generator signs for this operand's code."""
         return _ParityField(f"{self._prefix}.stabilizers")
 
     @property
     def x(self) -> _ParityField:
-        """Select logical X operator signs on this encoding."""
+        """Select logical X operator signs for this operand's code."""
         return _ParityField(f"{self._prefix}.x")
 
     @property
     def z(self) -> _ParityField:
-        """Select logical Z operator signs on this encoding."""
+        """Select logical Z operator signs for this operand's code."""
         return _ParityField(f"{self._prefix}.z")
 
 
@@ -89,8 +95,8 @@ class _BoundaryBuilder:
     def __init__(self, boundary: str) -> None:
         self._boundary = boundary
 
-    def __getitem__(self, index: int, /) -> _EncodingBuilder:
-        return _EncodingBuilder(f"{self._boundary}[{_require_index(index)}]")
+    def __getitem__(self, index: int, /) -> _OperandBuilder:
+        return _OperandBuilder(f"{self._boundary}[{_require_index(index)}]")
 
 
 @final
@@ -106,10 +112,10 @@ class _CircuitBuilder:
 #: Typed builder for circuit readout parity references (``circuit.readouts[...]``).
 circuit = _CircuitBuilder()
 
-#: Typed builder for input encoding parity references (``in[i].{stabilizers,x,z}[...]``).
+#: Typed builder for input operand parity references (``in[i].{stabilizers,x,z}[...]``).
 inputs = _BoundaryBuilder("in")
 
-#: Typed builder for output encoding parity references (``out[i].{stabilizers,x,z}[...]``).
+#: Typed builder for output operand parity references (``out[i].{stabilizers,x,z}[...]``).
 outputs = _BoundaryBuilder("out")
 
 #: Typed builder for gadget readout parity references (``readouts[...]``).
@@ -126,12 +132,12 @@ ReadoutLike = Union[Readout, Sequence[Union[_ReferenceLike, Literal[0, 1]]], Map
 __all__ = [
     "Check",
     "Circuit",
-    "Encoding",
     "Flag",
     "Gadget",
     "Outcome",
     "Readout",
     "ReadoutLike",
+    "Wire",
     "circuit",
     "inputs",
     "outputs",

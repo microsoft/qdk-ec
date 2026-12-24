@@ -7,8 +7,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::gadgets::PyEncoding;
-
 /// Extract an `instructions` argument: accept either a list of `Instruction`
 /// or a mapping whose keys match the instruction mnemonics.
 fn extract_instructions(value: &Bound<'_, PyAny>) -> PyResult<Vec<Py<PyInstruction>>> {
@@ -594,35 +592,6 @@ impl PyBlockOperand {
     fn repr_pretty(slf: &Bound<'_, Self>, printer: &Bound<'_, PyAny>, cycle: bool) -> PyResult<()> {
         crate::display::pretty(slf.as_any(), printer, cycle)
     }
-}
-
-pub(crate) fn validate_encoding_arity(
-    implements: &PyInstruction,
-    inputs: &[Py<PyEncoding>],
-    outputs: &[Py<PyEncoding>],
-) -> PyResult<()> {
-    let input_count = implements.inner.inputs.len();
-    let output_count = implements.inner.outputs.len();
-
-    if inputs.len() != input_count {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "implemented instruction {:?} declares {} input operand(s) but the gadget \
-             provides {} input encoding(s); encodings align positionally",
-            implements.inner.mnemonic,
-            input_count,
-            inputs.len(),
-        )));
-    }
-    if outputs.len() != output_count {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "implemented instruction {:?} declares {} output operand(s) but the gadget \
-             provides {} output encoding(s); encodings align positionally",
-            implements.inner.mnemonic,
-            output_count,
-            outputs.len(),
-        )));
-    }
-    Ok(())
 }
 
 #[pyclass(name = "Parameter", module = "qodec.instructions")]

@@ -29,8 +29,10 @@ for changes to model behavior, even if only binding files are edited.
   references the layer's instruction object. Mapping keys must match mnemonics.
   Derived protocol indexes are read-only. Action values and parity equations
   are immutable; parsed calls are detached from circuit source.
-- Copy protocols preserve ownership: shallow copies share model children;
-  deep copies use Python's memo and retain internal aliases and loading history.
+- Layers own their gadgets and gadgets own their circuits. Copy these children
+  on attachment, shallow copy, and replacement. Share instruction sets,
+  instructions, and codes. Protocols still share their layers. Deep copies
+  use Python's memo and retain internal aliases and loading history.
   Every native copy type declares its Python-owned children in `_copying.py`,
   including an explicit empty tuple when it has none; missing policies are errors.
   Materialize setter inputs before taking a mutable PyO3 borrow, so assigning a

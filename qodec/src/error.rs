@@ -43,9 +43,6 @@ pub(crate) enum SynthesisError {
     /// A referenced code is missing from the synthesized code map.
     #[display("synthesis: code '{name}' missing from synthesized code map")]
     CodeMissing { name: String },
-    /// An encoding's support types are inconsistent or cannot be inferred.
-    #[display("synthesis: encoding entry {entry}: {error}")]
-    InvalidEncoding { entry: usize, error: String },
 }
 
 #[cfg(test)]
@@ -85,14 +82,6 @@ mod tests {
         assert_eq!(
             SynthesisError::CodeMissing { name: "c6".to_owned() }.to_string(),
             "synthesis: code 'c6' missing from synthesized code map"
-        );
-        assert_eq!(
-            SynthesisError::InvalidEncoding {
-                entry: 1,
-                error: "conflicting block types".to_owned(),
-            }
-            .to_string(),
-            "synthesis: encoding entry 1: conflicting block types"
         );
     }
 

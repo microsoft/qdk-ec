@@ -146,6 +146,8 @@ mod tests {
             ).unwrap()),
             source: "verbatim source".to_owned(),
             format: Some(format.to_owned()),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
         }
     }
 
@@ -278,6 +280,8 @@ mod tests {
             ).unwrap()),
             source: "- M: [named]\n- M: [7]\n- M: [named]\n- M: [3]".to_owned(),
             format: Some("yaml".to_owned()),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
         };
         assert_eq!(circuit.blocks().unwrap(), ["named", "7", "3"]);
         let calls = circuit.calls().unwrap();

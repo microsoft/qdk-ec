@@ -1,12 +1,13 @@
 //! Borrowed model values shared by native navigation adapters.
 
 use super::model::{
-    Action, ActionStep, Block, BlockOperand, Circuit, Code, Condition, Encoding, Gadget, Instruction, InstructionSet,
-    Layer, Parameter, ParameterKind, Qodec, Readout, Reference, Scalar,
+    Action, ActionStep, Block, BlockOperand, Circuit, Code, Condition, Gadget, Instruction, InstructionSet, Layer,
+    Parameter, ParameterKind, Qodec, Readout, Reference, Scalar, Wire,
 };
 use super::model::{Metadata, Observable, ParityEquation, ParityTerm, PauliString};
 use super::path::Segment;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[cfg(test)]
 thread_local! {
@@ -22,7 +23,6 @@ pub(super) enum Value<'model> {
     Code(&'model Code),
     Gadget(&'model Gadget),
     Circuit(&'model Circuit),
-    Encoding(&'model Encoding),
     Block(&'model Block),
     BlockOperand(&'model BlockOperand),
     Parameter(&'model Parameter),
@@ -83,7 +83,7 @@ sequence_views! {
     Operands(BlockOperand) => Value::BlockOperand,
     Parameters(Parameter) => Value::Parameter,
     Actions(ActionStep) => Value::Action,
-    Encodings(Encoding) => Value::Encoding,
+    Codes(Arc<Code>) => |code| Value::Code(code),
     Checks(ParityEquation) => |terms| Value::Sequence(Sequence::Terms(terms)),
     Terms(ParityTerm) => Value::parity_term,
     Readouts(Readout) => Value::Readout,
@@ -100,10 +100,11 @@ pub(super) enum Mapping<'model> {
     Metadata(&'model Metadata),
     Frames(&'model BTreeMap<Reference, ParityEquation>),
     ParameterBindings(&'model BTreeMap<String, String>),
+    Wires(&'model [Wire]),
     Generators(&'model BTreeMap<PauliString, PauliString>),
     InstructionSets(&'model [Layer]),
     Codes(&'model [Layer]),
-    LayerCodes(&'model BTreeMap<String, std::sync::Arc<Code>>),
+    LayerCodes(&'model BTreeMap<String, Arc<Code>>),
 }
 
 impl<'model> Mapping<'model> {
@@ -120,13 +121,6 @@ impl<'model> Mapping<'model> {
                         .any(|declared| &declared.name == *block)
                 })
                 .map(|(_, code)| code.as_ref())
-                .chain(
-                    layer
-                        .gadgets
-                        .values()
-                        .flat_map(|gadget| gadget.inputs.iter().chain(&gadget.outputs))
-                        .map(|encoding| encoding.code.as_ref()),
-                )
         })
     }
 
@@ -143,6 +137,10 @@ impl<'model> Mapping<'model> {
                 .find(|(name, _)| name.path() == key)
                 .map(|(_, terms)| Value::Sequence(Sequence::Terms(terms))),
             Self::ParameterBindings(values) => values.get(key).map(|value| Value::Str(value)),
+            Self::Wires(values) => values
+                .iter()
+                .find(|wire| wire.label == key)
+                .map(|wire| Value::Str(&wire.block)),
             Self::Generators(values) => values
                 .iter()
                 .find(|(name, _)| name.0 == key)
@@ -178,6 +176,10 @@ impl<'model> Mapping<'model> {
             Self::ParameterBindings(values) => values
                 .iter()
                 .map(|(key, value)| (key.as_str(), Value::Str(value)))
+                .collect(),
+            Self::Wires(values) => values
+                .iter()
+                .map(|wire| (wire.label.as_str(), Value::Str(&wire.block)))
                 .collect(),
             Self::Generators(values) => values
                 .iter()
@@ -282,8 +284,8 @@ impl<'model> Value<'model> {
             (Self::Code(value), "metadata") => Self::metadata(&value.metadata),
             (Self::Gadget(value), "implements") => Self::Instruction(&value.implements),
             (Self::Gadget(value), "circuit") => Self::Circuit(&value.circuit),
-            (Self::Gadget(value), "in") => Self::Sequence(Sequence::Encodings(&value.inputs)),
-            (Self::Gadget(value), "out") => Self::Sequence(Sequence::Encodings(&value.outputs)),
+            (Self::Gadget(value), "in") => Self::Sequence(Sequence::Codes(&value.inputs)),
+            (Self::Gadget(value), "out") => Self::Sequence(Sequence::Codes(&value.outputs)),
             (Self::Gadget(value), "checks") => Self::Sequence(Sequence::Checks(&value.checks)),
             (Self::Gadget(value), "readouts") => Self::Sequence(Sequence::Readouts(&value.readouts)),
             (Self::Gadget(value), "frames") => Self::Mapping(Mapping::Frames(&value.frames)),
@@ -294,12 +296,8 @@ impl<'model> Value<'model> {
             (Self::Circuit(value), "instruction_set") => Self::InstructionSet(&value.instruction_set),
             (Self::Circuit(value), "source") => Self::Str(&value.source),
             (Self::Circuit(value), "format") => Self::optional(value.format.as_deref()),
-            (Self::Encoding(value), "code") => Self::Code(&value.code),
-            (Self::Encoding(value), "stabilizers") => Self::paulis(&value.code.stabilizers),
-            (Self::Encoding(value), "x") => Self::paulis(&value.code.x),
-            (Self::Encoding(value), "z") => Self::paulis(&value.code.z),
-            (Self::Encoding(value), "support") => Self::strings(&value.support),
-            (Self::Encoding(value), "block_types") => Self::strings(&value.block_types),
+            (Self::Circuit(value), "in") => Self::Mapping(Mapping::Wires(&value.inputs)),
+            (Self::Circuit(value), "out") => Self::Mapping(Mapping::Wires(&value.outputs)),
             (Self::Block(value), "name") => Self::Str(&value.name),
             (Self::Block(value), "encodes") => Self::Int(value.encodes as i128),
             (Self::BlockOperand(value), "block") => Self::Str(&value.block),
@@ -368,7 +366,6 @@ impl<'model> Value<'model> {
             Self::Code(_) => "Code",
             Self::Gadget(_) => "Gadget",
             Self::Circuit(_) => "Circuit",
-            Self::Encoding(_) => "Encoding",
             Self::Block(_) => "Block",
             Self::BlockOperand(_) => "BlockOperand",
             Self::Parameter(_) => "Parameter",

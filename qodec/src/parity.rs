@@ -12,12 +12,12 @@
 //!   in measurement order, including flags returned by called gadgets.
 //! - `readouts[<index>]` - a readout declared by the gadget.
 //! - `in[<entry>].stabilizers[<index>]` — a stabilizer-generator
-//!   sign of one of the gadget's input encodings.
+//!   sign of one of the gadget's input codes.
 //! - `in[<entry>].x[<index>]` — a logical-X sign of one of the
-//!   gadget's input encodings.
+//!   gadget's input codes.
 //! - `in[<entry>].z[<index>]` — a logical-Z sign of one of the
-//!   gadget's input encodings.
-//! - `out[<entry>].{stabilizers,x,z}[<index>]` — output-encoding
+//!   gadget's input codes.
+//! - `out[<entry>].{stabilizers,x,z}[<index>]` — output-code
 //!   counterparts of the above.
 //!
 //! ## Roles
@@ -340,8 +340,6 @@ pub enum ReferenceSegment {
 /// serialization preserve the original text, including selector spelling.
 /// Equality, ordering, and hashing compare parsed paths, not authored spelling.
 /// Selection shape, order, and duplicates remain significant. References have no owner.
-/// Encoding-operator `code` aliases are normalized in gadget-local paths and paths
-/// under `layers[index].gadgets["name"]`; arbitrary model roots require resolution.
 #[derive(Debug, Clone)]
 pub struct Reference {
     path: String,
@@ -350,7 +348,7 @@ pub struct Reference {
 
 impl PartialEq for Reference {
     fn eq(&self, other: &Self) -> bool {
-        self.identity_segments().eq(other.identity_segments())
+        self.parsed == other.parsed
     }
 }
 
@@ -358,7 +356,7 @@ impl Eq for Reference {}
 
 impl Hash for Reference {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        for segment in self.identity_segments() {
+        for segment in self.segments() {
             segment.hash(state);
         }
     }
@@ -372,7 +370,7 @@ impl PartialOrd for Reference {
 
 impl Ord for Reference {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.identity_segments().cmp(other.identity_segments())
+        self.parsed.cmp(&other.parsed)
     }
 }
 
@@ -426,39 +424,6 @@ impl fmt::Display for ReferenceParseError {
 impl std::error::Error for ReferenceParseError {}
 
 impl Reference {
-    fn identity_segments(&self) -> impl Iterator<Item = &Segment> {
-        let segments = &self.parsed.0;
-        let local = match segments.as_slice() {
-            [
-                Segment::Field(layers),
-                Segment::Index(_),
-                Segment::Field(gadgets),
-                Segment::Key(_),
-                ..,
-            ] if layers == "layers" && gadgets == "gadgets" => 4,
-            _ => 0,
-        };
-        let code = match &segments[local..] {
-            [
-                Segment::Field(side),
-                Segment::Index(_),
-                Segment::Field(code),
-                Segment::Field(field),
-                ..,
-            ] if matches!(side.as_str(), "in" | "out")
-                && code == "code"
-                && matches!(field.as_str(), "x" | "z" | "stabilizers") =>
-            {
-                Some(local + 2)
-            }
-            _ => None,
-        };
-        segments
-            .iter()
-            .enumerate()
-            .filter_map(move |(index, segment)| (Some(index) != code).then_some(segment))
-    }
-
     /// Parse one model address, retaining its spelling.
     ///
     /// Brackets accept a JSON-quoted mapping key, index, union, or exclusive-stop
@@ -554,20 +519,18 @@ impl Reference {
 
     /// Expand the final index selector into canonical references without parsing.
     /// Expansion preserves order and duplicates, and returns the canonical spelling
-    /// of the whole path: indices, selector spacing, and JSON key escapes are normalized.
-    /// Known encoding-operator aliases are shortened; the original reference is unchanged.
+    /// of the whole path: indices, selector spacing, and JSON key escapes are normalized;
+    /// the original reference is unchanged.
     pub fn expand(&self) -> impl Iterator<Item = Self> + '_ {
-        let prefix_len = self.identity_segments().count().saturating_sub(1);
+        let segments = self.segments();
         self.indices()
             .map(move |index| {
-                let mut parsed = ModelPath(self.identity_segments().take(prefix_len).cloned().collect());
-                parsed.0.push(Segment::Index(index));
-                Self::from_parsed(parsed)
+                let mut path = Vec::with_capacity(segments.len());
+                path.extend_from_slice(&segments[..segments.len() - 1]);
+                path.push(Segment::Index(index));
+                Self::from_parsed(ModelPath(path))
             })
-            .chain(
-                (!self.has_final_selector())
-                    .then(|| Self::from_parsed(ModelPath(self.identity_segments().cloned().collect()))),
-            )
+            .chain((!self.has_final_selector()).then(|| Self::from_parsed(self.parsed.clone())))
     }
 }
 
@@ -723,24 +686,21 @@ mod tests {
 
     #[test]
     fn reference_identity_ignores_spelling_but_preserves_selection_structure() {
-        use std::collections::{BTreeSet, HashSet};
+        use std::collections::BTreeSet;
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
+        let hasher = BuildHasherDefault::<DefaultHasher>::default();
         for (authored, normalized) in [
             ("checks[01]", "checks[1]"),
             ("out[00].z[01]", "out[0].z[1]"),
             ("checks[01, 03,01]", "checks[1,3,1]"),
             ("checks[01:04:01]", "checks[1:4]"),
             (r#"metadata["\u0061"]"#, r#"metadata["a"]"#),
-            ("out[00].code.z[01]", "out[0].z[1]"),
-            (
-                r#"layers[0].gadgets["M"].in[0].code.stabilizers[1]"#,
-                r#"layers[0].gadgets["M"].in[0].stabilizers[1]"#,
-            ),
         ] {
             let left = Reference::parse(authored).unwrap();
             let right = Reference::parse(normalized).unwrap();
             assert_eq!(left, right);
-            assert_eq!(HashSet::from([left.clone(), right.clone()]).len(), 1);
+            assert_eq!(hasher.hash_one(&left), hasher.hash_one(&right));
             assert_eq!(BTreeSet::from([left.clone(), right]).len(), 1);
             assert_eq!(left.path(), authored);
             assert_eq!(
@@ -753,22 +713,26 @@ mod tests {
             ("checks[1,3]", "checks[3,1]"),
             ("checks[1,1]", "checks[1]"),
             ("out[0].x[0]", "out[1].x[0]"),
+            ("out[0].code.z[1]", "out[0].z[1]"),
             ("metadata.name", r#"metadata["name"]"#),
             ("metadata.out[0].code.x[0]", "metadata.out[0].x[0]"),
         ] {
-            assert_ne!(Reference::parse(left).unwrap(), Reference::parse(right).unwrap());
+            let left = Reference::parse(left).unwrap();
+            let right = Reference::parse(right).unwrap();
+            assert_ne!(left, right);
+            assert_ne!(hasher.hash_one(&left), hasher.hash_one(&right));
         }
     }
 
     #[test]
-    fn reference_expansion_normalizes_encoding_aliases_without_losing_text() {
-        let reference = Reference::parse("out[00].code.z[01:02]").unwrap();
+    fn reference_expansion_normalizes_spelling_without_losing_text() {
+        let reference = Reference::parse("out[00].z[01:02]").unwrap();
         assert_eq!(
             reference.expand().map(|item| item.to_string()).collect::<Vec<_>>(),
             ["out[0].z[1]"]
         );
-        assert_eq!(reference.path(), "out[00].code.z[01:02]");
-        assert!(reference.require_parity().is_err());
+        assert_eq!(reference.path(), "out[00].z[01:02]");
+        assert!(reference.require_parity().is_ok());
     }
 
     #[test]

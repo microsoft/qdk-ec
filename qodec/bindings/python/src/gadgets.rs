@@ -1,18 +1,23 @@
-//! Python bindings for the gadget surface: gadgets, encodings,
+//! Python bindings for the gadget surface: gadgets, circuits,
 //! checks, and readouts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyInt, PyList, PyMapping, PyString, PyTuple};
-use qodec::{ParityTerm, Reference, ReferenceSegment};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyList, PyMapping, PyString, PyTuple};
+use qodec::{Block, ParityTerm, Reference, ReferenceSegment, Wire};
 
 use crate::codes::PyCode;
-use crate::types::{
-    PyInstruction, PyInstructionCall, PyInstructionSet, instruction_call_to_py, validate_encoding_arity,
-};
+use crate::types::{PyInstruction, PyInstructionCall, PyInstructionSet, instruction_call_to_py};
+
+#[allow(
+    dead_code,
+    reason = "Only the YAML loader needs the operand and width for diagnostics."
+)]
+#[path = "../../../src/wires.rs"]
+mod wires;
 
 // ── Reference wrapping ───────────────────────────────────────────────────────────
 
@@ -353,7 +358,94 @@ fn readouts_to_py<'py>(
 
 // ── Gadgets ─────────────────────────────────────────────────────────────────
 
-/// Source text and a shared instruction set, with an optional format tag.
+fn extract_circuit_wire(item: &Bound<'_, PyAny>, instruction_set: &PyInstructionSet) -> PyResult<Wire> {
+    if item.is_instance_of::<PyTuple>() {
+        let (label, block) = item.extract()?;
+        return Ok(Wire { label, block });
+    }
+    if item.is_instance_of::<PyString>() {
+        let label: String = item.extract()?;
+        let [sole] = instruction_set.blocks.as_slice() else {
+            return Err(PyValueError::new_err(format!(
+                "circuit wire {label:?} omits its block type, and instruction set {:?} declares {} block types (shorthand requires exactly one)",
+                instruction_set.name,
+                instruction_set.blocks.len()
+            )));
+        };
+        return Ok(Wire {
+            label,
+            block: sole.name.clone(),
+        });
+    }
+    if item.hasattr("keys")? {
+        let map = crate::collections::mapping(item)?;
+        let dict = map.cast::<PyDict>()?;
+        if dict.len() != 1 {
+            return Err(PyValueError::new_err(
+                "a circuit wire mapping in a sequence must contain exactly one label and block type",
+            ));
+        }
+        let (label, block) = dict.iter().next().expect("checked length 1");
+        return Ok(Wire {
+            label: label.extract()?,
+            block: block.extract()?,
+        });
+    }
+    Err(PyTypeError::new_err(
+        "expected a (label, block) pair, a label, or a single-entry wire mapping",
+    ))
+}
+
+fn extract_circuit_wires(value: &Bound<'_, PyAny>, instruction_set: &PyInstructionSet) -> PyResult<Vec<Wire>> {
+    if value.is_instance_of::<PyString>() || value.is_instance_of::<PyBytes>() {
+        return Err(PyTypeError::new_err(
+            "circuit wires must be a mapping or sequence of wires, not str or bytes",
+        ));
+    }
+    let entries = if value.hasattr("keys")? {
+        crate::collections::mapping(value)?.cast::<PyDict>()?.items().into_any()
+    } else {
+        value.clone()
+    };
+    let wires = entries
+        .try_iter()?
+        .map(|item| extract_circuit_wire(&item?, instruction_set))
+        .collect::<PyResult<Vec<_>>>()?;
+    let mut seen = HashSet::with_capacity(wires.len());
+    for Wire { label, .. } in &wires {
+        if !seen.insert(label) {
+            return Err(PyValueError::new_err(format!("duplicate circuit wire label {label:?}")));
+        }
+    }
+    Ok(wires)
+}
+
+fn default_wires_for_codes(
+    py: Python<'_>,
+    codes: &[Py<PyCode>],
+    instruction_set: &PyInstructionSet,
+) -> Option<Vec<Wire>> {
+    if codes.is_empty() {
+        return Some(Vec::new());
+    }
+    let [sole] = instruction_set.blocks.as_slice() else {
+        return None;
+    };
+    let widths = codes.iter().map(|code| code.borrow(py).inner.physical_qubit_count());
+    let count = wires::count(sole, widths).ok()?;
+    wires::sequential(sole, count).ok()
+}
+
+fn wires_to_py<'py>(py: Python<'py>, wires: &[Wire]) -> PyResult<Bound<'py, PyList>> {
+    let wire_type = py.import("qodec.gadgets")?.getattr("Wire")?;
+    let values = PyList::empty(py);
+    for wire in wires {
+        values.append(wire_type.call1((&wire.label, &wire.block))?)?;
+    }
+    Ok(values)
+}
+
+/// Source text, ordered input and output wires, and a shared instruction set, with an optional format tag.
 ///
 /// Construction stores the text without reading a file or parsing it.
 /// ``calls``, ``blocks``, and ``readouts`` parse the current source
@@ -368,15 +460,32 @@ pub struct PyCircuit {
     /// Optional explicit source format (`stim` / `openqasm`). `None`
     /// leaves the format to be inferred from the source on demand.
     pub(crate) format: Option<String>,
+    /// Only an omitted, not yet inferred side is `None`. An empty list is a layout.
+    inputs: Option<Vec<Wire>>,
+    outputs: Option<Vec<Wire>>,
 }
 
 impl PyCircuit {
+    fn owned_copy(py: Python<'_>, circuit: &Py<Self>) -> PyResult<Py<Self>> {
+        Py::new(py, circuit.try_borrow(py)?.copy_shell(py))
+    }
+
+    pub(crate) fn input_wires(&self) -> &[Wire] {
+        self.inputs.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn output_wires(&self) -> &[Wire] {
+        self.outputs.as_deref().unwrap_or_default()
+    }
+
     /// The core circuit this wrapper mirrors, for the derived accessors.
-    fn resolved(&self, py: Python<'_>) -> qodec::Circuit {
+    pub(crate) fn resolved(&self, py: Python<'_>) -> qodec::Circuit {
         qodec::Circuit {
             instruction_set: self.instruction_set.borrow(py).to_arc(py),
             source: self.source.clone(),
             format: self.format.clone(),
+            inputs: self.input_wires().to_vec(),
+            outputs: self.output_wires().to_vec(),
         }
     }
 }
@@ -384,13 +493,25 @@ impl PyCircuit {
 #[pymethods]
 impl PyCircuit {
     #[new]
-    #[pyo3(signature = (instruction_set, source, *, format = None))]
-    fn new(instruction_set: Py<PyInstructionSet>, source: String, format: Option<String>) -> Self {
-        Self {
+    #[pyo3(signature = (instruction_set, source, *, format = None, inputs = None, outputs = None))]
+    fn new(
+        py: Python<'_>,
+        instruction_set: Py<PyInstructionSet>,
+        source: String,
+        format: Option<String>,
+        inputs: Option<Bound<'_, PyAny>>,
+        outputs: Option<Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let extract = |value| extract_circuit_wires(value, &instruction_set.borrow(py));
+        let inputs = inputs.as_ref().map(extract).transpose()?;
+        let outputs = outputs.as_ref().map(extract).transpose()?;
+        Ok(Self {
             instruction_set,
             source,
             format,
-        }
+            inputs,
+            outputs,
+        })
     }
 
     #[getter]
@@ -404,7 +525,24 @@ impl PyCircuit {
             instruction_set: self.instruction_set.clone_ref(py),
             source: self.source.clone(),
             format: self.format.clone(),
+            inputs: self.inputs.clone(),
+            outputs: self.outputs.clone(),
         }
+    }
+
+    #[pyo3(name = "_replace_fields")]
+    fn replace_fields<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let fields = PyDict::new(py);
+        fields.set_item("instruction_set", self.instruction_set.clone_ref(py))?;
+        fields.set_item("source", &self.source)?;
+        fields.set_item("format", &self.format)?;
+        if let Some(inputs) = &self.inputs {
+            fields.set_item("inputs", wires_to_py(py, inputs)?)?;
+        }
+        if let Some(outputs) = &self.outputs {
+            fields.set_item("outputs", wires_to_py(py, outputs)?)?;
+        }
+        Ok(fields)
     }
 
     #[setter]
@@ -432,6 +570,44 @@ impl PyCircuit {
         self.format = value;
     }
 
+    #[getter]
+    fn inputs<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        crate::collections::view(slf.as_any(), "inputs", false)
+    }
+
+    #[pyo3(name = "_get_inputs")]
+    fn get_inputs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        wires_to_py(py, self.input_wires())
+    }
+
+    #[setter]
+    fn set_inputs(slf: &Bound<'_, Self>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let py = slf.py();
+        let instruction_set = slf.borrow().instruction_set.clone_ref(py);
+        let wires = extract_circuit_wires(value, &instruction_set.borrow(py))?;
+        slf.borrow_mut().inputs = Some(wires);
+        Ok(())
+    }
+
+    #[getter]
+    fn outputs<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
+        crate::collections::view(slf.as_any(), "outputs", false)
+    }
+
+    #[pyo3(name = "_get_outputs")]
+    fn get_outputs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        wires_to_py(py, self.output_wires())
+    }
+
+    #[setter]
+    fn set_outputs(slf: &Bound<'_, Self>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let py = slf.py();
+        let instruction_set = slf.borrow().instruction_set.clone_ref(py);
+        let wires = extract_circuit_wires(value, &instruction_set.borrow(py))?;
+        slf.borrow_mut().outputs = Some(wires);
+        Ok(())
+    }
+
     /// The format tag if set, otherwise the one inferred from the source.
     #[getter]
     fn effective_format(&self, py: Python<'_>) -> String {
@@ -450,7 +626,7 @@ impl PyCircuit {
         Ok(calls.iter().map(instruction_call_to_py).collect())
     }
 
-    /// Distinct block labels in first-appearance order, as used by ``Encoding.support``.
+    /// Distinct block labels in first-appearance order.
     ///
     /// Multi-qubit blocks are not expanded into individual qubits.
     /// These are labels, not physical addresses or a simulator size.
@@ -581,11 +757,12 @@ impl PyFlag {
 #[pyclass(name = "Gadget", module = "qodec")]
 pub struct PyGadget {
     pub(crate) implements: Py<PyInstruction>,
-    /// The gadget circuit: the program source, its target instruction set, and format
-    /// tag.
+    #[pyo3(get, set, name = "_circuit")]
     pub(crate) circuit: Py<PyCircuit>,
-    pub(crate) inputs: Vec<Py<PyEncoding>>,
-    pub(crate) outputs: Vec<Py<PyEncoding>>,
+    #[pyo3(get, set, name = "_inputs")]
+    pub(crate) inputs: Vec<Py<PyCode>>,
+    #[pyo3(get, set, name = "_outputs")]
+    pub(crate) outputs: Vec<Py<PyCode>>,
     /// Bindings from implemented-instruction parameter names to the
     /// circuit-source parameters they forward into (`{"theta": "angle"}`).
     pub(crate) parameter_bindings: BTreeMap<String, String>,
@@ -603,30 +780,48 @@ pub struct PyGadget {
 }
 
 impl PyGadget {
+    pub(crate) fn owned_copy(py: Python<'_>, gadget: &Py<Self>) -> PyResult<Py<Self>> {
+        Py::new(py, gadget.try_borrow(py)?.copy_shell(py)?)
+    }
+
+    /// A live instruction edit can leave a side without a matching code sequence.
+    pub(crate) fn operand_codes(&self, py: Python<'_>, is_input: bool) -> &[Py<PyCode>] {
+        let instruction = self.implements.borrow(py);
+        let (codes, operands) = if is_input {
+            (&self.inputs, &instruction.inner.inputs)
+        } else {
+            (&self.outputs, &instruction.inner.outputs)
+        };
+        if codes.len() == operands.len() { codes } else { &[] }
+    }
+
+    /// Infer each omitted side once, after all its operand codes are bound.
+    pub(crate) fn infer_missing_wires(&self, py: Python<'_>) {
+        let circuit = &mut *self.circuit.borrow_mut(py);
+        if circuit.inputs.is_some() && circuit.outputs.is_some() {
+            return;
+        }
+        let instruction = self.implements.borrow(py);
+        let target = circuit.instruction_set.borrow(py);
+        if circuit.inputs.is_none() && self.inputs.len() == instruction.inner.inputs.len() {
+            circuit.inputs = default_wires_for_codes(py, &self.inputs, &target);
+        }
+        if circuit.outputs.is_none() && self.outputs.len() == instruction.inner.outputs.len() {
+            circuit.outputs = default_wires_for_codes(py, &self.outputs, &target);
+        }
+    }
+
     /// Materialize a resolved `Gadget` snapshot of the current state.
     pub fn to_resolved(&self, py: Python<'_>) -> qodec::Gadget {
         let checks: Vec<qodec::ParityEquation> = self.checks.clone();
-        let circuit_ref = self.circuit.borrow(py);
-        let circuit = qodec::Circuit {
-            instruction_set: circuit_ref.instruction_set.borrow(py).to_arc(py),
-            source: circuit_ref.source.clone(),
-            format: circuit_ref.format.clone(),
-        };
+        let circuit = self.circuit.borrow(py).resolved(py);
         let implements = self.implements.borrow(py).inner.clone();
         let readouts = qodec::Readout::resolve_list(&self.readouts, implements.observe_count());
         qodec::Gadget {
             implements,
             circuit,
-            inputs: self
-                .inputs
-                .iter()
-                .map(|encoding| encoding.borrow(py).to_resolved(py))
-                .collect(),
-            outputs: self
-                .outputs
-                .iter()
-                .map(|encoding| encoding.borrow(py).to_resolved(py))
-                .collect(),
+            inputs: self.inputs.iter().map(|code| code.borrow(py).to_arc()).collect(),
+            outputs: self.outputs.iter().map(|code| code.borrow(py).to_arc()).collect(),
             parameter_bindings: self.parameter_bindings.clone(),
             checks,
             readouts,
@@ -644,17 +839,11 @@ impl PyGadget {
         codes_by_name: &BTreeMap<String, Py<PyCode>>,
         py: Python<'_>,
     ) -> PyResult<Self> {
-        let build_encodings = |encodings: &[qodec::Encoding]| -> PyResult<Vec<Py<PyEncoding>>> {
-            encodings
-                .iter()
-                .map(|enc| {
-                    let code = match codes_by_name.get(&enc.code.name) {
-                        Some(code) => code.clone_ref(py),
-                        None => Py::new(py, PyCode::from_inner((*enc.code).clone()))?,
-                    };
-                    Py::new(py, PyEncoding::from_resolved(enc, code))
-                })
-                .collect()
+        let shared_code = |code: &std::sync::Arc<qodec::Code>| {
+            codes_by_name
+                .get(&code.name)
+                .map(|shared| shared.clone_ref(py))
+                .ok_or_else(|| PyValueError::new_err(format!("internal: code '{}' not found", code.name)))
         };
         let circuit = Py::new(
             py,
@@ -662,13 +851,15 @@ impl PyGadget {
                 instruction_set,
                 source: gadget.circuit.source.clone(),
                 format: gadget.circuit.format.clone(),
+                inputs: Some(gadget.circuit.inputs.clone()),
+                outputs: Some(gadget.circuit.outputs.clone()),
             },
         )?;
         Ok(Self {
             implements,
             circuit,
-            inputs: build_encodings(&gadget.inputs)?,
-            outputs: build_encodings(&gadget.outputs)?,
+            inputs: gadget.inputs.iter().map(shared_code).collect::<PyResult<_>>()?,
+            outputs: gadget.outputs.iter().map(shared_code).collect::<PyResult<_>>()?,
             parameter_bindings: gadget.parameter_bindings.clone(),
             checks: gadget.checks.clone(),
             readouts: gadget.readouts.iter().map(qodec::Readout::to_spec).collect(),
@@ -678,18 +869,14 @@ impl PyGadget {
     }
 }
 
-/// Structural equality of two circuits: same source and format, and an instruction set
-/// whose underlying definition matches (by value, not cell identity).
+/// Structural equality of two circuits: same source, format, ordered wires, and an
+/// instruction set whose underlying definition matches (by value, not cell identity).
 fn circuit_struct_eq(a: &PyCircuit, b: &PyCircuit, py: Python<'_>) -> bool {
     a.source == b.source
         && a.format == b.format
+        && a.input_wires() == b.input_wires()
+        && a.output_wires() == b.output_wires()
         && a.instruction_set.borrow(py).to_inner(py) == b.instruction_set.borrow(py).to_inner(py)
-}
-
-/// Structural equality of two encodings: same support, block types, and a code whose
-/// underlying definition matches (by value, not cell identity).
-fn encoding_struct_eq(a: &PyEncoding, b: &PyEncoding, py: Python<'_>) -> bool {
-    a.support == b.support && a.block_types == b.block_types && a.code.borrow(py).inner == b.code.borrow(py).inner
 }
 
 impl PyGadget {
@@ -700,17 +887,13 @@ impl PyGadget {
         self.implements.borrow(py).inner == other.implements.borrow(py).inner
             && circuit_struct_eq(&self.circuit.borrow(py), &other.circuit.borrow(py), py)
             && self.inputs.len() == other.inputs.len()
+            && self.outputs.len() == other.outputs.len()
             && self
                 .inputs
                 .iter()
-                .zip(&other.inputs)
-                .all(|(a, b)| encoding_struct_eq(&a.borrow(py), &b.borrow(py), py))
-            && self.outputs.len() == other.outputs.len()
-            && self
-                .outputs
-                .iter()
-                .zip(&other.outputs)
-                .all(|(a, b)| encoding_struct_eq(&a.borrow(py), &b.borrow(py), py))
+                .chain(&self.outputs)
+                .zip(other.inputs.iter().chain(&other.outputs))
+                .all(|(a, b)| a.borrow(py).inner == b.borrow(py).inner)
             && self.parameter_bindings == other.parameter_bindings
             && self.checks == other.checks
             && self.readouts == other.readouts
@@ -732,8 +915,8 @@ impl PyGadget {
         implements,
         circuit,
         *,
-        inputs = Vec::new(),
-        outputs = Vec::new(),
+        inputs = None,
+        outputs = None,
         checks = Vec::new(),
         readouts = None,
         frames = None,
@@ -745,27 +928,39 @@ impl PyGadget {
         py: Python<'_>,
         implements: Py<PyInstruction>,
         circuit: Py<PyCircuit>,
-        inputs: Vec<Py<PyEncoding>>,
-        outputs: Vec<Py<PyEncoding>>,
+        inputs: Option<Vec<Py<PyCode>>>,
+        outputs: Option<Vec<Py<PyCode>>>,
         checks: Vec<Vec<ParityTermArg>>,
         readouts: Option<Vec<Bound<'_, PyAny>>>,
         frames: Option<FramesArg>,
         parameter_bindings: Option<BTreeMap<String, String>>,
         metadata: Option<Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        {
-            let implemented_ref = implements.borrow(py);
-            validate_encoding_arity(&implemented_ref, &inputs, &outputs)?;
+        let instruction = implements.borrow(py);
+        for (side, codes, operands) in [
+            ("inputs", &inputs, &instruction.inner.inputs),
+            ("outputs", &outputs, &instruction.inner.outputs),
+        ] {
+            if let Some(codes) = codes
+                && codes.len() != operands.len()
+            {
+                return Err(PyValueError::new_err(format!(
+                    "{side} must contain one code per operand: expected {}, got {}",
+                    operands.len(),
+                    codes.len()
+                )));
+            }
         }
+        drop(instruction);
         let readouts = match readouts {
             Some(list) => readouts_from_py(&list)?,
             None => Vec::new(),
         };
-        Ok(Self {
+        let gadget = Self {
             implements,
-            circuit,
-            inputs,
-            outputs,
+            circuit: PyCircuit::owned_copy(py, &circuit)?,
+            inputs: inputs.unwrap_or_default(),
+            outputs: outputs.unwrap_or_default(),
             parameter_bindings: parameter_bindings.unwrap_or_default(),
             checks: equations_from_py(checks),
             readouts,
@@ -774,7 +969,9 @@ impl PyGadget {
                 .transpose()?
                 .unwrap_or_default(),
             metadata: crate::metadata_from_py(metadata.as_ref())?,
-        })
+        };
+        gadget.infer_missing_wires(py);
+        Ok(gadget)
     }
 
     #[getter]
@@ -790,6 +987,7 @@ impl PyGadget {
             ));
         }
         self.implements = value;
+        self.infer_missing_wires(py);
         Ok(())
     }
 
@@ -799,38 +997,39 @@ impl PyGadget {
     }
 
     #[setter]
-    fn set_circuit(&mut self, value: Py<PyCircuit>) {
-        self.circuit = value;
+    fn set_circuit(&mut self, py: Python<'_>, value: Py<PyCircuit>) -> PyResult<()> {
+        self.circuit = PyCircuit::owned_copy(py, &value)?;
+        self.infer_missing_wires(py);
+        Ok(())
     }
 
     #[getter]
-    fn inputs<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        crate::collections::view(slf.as_any(), "inputs", false)
-    }
-
-    #[pyo3(name = "_get_inputs")]
-    fn get_inputs(&self, py: Python<'_>) -> Vec<Py<PyEncoding>> {
-        self.inputs.iter().map(|encoding| encoding.clone_ref(py)).collect()
-    }
-
-    #[setter]
-    fn set_inputs(&mut self, value: Vec<Py<PyEncoding>>) {
-        self.inputs = value;
+    fn inputs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, self.operand_codes(py, true))
     }
 
     #[getter]
-    fn outputs<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        crate::collections::view(slf.as_any(), "outputs", false)
+    fn outputs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, self.operand_codes(py, false))
     }
 
-    #[pyo3(name = "_get_outputs")]
-    fn get_outputs(&self, py: Python<'_>) -> Vec<Py<PyEncoding>> {
-        self.outputs.iter().map(|encoding| encoding.clone_ref(py)).collect()
-    }
-
-    #[setter]
-    fn set_outputs(&mut self, value: Vec<Py<PyEncoding>>) {
-        self.outputs = value;
+    #[pyo3(name = "_replace_fields")]
+    fn replace_fields<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let fields = PyDict::new(py);
+        fields.set_item("implements", self.implements.clone_ref(py))?;
+        fields.set_item("circuit", self.circuit.clone_ref(py))?;
+        if !self.inputs.is_empty() {
+            fields.set_item("inputs", &self.inputs)?;
+        }
+        if !self.outputs.is_empty() {
+            fields.set_item("outputs", &self.outputs)?;
+        }
+        fields.set_item("checks", self.get_checks(py)?)?;
+        fields.set_item("readouts", self.get_readouts(py)?)?;
+        fields.set_item("frames", self.get_frames(py)?)?;
+        fields.set_item("parameter_bindings", self.get_parameter_bindings())?;
+        fields.set_item("metadata", self.get_metadata(py)?)?;
+        Ok(fields)
     }
 
     #[getter]
@@ -932,18 +1131,18 @@ impl PyGadget {
     }
 
     #[pyo3(name = "_copy_shell")]
-    fn copy_shell(&self, py: Python<'_>) -> Self {
-        Self {
+    fn copy_shell(&self, py: Python<'_>) -> PyResult<Self> {
+        Ok(Self {
             implements: self.implements.clone_ref(py),
-            circuit: self.circuit.clone_ref(py),
-            inputs: self.inputs.iter().map(|value| value.clone_ref(py)).collect(),
-            outputs: self.outputs.iter().map(|value| value.clone_ref(py)).collect(),
+            circuit: PyCircuit::owned_copy(py, &self.circuit)?,
+            inputs: self.inputs.iter().map(|code| code.clone_ref(py)).collect(),
+            outputs: self.outputs.iter().map(|code| code.clone_ref(py)).collect(),
             checks: self.checks.clone(),
             readouts: self.readouts.clone(),
             frames: self.frames.clone(),
             parameter_bindings: self.parameter_bindings.clone(),
             metadata: self.metadata.clone(),
-        }
+        })
     }
 
     fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> bool {
@@ -963,106 +1162,5 @@ impl PyGadget {
     #[pyo3(name = "_repr_pretty_")]
     fn repr_pretty(slf: &Bound<'_, Self>, printer: &Bound<'_, PyAny>, cycle: bool) -> PyResult<()> {
         crate::display::pretty(slf.as_any(), printer, cycle)
-    }
-}
-
-#[pyclass(name = "Encoding", module = "qodec.gadgets")]
-pub struct PyEncoding {
-    pub(crate) code: Py<PyCode>,
-    pub(crate) support: Vec<String>,
-    pub(crate) block_types: Vec<String>,
-}
-
-impl PyEncoding {
-    /// Materialize a resolved `Encoding` snapshot of the current state.
-    pub fn to_resolved(&self, py: Python<'_>) -> qodec::Encoding {
-        qodec::Encoding {
-            code: self.code.borrow(py).to_arc(),
-            support: self.support.clone(),
-            block_types: self.block_types.clone(),
-        }
-    }
-
-    /// Build a `PyEncoding` from a resolved `Encoding`, sharing the supplied
-    /// `Py<PyCode>` cell for code identity.
-    pub fn from_resolved(encoding: &qodec::Encoding, code: Py<PyCode>) -> Self {
-        Self {
-            code,
-            support: encoding.support.clone(),
-            block_types: encoding.block_types.clone(),
-        }
-    }
-}
-
-#[pymethods]
-impl PyEncoding {
-    #[new]
-    #[pyo3(signature = (code, *, support = Vec::new(), block_types = Vec::new()))]
-    fn new(code: Py<PyCode>, support: Vec<String>, block_types: Vec<String>) -> Self {
-        Self {
-            code,
-            support,
-            block_types,
-        }
-    }
-
-    #[getter]
-    fn code(&self, py: Python<'_>) -> Py<PyCode> {
-        self.code.clone_ref(py)
-    }
-
-    #[setter]
-    fn set_code(&mut self, value: Py<PyCode>) {
-        self.code = value;
-    }
-
-    #[getter]
-    fn support<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        crate::collections::view(slf.as_any(), "support", false)
-    }
-
-    #[pyo3(name = "_get_support")]
-    fn get_support(&self) -> Vec<String> {
-        self.support.clone()
-    }
-
-    #[setter]
-    fn set_support(&mut self, value: Vec<String>) {
-        self.support = value;
-    }
-
-    #[getter]
-    fn block_types<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyAny>> {
-        crate::collections::view(slf.as_any(), "block_types", false)
-    }
-
-    #[pyo3(name = "_get_block_types")]
-    fn get_block_types(&self) -> Vec<String> {
-        self.block_types.clone()
-    }
-
-    #[setter]
-    fn set_block_types(&mut self, value: Vec<String>) {
-        self.block_types = value;
-    }
-
-    #[pyo3(name = "_copy_shell")]
-    fn copy_shell(&self, py: Python<'_>) -> Self {
-        Self {
-            code: self.code.clone_ref(py),
-            support: self.support.clone(),
-            block_types: self.block_types.clone(),
-        }
-    }
-
-    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> bool {
-        other
-            .extract::<PyRef<'_, PyEncoding>>()
-            .is_ok_and(|other| encoding_struct_eq(self, &other, py))
-    }
-
-    fn __repr__(&self, py: Python<'_>) -> String {
-        let code_name = self.code.borrow(py).inner.name.clone();
-        format!("Encoding(code={code_name:?})")
     }
 }

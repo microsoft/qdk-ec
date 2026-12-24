@@ -30,7 +30,7 @@ from pathlib import Path
 import qodec
 from qodec.actions import Clifford, Observe, Stabilize
 from qodec.codes import Code
-from qodec.gadgets import Circuit, Encoding
+from qodec.gadgets import Circuit
 from qodec.instructions import Block, BlockOperand, Instruction, InstructionSet
 
 
@@ -92,7 +92,6 @@ def build_iceberg(k: int) -> qodec.Qodec:
         x=[f"X_0 X_{i + 1}" for i in range(k)],
         z=[f"Z_{i + 1} Z_{n - 1}" for i in range(k)],
     )
-    encoding = Encoding(code=code, support=[str(q) for q in data])
 
     # ── Logical ISA: prepare / detect / measure on the whole block. ──────────
     block = [BlockOperand("iceberg")]
@@ -145,7 +144,6 @@ def build_iceberg(k: int) -> qodec.Qodec:
     prepare_z = qodec.Gadget(
         implements=logical_isa.instructions["prepare_z_all"],
         circuit=Circuit(physical_isa, prepare_source, format="stim"),
-        outputs=[encoding],
         checks=[
             ["circuit.readouts[0]", "out[0].stabilizers[0]"],
             ["out[0].stabilizers[1]"],
@@ -175,8 +173,6 @@ def build_iceberg(k: int) -> qodec.Qodec:
     idle = qodec.Gadget(
         implements=logical_isa.instructions["idle"],
         circuit=Circuit(physical_isa, idle_source, format="stim"),
-        inputs=[encoding],
-        outputs=[encoding],
         checks=[
             ["circuit.readouts[0]", "out[0].stabilizers[0]"],
             ["circuit.readouts[1]", "out[0].stabilizers[1]"],
@@ -193,7 +189,6 @@ def build_iceberg(k: int) -> qodec.Qodec:
     measure_z = qodec.Gadget(
         implements=logical_isa.instructions["measure_z_all"],
         circuit=Circuit(physical_isa, measure_source, format="stim"),
-        inputs=[encoding],
         checks=[[f"circuit.readouts[0:{n}]", "in[0].stabilizers[1]"]],
         readouts=[[f"circuit.readouts[{i + 1}]", f"circuit.readouts[{n - 1}]", f"in[0].z[{i}]"] for i in range(k)],
     )

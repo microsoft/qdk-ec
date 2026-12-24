@@ -75,17 +75,14 @@ def _build_repetition3() -> qodec.Qodec:
         x=["X_0 X_1 X_2"],
         z=["Z_0"],
     )
-    encoding = qodec.gadgets.Encoding(code=code, support=["0", "1", "2"])
 
     prepare = qodec.Gadget(
         implements=logical_isa.instructions["prepare_z"],
         circuit=qodec.gadgets.Circuit(instruction_set=physical_isa, source="R 0 1 2"),
-        outputs=[encoding],
     )
     measure = qodec.Gadget(
         implements=logical_isa.instructions["measure_z"],
         circuit=qodec.gadgets.Circuit(instruction_set=physical_isa, source="M 0 1 2"),
-        inputs=[encoding],
         checks=[
             ["circuit.readouts[0:2]", "in[0].stabilizers[0]"],
             ["circuit.readouts[1:3]", "in[0].stabilizers[1]"],
@@ -95,7 +92,7 @@ def _build_repetition3() -> qodec.Qodec:
 
     return qodec.Qodec(
         layers=[
-            qodec.Layer(logical_isa, gadgets=[prepare, measure]),
+            qodec.Layer(logical_isa, gadgets=[prepare, measure], codes={"repetition3": code}),
             qodec.Layer(physical_isa),
         ],
         name="repetition3",
@@ -138,7 +135,7 @@ def test_bad_frame_term_does_not_replace_existing_frames() -> None:
 def test_frame_constructor_and_setter_accept_mappings() -> None:
     original = _build_repetition3().layers[0].gadgets["prepare_z"]
     frames: UserDict[str, qodec.gadgets.Check] = UserDict({"out[0].z[0]": (1,)})
-    gadget = qodec.Gadget(original.implements, original.circuit, outputs=original.outputs, frames=frames)
+    gadget = qodec.Gadget(original.implements, original.circuit, frames=frames)
     assert gadget.frames == {"out[0].z[0]": (1,)}
     gadget.frames = UserDict({"out[0].z[0]": []})
     assert gadget.frames == {"out[0].z[0]": ()}
@@ -216,7 +213,7 @@ def test_openqasm_source_roundtrips_without_parsing(tmp_path: Path) -> None:
 
 
 def _build_two_block_protocol() -> tuple[qodec.Qodec, qodec.Gadget]:
-    from qodec.gadgets import Circuit, Encoding
+    from qodec.gadgets import Circuit
     from qodec.instructions import Block
 
     operation = Instruction(
@@ -227,37 +224,47 @@ def _build_two_block_protocol() -> tuple[qodec.Qodec, qodec.Gadget]:
     source = InstructionSet("logical", blocks=[Block("q", encodes=1)], instructions=[operation])
     target = InstructionSet("physical", blocks=[Block("a", encodes=1), Block("b", encodes=1)])
     code = Code("qubit", stabilizers=[], x=["X_0"], z=["Z_0"])
-    encodings = [
-        Encoding(code=code, support=["0"], block_types=["a"]),
-        Encoding(code=code, support=["1"], block_types=["b"]),
-    ]
-    gadget = qodec.Gadget(operation, Circuit(target, "[]", format="yaml"), inputs=encodings, outputs=encodings)
-    codec = qodec.Qodec([qodec.Layer(source, gadgets=[gadget]), qodec.Layer(target)])
+    wires = [("0", "a"), ("1", "b")]
+    gadget = qodec.Gadget(
+        operation,
+        Circuit(target, "[]", format="yaml", inputs=wires, outputs=wires),
+    )
+    codec = qodec.Qodec([qodec.Layer(source, gadgets=[gadget], codes={"q": code}), qodec.Layer(target)])
     codec.validate()
     qodec.Qodec.loads(codec.dumps()).validate()
-    return codec, gadget
+    return codec, codec.layers[0].gadgets["idle"]
 
 
-def _overlap_boundary_blocks(gadget: qodec.Gadget, side: str) -> None:
-    boundary = gadget.inputs if side == "input" else gadget.outputs
-    boundary[1].support = ["0"]
-    if side == "input":
-        gadget.inputs = boundary
-    else:
-        gadget.outputs = boundary
+def test_empty_block_name_round_trips_when_inferred_wires_need_explicit_types() -> None:
+    from qodec.gadgets import Circuit, Wire
+    from qodec.instructions import Block
+
+    prepare = Instruction("prepare", outputs=[BlockOperand("")])
+    logical = InstructionSet("logical", blocks=[Block("", 1)], instructions=[prepare])
+    physical = InstructionSet("physical", blocks=[Block("", 1)])
+    code = Code("one", [], ["X_0"], ["Z_0"])
+    gadget = qodec.Gadget(prepare, Circuit(physical, "R 0", format="stim"))
+    layer = qodec.Layer(logical, gadgets=[gadget], codes={"": code})
+    protocol = qodec.Qodec([layer, qodec.Layer(physical)])
+
+    physical.blocks.append(Block("aux", 1))
+    protocol.validate()
+    restored = qodec.Qodec.loads(protocol.dumps())
+    assert restored.layers[0].gadgets["prepare"].circuit.outputs == [Wire("0", "")]
+    assert restored == protocol
 
 
-@pytest.mark.parametrize("side", ["input", "output"])
-def test_encoding_type_conflicts_fail_before_saving(side: str, tmp_path: Path) -> None:
+@pytest.mark.parametrize("side", ["inputs", "outputs"])
+def test_undeclared_circuit_wire_types_fail_before_saving(side: str, tmp_path: Path) -> None:
     codec, gadget = _build_two_block_protocol()
-    _overlap_boundary_blocks(gadget, side)
-    with pytest.raises(ValueError, match="conflicting block types 'a' and 'b'"):
+    getattr(gadget.circuit, side)[0] = ("0", "missing")
+    with pytest.raises(ValueError, match="undeclared circuit block type 'missing'"):
         codec.validate()
-    with pytest.raises(qodec.QodecSaveError, match="conflicting block types 'a' and 'b'"):
+    with pytest.raises(qodec.QodecSaveError, match="undeclared circuit block type 'missing'"):
         codec.dumps()
     for single_file in [False, True]:
         destination = tmp_path / str(single_file)
-        with pytest.raises(qodec.QodecSaveError, match="conflicting block types 'a' and 'b'"):
+        with pytest.raises(qodec.QodecSaveError, match="undeclared circuit block type 'missing'"):
             codec.save(destination, single_file=single_file)
         assert not destination.exists()
 
@@ -330,7 +337,7 @@ def test_readouts_accept_returned_values_and_rebind_positions() -> None:
     )
     returned = original.readouts
     clone = qodec.Gadget(
-        original.implements, original.circuit, inputs=original.inputs,
+        original.implements, original.circuit,
         checks=original.checks, readouts=returned,
     )
     assert clone.readouts == returned
@@ -496,7 +503,7 @@ def _assert_invalid_readout_update_is_atomic(
     assert gadget.readouts == before
     with pytest.raises(ValueError, match="invalid"):
         qodec.Gadget(
-            gadget.implements, gadget.circuit, inputs=gadget.inputs,
+            gadget.implements, gadget.circuit,
             readouts=(original, named, ("invalid",)),
         )
 
@@ -563,10 +570,10 @@ def test_invalid_equations_are_rejected_before_mutation(path: str) -> None:
     gadget = _build_repetition3().layers[0].gadgets["measure_z"]
     _assert_bad_equation_setters_preserve_values(gadget, path)
     with pytest.raises(ValueError) as error:
-        qodec.Gadget(implements=gadget.implements, circuit=gadget.circuit, inputs=gadget.inputs, checks=[[path]])
+        qodec.Gadget(implements=gadget.implements, circuit=gadget.circuit, checks=[[path]])
     assert path in str(error.value)
     with pytest.raises(ValueError) as error:
-        qodec.Gadget(implements=gadget.implements, circuit=gadget.circuit, inputs=gadget.inputs, readouts=[[path]])
+        qodec.Gadget(implements=gadget.implements, circuit=gadget.circuit, readouts=[[path]])
     assert path in str(error.value)
 
 
@@ -680,26 +687,116 @@ def test_rejected_collection_updates_preserve_the_protocol(collection: str, inva
     assert qodec.Qodec.loads(protocol.dumps()) == before
 
 
-@pytest.mark.parametrize("version", [0, 2])
+@pytest.mark.parametrize("version", [0, 1, 3])
 def test_invalid_schema_version_does_not_replace_the_current_version(version: int) -> None:
     protocol = qodec.Qodec.loads(_build_repetition3().dumps())
-    protocol.schema_version = 1
+    protocol.schema_version = 2
     before = qodec.Qodec.loads(protocol.dumps())
     assert protocol == before
-    with pytest.raises(ValueError, match="schema_version must be 1 or None"):
+    with pytest.raises(ValueError, match="schema_version must be 2 or None"):
         protocol.schema_version = version
     assert protocol == before
-    with pytest.raises(ValueError, match="schema_version must be 1 or None"):
+    with pytest.raises(ValueError, match="schema_version must be 2 or None"):
         qodec.Qodec(protocol.layers, schema_version=version)
     protocol.schema_version = None
     assert qodec.Qodec.loads(protocol.dumps()).schema_version is None
 
 
-@pytest.mark.parametrize(("mnemonic", "boundary"), [("prepare_z", "output"), ("measure_z", "input")])
-def test_gadget_constructor_requires_matching_encoding_counts(mnemonic: str, boundary: str) -> None:
-    gadget = _build_repetition3().layers[0].gadgets[mnemonic]
-    with pytest.raises(ValueError, match=f"declares 1 {boundary} operand.*provides 0 {boundary} encoding"):
-        qodec.Gadget(gadget.implements, gadget.circuit)
+def test_gadget_codes_follow_operand_order_and_bind_each_side_independently() -> None:
+    left, right = BlockOperand("left"), BlockOperand("right")
+    instruction = Instruction("convert", inputs=[left, right, left], outputs=[right])
+    logical = InstructionSet(
+        "logical",
+        blocks=[qodec.instructions.Block(name, 1) for name in ("left", "right")],
+        instructions=[instruction],
+    )
+    physical = InstructionSet("physical", blocks=[qodec.instructions.Block("qubit", 1)])
+    first = Code("one", [], ["X_0"], ["Z_0"])
+    second = _repetition3_code()
+    standalone = qodec.Gadget(instruction, qodec.gadgets.Circuit(physical, ""), outputs=[second])
+    layer = qodec.Layer(logical, gadgets=[standalone], codes={"left": first})
+    protocol = qodec.Qodec([layer, qodec.Layer(physical)])
+    assert standalone.outputs == (second,)
+    assert len(standalone.circuit.outputs) == 3
+    assert layer.gadgets["convert"].inputs == layer.gadgets["convert"].outputs == ()
+    assert not layer.gadgets["convert"].circuit.inputs
+    assert layer.gadgets["convert"].circuit.outputs == standalone.circuit.outputs
+    assert second.name not in protocol.codes
+    with pytest.raises(ValueError, match="0 input codes for 3 operands"):
+        protocol.validate()
+    with pytest.raises(qodec.QodecSaveError, match="0 input codes for 3 operands"):
+        protocol.dumps()
+
+    gadget = layer.gadgets["convert"]
+    layer.codes["right"] = second
+    assert gadget.inputs == (first, second, first)
+    assert gadget.inputs[1] is gadget.outputs[0] is second
+    assert len(gadget.circuit.inputs) == 5
+    assert len(gadget.circuit.outputs) == 3
+    protocol.validate()
+
+    del layer.codes["left"]
+    assert gadget.inputs == ()
+    assert len(gadget.circuit.inputs) == 5
+    assert gadget.outputs == (second,)
+    assert len(gadget.circuit.outputs) == 3
+
+
+@pytest.mark.parametrize("reload", [False, True], ids=["authored", "loaded"])
+def test_rebinding_operand_codes_preserves_inferred_wires(reload: bool) -> None:
+    protocol = _build_repetition3()
+    if reload:
+        protocol = qodec.Qodec.loads(protocol.dumps())
+    layer = protocol.layers[0]
+    one = Code("one", [], ["X_0"], ["Z_0"])
+    layer.codes["repetition3"] = one
+    assert layer.gadgets["measure_z"].inputs[0] is one
+    assert layer.gadgets["prepare_z"].outputs[0] is one
+    expected = [("0", "qubit"), ("1", "qubit"), ("2", "qubit")]
+    for current in (layer, qodec.Qodec.loads(protocol.dumps()).layers[0]):
+        assert current.gadgets["measure_z"].circuit.inputs == expected
+        assert current.gadgets["prepare_z"].circuit.outputs == expected
+
+
+def test_standalone_gadget_requires_one_code_per_supplied_operand() -> None:
+    operand = BlockOperand("q")
+    instruction = Instruction("combine", inputs=[operand, operand], outputs=[operand])
+    circuit = qodec.gadgets.Circuit(InstructionSet("physical"), "")
+    code = _repetition3_code()
+    with pytest.raises(ValueError, match="inputs.*expected 2, got 1"):
+        qodec.Gadget(instruction, circuit, inputs=[code])
+    with pytest.raises(ValueError, match="outputs.*expected 1, got 0"):
+        qodec.Gadget(instruction, circuit, outputs=[])
+
+
+def test_layer_populates_gadget_codes_and_default_wires_while_preserving_explicit_empty_wires() -> None:
+    logical = _preparation_instruction_set()
+    physical = InstructionSet("stim", blocks=[qodec.instructions.Block("qubit", 1)])
+    code = _repetition3_code()
+    defaulted = qodec.Gadget(logical.instructions["prepare_z"], qodec.gadgets.Circuit(physical, "R 0 1 2", format="stim"))
+    assert defaulted.outputs == ()
+    assert defaulted.circuit.outputs == []
+
+    explicit_empty = qodec.Gadget(
+        logical.instructions["prepare_z"],
+        qodec.gadgets.Circuit(physical, "R 0 1 2", format="stim", outputs=[]),
+    )
+    layer = qodec.Layer(logical, gadgets=[defaulted], codes={"repetition3": code})
+    attached = layer.gadgets["prepare_z"]
+    assert attached.outputs == (code,)
+    assert attached.circuit.outputs == [("0", "qubit"), ("1", "qubit"), ("2", "qubit")]
+    assert defaulted.outputs == ()
+    assert defaulted.circuit.outputs == []
+
+    layer.gadgets = [explicit_empty]
+    assert layer.gadgets["prepare_z"].outputs == (code,)
+    assert layer.gadgets["prepare_z"].circuit.outputs == []
+    assert explicit_empty.outputs == ()
+
+    unbound = qodec.Gadget(logical.instructions["prepare_z"], qodec.gadgets.Circuit(physical, "R 0 1 2", format="stim"))
+    incomplete = qodec.Qodec([qodec.Layer(logical, gadgets=[unbound]), qodec.Layer(physical)])
+    with pytest.raises(ValueError, match="0 output codes for 1 operands"):
+        incomplete.validate()
 
 
 def test_code_save_load_roundtrip(tmp_path: Path) -> None:
@@ -727,12 +824,6 @@ def _replace_protocol_components(protocol: qodec.Qodec) -> None:
     code = _repetition3_code()
     code.description = "Replacement code"
     protocol.layers[0].codes = {block: code for block in protocol.layers[0].codes}
-    for gadget in protocol.layers[0].gadgets.values():
-        for boundary in ("inputs", "outputs"):
-            encodings = getattr(gadget, boundary)
-            for encoding in encodings:
-                encoding.code = code
-            setattr(gadget, boundary, encodings)
     measure = protocol.layers[0].gadgets["measure_z"]
     measure.circuit = qodec.gadgets.Circuit(
         protocol.layers[1].instruction_set, "# replacement circuit\nM 0 1 2\n", format="stim"
@@ -984,7 +1075,7 @@ def test_metadata_roundtrips_through_qodec_save_load(tmp_path: Path) -> None:
     codec = _build_repetition3()
     codec.metadata = {"authors": ["A. Researcher"]}
     codec.layers[0].instruction_set.metadata = {"backend": "ion-trap"}
-    codec.layers[0].gadgets["measure_z"].inputs[0].code.metadata = {"provenance": "arXiv:x"}
+    codec.layers[0].gadgets["measure_z"].inputs[0].metadata = {"provenance": "arXiv:x"}
     codec.layers[0].gadgets["prepare_z"].metadata = {"duration_ns": 800}
 
     directory = tmp_path / "repetition3"
@@ -993,7 +1084,7 @@ def test_metadata_roundtrips_through_qodec_save_load(tmp_path: Path) -> None:
 
     assert reloaded.metadata == {"authors": ["A. Researcher"]}
     assert reloaded.layers[0].instruction_set.metadata == {"backend": "ion-trap"}
-    assert reloaded.layers[0].gadgets["measure_z"].inputs[0].code.metadata == {"provenance": "arXiv:x"}
+    assert reloaded.layers[0].gadgets["measure_z"].inputs[0].metadata == {"provenance": "arXiv:x"}
     assert reloaded.layers[0].gadgets["prepare_z"].metadata == {"duration_ns": 800}
 
 
@@ -1028,7 +1119,7 @@ def test_save_rejects_what_load_would_reject(tmp_path: Path) -> None:
 
 def test_qodec_save_rejects_a_mutated_illegal_code(tmp_path: Path) -> None:
     codec = qodec.Qodec.load(Path(__file__).parents[3] / "examples" / "repetition3" / "repetition3.qodec.yaml")
-    codec.layers[0].gadgets["idle"].inputs[0].code.stabilizers = ["Z_1 Z_O"]
+    codec.layers[0].gadgets["idle"].inputs[0].stabilizers = ["Z_1 Z_O"]
     with pytest.raises(qodec.QodecSaveError, match=r"code 'repetition3'"):
         codec.save(tmp_path / "out")
 

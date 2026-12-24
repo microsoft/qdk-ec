@@ -141,8 +141,6 @@ prepare_red_all.gadget.yaml:
       MXX 0 1
       MXX 2 3
       MXX 4 5
-  out:
-    - isg_red: [0, 1, 2, 3, 4, 5]
   checks:
     - ["circuit.readouts[0]", "out[0].stabilizers[0]"]
     - ["circuit.readouts[1]", "out[0].stabilizers[1]"]
@@ -177,10 +175,6 @@ round_red.gadget.yaml:
       H 4 5
       M 6
       R 6
-  in:
-    - isg_blue: [0, 1, 2, 3, 4, 5]
-  out:
-    - isg_red: [0, 1, 2, 3, 4, 5]
   frames:
     "out[0].x[0]": ["circuit.readouts[1]"]
   checks:
@@ -228,10 +222,6 @@ round_green.gadget.yaml:
       X 6
       M 6
       R 6
-  in:
-    - isg_red: [0, 1, 2, 3, 4, 5]
-  out:
-    - isg_green: [0, 1, 2, 3, 4, 5]
   frames:
     "out[0].z[0]": ["circuit.readouts[0]", 1]
     "out[0].z[1]": ["circuit.readouts[0]", "circuit.readouts[1]", 1]
@@ -264,10 +254,6 @@ round_blue.gadget.yaml:
       CX 4 6
       M 6
       R 6
-  in:
-    - isg_green: [0, 1, 2, 3, 4, 5]
-  out:
-    - isg_blue: [0, 1, 2, 3, 4, 5]
   frames:
     "out[0].x[0]": ["circuit.readouts[0]"]
     "out[0].z[0]": ["circuit.readouts[0]"]
@@ -288,8 +274,6 @@ measure_red_all.gadget.yaml:
     format: stim
     source: |-
       M 0 1 2 3 4 5
-  in:
-    - isg_red: [0, 1, 2, 3, 4, 5]
   checks:
     - ["circuit.readouts[0:6]", "in[0].stabilizers[3]"]
   readouts:
