@@ -21,8 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer fail on Windows hosts with more than 63 logical CPUs: GADGET types are
   built by at most one worker per gadget, and at most 61 on Windows.
 - `deq logical-action` reports input that cannot be loaded, such as duplicate
-  definitions across files, without a traceback and exits with status 1, as it
-  now also does for no files and invalid Mako arguments.
+  definitions across files or a missing input or imported file, without a
+  traceback and exits with status 1, as it now also does for no files and
+  invalid Mako arguments.
 - Tutorial tools run on Windows: `generate_large_jit.py` uses the platform's
   process start method, and the post-selection runner locks its files with
   `msvcrt` there. Its tests skip only the CPU-pinned decoder pools, which

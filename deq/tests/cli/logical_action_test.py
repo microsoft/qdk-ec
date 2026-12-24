@@ -352,6 +352,21 @@ def test_invalid_mako_argument_uses_the_shared_loader_error(tmp_path, capsys):
     assert captured.err == f"{error.value}\n"
 
 
+@pytest.mark.parametrize("missing", ["input", "import"])
+def test_missing_files_exit_with_a_diagnostic(tmp_path, capsys, missing):
+    path = tmp_path / "source.deq"
+    if missing == "import":
+        path.write_text('IMPORT "absent.deq"\n' + QUBIT, encoding="utf-8")
+    with pytest.raises(SystemExit) as exit_info:
+        logical_action(str(path))
+    assert exit_info.value.code == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    expected_name = "absent.deq" if missing == "import" else path.name
+    assert expected_name in captured.err
+    assert "Traceback" not in captured.err
+
+
 def test_encoded_measurements_emit_short_copyable_mpp_actions(capsys):
     path = Path(__file__).parents[1] / "circuit/fixtures/code422.deq"
     logical_action(str(path), gadgets=["MeasureXX", "MeasureZZ"])

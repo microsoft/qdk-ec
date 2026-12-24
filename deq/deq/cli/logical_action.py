@@ -49,7 +49,7 @@ def _actions(
             document = load_deq_files(
                 deq_files, mako=mako, skip_mako_warning=skip_mako_warning
             )
-    except (SyntaxError, ValueError) as error:
+    except (OSError, SyntaxError, ValueError) as error:
         print(error, file=sys.stderr)
         raise SystemExit(1) from error
     index = DefinitionIndex.from_file(document)
