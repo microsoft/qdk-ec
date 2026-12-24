@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-24
+
 ### Added
 - Custom loss models can call `LossAnalysisState.conjugate_skip_axis` and
   `apply_skip_entangling_axis` to track lost qubits like the built-in SKIP
