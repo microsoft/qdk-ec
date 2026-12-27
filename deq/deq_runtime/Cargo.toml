@@ -50,6 +50,9 @@ python_binding = ["python"] # bind to Python as extension module
 tesseract = ["dep:cxx"] # enable Google's Tesseract beam-search decoder
 mwpm = ["dep:fusion-blossom"] # enable Fusion Blossom MWPM and union-find decoders
 mwpf = ["dep:mwpf"] # enable MWPF and hypergraph union-find decoders
+# PyMatching's sparse-blossom MWPM (C++ with vendored Stim); a no-op on Windows
+# ARM64, where Stim's C++ does not build
+pymatching = ["dep:pymatching-cxx"]
 relay-bp = ["dep:relay-bp", "dep:ndarray", "dep:sprs"] # opt-in native Relay-BP decoders
 simulator = [
     "dep:rhai",
@@ -65,6 +68,7 @@ python_all = [
     "cli",
     "mwpm",
     "mwpf",
+    "pymatching",
     "tesseract",
     "relay-bp",
 ]
@@ -148,6 +152,9 @@ async-lock = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[target.'cfg(not(all(windows, target_arch = "aarch64")))'.dependencies]
+pymatching-cxx = { version = "0.1.0", optional = true }
 
 [build-dependencies]
 tonic-prost-build = "0.14.2"

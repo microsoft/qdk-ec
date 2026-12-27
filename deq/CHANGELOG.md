@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `pymatching` decoder: PyMatching's sparse-blossom minimum-weight perfect
+  matching on the same graph as `mwpm` (degree-one and degree-two errors; other
+  hyperedges are dropped), built from vendored source by the `pymatching`
+  Cargo feature. The feature is a no-op on Windows ARM64, where Stim's C++ does
+  not build; `deq_runtime.HAS_PYMATCHING` reports whether a build includes it.
 - Custom loss models can call `LossAnalysisState.conjugate_skip_axis` and
   `apply_skip_entangling_axis` to track lost qubits like the built-in SKIP
   envelope.

@@ -58,7 +58,13 @@ SERIES = (
         static=True,
         coordinator="block",
     ),
+    Series("pymatching", "PyMatching", "pymatching"),
+    Series("persistent_pymatching", "Static + persistent PyMatching", "pymatching", static=True),
+    Series("block_pymatching", "Block PyMatching", "pymatching", static=True, coordinator="block"),
 )
+# PyMatching is not built on Windows ARM64 (``deq_runtime.HAS_PYMATCHING``), so its
+# series run only when selected.
+DEFAULT_SERIES = tuple(item.key for item in SERIES if item.decoder != "pymatching")
 
 
 @dataclass(frozen=True)
@@ -77,7 +83,7 @@ class Settings:
     stop_mean_ms: float = 1_000
     max_width: int | None = None
     task_timeout_seconds: float = 3600
-    series: list[str] = field(default_factory=lambda: [item.key for item in SERIES])
+    series: list[str] = field(default_factory=lambda: list(DEFAULT_SERIES))
 
     def validate(self) -> None:
         if self.max_width is not None and (
@@ -511,8 +517,8 @@ def main() -> None:
         "--series",
         nargs="+",
         choices=[series.key for series in SERIES],
-        default=[series.key for series in SERIES],
-        help="Decoder configurations to evaluate (default: all)",
+        default=list(DEFAULT_SERIES),
+        help="Decoder configurations to evaluate (default: all but the PyMatching ones)",
     )
     parser.add_argument(
         "--feedforward",

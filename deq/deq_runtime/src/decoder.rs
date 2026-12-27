@@ -30,6 +30,10 @@ pub enum DecoderType {
     #[cfg(feature = "mwpf")]
     #[cfg_attr(feature = "cli", value(name = "mwpf", alias = "black-box-mwpf"))]
     BlackBoxMwpf,
+    /// using `PyMatching`'s sparse-blossom MWPM
+    #[cfg(all(feature = "pymatching", not(all(windows, target_arch = "aarch64"))))]
+    #[cfg_attr(feature = "cli", value(name = "pymatching", alias = "black-box-pymatching"))]
+    BlackBoxPyMatching,
     /// using Fusion Blossom in union-find mode
     #[cfg(feature = "mwpm")]
     #[cfg_attr(feature = "cli", value(name = "uf", alias = "black-box-uf"))]
@@ -69,6 +73,8 @@ impl crate::controller::ParseByName for DecoderType {
             "mwpm" | "black-box-mwpm" => Some(Self::BlackBoxMwpm),
             #[cfg(feature = "mwpf")]
             "mwpf" | "black-box-mwpf" => Some(Self::BlackBoxMwpf),
+            #[cfg(all(feature = "pymatching", not(all(windows, target_arch = "aarch64"))))]
+            "pymatching" | "black-box-pymatching" => Some(Self::BlackBoxPyMatching),
             #[cfg(feature = "mwpm")]
             "uf" | "black-box-uf" => Some(Self::BlackBoxUf),
             #[cfg(feature = "mwpf")]
@@ -97,6 +103,8 @@ impl crate::controller::ParseByName for DecoderType {
         names.extend(["mwpm", "uf", "black-box-mwpm", "black-box-uf"]);
         #[cfg(feature = "mwpf")]
         names.extend(["mwpf", "huf", "black-box-mwpf", "black-box-huf"]);
+        #[cfg(all(feature = "pymatching", not(all(windows, target_arch = "aarch64"))))]
+        names.extend(["pymatching", "black-box-pymatching"]);
         #[cfg(feature = "python")]
         names.extend(["python", "black-box-python"]);
         #[cfg(feature = "tesseract")]
@@ -131,6 +139,8 @@ pub mod huf_decoder;
 pub mod mwpf_decoder;
 #[cfg(feature = "mwpm")]
 pub mod mwpm_decoder;
+#[cfg(all(feature = "pymatching", not(all(windows, target_arch = "aarch64"))))]
+pub mod pymatching_decoder;
 #[cfg(feature = "python")]
 pub mod python_decoder;
 #[cfg(feature = "relay-bp")]
@@ -188,6 +198,10 @@ impl DecoderType {
             Self::BlackBoxMwpm => Arc::new(InstanceBackend::<mwpm_decoder::MwpmDecoderInstance>::new(config)),
             #[cfg(feature = "mwpf")]
             Self::BlackBoxMwpf => Arc::new(InstanceBackend::<mwpf_decoder::MwpfDecoderInstance>::new(config)),
+            #[cfg(all(feature = "pymatching", not(all(windows, target_arch = "aarch64"))))]
+            Self::BlackBoxPyMatching => {
+                Arc::new(InstanceBackend::<pymatching_decoder::PyMatchingDecoderInstance>::new(config))
+            }
             #[cfg(feature = "mwpm")]
             Self::BlackBoxUf => Arc::new(InstanceBackend::<uf_decoder::UfDecoderInstance>::new(config)),
             #[cfg(feature = "mwpf")]
@@ -229,6 +243,16 @@ impl DecoderType {
                         + &*help_message::<huf_decoder::HufDecoderConfig>("HufDecoderConfig:")
                 }
                 #[cfg(not(feature = "mwpf"))]
+                {
+                    String::new()
+                }
+            }
+            + &*{
+                #[cfg(all(feature = "pymatching", not(all(windows, target_arch = "aarch64"))))]
+                {
+                    help_message::<pymatching_decoder::PyMatchingDecoderConfig>("PyMatchingDecoderConfig:")
+                }
+                #[cfg(not(all(feature = "pymatching", not(all(windows, target_arch = "aarch64")))))]
                 {
                     String::new()
                 }
@@ -435,6 +459,8 @@ mod tests {
             DecoderType::BlackBoxMwpf,
             #[cfg(feature = "mwpf")]
             DecoderType::BlackBoxHuf,
+            #[cfg(all(feature = "pymatching", not(all(windows, target_arch = "aarch64"))))]
+            DecoderType::BlackBoxPyMatching,
             #[cfg(feature = "tesseract")]
             DecoderType::BlackBoxTesseract,
         ];
@@ -489,6 +515,8 @@ mod tests {
             ("uf", "black-box-uf", DecoderType::BlackBoxUf),
             #[cfg(feature = "mwpf")]
             ("huf", "black-box-huf", DecoderType::BlackBoxHuf),
+            #[cfg(all(feature = "pymatching", not(all(windows, target_arch = "aarch64"))))]
+            ("pymatching", "black-box-pymatching", DecoderType::BlackBoxPyMatching),
             #[cfg(feature = "relay-bp")]
             ("relay-bp", "black-box-relay-bp", DecoderType::BlackBoxRelayBP),
             #[cfg(feature = "relay-bp")]

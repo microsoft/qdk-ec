@@ -333,8 +333,10 @@ class Runtime:
     """In-process deq runtime with a typed, async Python API.
 
     Args:
-        decoder: Decoder algorithm name (e.g. ``"naive"``, ``"relay-bp"``,
-            ``"tesseract"``, ``"mock"``). Legacy ``"black-box-*"`` names are
+        decoder: Decoder algorithm name (e.g. ``"naive"``, ``"mwpm"``,
+            ``"pymatching"``, ``"relay-bp"``, ``"tesseract"``, ``"mock"``).
+            Builds without a backend's Cargo feature reject its name; see
+            ``deq_runtime.HAS_PYMATCHING``. Legacy ``"black-box-*"`` names are
             also accepted.
             Defaults to the Rust CLI default.
         decoder_config: Decoder-specific configuration. May be a JSON string,

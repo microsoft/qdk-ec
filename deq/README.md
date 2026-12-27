@@ -102,7 +102,8 @@ deq server --decoder relay-bp --coordinator window \
 ## Decoder plugins
 
 deq ships several built-in decoders, including native graph MWPM
-(`--decoder mwpm`), native hypergraph MWPF (`--decoder mwpf`), graph union-find
+(`--decoder mwpm`), PyMatching's sparse-blossom MWPM (`--decoder pymatching`,
+not on Windows ARM64), native hypergraph MWPF (`--decoder mwpf`), graph union-find
 (`--decoder uf`), hypergraph union-find (`--decoder huf`), Relay-BP
 (`--decoder relay-bp`), and Tesseract (`--decoder tesseract`). The legacy
 `black-box-*` names remain accepted. deq can also load a decoder from a

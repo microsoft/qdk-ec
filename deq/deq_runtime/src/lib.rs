@@ -71,6 +71,10 @@ fn deq_runtime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "simulator")]
     m.add_function(wrap_pyfunction!(simulator::python_sampler::py_builtin_sampler, m)?)?;
     m.add("HAS_STIM", cfg!(feature = "stim"))?;
+    m.add(
+        "HAS_PYMATCHING",
+        cfg!(all(feature = "pymatching", not(all(windows, target_arch = "aarch64")))),
+    )?;
     Ok(())
 }
 
