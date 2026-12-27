@@ -442,6 +442,30 @@ mod tests {
     use super::*;
     use crate::controller::ParseByName;
 
+    #[cfg(feature = "cli")]
+    #[test]
+    fn config_help_lists_the_configs_of_the_available_decoders() {
+        let help = DecoderType::config_help();
+        for (section, available) in [
+            ("NaiveDecoderConfig:", true),
+            ("MwpmDecoderConfig:", cfg!(feature = "mwpm")),
+            ("UfDecoderConfig:", cfg!(feature = "mwpm")),
+            ("MwpfDecoderConfig:", cfg!(feature = "mwpf")),
+            ("HufDecoderConfig:", cfg!(feature = "mwpf")),
+            (
+                "PyMatchingDecoderConfig:",
+                cfg!(all(feature = "pymatching", not(all(windows, target_arch = "aarch64")))),
+            ),
+            ("RelayBPDecoderConfig:", cfg!(feature = "relay-bp")),
+            ("PythonDecoderConfig:", cfg!(feature = "python")),
+            ("TesseractDecoderConfig:", cfg!(feature = "tesseract")),
+            ("DynLibDecoderConfig:", cfg!(feature = "dylib")),
+            ("MockDecoderConfig:", true),
+        ] {
+            assert_eq!(help.lines().any(|line| line.starts_with(section)), available, "{section}");
+        }
+    }
+
     #[tokio::test]
     async fn every_backend_shares_capabilities_and_shared_decoding_on_an_executor() {
         let backends = [
