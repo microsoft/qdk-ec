@@ -32,6 +32,7 @@ enum Endpoints {
 struct MatchingEdge {
     endpoints: Endpoints,
     hyperedge: u64,
+    probability: f64,
     log_odds: f64,
 }
 
@@ -59,12 +60,14 @@ impl PreparedGraph {
                 let (left, right) = (vertex(0)?, vertex(1)?);
                 Endpoints::Pair(left.min(right), left.max(right))
             };
-            let log_odds = (-hyperedge.probability).ln_1p() - hyperedge.probability.ln();
+            let probability = hyperedge.probability;
+            let log_odds = (-probability).ln_1p() - probability.ln();
             let hyperedge = u64::try_from(index).map_err(|_| "hyperedge index does not fit in u64")?;
             if let Some(&position) = positions.get(&endpoints) {
                 let edge: &mut MatchingEdge = &mut edges[position];
                 if log_odds < edge.log_odds {
                     edge.hyperedge = hyperedge;
+                    edge.probability = probability;
                     edge.log_odds = log_odds;
                 }
             } else {
@@ -72,6 +75,7 @@ impl PreparedGraph {
                 edges.push(MatchingEdge {
                     endpoints,
                     hyperedge,
+                    probability,
                     log_odds,
                 });
             }
@@ -82,10 +86,11 @@ impl PreparedGraph {
     fn matching(&self) -> Result<RawMatchingHandle, String> {
         let mut matching = RawMatchingHandle::with_num_nodes(self.detectors);
         for (fault_id, edge) in self.edges.iter().enumerate() {
+            // Matching uses the weight; PyMatching reads the probability only to sample noise.
             let input = EdgeInput {
                 fault_ids: vec![u64::try_from(fault_id).map_err(|_| "edge count does not fit in u64")?],
                 weight: edge.log_odds,
-                error_probability: -1.0,
+                error_probability: edge.probability,
             };
             match edge.endpoints {
                 Endpoints::Boundary(node) => matching.add_boundary_edge(node, &input),
@@ -230,6 +235,11 @@ mod tests {
         assert_eq!(decode(&mut instance, 3, &[1, 2]).unwrap(), vec![4]);
         assert_eq!(decode(&mut instance, 3, &[0, 2]).unwrap(), vec![1, 5]);
         assert_eq!(decode(&mut instance, 3, &[]).unwrap(), Vec::<u64>::new());
+        // PyMatching keeps the probability of the more likely parallel edge.
+        let edge = instance.matching.edge_data(0, 1).unwrap();
+        assert_eq!(edge.fault_ids.len(), 1);
+        assert!((edge.error_probability - 0.1).abs() < 1e-12);
+        assert!((instance.matching.boundary_edge_data(2).unwrap().error_probability - 0.1).abs() < 1e-12);
     }
 
     /// An `size` × `size` grid whose rows end in boundaries, with varied probabilities.
