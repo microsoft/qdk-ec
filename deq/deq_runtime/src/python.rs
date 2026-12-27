@@ -88,7 +88,7 @@ impl PyRuntime {
         controller: Option<&str>,
         controller_config: Option<&str>,
     ) -> PyResult<Self> {
-        let configs = parse_configs(&[
+        let mut configs = parse_configs(&[
             ("--decoder", decoder),
             ("--decoder-config", decoder_config),
             ("--gap-decoder", gap_decoder),
@@ -98,6 +98,7 @@ impl PyRuntime {
             ("--controller", controller),
             ("--controller-config", controller_config),
         ])?;
+        configs.validate().map_err(PyValueError::new_err)?;
         let inner = py.detach(|| {
             let rt = pyo3_async_runtimes::tokio::get_runtime();
             rt.block_on(async move { configs.build_local().await })

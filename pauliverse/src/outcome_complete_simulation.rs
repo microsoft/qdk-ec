@@ -280,13 +280,13 @@ impl Default for OutcomeCompleteSimulation {
 }
 
 impl OutcomeCompleteSimulation {
-    #[deprecated(note = "use branch_bit_count")]
+    #[deprecated(since = "0.1.8", note = "use branch_bit_count")]
     #[must_use]
     pub fn random_outcome_count(&self) -> usize {
         self.branch_bit_count()
     }
 
-    #[deprecated(note = "use outcome_introduces_branch_bit")]
+    #[deprecated(since = "0.1.8", note = "use outcome_introduces_branch_bit")]
     #[must_use]
     pub fn random_outcome_indicator(&self) -> &[bool] {
         self.outcome_introduces_branch_bit()
@@ -577,22 +577,20 @@ impl Simulation for OutcomeCompleteSimulation {
 
     fn is_stabilizer(&self, observable: &SparsePauli) -> bool {
         let preimage = self.clifford.preimage(observable);
-        if preimage.x_bits().is_zero() {
-            let sign_parity_indicator = row_sum(&self.core.sign_matrix, preimage.z_bits().support());
-            sign_parity_indicator.is_zero() && preimage.xz_phase_exponent().value() == 0
-        } else {
-            false
+        if !preimage.x_bits().is_zero() {
+            return false;
         }
+        let sign_parity_indicator = row_sum(&self.core.sign_matrix, preimage.z_bits().support());
+        sign_parity_indicator.is_zero() && preimage.xz_phase_exponent().value() == 0
     }
 
     fn is_stabilizer_with_conditional_sign(&self, observable: &SparsePauli, outcomes: &[crate::OutcomeId]) -> bool {
         let preimage = self.clifford.preimage(observable);
-        if preimage.x_bits().is_zero() && preimage.xz_phase_exponent().is_even() {
-            self.core
+        preimage.x_bits().is_zero()
+            && preimage.xz_phase_exponent().is_even()
+            && self
+                .core
                 .is_stabilizer_with_conditional_sign_from_preimage(&preimage, outcomes)
-        } else {
-            false
-        }
     }
 
     fn measure(&mut self, observable: &SparsePauli) -> usize {

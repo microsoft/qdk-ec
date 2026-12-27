@@ -63,7 +63,13 @@ stages:
               rustflagsPortable: "-C target-feature=+aes"
             ${{ else }}:
               rustflagsPortable: "-C target-cpu=x86-64-v3"
-          timeoutInMinutes: 120
+          # Native Windows ARM64 agents build the workspace tests and the
+          # binar/paulimer/deqagram/qodec wheel matrix far slower than the other
+          # platforms, and exceeded 120 minutes once the workspace grew.
+          ${{ if and(eq(platform.os, 'windows'), eq(platform.arch, 'aarch64')) }}:
+            timeoutInMinutes: 180
+          ${{ else }}:
+            timeoutInMinutes: 120
           templateContext:
             outputs:
             - output: pipelineArtifact

@@ -44,6 +44,7 @@ sys.path.insert(0, str(HERE.parent / "jit-basics"))
 import deq.proto.deq_bin_pb2 as bin_pb
 import deq.proto.deq_jit_pb2 as jit_pb
 from deq.transpiler.program_timing import gadget_timing
+from deq.transpiler.jit_library_builder import WINDOWS_MAX_PROCESS_WORKERS
 from lattice_surgery import NOISE_MODELS, RandomLayers, compile_case
 
 TEMPLATE_LAYERS = 8
@@ -483,13 +484,16 @@ def write_program(
 
         prefix = b"".join(encode(position, 0, None) for position in range(template.prefix))
         append(_pack(header.SerializeToString() + prefix, compress))
-        with multiprocessing.get_context("fork").Pool(
-            jobs, initializer=_initialize, initargs=(str(template_directory), compress, static)
+        workers = min(jobs, len(tasks))
+        if sys.platform == "win32":
+            workers = min(workers, WINDOWS_MAX_PROCESS_WORKERS)
+        with multiprocessing.Pool(
+            workers, initializer=_initialize, initargs=(str(template_directory), compress, static)
         ) as pool:
             # Bound the encoded chunks held in memory when workers outpace the writer.
             pending: collections.deque = collections.deque()
             for task in tasks:
-                if len(pending) >= 2 * jobs:
+                if len(pending) >= 2 * workers:
                     append(pending.popleft().get())
                 pending.append(pool.apply_async(_encode_copies, (task,)))
             while pending:

@@ -62,12 +62,14 @@ match the declared READOUT stream in its existing order.
 
 When synthesis is unavailable or validation fails, a diagnostic naming the
 definition goes to stderr, and no block is emitted for it. Other selected
-definitions are still processed. No files or invalid Mako arguments likewise
-produce a diagnostic on stderr and no stdout output. Code-free scalar circuits
-can be reported without CODE definitions.
-Unmatched names emit nothing. Parsing errors still terminate the command.
+definitions are still processed. Code-free scalar circuits can be reported
+without CODE definitions.
+Unmatched names emit nothing. Input that cannot be loaded, such as no files,
+invalid Mako arguments, or parsing errors like duplicate definitions, produces
+a diagnostic on stderr, no stdout output, and exit status 1.
 Warnings and renderer diagnostics also go to stderr, keeping stdout copyable.
-This is not a nonzero-exit-status verification gate: check stderr for diagnostics.
+Per-definition diagnostics do not change the exit status, so this is not a
+verification gate: check stderr for diagnostics.
 
 ## Selection
 

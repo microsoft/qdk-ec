@@ -2323,3 +2323,35 @@ class TestReadoutAffineFlip:
             f"the affine bit handling in the sample-check helper is "
             f"missing or wrong"
         )
+
+
+def test_parallel_gadget_types_respect_process_worker_limits(monkeypatch) -> None:
+    import concurrent.futures
+    import sys
+    from deq.transpiler.loss.model_none import NoLossModel
+
+    worker_counts = []
+
+    class InlineExecutor:
+        def __init__(self, max_workers):
+            worker_counts.append(max_workers)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exception):
+            return None
+
+        def map(self, function, items):
+            return map(function, items)
+
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", InlineExecutor)
+    parsed = parse(
+        "CODE C [[1,1,1]] { LOGICAL X0 Z0 }\n"
+        + "".join(f"GADGET Prepare{index} {{ R 0 OUTPUT C 0 }}\n" for index in range(70))
+    )
+    sequential = build_jit_library(parsed, jobs=1, loss_model=NoLossModel())
+    for platform, jobs in [("win32", 64), ("linux", 64), ("linux", 100)]:
+        monkeypatch.setattr(sys, "platform", platform)
+        assert build_jit_library(parsed, jobs=jobs, loss_model=NoLossModel()) == sequential
+    assert worker_counts == [61, 64, 70]
