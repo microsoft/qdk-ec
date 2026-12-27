@@ -378,7 +378,10 @@ impl PyJitController {
                         .map_err(|e| PyValueError::new_err(format!("failed to decode Outcomes[{idx}]: {e}")))
                 })
                 .collect::<PyResult<_>>()?;
-            let readouts = controller.batch_decode(decoded).await.map_err(status_to_pyerr)?;
+            let readouts = controller
+                .batch_decode(decoded)
+                .await
+                .map_err(|err| status_to_pyerr(err.into()))?;
             Ok(readouts.iter().map(encode_message).collect::<Vec<_>>())
         })
     }

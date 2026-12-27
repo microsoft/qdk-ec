@@ -425,9 +425,11 @@ mod background_failures {
             let BatchExecuteError::Execution(execution_error) = batch_execute.await.unwrap_err() else {
                 panic!("expected execution error")
             };
+            let batch_decode_error = batch.await.unwrap_err();
+            assert!(batch_decode_error.succeeded.is_empty());
             vec![
                 single.await.unwrap_err(),
-                batch.await.unwrap_err(),
+                batch_decode_error.error,
                 execute.await.unwrap_err(),
                 execution_error,
                 loading.await.unwrap_err(),
