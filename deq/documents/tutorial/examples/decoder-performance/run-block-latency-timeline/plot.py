@@ -29,6 +29,19 @@ HERE = Path(__file__).resolve().parent
 STATISTICS = (("mean_us", "Mean", "#2468b4"), ("p99_us", "p99", "#e67e00"), ("p9999_us", "p99.99", "#c8323c"))
 
 
+DECODER_LABELS = {"mwpm": "MWPM", "pymatching": "PyMatching"}
+
+
+def decoder_label(case: Path) -> str:
+    """The decoder recorded in the case's server command."""
+    commands = case / "commands.json"
+    if not commands.exists():
+        return "MWPM"
+    server = json.loads(commands.read_text())["server"]
+    decoder = server[server.index("--decoder") + 1]
+    return DECODER_LABELS.get(decoder, decoder)
+
+
 def case_name(width: int, probability: float) -> str:
     return f"w{width}-p{probability:.0e}"
 
@@ -94,7 +107,7 @@ def draw(case: Path, output: Path) -> Path:
     executed.set_xlabel(f"Logical {operation} executed (millions)")
     circuit = " random circuit," if program.get("circuit") == "random" else ""
     title = (
-        f"Block MWPM,{circuit} W={program['width']}, p={program['probability']:.0e} "
+        f"Block {decoder_label(case)},{circuit} W={program['width']}, p={program['probability']:.0e} "
         f"(d={program['distance']}, {operations / 1e6:,.4g} M {operation} in {program['layers']:,} layers, "
         f"{program['block_ns'] / 1e6:g} ms blocks)"
     )

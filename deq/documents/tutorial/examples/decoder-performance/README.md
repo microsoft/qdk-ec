@@ -317,7 +317,7 @@ diagnostic runs short and compare them with an uninstrumented run.
 | `evaluate_ler.py` | Logical-error-rate sweep and figure |
 | `generate_large_jit.py` | Long ladder programs, as JIT or compact static libraries |
 | `generate_circuits.py`, `draw_circuits.py` | Workload circuits and the chapter's diagrams |
-| `run-block-latency-timeline/run.py`, `plot.py` | Latency and server memory over time in real-time GigaQuop shots (W=32 and 128, MWPM, block coordinator) |
+| `run-block-latency-timeline/run.py`, `plot.py` | Latency and server memory over time in real-time GigaQuop shots (W=32 and 128, PyMatching, block coordinator) |
 | `run-block-100us/run.py`, `plot.py` | The block-coordinator sweep with 100 µs rounds and 10,000-layer shots, showing where each configuration stops keeping up |
 | `run-random-block-latency-timeline/run.py` | The timeline on a seeded random circuit of MZZ/MXX merges, resets, and idles (W=256, p=1e-5, 1,000,007 one-block layers), to measure the server's memory |
 
