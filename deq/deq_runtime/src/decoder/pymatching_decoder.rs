@@ -355,6 +355,8 @@ mod tests {
         let config = json!({});
         let mut instance = PyMatchingDecoderInstance::new(&graph, &config);
         assert!(matches!(decode(&mut instance, 2, &[0]), Err(DecodeError::Backend(_))));
+        assert!(matches!(decode(&mut instance, 3, &[2]), Err(DecodeError::InvalidInput(_))));
+        assert_eq!(decode(&mut instance, 2, &[0, 1]).unwrap(), vec![0]);
         let likely = DecodingHypergraph {
             vertex_num: 1,
             hyperedges: vec![hyperedge(&[0], 0.6)],
