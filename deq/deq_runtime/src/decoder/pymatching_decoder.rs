@@ -11,7 +11,7 @@ use crate::misc::bit_vector::to_sparse_indices;
 use hashbrown::HashMap;
 use pymatching_cxx::{EdgeInput, RawMatchingHandle};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 #[cfg(feature = "cli")]
 use structdoc::StructDoc;
 
@@ -102,31 +102,30 @@ impl PreparedGraph {
     }
 }
 
-pub struct PyMatchingDecoderInstance {
-    matching: RawMatchingHandle,
-    hyperedges: Arc<HashMap<Endpoints, u64>>,
-    syndrome: Vec<u8>,
-}
+/// A native matcher that may move between threads.
+struct Matcher(RawMatchingHandle);
 
 // SAFETY: the C++ matcher keeps no thread-affine state (no thread-locals or
-// thread identities), and an instance is only reached through `&mut self` by
-// the one worker that owns it, so moving it to another thread is sound.
-unsafe impl Send for PyMatchingDecoderInstance {}
+// thread identities), and it is only reached through `&mut` by one owner at a
+// time (an instance's worker, or the factory's mutex), so moving it is sound.
+unsafe impl Send for Matcher {}
 
-impl PyMatchingDecoderInstance {
-    fn from_prepared(prepared: &PreparedGraph, hyperedges: &Arc<HashMap<Endpoints, u64>>) -> Self {
-        let matching = prepared.matching().expect("prepared PyMatching graph must build");
-        let syndrome = vec![0; prepared.detectors];
+impl Matcher {
+    /// The matcher of `prepared`, ready to decode.
+    fn new(prepared: &PreparedGraph) -> Result<Self, String> {
+        let matching = prepared.matching()?;
         // PyMatching builds its matcher on the first decode; build it here instead, off the decoding path.
         matching
-            .decode_to_edges_array(&syndrome, false)
-            .expect("an empty syndrome must decode");
-        Self {
-            matching,
-            hyperedges: Arc::clone(hyperedges),
-            syndrome,
-        }
+            .decode_to_edges_array(&vec![0; prepared.detectors], false)
+            .map_err(|error| error.what().to_string())?;
+        Ok(Self(matching))
     }
+}
+
+pub struct PyMatchingDecoderInstance {
+    matching: Matcher,
+    hyperedges: Arc<HashMap<Endpoints, u64>>,
+    syndrome: Vec<u8>,
 }
 
 impl DecoderInstance for PyMatchingDecoderInstance {
@@ -151,7 +150,7 @@ impl DecoderInstance for PyMatchingDecoderInstance {
     fn prepare(hypergraph: &DecodingHypergraph, config: &serde_json::Value) -> Result<DecoderFactory<Self>, String> {
         serde_json::from_value::<PyMatchingDecoderConfig>(config.clone()).map_err(|error| error.to_string())?;
         let prepared = PreparedGraph::new(hypergraph)?;
-        prepared.matching()?;
+        let first = Mutex::new(Some(Matcher::new(&prepared)?));
         let hyperedges = Arc::new(
             prepared
                 .edges
@@ -159,7 +158,15 @@ impl DecoderInstance for PyMatchingDecoderInstance {
                 .map(|edge| (edge.endpoints, edge.hyperedge))
                 .collect::<HashMap<_, _>>(),
         );
-        Ok(Arc::new(move |_, _| Self::from_prepared(&prepared, &hyperedges)))
+        Ok(Arc::new(move |_, _| {
+            let first = first.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let matching = first.unwrap_or_else(|| Matcher::new(&prepared).expect("prepared PyMatching graph must build"));
+            Self {
+                matching,
+                hyperedges: Arc::clone(&hyperedges),
+                syndrome: vec![0; prepared.detectors],
+            }
+        }))
     }
 
     fn decode(&mut self, request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
@@ -179,7 +186,7 @@ impl DecoderInstance for PyMatchingDecoderInstance {
         for &vertex in &defects {
             self.syndrome[vertex] = 1;
         }
-        let matched = self.matching.decode_to_edges_array(&self.syndrome, false);
+        let matched = self.matching.0.decode_to_edges_array(&self.syndrome, false);
         for &vertex in &defects {
             self.syndrome[vertex] = 0;
         }
@@ -261,8 +268,11 @@ mod tests {
         assert_eq!(decode(&mut instance, 3, &[0, 2]).unwrap(), vec![1, 5]);
         assert_eq!(decode(&mut instance, 3, &[]).unwrap(), Vec::<u64>::new());
         // PyMatching keeps the probability of the more likely parallel edge.
-        assert!((instance.matching.edge_data(0, 1).unwrap().error_probability - 0.1).abs() < 1e-12);
-        assert!((instance.matching.boundary_edge_data(2).unwrap().error_probability - 0.1).abs() < 1e-12);
+        assert!((instance.matching.0.edge_data(0, 1).unwrap().error_probability - 0.1).abs() < 1e-12);
+        assert!((instance.matching.0.boundary_edge_data(2).unwrap().error_probability - 0.1).abs() < 1e-12);
+        let mut second = factory(&graph, &config);
+        assert_eq!(decode(&mut second, 3, &[0, 1]).unwrap(), vec![2]);
+        assert_eq!(decode(&mut instance, 3, &[1, 2]).unwrap(), vec![4]);
     }
 
     /// An `size` × `size` grid whose rows end in boundaries, with varied probabilities.
@@ -350,6 +360,11 @@ mod tests {
             hyperedges: vec![hyperedge(&[0], 0.6)],
         };
         assert!(PyMatchingDecoderInstance::validate_hypergraph(&likely, &config).is_err());
+        let even = DecodingHypergraph {
+            vertex_num: 1,
+            hyperedges: vec![hyperedge(&[0], 0.5)],
+        };
+        assert!(PyMatchingDecoderInstance::validate_hypergraph(&even, &config).is_ok());
         assert!(PyMatchingDecoderInstance::validate_hypergraph(&graph, &json!({"unknown": 1})).is_err());
     }
 }
