@@ -13,7 +13,7 @@ From the repository root:
 ```bash
 export RUSTFLAGS="-C target-cpu=native"
 (cd deq/deqagram/bindings/python && python -m maturin develop --release)
-(cd deq/deq_runtime && python -m maturin develop --release --features python_wheel,stim)
+(cd deq/deq_runtime && python -m maturin develop --release --features python_wheel,stim,pymatching)
 python -m pip install -e './deq[benchmark,grpc]'
 python deq/deq/proto/compile.py
 ```
@@ -33,10 +33,11 @@ confined to CPU 47 as described in
 ```bash
 python deq/documents/tutorial/examples/decoder-performance/run.py \
     --threads 24 --memory-gib 48 --max-width 1024 \
-    --series mwpf mwpm persistent persistent_mwpf \
+    --series mwpf mwpm persistent persistent_mwpf pymatching persistent_pymatching \
     --results target/decoder-performance/window/results.json
 python deq/documents/tutorial/examples/decoder-performance/run.py \
-    --threads 24 --memory-gib 48 --max-width 1024 --series block block_mwpf \
+    --threads 24 --memory-gib 48 --max-width 1024 \
+    --series block block_mwpf block_pymatching \
     --tuning @deq/documents/tutorial/examples/decoder-performance/tuning-xeon-6973p.json \
     --results target/decoder-performance/block/results.json
 python deq/documents/tutorial/examples/decoder-performance/plot.py \
@@ -45,9 +46,13 @@ python deq/documents/tutorial/examples/decoder-performance/plot.py \
     --output deq/documents/tutorial/examples/decoder-performance/performance.png
 ```
 
-Each decoder configuration (`--series`: `mwpf`, `mwpm`, `persistent`,
-`persistent_mwpf`, `block`, `block_mwpf`) runs `deq simulate ler --strict-timing`
-on ladders of width 1, 2, 4, ... with distance 7, `p=0.001`, and 50 layers.
+Each decoder configuration (`--series`: `mwpf`, `mwpm`, `pymatching`,
+`persistent`, `persistent_mwpf`, `persistent_pymatching`, `block`,
+`block_mwpf`, `block_pymatching`) runs `deq simulate ler --strict-timing` on
+ladders of width 1, 2, 4, ... with distance 7, `p=0.001`, and 50 layers. The
+PyMatching series need a runtime built with the `pymatching` feature
+(`deq_runtime.HAS_PYMATCHING`, not on Windows ARM64), so they run only when
+selected.
 The ladder applies no classical feedforward: its CNOTs' corrections are Paulis,
 which a client can apply to the readouts in post-processing, and each layer
 calls its merges with even controls before odd ones, so no readout waits for
@@ -312,7 +317,7 @@ diagnostic runs short and compare them with an uninstrumented run.
 | `evaluate_ler.py` | Logical-error-rate sweep and figure |
 | `generate_large_jit.py` | Long ladder programs, as JIT or compact static libraries |
 | `generate_circuits.py`, `draw_circuits.py` | Workload circuits and the chapter's diagrams |
-| `run-block-latency-timeline/run.py`, `plot.py` | Latency and server memory over time in real-time GigaQuop shots (W=32 and 128, MWPM, block coordinator) |
+| `run-block-latency-timeline/run.py`, `plot.py` | Latency and server memory over time in real-time GigaQuop shots (W=32 and 128, PyMatching, block coordinator) |
 | `run-block-100us/run.py`, `plot.py` | The block-coordinator sweep with 100 µs rounds and 10,000-layer shots, showing where each configuration stops keeping up |
 | `run-random-block-latency-timeline/run.py` | The timeline on a seeded random circuit of MZZ/MXX merges, resets, and idles (W=256, p=1e-5, 1,000,007 one-block layers), to measure the server's memory |
 

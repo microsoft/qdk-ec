@@ -566,6 +566,8 @@ mod tests {
             "uf",
             #[cfg(feature = "mwpf")]
             "huf",
+            #[cfg(all(feature = "pymatching", not(all(windows, target_arch = "aarch64"))))]
+            "pymatching",
             #[cfg(feature = "relay-bp")]
             "relay-bp",
             #[cfg(feature = "relay-bp")]
@@ -633,6 +635,8 @@ mod tests {
             ("uf", "black-box-uf", decoder::DecoderType::BlackBoxUf),
             #[cfg(feature = "mwpf")]
             ("huf", "black-box-huf", decoder::DecoderType::BlackBoxHuf),
+            #[cfg(all(feature = "pymatching", not(all(windows, target_arch = "aarch64"))))]
+            ("pymatching", "black-box-pymatching", decoder::DecoderType::BlackBoxPyMatching),
             #[cfg(feature = "relay-bp")]
             ("relay-bp", "black-box-relay-bp", decoder::DecoderType::BlackBoxRelayBP),
             #[cfg(feature = "relay-bp")]

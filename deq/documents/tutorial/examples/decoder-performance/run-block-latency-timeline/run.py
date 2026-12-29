@@ -12,25 +12,28 @@ For each case (width W, physical error rate p), this script
    another, and each layer's merges are emitted with even controls first, so
    no decoding window waits for a chain along the ladder (see ``../README.md``,
    "Real-time decoding with the block coordinator");
-2. decodes one shot in real time with MWPM on the block coordinator, streaming
+2. decodes one shot in real time with PyMatching (``--decoder``; MWPM is the
+   other choice) on the block coordinator, streaming
    the compact static program from disk and fast-DEM samples through a FIFO,
    so that no sample file is stored. The samples have a fixed gauge
    (``--fixed-gauge``), whose trivial Pauli frame keeps the asserted final
    values physical without feedforward;
 3. records the ``from_latest_input`` latency of every 1/100 of the program's
-   readouts (1/1000 for W=128 at p=1e-4, which stops early) as one
-   log-histogram JSON line, and the server's resident and peak memory every
+   readouts (1/1000 for W=128 at p=1e-4, which MWPM cannot keep up with) as
+   one log-histogram JSON line, and the server's resident and peak memory every
    10 s;
 4. deletes the large program files and draws the case's figure with ``plot.py``.
 
 A case that does not keep up falls further behind as the shot goes on, and
 the measurements waiting to be decoded take ever more memory. Such a shot is
 stopped once the server's memory exceeds 85% of the host's (or when the server
-stops on its own), and the figure shows it up to that point. For W=128 at
-p=1e-4, which falls behind, the replay keeps the completion times of 2^28
-recent gadgets (2 GiB), so that its window does not end the shot first; at the
-default 2^20 (8 MB), used by the other cases, a shot falling behind by a third
-of real time stopped after about 8 s.
+stops on its own), and the figure shows it up to that point. W=128 at p=1e-4
+keeps up with PyMatching (a 302 us mean) but not with MWPM, whose shots
+reached about 130 GB and were stopped after about 42 minutes. For that case the
+replay keeps the completion times of 2^28 recent gadgets (2 GiB), so that its
+window does not end a shot falling behind first; at the default 2^20 (8 MB),
+used by the other cases, a shot falling behind by a third of real time stopped
+after about 8 s.
 
 The server process also runs the replay, which keeps no per-readout state: it
 stores each completed chunk of decoded readouts in an unlinked temporary file
@@ -113,7 +116,7 @@ CASES = ((32, 1e-5), (128, 1e-5), (32, 1e-4), (128, 1e-4))
 # One billion CNOTs at W=128, whose layers hold 127 CNOTs each.
 LAYERS = 7_874_016
 BINS = 100
-# A case that falls behind is stopped early, so it gets finer bins.
+# With MWPM, this case falls behind and is stopped early, so it gets finer bins.
 CASE_BINS = {(128, 1e-4): 1000}
 BLOCK_SECONDS = 0.0007
 # Recent gadgets whose completion times the replay keeps: how far a shot can
@@ -124,6 +127,7 @@ MEMORY_FRACTION = 0.85
 POLL_SECONDS = 10
 REGISTRATION_LEAD_SECONDS = 2 * BLOCK_SECONDS
 SAMPLE_SEED = 1
+DECODER = "pymatching"
 # The compressed JIT and static libraries take about 30 and 83 B per CNOT; keep a margin.
 BYTES_PER_CNOT = 200
 COORDINATOR_CPUS = "0-7"
@@ -265,7 +269,14 @@ def stop(processes: list[subprocess.Popen]) -> None:
                 process.wait()
 
 
-def measure(case: Path, program: dict, bins: int, window: int, coordinator: dict | None = None) -> None:
+def measure(
+    case: Path,
+    program: dict,
+    bins: int,
+    window: int,
+    coordinator: dict | None = None,
+    decoder: str = DECODER,
+) -> None:
     """Decode one shot in real time; ``coordinator`` adds block-coordinator settings."""
     directory = case / "program"
     fifo = case / "samples.fifo"
@@ -287,7 +298,7 @@ def measure(case: Path, program: dict, bins: int, window: int, coordinator: dict
     server = [
         sys.executable, "-m", "deq.runtime", "server",
         "--addr", "[::1]:0",
-        "--decoder", "mwpm",
+        "--decoder", decoder,
         "--decoder-config", json.dumps(
             {"pools": [{"name": "node-1", "cpus": POOL_CPUS, "max_initializations": 2, "idle_spin_us": 1_000_000}]}
         ),
@@ -381,7 +392,7 @@ def measure(case: Path, program: dict, bins: int, window: int, coordinator: dict
     (case / "summary.json.partial").replace(case / "summary.json")
 
 
-def run_case(directory: Path, width: int, probability: float, layers: int, keep_files: bool) -> None:
+def run_case(directory: Path, width: int, probability: float, layers: int, keep_files: bool, decoder: str) -> None:
     case = directory / plot.case_name(width, probability)
     if (case / "summary.json").exists() or (case / "stopped.json").exists():
         log(f"{case.name} is finished; skipping")
@@ -397,6 +408,7 @@ def run_case(directory: Path, width: int, probability: float, layers: int, keep_
             program,
             CASE_BINS.get((width, probability), BINS),
             CASE_SCHEDULE_WINDOW.get((width, probability), SCHEDULE_WINDOW),
+            decoder=decoder,
         )
     finally:
         if not keep_files:
@@ -404,6 +416,13 @@ def run_case(directory: Path, width: int, probability: float, layers: int, keep_
             log(f"Removed the large program files of {case.name}")
     figure = plot.draw(case, directory / f"{case.name}.png")
     log(f"{case.name} finished; figure {figure}")
+
+
+def check_decoder(parser: argparse.ArgumentParser, decoder: str) -> None:
+    import deq_runtime
+
+    if decoder == "pymatching" and not deq_runtime.HAS_PYMATCHING:
+        parser.error("this deq_runtime build has no PyMatching; rebuild it with the pymatching feature")
 
 
 def parse_case(text: str) -> tuple[int, float]:
@@ -420,11 +439,17 @@ def main() -> None:
     parser.add_argument("--layers", type=int, default=LAYERS, help=f"ladder layers per shot (default: {LAYERS})")
     parser.add_argument("--directory", type=Path, default=HERE, help="where cases and figures are written")
     parser.add_argument("--keep-files", action="store_true", help="keep the generated programs after decoding")
+    parser.add_argument(
+        "--decoder", choices=sorted(plot.DECODER_LABELS), default=DECODER, help=f"(default: {DECODER})"
+    )
     arguments = parser.parse_args()
     if not JEMALLOC.exists():
         parser.error(f"{JEMALLOC} is missing; install it with: apt install libjemalloc2")
+    check_decoder(parser, arguments.decoder)
     for width, probability in arguments.cases:
-        run_case(arguments.directory.resolve(), width, probability, arguments.layers, arguments.keep_files)
+        run_case(
+            arguments.directory.resolve(), width, probability, arguments.layers, arguments.keep_files, arguments.decoder
+        )
 
 
 if __name__ == "__main__":

@@ -26,6 +26,9 @@ SERIES_KEYS = (
     "persistent_mwpf",
     "block",
     "block_mwpf",
+    "pymatching",
+    "persistent_pymatching",
+    "block_pymatching",
 )
 # Results without a recorded series selection predate the block configurations.
 LEGACY_SERIES = SERIES_KEYS[:4]

@@ -1,10 +1,10 @@
 """Block-coordinator latency against width with 100 us syndrome-extraction rounds.
 
-The block-coordinator sweep of ``../run-block-coordinator/run.py`` (MWPM and
-MWPF c=10, widths 2, 4, ... 1024) on the circuit of
-``../run-block-latency-timeline/run.py``: the GigaQuop ladder (d=7, pairwise
-3aux extraction, measurement flips as the only noise) with 100 us rounds, so
-0.7 ms blocks, and no classical feedforward. The W=128 points therefore decode
+The block-coordinator sweep of ``../run-block-coordinator/run.py``, with
+PyMatching in place of MWPM next to MWPF c=10 (widths 2, 4, ... 1024), on the
+circuit of ``../run-block-latency-timeline/run.py``: the GigaQuop ladder (d=7,
+pairwise 3aux extraction, measurement flips as the only noise) with 100 us
+rounds, so 0.7 ms blocks, and no classical feedforward. The W=128 points therefore decode
 the same circuit as the timeline's one-billion-CNOT shots, only 78.7 times
 shorter: 100,000 ladder layers (200,002 blocks, 140 s) per shot. A
 configuration that cannot keep up falls ever further behind within a shot, so
@@ -93,7 +93,7 @@ figure = load("block_100us_plot", HERE / "plot.py")
 
 PROBABILITIES = (1e-3, 1e-4, 1e-5)
 SERIES = {
-    "block": {"label": "Block MWPM", "decoder": "mwpm", "config": {}},
+    "block_pymatching": {"label": "Block PyMatching", "decoder": "pymatching", "config": {}},
     "block_mwpf": {"label": "Block MWPF c=10", "decoder": "mwpf", "config": {"cluster_node_limit": 10}},
 }
 LAYERS = 100_000

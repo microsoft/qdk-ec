@@ -60,7 +60,7 @@ def draw(documents: dict[float, dict], output: Path) -> Path:
         offset = (index - (len(curves) - 1) / 2) * spacing
         color = COLORS.get(probability, "black")
         marker = style.MARKERS[series["key"]]
-        line = "-" if series["key"] == "block" else "--"
+        line = "--" if series["key"] == "block_mwpf" else "-"
         positions, means = [], []
         for point in points:
             group = point["populations"]["intermediate"]

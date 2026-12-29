@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-27
+
+### Added
+- `pymatching` decoder: PyMatching's sparse-blossom minimum-weight perfect
+  matching on the same graph as `mwpm` (degree-one and degree-two errors; other
+  hyperedges are dropped), built from vendored source by the `pymatching`
+  Cargo feature. The feature is a no-op on Windows ARM64, where Stim's C++ does
+  not build; `deq_runtime.HAS_PYMATCHING` reports whether a build includes it.
+
 ## [0.9.1] - 2026-12-24
 
 ### Changed

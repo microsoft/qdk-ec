@@ -22,6 +22,12 @@ and jit-static simulators are unavailable; QDK sampling still works. Windows
 ARM64 wheels are built without Stim.
 """
 
+HAS_PYMATCHING: bool
+"""Whether this build includes the ``"pymatching"`` decoder (the ``pymatching``
+Cargo feature, PyMatching's sparse-blossom matching). Windows ARM64 builds
+never include it.
+"""
+
 
 def static_jit_compile(jit_library: bytes) -> bytes:
     """Compile a serialized JitLibrary with independently materialized types."""
