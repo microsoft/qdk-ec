@@ -4,7 +4,6 @@ from copy import copy, deepcopy
 from typing import Any
 
 from ._collections import _View, _plain
-from .gadgets import OperandEncoding
 
 _FIELDS = {
     "Qodec": ("layers", "name", "description", "schema_version", "metadata"),
@@ -54,12 +53,10 @@ _CHILDREN = {
 }
 
 
-def _deepcopy(owner: Any, memo: dict[int, Any]) -> Any:
+def _deepcopy(cls: type, owner: Any, memo: dict[int, Any]) -> Any:
     if id(owner) in memo:
         return memo[id(owner)]
-    if isinstance(owner, OperandEncoding):
-        return deepcopy(owner._code, memo)
-    children = _CHILDREN[type(owner).__name__]
+    children = _CHILDREN[cls.__name__]
     result = copy(owner)
     memo[id(owner)] = result
     for field in children:
@@ -68,10 +65,8 @@ def _deepcopy(owner: Any, memo: dict[int, Any]) -> Any:
     return result
 
 
-def _replace(owner: Any, changes: dict[str, Any]) -> Any:
-    if isinstance(owner, OperandEncoding):
-        return _replace(owner._code, changes)
-    name = type(owner).__name__
+def _replace(cls: type, owner: Any, changes: dict[str, Any]) -> Any:
+    name = cls.__name__
     fields = _FIELDS[name]
     unknown = changes.keys() - set(fields)
     if unknown:
@@ -84,7 +79,7 @@ def _replace(owner: Any, changes: dict[str, Any]) -> Any:
         values = {
             field: _plain(getattr(owner, field)) for field in fields if field not in changes
         } | changes
-    result = type(owner)(**values)
+    result = cls(**values)
     if name == "Qodec":
         owner._copy_history_to(result)
     return result

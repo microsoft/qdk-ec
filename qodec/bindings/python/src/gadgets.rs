@@ -763,7 +763,6 @@ impl PyFlag {
 #[pyclass(name = "OperandEncoding", module = "qodec.gadgets", extends = PyCode)]
 pub struct PyOperandEncoding {
     gadget: Py<PyGadget>,
-    #[pyo3(get, name = "_code")]
     code: Py<PyCode>,
     is_input: bool,
     index: usize,
@@ -781,6 +780,10 @@ pub(crate) fn unwrap_operand_codes<'a>(py: Python<'_>, codes: impl IntoIterator<
 
 #[pymethods]
 impl PyOperandEncoding {
+    fn __deepcopy__<'py>(&self, py: Python<'py>, memo: &Bound<'py, PyDict>) -> PyResult<Bound<'py, PyAny>> {
+        py.import("copy")?.call_method1("deepcopy", (&self.code, memo))
+    }
+
     fn __repr__(&self, py: Python<'_>) -> String {
         format!("OperandEncoding({:?})", self.code.borrow(py).to_arc().name)
     }

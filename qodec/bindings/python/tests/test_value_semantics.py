@@ -320,6 +320,23 @@ def test_operand_codes_are_shared_and_read_only_on_gadget() -> None:
         setattr(first_gadget, "inputs", ())
 
 
+def test_code_subclasses_inherit_standalone_code_copy_and_replacement() -> None:
+    class MyCode(Code):
+        pass
+
+    code = MyCode("one", [], ["X_0"], ["Z_0"])
+    protocol = qodec.Qodec([qodec.Layer(_isa(), codes={"q": code})])
+    cloned, detached = deepcopy((protocol, code))
+    assert cloned.layers[0].codes["q"] is detached
+    assert type(detached) is type(copy(code)) is Code
+    detached.x[0] = "X_1"
+    assert code.x == ["X_0"]
+
+    renamed = code.__replace__(name="other")
+    assert type(renamed) is Code
+    assert renamed == Code("other", [], ["X_0"], ["Z_0"])
+
+
 def test_copying_an_operand_separately_copies_its_code() -> None:
     code, gadget, _, _, _ = _container_equality_case("Gadget")
     operand = gadget.inputs[0]
@@ -567,7 +584,7 @@ def test_every_native_copy_type_declares_its_children() -> None:
     native = importlib.import_module("qodec._native")
     copy_types = {
         value.__name__ for value in vars(native).values()
-        if isinstance(value, type) and "__deepcopy__" in vars(value)
+        if isinstance(value, type) and "__copy__" in vars(value)
     }
     assert set(_copying._CHILDREN) == copy_types
 

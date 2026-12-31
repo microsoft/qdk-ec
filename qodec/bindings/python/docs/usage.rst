@@ -681,6 +681,10 @@ inside the new graph, including across objects copied together. Both preserve
 drafts and loaded layout history without parsing source or accessing files.
 They do not copy external files or change save destinations.
 
+Subclasses of ``Code`` inherit copy and replacement methods that return a
+standalone ``Code``, without subclass-specific fields. Deep-copying an operand
+encoding and its code together gives two references to the same new code.
+
 .. doctest::
 
    >>> from copy import copy, deepcopy

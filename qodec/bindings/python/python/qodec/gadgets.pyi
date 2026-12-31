@@ -42,8 +42,9 @@ class OperandEncoding(_Code):
     or replacing an individual encoding returns a standalone :class:`qodec.Code`.
     """
 
-    @property
-    def _code(self) -> _Code: ...
+    def __deepcopy__(self, memo: dict[int, Any]) -> _Code:
+        """Reuse the copy of the shared code when both are copied together."""
+        ...
 
     @property
     def support(self) -> tuple[Wire, ...]:

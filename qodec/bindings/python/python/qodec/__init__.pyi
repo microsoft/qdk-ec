@@ -766,6 +766,9 @@ class Code:
     Operator getters expose ``MutableSequence[str]``: their entries define Paulis,
     not model addresses. Typed item edits use strings; whole-property assignment
     also accepts :class:`qodec.codes.PauliExpression` values.
+
+    The inherited copy and replacement methods return a standalone ``Code``
+    with only the code fields, even when called on a subclass.
     """
 
     def __copy__(self) -> "Code": ...
