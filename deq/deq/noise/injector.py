@@ -75,30 +75,42 @@ class NoiseEmitter(ABC):
         return False
 
 
-# Strings, tags and comments are matched as a whole so that a brace inside them
-# is not taken for a block brace. Parentheses are tracked for the same reason:
-# decorator arguments may hold a dictionary.
-_BLOCK_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|\[[^\]]*\]|#.*|\bREPEAT\b|[(){}]')
+# Strings, tags and comments are matched as a whole, so that nothing inside them
+# is read as a brace or as the start of a statement.
+_STRING = r'"(?:\\.|[^"\\])*"'
+_TAG = r"\[[^\]]*\]"
+_TOKEN_RE = re.compile(rf"{_STRING}|{_TAG}|#.*|(?<![\w.])@?[A-Za-z]\w*|[(){{}}]")
+# Words that do not start a statement: targets such as ``X0``, ``M3`` or ``LZ0``,
+# and the words that only appear inside a statement.
+_INNER_WORD_RE = re.compile(
+    r"(?:[MLXYZCR]|SE|CE|L[XYZ]|IN|OUT)\d+|IN|OUT|FLIP|FROM|AUTO|rec|sweep"
+)
+# The word after one of these is a name, even if it reads like a statement.
+_NAMING_KEYWORDS = frozenset(
+    {"GADGET", "CODE", "COMPOSE", "PROGRAM", "INPUT", "OUTPUT"}
+)
 
 
-def _split_block_line(line: str, newline: str) -> list[str]:
-    """Split *line* so that no instruction shares a line with a block brace.
+def _split_statements(line: str, newline: str, parens: int) -> tuple[list[str], int]:
+    """Split *line* so that every statement and block brace has its own line.
 
-    Returns ``[line]`` when there is nothing to separate.  *newline* is used
-    between the parts if *line* itself has no line ending.
+    Returns ``[line]`` when there is nothing to separate, and the number of
+    parentheses left open, which is passed back in as *parens* for the next
+    line.  *newline* is used between the parts if *line* itself has no line
+    ending.
     """
     body = line.rstrip("\r\n")
     ending = line[len(body) :]
     indent = body[: len(body) - len(body.lstrip())]
-    # Mako templates are not supported, so their ``${...}`` lines stay as they are.
-    if "${" in strip_comment(line):
-        return [line]
+    # Mako templates are not supported, so their lines stay as they are.
+    if "${" in strip_comment(line) or body.lstrip().startswith(("%", "<%")):
+        return [line], parens
 
     pieces: list[str] = []
     comment = ""
     start = 0
-    parens = 0
-    for match in _BLOCK_TOKEN_RE.finditer(body):
+    previous = ""
+    for match in _TOKEN_RE.finditer(body):
         token = match.group()
         if token == "(":
             parens += 1
@@ -107,7 +119,7 @@ def _split_block_line(line: str, newline: str) -> list[str]:
         elif token.startswith("#"):
             comment = "  " + token
             body = body[: match.start()]
-        elif parens > 0:
+        elif parens > 0 or token.startswith(('"', "[")):
             continue
         elif token == "{":
             pieces.append(body[start : match.end()])
@@ -115,12 +127,14 @@ def _split_block_line(line: str, newline: str) -> list[str]:
         elif token == "}":
             pieces += [body[start : match.start()], token]
             start = match.end()
-        elif token == "REPEAT":
-            pieces.append(body[start : match.start()])
-            start = match.start()
+        else:
+            if previous not in _NAMING_KEYWORDS and not _INNER_WORD_RE.fullmatch(token):
+                pieces.append(body[start : match.start()])
+                start = match.start()
+            previous = token
     pieces = [piece.strip() for piece in [*pieces, body[start:]] if piece.strip()]
     if len(pieces) < 2:
-        return [line]
+        return [line], parens
 
     segments: list[str] = []
     depth = 0
@@ -132,22 +146,23 @@ def _split_block_line(line: str, newline: str) -> list[str]:
         if piece.endswith("{"):
             depth += 1
     segments[-1] = segments[-1].rstrip("\r\n") + comment + ending
-    return segments
+    return segments, parens
 
 
 def inject_noise(text: str, emitter: NoiseEmitter) -> str:
     """Walk a ``.deq`` source and insert noise via *emitter* callbacks.
 
-    An instruction that shares a line with a block brace is moved to its own
-    line to get its noise. A line that gets no noise is kept as written.
+    Statements and block braces that share a line are moved to their own lines
+    to get their noise. A line that gets no noise is kept as written.
     """
     result: list[str] = []
     block_stack: list[bool] = []
     pending_kind: list[str] = []
     newline = "\r\n" if "\r\n" in text else "\n"
+    parens = 0
 
     for line in text.splitlines(keepends=True):
-        segments = _split_block_line(line, newline)
+        segments, parens = _split_statements(line, newline, parens)
         noisy = _inject_segments(segments, emitter, block_stack, pending_kind)
         result.extend([line] if noisy == segments else noisy)
 
@@ -168,7 +183,8 @@ def _inject_segments(
     result: list[str] = []
 
     for line in lines:
-        opens, closes = count_braces(line)
+        # Strings go first: a tag pattern would stop at a "]" inside one.
+        opens, closes = count_braces(re.sub(_TAG, "", re.sub(_STRING, "", line)))
         block_kind_match = BLOCK_OPEN_RE.match(strip_comment(line))
         if block_kind_match and not block_stack:
             pending_kind[:] = [block_kind_match.group("kind")]
