@@ -116,6 +116,7 @@ fn native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyObserve>()?;
     module.add_class::<PyRotate>()?;
     module.add_class::<PyCode>()?;
+    module.add_class::<gadgets::PyOperandEncoding>()?;
     module.add_class::<PyGadget>()?;
     module.add_class::<PyCircuit>()?;
     module.add_class::<PyOutcome>()?;

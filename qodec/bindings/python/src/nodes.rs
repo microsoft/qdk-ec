@@ -334,7 +334,7 @@ impl Query<'_> {
             return self.native_object(object, Value::Instruction(&value.inner), start);
         }
         if let Ok(value) = object.extract::<PyRef<'_, PyCode>>() {
-            return self.native_object(object, Value::Code(&value.inner), start);
+            return self.native_object(object, Value::Code(&value.to_arc()), start);
         }
         if let Ok(value) = object.extract::<PyRef<'_, PyReadout>>() {
             return self.native_object(object, Value::Readout(&value.inner), start);

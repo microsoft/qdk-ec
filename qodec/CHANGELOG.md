@@ -15,10 +15,13 @@
   `QodecEncoding` / `QodecEncodings`. `Circuit.inputs` and `Circuit.outputs`
   carry ordered `Wire` values with `label` and `block` fields: `Vec<Wire>`
   in Rust and live sequences of `qodec.gadgets.Wire` named tuples in Python.
-  `Gadget.inputs` and `Gadget.outputs` expose
-  the operand `Code`s directly, so `in[k]` and `out[k]` resolve directly to
-  `Code`. In Python these are read-only tuples, populated by `Layer` or by
-  passing `inputs=` and `outputs=` in operand order to a standalone `Gadget`.
+  Model paths `in[k]` and `out[k]` resolve directly to `Code`.
+- Rust `Gadget::input_supports` and `Gadget::output_supports` group circuit
+  wires by operand code width. In Python, `Gadget.inputs` and `Gadget.outputs`
+  return tuples of `qodec.gadgets.OperandEncoding`, a `Code` subclass with
+  read-only `support`. The views share code edits, not object identity.
+  Supply ordinary codes through `Layer.codes` or a standalone gadget's
+  `inputs=` and `outputs=`. No additional fields are serialized.
 - Layers no longer infer code bindings from gadgets. Bind every block type
   used by gadget operands in `Layer.codes`. In Python a missing binding leaves
   the entire input or output side unbound until the layer supplies it.

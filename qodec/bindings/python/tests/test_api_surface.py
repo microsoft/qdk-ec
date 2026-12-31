@@ -44,6 +44,7 @@ SURFACE: dict[str, set[str]] = {
         "Circuit",
         "Flag",
         "Gadget",
+        "OperandEncoding",
         "Outcome",
         "Readout",
         "ReadoutLike",
@@ -146,6 +147,8 @@ def test_pauli_letter_builders_are_gone() -> None:
     assert qodec.codes.pauli("X_0", "X_1") * "Z_2" == "X_0 X_1 Z_2"
 
 
+CODE_MEMBERS = {"name", "description", "stabilizers", "x", "z", "logical_count", "physical_qubit_count", "metadata", "load", "save"}
+
 PINNED_MEMBERS: list[tuple[type, set[str]]] = [
         (qodec.Qodec, {"name", "description", "schema_version", "manifest_filename", "metadata", "layers", "instruction_sets", "codes", "load", "loads", "save", "dumps", "slice", "validate", "resolve"}),
         (qodec.Layer, {"instruction_set", "codes", "gadgets"}),
@@ -161,7 +164,8 @@ PINNED_MEMBERS: list[tuple[type, set[str]]] = [
         (qodec.Reference.Union, {"indices"}),
         (qodec.InstructionSet, {"name", "description", "blocks", "instructions", "metadata", "load", "save"}),
         (qodec.Instruction, {"mnemonic", "description", "inputs", "outputs", "map", "flags", "observe_count", "parameters", "action", "metadata"}),
-        (qodec.Code, {"name", "description", "stabilizers", "x", "z", "logical_count", "physical_qubit_count", "metadata", "load", "save"}),
+        (qodec.Code, CODE_MEMBERS),
+        (qodec.gadgets.OperandEncoding, CODE_MEMBERS | {"support"}),
         (qodec.Gadget, {"implements", "circuit", "inputs", "outputs", "checks", "readouts", "frames", "parameter_bindings", "metadata", "resolve"}),
         (qodec.Node, {"path", "source_location", "resolve", "value", "sequence_nodes", "mapping_nodes"}),
         (qodec.SourceLocation, {"path", "line"}),

@@ -4,6 +4,7 @@ from copy import copy, deepcopy
 from typing import Any
 
 from ._collections import _View, _plain
+from .gadgets import OperandEncoding
 
 _FIELDS = {
     "Qodec": ("layers", "name", "description", "schema_version", "metadata"),
@@ -56,6 +57,8 @@ _CHILDREN = {
 def _deepcopy(owner: Any, memo: dict[int, Any]) -> Any:
     if id(owner) in memo:
         return memo[id(owner)]
+    if isinstance(owner, OperandEncoding):
+        return deepcopy(owner._code, memo)
     children = _CHILDREN[type(owner).__name__]
     result = copy(owner)
     memo[id(owner)] = result
@@ -66,6 +69,8 @@ def _deepcopy(owner: Any, memo: dict[int, Any]) -> Any:
 
 
 def _replace(owner: Any, changes: dict[str, Any]) -> Any:
+    if isinstance(owner, OperandEncoding):
+        return _replace(owner._code, changes)
     name = type(owner).__name__
     fields = _FIELDS[name]
     unknown = changes.keys() - set(fields)

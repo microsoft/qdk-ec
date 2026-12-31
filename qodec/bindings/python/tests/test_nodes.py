@@ -140,7 +140,7 @@ def test_node_types_and_relative_navigation() -> None:
     gadget = layer.resolve('gadgets["idle"]')
     assert gadget.value(qc.Gadget) is protocol.layers[0].gadgets["idle"]
     assert gadget.resolve("circuit").value(Circuit) is gadget.value(qc.Gadget).circuit
-    assert gadget.resolve("in[0]").value(qc.Code) is protocol.layers[0].gadgets["idle"].inputs[0]
+    assert gadget.resolve("in[0]").value(qc.Code) is protocol.layers[0].codes["qubit"]
     assert gadget.resolve("implements").value(qc.Instruction) == protocol.layers[0].instruction_set.instructions["idle"]
     assert layer.resolve("instruction_set").value(qc.InstructionSet) is protocol.layers[0].instruction_set
     assert layer.resolve("instruction_set.blocks[0]").value(Block).name == "qubit"
@@ -498,7 +498,7 @@ def test_collection_values_match_normal_getter_types() -> None:
         assert not isinstance(node.value(), list)
     for node in mappings:
         assert isinstance(node.value(Mapping), Mapping)
-    assert gadget.resolve("in[0]").value(qc.Code) is protocol.layers[0].gadgets["idle"].inputs[0]
+    assert gadget.resolve("in[0]").value(qc.Code) == protocol.layers[0].gadgets["idle"].inputs[0]
     wires = gadget.resolve("circuit.in")
     wires.value(MutableSequence).insert(0, ("aux", "qubit"))
     assert wires.mapping_nodes()["0"].value(str) == "qubit"

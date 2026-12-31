@@ -441,7 +441,7 @@ impl PyQodec {
         let mut codes: BTreeMap<String, Py<PyCode>> = BTreeMap::new();
         for layer in &self.layers {
             for (_, code) in layer.borrow(py).code_bindings(py) {
-                let name = code.borrow(py).inner.name.clone();
+                let name = code.borrow(py).to_arc().name.clone();
                 codes.entry(name).or_insert_with(|| code.clone_ref(py));
             }
         }
@@ -609,6 +609,14 @@ impl PyLayer {
         Ok(())
     }
 
+    fn extract_codes(value: &Bound<'_, PyAny>) -> PyResult<BTreeMap<String, Py<PyCode>>> {
+        let codes = crate::collections::mapping(value)?.extract::<BTreeMap<String, Py<PyCode>>>()?;
+        Ok(codes
+            .into_iter()
+            .map(|(block, code)| (block, crate::gadgets::declaration(value.py(), code)))
+            .collect())
+    }
+
     fn code_bindings<'py>(&'py self, py: Python<'py>) -> impl Iterator<Item = (&'py String, &'py Py<PyCode>)> {
         let instruction_set = self.instruction_set.borrow(py);
         self.codes
@@ -660,7 +668,7 @@ impl PyLayer {
         self.instruction_set.borrow(py).to_inner(py) == other.instruction_set.borrow(py).to_inner(py)
             && self.instruction_set.borrow(py).blocks.iter().all(|block| {
                 match (self.codes.get(&block.name), other.codes.get(&block.name)) {
-                    (Some(left), Some(right)) => left.borrow(py).inner == right.borrow(py).inner,
+                    (Some(left), Some(right)) => left.borrow(py).to_arc() == right.borrow(py).to_arc(),
                     (None, None) => true,
                     _ => false,
                 }
@@ -691,11 +699,7 @@ impl PyLayer {
         };
         let mut layer = Self {
             instruction_set,
-            codes: codes
-                .as_ref()
-                .map(|value| crate::collections::mapping(value)?.extract())
-                .transpose()?
-                .unwrap_or_default(),
+            codes: codes.as_ref().map(Self::extract_codes).transpose()?.unwrap_or_default(),
             gadgets: BTreeMap::new(),
         };
         layer.attach_gadgets(py, map)?;
@@ -727,7 +731,7 @@ impl PyLayer {
 
     #[setter]
     fn set_codes(slf: &Bound<'_, Self>, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        let codes = crate::collections::mapping(value)?.extract()?;
+        let codes = Self::extract_codes(value)?;
         slf.borrow_mut().codes = codes;
         slf.borrow().sync_gadgets(slf.py());
         Ok(())

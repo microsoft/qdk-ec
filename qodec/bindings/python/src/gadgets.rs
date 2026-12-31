@@ -431,7 +431,7 @@ fn default_wires_for_codes(
     let [sole] = instruction_set.blocks.as_slice() else {
         return None;
     };
-    let widths = codes.iter().map(|code| code.borrow(py).inner.physical_qubit_count());
+    let widths = codes.iter().map(|code| code.borrow(py).to_arc().physical_qubit_count());
     let count = wires::count(sole, widths).ok()?;
     wires::sequential(sole, count).ok()
 }
@@ -754,6 +754,53 @@ impl PyFlag {
     }
 }
 
+/// A shared code as used at one input or output of a gadget.
+#[pyclass(name = "OperandEncoding", module = "qodec.gadgets", extends = PyCode)]
+pub struct PyOperandEncoding {
+    gadget: Py<PyGadget>,
+    #[pyo3(get, name = "_code")]
+    code: Py<PyCode>,
+    is_input: bool,
+    index: usize,
+}
+
+/// Supplying an encoding as a code must not bind its source gadget to the new owner.
+pub(crate) fn declaration(py: Python<'_>, code: Py<PyCode>) -> Py<PyCode> {
+    if let Ok(encoding) = code.bind(py).cast::<PyOperandEncoding>() {
+        encoding.borrow().code.clone_ref(py)
+    } else {
+        code
+    }
+}
+
+#[pymethods]
+impl PyOperandEncoding {
+    fn __repr__(&self, py: Python<'_>) -> String {
+        format!("OperandEncoding({:?})", self.code.borrow(py).to_arc().name)
+    }
+
+    /// The ordered circuit wires carrying this operand's code.
+    #[getter]
+    fn support<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        let gadget = self.gadget.borrow(py);
+        let codes = gadget.operand_codes(py, self.is_input);
+        if !codes.get(self.index).is_some_and(|code| code.is(&self.code)) {
+            return Err(PyValueError::new_err("the code is no longer bound to this operand"));
+        }
+        let circuit = gadget.circuit.borrow(py);
+        let (side, wires) = if self.is_input {
+            ("input", circuit.input_wires())
+        } else {
+            ("output", circuit.output_wires())
+        };
+        let widths = codes.iter().map(|code| code.borrow(py).to_arc().physical_qubit_count());
+        let target = circuit.instruction_set.borrow(py);
+        let supports =
+            wires::partition(side, codes.len(), widths, wires, &target.blocks).map_err(PyValueError::new_err)?;
+        Ok(wires_to_py(py, supports[self.index])?.to_tuple())
+    }
+}
+
 #[pyclass(name = "Gadget", module = "qodec")]
 pub struct PyGadget {
     pub(crate) implements: Py<PyInstruction>,
@@ -782,6 +829,23 @@ pub struct PyGadget {
 impl PyGadget {
     pub(crate) fn owned_copy(py: Python<'_>, gadget: &Py<Self>) -> PyResult<Py<Self>> {
         Py::new(py, gadget.try_borrow(py)?.copy_shell(py)?)
+    }
+
+    fn encodings<'py>(slf: &Bound<'py, Self>, is_input: bool) -> PyResult<Bound<'py, PyTuple>> {
+        let py = slf.py();
+        let gadget = slf.borrow();
+        let codes = gadget.operand_codes(py, is_input);
+        let mut encodings = Vec::with_capacity(codes.len());
+        for (index, code) in codes.iter().enumerate() {
+            let encoding = PyOperandEncoding {
+                gadget: slf.clone().unbind(),
+                code: code.clone_ref(py),
+                is_input,
+                index,
+            };
+            encodings.push(Py::new(py, (encoding, code.borrow(py).clone()))?);
+        }
+        PyTuple::new(py, encodings)
     }
 
     /// A live instruction edit can leave a side without a matching code sequence.
@@ -893,7 +957,7 @@ impl PyGadget {
                 .iter()
                 .chain(&self.outputs)
                 .zip(other.inputs.iter().chain(&other.outputs))
-                .all(|(a, b)| a.borrow(py).inner == b.borrow(py).inner)
+                .all(|(a, b)| a.borrow(py).to_arc() == b.borrow(py).to_arc())
             && self.parameter_bindings == other.parameter_bindings
             && self.checks == other.checks
             && self.readouts == other.readouts
@@ -959,8 +1023,16 @@ impl PyGadget {
         let gadget = Self {
             implements,
             circuit: PyCircuit::owned_copy(py, &circuit)?,
-            inputs: inputs.unwrap_or_default(),
-            outputs: outputs.unwrap_or_default(),
+            inputs: inputs
+                .unwrap_or_default()
+                .into_iter()
+                .map(|code| declaration(py, code))
+                .collect(),
+            outputs: outputs
+                .unwrap_or_default()
+                .into_iter()
+                .map(|code| declaration(py, code))
+                .collect(),
             parameter_bindings: parameter_bindings.unwrap_or_default(),
             checks: equations_from_py(checks),
             readouts,
@@ -1004,13 +1076,13 @@ impl PyGadget {
     }
 
     #[getter]
-    fn inputs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        PyTuple::new(py, self.operand_codes(py, true))
+    fn inputs<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
+        Self::encodings(slf, true)
     }
 
     #[getter]
-    fn outputs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        PyTuple::new(py, self.operand_codes(py, false))
+    fn outputs<'py>(slf: &Bound<'py, Self>) -> PyResult<Bound<'py, PyTuple>> {
+        Self::encodings(slf, false)
     }
 
     #[pyo3(name = "_replace_fields")]

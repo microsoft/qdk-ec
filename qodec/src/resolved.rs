@@ -205,6 +205,40 @@ pub struct Gadget {
     pub metadata: crate::Metadata,
 }
 
+impl Gadget {
+    /// The ordered circuit wires carrying each input code, in operand order.
+    /// This does not parse the circuit or infer missing wires.
+    ///
+    /// # Errors
+    /// Fails if the input codes are unbound or the wires cannot be partitioned
+    /// into whole blocks matching the width of each code.
+    pub fn input_supports(&self) -> Result<Vec<&[Wire]>, String> {
+        crate::wires::partition(
+            "input",
+            self.implements.inputs.len(),
+            self.inputs.iter().map(|code| code.physical_qubit_count()),
+            &self.circuit.inputs,
+            &self.circuit.instruction_set.blocks,
+        )
+    }
+
+    /// The ordered circuit wires carrying each output code, in operand order.
+    /// This does not parse the circuit or infer missing wires.
+    ///
+    /// # Errors
+    /// Fails if the output codes are unbound or the wires cannot be partitioned
+    /// into whole blocks matching the width of each code.
+    pub fn output_supports(&self) -> Result<Vec<&[Wire]>, String> {
+        crate::wires::partition(
+            "output",
+            self.implements.outputs.len(),
+            self.outputs.iter().map(|code| code.physical_qubit_count()),
+            &self.circuit.outputs,
+            &self.circuit.instruction_set.blocks,
+        )
+    }
+}
+
 impl InstructionSet {
     pub(crate) fn declares_block(&self, name: &str) -> bool {
         self.blocks.iter().any(|block| block.name == name)

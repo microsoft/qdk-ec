@@ -314,9 +314,24 @@ def test_circuit_wires_affect_container_equality(boundary: str, container: str) 
 
 def test_operand_codes_are_shared_and_read_only_on_gadget() -> None:
     code, first_gadget, _, _, _ = _container_equality_case("Gadget")
-    assert first_gadget.inputs[0] is first_gadget.outputs[0] is code
+    first_gadget.inputs[0].z[0] = "Z_1"
+    assert first_gadget.outputs[0].z == code.z == ["Z_1"]
     with pytest.raises(AttributeError):
         setattr(first_gadget, "inputs", ())
+
+
+def test_copying_an_operand_separately_copies_its_code() -> None:
+    code, gadget, _, _, _ = _container_equality_case("Gadget")
+    operand = gadget.inputs[0]
+    detached, declaration = deepcopy((operand, code))
+    assert detached is declaration and declaration is not code
+    for result in (copy(operand), detached, operand.__replace__()):
+        assert type(result) is Code
+        assert result == code
+        result.description = "independent"
+        assert code.description != result.description
+    with pytest.raises(TypeError, match="no replaceable field"):
+        operand.__replace__(support=())
 
 
 def test_gadget_mapping_writes_through_and_survives_bulk_replacement() -> None:
@@ -574,14 +589,17 @@ def test_model_copy_protocols_preserve_ownership() -> None:
     assert shallow is not gadget and shallow == gadget
     assert shallow.circuit is not gadget.circuit
     assert shallow.circuit.instruction_set is gadget.circuit.instruction_set
-    assert shallow.inputs[0] is code
+    shallow.inputs[0].description = "shared"
+    assert code.description == "shared"
     assert shallow.implements is gadget.implements
     detached, same_code = deepcopy((gadget, code))
     assert detached == gadget
     assert detached.circuit is not gadget.circuit
     assert detached.circuit.instruction_set is not gadget.circuit.instruction_set
-    assert detached.inputs[0] is detached.outputs[0] is same_code
     assert same_code is not code
+    detached.inputs[0].description = "detached"
+    assert detached.outputs[0].description == same_code.description == "detached"
+    assert code.description == "shared"
     detached.implements.flags.append("reject")
     detached.circuit.inputs[0] = Wire("0", "r")
     assert not gadget.implements.flags
@@ -644,7 +662,9 @@ def test_loaded_instructions_and_deep_copies_share_within_their_protocols() -> N
     assert copied == protocol and copied.layers[0] is copied_layer
     assert copied_layer.gadgets["prepare_z"] is copied_gadget
     assert copied_gadget.circuit is copied_circuit
-    assert copied_gadget.outputs[0] is copied_layer.codes["repetition3"]
+    copied_gadget.outputs[0].description = "edited copy"
+    assert copied_layer.codes["repetition3"].description == "edited copy"
+    assert original_layer.codes["repetition3"].description != "edited copy"
     assert copied.manifest_filename == protocol.manifest_filename
     for mnemonic, gadget in copied_layer.gadgets.items():
         assert gadget.implements is copied_layer.instruction_set.instructions[mnemonic]
@@ -711,20 +731,24 @@ def test_gadget_replacement_shares_definitions_but_owns_circuit_and_equations() 
     assert replacement.implements is gadget.implements
     assert replacement.circuit is not gadget.circuit
     assert replacement.circuit.instruction_set is gadget.circuit.instruction_set
-    assert replacement.inputs[0] is replacement.outputs[0] is code
+    replacement.inputs[0].description = "shared"
+    assert replacement.outputs[0].description == code.description == "shared"
     assert not replacement.checks and len(gadget.checks) == 1
     replacement.checks.append((1,))
     assert gadget.checks[0] == (qodec.Reference("circuit.readouts[0]"),)
     other = Code("other", [], ["X_0"], ["Z_0"])
     changed = gadget.__replace__(outputs=[other])
-    assert changed.inputs[0] is code and changed.outputs[0] is other
+    changed.outputs[0].description = "other"
+    assert changed.inputs[0].description == "shared"
+    assert other.description == "other"
     assert changed.circuit.outputs == gadget.circuit.outputs
     assert len(gadget.circuit.outputs) == 2
     fresh = gadget.__replace__(outputs=[other], circuit=gadget.circuit.__replace__(outputs=None))
     assert fresh.circuit.outputs == [Wire("0", "q")]
+    assert fresh.outputs[0].support == (Wire("0", "q"),)
     with pytest.raises(TypeError, match="no replaceable field"):
         gadget.__replace__(codes={"q": code})
-    assert gadget.outputs[0] is code
+    assert gadget.outputs[0].description == "shared"
 
 
 def test_circuit_attachment_isolates_inferred_and_explicit_wires() -> None:
@@ -753,7 +777,7 @@ def test_rebinding_a_layer_copy_leaves_the_original_protocol_valid() -> None:
     shallow.codes["repetition3"] = code
     for changed in (replacement, shallow):
         gadget = changed.gadgets["measure_z"]
-        assert gadget.inputs[0] is code
+        assert gadget.inputs[0] == code
         assert gadget.implements is layer.gadgets["measure_z"].implements
         assert gadget.circuit is not layer.gadgets["measure_z"].circuit
     original.validate()

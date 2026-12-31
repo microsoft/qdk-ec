@@ -119,6 +119,54 @@ def test_circuit_exposes_ordered_wires_and_block_types() -> None:
     assert all(wire.block in declared for wire in wires)
 
 
+def test_operand_encodings_share_the_code_not_the_support() -> None:
+    layer = load_c4c6().layers[0]
+    gadget = layer.gadgets["controlled_x_all"]
+    control, target = gadget.outputs
+    assert_type(control, qodec.gadgets.OperandEncoding)
+    assert_type(control.support, tuple[Wire, ...])
+    assert isinstance(control, qodec.Code)
+    assert control.physical_qubit_count == 6
+    assert control.support == tuple(Wire(str(i), "c4c6_block") for i in range(3))
+    assert target.support == tuple(Wire(str(i), "c4c6_block") for i in range(3, 6))
+    control.description = "edited"
+    assert layer.codes["c4c6_block"].description == target.description == "edited"
+    with pytest.raises(AttributeError):
+        setattr(control, "support", ())
+    with pytest.raises(TypeError):
+        getattr(qodec.gadgets, "OperandEncoding")("code", [], [], [])
+
+
+def test_support_tracks_wire_edits_without_preventing_access_to_draft_codes() -> None:
+    gadget = load_c4c6().layers[0].gadgets["controlled_x_all"]
+    first = gadget.inputs[0]
+    gadget.circuit.inputs.reverse()
+    assert [w.label for w in first.support] == ["5", "4", "3"]
+    gadget.circuit.inputs.pop()
+    assert gadget.inputs[0].physical_qubit_count == 6
+    with pytest.raises(ValueError, match="input.*operand 1"):
+        _ = first.support
+    assert [w.label for w in gadget.outputs[1].support] == ["3", "4", "5"]
+
+
+def test_rebinding_an_operand_uses_only_its_code_and_not_the_previous_support() -> None:
+    layer = load_c4c6().layers[0]
+    gadget = layer.gadgets["controlled_x_all"]
+    original = gadget.outputs[0]
+    layer.codes["c4c6_block"] = original
+    assert type(layer.codes["c4c6_block"]) is qodec.Code
+    assert gadget.outputs[1].support != original.support
+    other = qodec.Gadget(
+        gadget.implements,
+        qodec.gadgets.Circuit(gadget.circuit.instruction_set, "", outputs=["a", "b", "c", "d", "e", "f"]),
+        outputs=gadget.outputs,
+    )
+    layer.codes["c4c6_block"] = qodec.Code("other", [], ["X_0"], ["Z_0"])
+    with pytest.raises(ValueError, match="no longer bound"):
+        _ = original.support
+    assert [w.label for w in other.outputs[0].support] == ["a", "b", "c"]
+
+
 def test_circuit_accepts_shorthand_and_typed_wires_on_construction() -> None:
     single = qodec.InstructionSet("single", blocks=[qodec.instructions.Block("qubit", 1)])
     circuit = qodec.gadgets.Circuit(single, "", format="stim", inputs=["0", "2", "1"])

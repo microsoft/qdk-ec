@@ -21,9 +21,9 @@ from ._nodes import Node as Node, SourceLocation as SourceLocation
 
 if TYPE_CHECKING:
     from .codes import PauliExpression
-    from .gadgets import Check, Circuit, Readout, ReadoutLike
+    from .gadgets import Check, Circuit, OperandEncoding, Readout, ReadoutLike
     from .instructions import Block, BlockOperand, InstructionCall, Parameter
-from typing_extensions import Self, TypeAlias
+from typing_extensions import Self, TypeAlias, disjoint_base
 
 __all__ = [
     "Code", "Gadget", "Instruction", "InstructionSet", "Layer", "Qodec",
@@ -753,7 +753,7 @@ Action: TypeAlias = Stabilize | Clifford | Pauli | Observe | Rotate
 
 # ── Codes ────────────────────────────────────────────────────────────────────
 
-@final
+@disjoint_base
 class Code:
     """Describe an error-correcting code by its stabilizers and logical operators.
 
@@ -768,9 +768,9 @@ class Code:
     also accepts :class:`qodec.codes.PauliExpression` values.
     """
 
-    def __copy__(self) -> Self: ...
-    def __deepcopy__(self, memo: dict[int, Any]) -> Self: ...
-    def __replace__(self, **changes: Any) -> Self: ...
+    def __copy__(self) -> "Code": ...
+    def __deepcopy__(self, memo: dict[int, Any]) -> "Code": ...
+    def __replace__(self, **changes: Any) -> "Code": ...
 
     def __str__(self) -> str:
         """The current code declaration as YAML, without validation or analysis."""
@@ -876,7 +876,7 @@ class Gadget:
 
     Ordered :class:`qodec.gadgets.Wire` values live on :attr:`circuit` (:attr:`Circuit.inputs` and
     :attr:`Circuit.outputs`), while :attr:`inputs` and :attr:`outputs` expose
-    the shared :class:`Code` for each operand of :attr:`implements`. Parity
+    each shared code as an :class:`~qodec.gadgets.OperandEncoding` with its own support. Parity
     equations relate circuit output bits and code signs using XOR, which is 1
     when an odd number of terms are 1.
 
@@ -968,8 +968,8 @@ class Gadget:
     def circuit(self, value: "Circuit") -> None: ...
 
     @property
-    def inputs(self) -> tuple["Code", ...]:
-        """Input operand codes aligned with :attr:`Instruction.inputs`, or ``()`` when unbound.
+    def inputs(self) -> tuple["OperandEncoding", ...]:
+        """Input encodings aligned with :attr:`Instruction.inputs`, or ``()`` when unbound.
 
         Entry ``i`` is addressed as ``in[i]`` in parity and model references.
         Populated automatically by :class:`Layer` or ``inputs=`` on construction.
@@ -977,8 +977,8 @@ class Gadget:
         ...
 
     @property
-    def outputs(self) -> tuple["Code", ...]:
-        """Output operand codes aligned with :attr:`Instruction.outputs`, or ``()`` when unbound.
+    def outputs(self) -> tuple["OperandEncoding", ...]:
+        """Output encodings aligned with :attr:`Instruction.outputs`, or ``()`` when unbound.
 
         Entry ``i`` is addressed as ``out[i]`` in parity and model references.
         Populated automatically by :class:`Layer` or ``outputs=`` on construction.

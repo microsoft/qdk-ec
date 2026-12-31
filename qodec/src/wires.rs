@@ -1,4 +1,4 @@
-//! Sequential wire layouts for loading, saving, and Python authoring.
+//! Infer sequential wire layouts and group declared wires by operand.
 
 use super::{Block, Wire};
 use std::collections::TryReserveError;
@@ -32,4 +32,47 @@ pub(crate) fn sequential(block: &Block, count: usize) -> Result<Vec<Wire>, TryRe
         block: block.name.clone(),
     }));
     Ok(wires)
+}
+
+/// Each operand must consume whole wires, even when the total width matches.
+pub(crate) fn partition<'a>(
+    side: &str,
+    operands: usize,
+    widths: impl ExactSizeIterator<Item = usize>,
+    wires: &'a [Wire],
+    blocks: &[Block],
+) -> Result<Vec<&'a [Wire]>, String> {
+    if widths.len() != operands {
+        return Err(format!("{} {side} codes for {operands} operands", widths.len()));
+    }
+    let mut supports = Vec::with_capacity(operands);
+    let mut next = 0;
+    for (index, mut remaining) in widths.enumerate() {
+        let start = next;
+        while remaining > 0 {
+            let wire = wires
+                .get(next)
+                .ok_or_else(|| format!("not enough circuit {side} wires for operand {index}"))?;
+            let block = blocks.iter().find(|block| block.name == wire.block).ok_or_else(|| {
+                format!(
+                    "circuit {side} wire '{}' uses undeclared block type '{}'",
+                    wire.label, wire.block
+                )
+            })?;
+            let width = block.encodes;
+            if width == 0 || width > remaining {
+                return Err(format!(
+                    "circuit {side} wire '{}' has width {width}, but operand {index} has remaining width {remaining}",
+                    wire.label
+                ));
+            }
+            remaining -= width;
+            next += 1;
+        }
+        supports.push(&wires[start..next]);
+    }
+    if let Some(extra) = wires.get(next) {
+        return Err(format!("unused circuit {side} wire '{}'", extra.label));
+    }
+    Ok(supports)
 }

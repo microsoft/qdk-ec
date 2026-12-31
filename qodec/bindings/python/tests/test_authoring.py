@@ -730,7 +730,8 @@ def test_gadget_codes_follow_operand_order_and_bind_each_side_independently() ->
     gadget = layer.gadgets["convert"]
     layer.codes["right"] = second
     assert gadget.inputs == (first, second, first)
-    assert gadget.inputs[1] is gadget.outputs[0] is second
+    assert gadget.inputs[1].support == tuple(gadget.circuit.inputs[1:4])
+    assert gadget.outputs[0].support == tuple(gadget.circuit.outputs)
     assert len(gadget.circuit.inputs) == 5
     assert len(gadget.circuit.outputs) == 3
     protocol.validate()
@@ -750,12 +751,14 @@ def test_rebinding_operand_codes_preserves_inferred_wires(reload: bool) -> None:
     layer = protocol.layers[0]
     one = Code("one", [], ["X_0"], ["Z_0"])
     layer.codes["repetition3"] = one
-    assert layer.gadgets["measure_z"].inputs[0] is one
-    assert layer.gadgets["prepare_z"].outputs[0] is one
+    assert layer.gadgets["measure_z"].inputs[0] == one
+    assert layer.gadgets["prepare_z"].outputs[0] == one
     expected = [("0", "qubit"), ("1", "qubit"), ("2", "qubit")]
     for current in (layer, qodec.Qodec.loads(protocol.dumps()).layers[0]):
         assert current.gadgets["measure_z"].circuit.inputs == expected
         assert current.gadgets["prepare_z"].circuit.outputs == expected
+        with pytest.raises(ValueError, match="unused circuit input wire"):
+            _ = current.gadgets["measure_z"].inputs[0].support
 
 
 def test_standalone_gadget_requires_one_code_per_supplied_operand() -> None:

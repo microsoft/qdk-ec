@@ -386,6 +386,45 @@ fn wire_locations_use_resolved_labels_and_authored_lines() {
 }
 
 #[test]
+fn operand_supports_consume_whole_wires_in_order() {
+    let text = bundle()
+        .replace("    in: [q]", "    in: [q, q]")
+        .replace("  x: [X_0]", "  x: [X_0 X_1 X_2]")
+        .replace("blocks: {qubit: 1}", "blocks: {qubit: 1, pair: 2}")
+        .replace(
+            "  circuit: ../source",
+            "  circuit:\n    source: ../source\n    in: [c: pair, d: qubit, a: pair, b: qubit]\n    out: []",
+        );
+    let protocol = Qodec::from_bundle_str(&text).unwrap();
+    let mut gadget = idle(&protocol).clone();
+    let wires = &gadget.circuit.inputs;
+    assert_eq!(gadget.input_supports().unwrap(), [&wires[..2], &wires[2..]]);
+    assert!(
+        gadget
+            .output_supports()
+            .unwrap_err()
+            .contains("not enough circuit output wires")
+    );
+    gadget.circuit.inputs.swap(1, 2);
+    assert!(gadget.input_supports().unwrap_err().contains("operand 0"));
+    gadget.inputs.clear();
+    assert!(
+        gadget
+            .input_supports()
+            .unwrap_err()
+            .contains("0 input codes for 2 operands")
+    );
+    gadget.circuit.outputs = gadget.circuit.inputs.clone();
+    gadget.circuit.outputs.swap(1, 2);
+    assert!(
+        gadget
+            .output_supports()
+            .unwrap_err()
+            .contains("unused circuit output wire")
+    );
+}
+
+#[test]
 fn empty_wire_labels_round_trip_and_resolve_on_both_sides() {
     let text = bundle().replace(
         "  circuit: ../source",

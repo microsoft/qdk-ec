@@ -235,14 +235,19 @@ fn instruction_call_and_select_choice_names_are_exact() {
 }
 
 #[test]
-fn parity_inherent_methods_are_exactly_the_pinned_lists() {
-    let expected: &[(&str, &[&str])] = &[
-        ("ReadoutSpec", &["new", "named"]),
-        ("Readout", &["resolve_list", "to_spec"]),
-        ("Reference", &["parse", "path", "segments", "expand"]),
+fn inherent_methods_are_exactly_the_pinned_lists() {
+    let parity = include_str!("../src/parity.rs");
+    let expected: &[(&str, &str, &[&str])] = &[
+        (parity, "ReadoutSpec", &["new", "named"]),
+        (parity, "Readout", &["resolve_list", "to_spec"]),
+        (parity, "Reference", &["parse", "path", "segments", "expand"]),
+        (
+            include_str!("../src/resolved.rs"),
+            "Gadget",
+            &["input_supports", "output_supports"],
+        ),
     ];
-    let source = include_str!("../src/parity.rs");
-    for (owner, methods) in expected {
+    for (source, owner, methods) in expected {
         let declaration = format!("impl {owner} {{");
         let actual: std::collections::BTreeSet<_> = source
             .split(&declaration)

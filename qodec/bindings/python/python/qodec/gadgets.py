@@ -13,6 +13,7 @@ from ._native import (
     Circuit,
     Flag,
     Gadget,
+    OperandEncoding,
     Outcome,
     Readout,
 )
@@ -134,6 +135,7 @@ __all__ = [
     "Circuit",
     "Flag",
     "Gadget",
+    "OperandEncoding",
     "Outcome",
     "Readout",
     "ReadoutLike",

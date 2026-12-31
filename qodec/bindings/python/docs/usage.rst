@@ -432,7 +432,8 @@ no gadgets: there is no lower layer to implement its operations.
    )
    assert measure.inputs == ()
    measure = codec.layers[0].gadgets["measure_z"]
-   assert measure.inputs[0] is code
+   assert measure.inputs == (code,)
+   assert tuple(wire.label for wire in measure.inputs[0].support) == ("0", "1", "2")
    assert len(measure.circuit.readouts) == 3
    assert len(measure.readouts) == 1
    assert qodec.Qodec.loads(codec.dumps()).name == "repetition3"
@@ -466,7 +467,7 @@ the readouts directly, without extracting equations or losing names:
       checks=[],
       readouts=measure.readouts,
    )
-   assert draft.inputs[0] is code
+   assert draft.inputs[0] == code
    assert draft.circuit is not measure.circuit
    assert draft.circuit.instruction_set is measure.circuit.instruction_set
    assert draft.readouts == measure.readouts
@@ -476,6 +477,33 @@ the readouts directly, without extracting equations or losing names:
 the readout has a name. ``repr(readout)`` also shows its position and flag role.
 When copying a readout into another gadget, its name and equation survive;
 its position and flag role come from the destination instruction and list order.
+
+Operand encodings
+~~~~~~~~~~~~~~~~~
+
+Two outputs can use the same code on different wires. In the C6 controlled X
+gadget, each output spans six qubits. Each C4 wire carries two qubits, so
+each output needs three consecutive wires.
+
+.. doctest::
+
+   >>> c4c6 = qodec.Qodec.load("examples/c4c6/qodec.yaml")
+   >>> control, target = c4c6.layers[0].gadgets["controlled_x_all"].outputs
+   >>> isinstance(control, qodec.Code)
+   True
+   >>> control.physical_qubit_count
+   6
+   >>> [wire.label for wire in control.support]
+   ['0', '1', '2']
+   >>> [wire.label for wire in target.support]
+   ['3', '4', '5']
+
+``Gadget.inputs`` and ``Gadget.outputs`` return one
+:class:`~qodec.gadgets.OperandEncoding` per bound operand. Supply ordinary
+codes when building a gadget. Edit the wires on its circuit. Reading
+``support`` returns a tuple of the current wires, without parsing the source.
+Missing, extra, or split wires raise ``ValueError`` on that side only. The
+code itself stays accessible while you edit the circuit.
 
 References
 ----------
@@ -598,6 +626,11 @@ gadget copies it and its circuit. Assigning ``gadget.circuit`` also copies
 the supplied circuit. Editing the original does not change the attached copy.
 
 Instruction sets, instructions, and codes remain shared.
+Operand encodings are views: editing a code through one view updates all its
+uses. After replacing the bound code, read the gadget's inputs or outputs
+again to get its new encoding. Copying or replacing an individual encoding
+returns a standalone code, without circuit support.
+
 Instructions are mutable except for their mnemonic. A loaded gadget's
 ``implements`` is the same instruction object as its layer's declaration.
 Editing that instruction changes both views; replacing a mapping entry changes

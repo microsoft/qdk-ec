@@ -5,7 +5,7 @@ These types supply the parts of a :class:`qodec.Gadget`.
 
 from collections.abc import Callable, Mapping, MutableSequence, Sequence
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, final
-from . import Gadget as Gadget
+from . import Code as _Code, Gadget as Gadget
 from . import Reference as _Reference, ReferenceLike as _ReferenceLike
 if TYPE_CHECKING:
     from . import InstructionSet
@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 from typing_extensions import Self
 
 __all__ = [
-    "Check", "Circuit", "Flag", "Gadget", "Outcome",
+    "Check", "Circuit", "Flag", "Gadget", "OperandEncoding", "Outcome",
     "Readout", "ReadoutLike", "Wire",
     "circuit", "inputs", "outputs", "readouts",
 ]
@@ -31,6 +31,29 @@ class Wire(NamedTuple):
     block: str
 
 _WireBindings = Mapping[str, str] | Sequence[tuple[str, str] | str | Mapping[str, str]]
+
+@final
+class OperandEncoding(_Code):
+    """A code as used at one gadget input or output.
+
+    Obtained from :attr:`qodec.Gadget.inputs` or :attr:`qodec.Gadget.outputs`,
+    not constructed directly. Code edits affect all uses of the shared code.
+    Equality, saving, copying, and replacement concern only the code. Copying
+    or replacing an individual encoding returns a standalone :class:`qodec.Code`.
+    """
+
+    @property
+    def _code(self) -> _Code: ...
+
+    @property
+    def support(self) -> tuple[Wire, ...]:
+        """The current circuit wires carrying this operand, in code-qubit order.
+
+        Each wire supplies its block's full logical width. Raises ``ValueError``
+        if the code has been unbound or replaced, or the wires on this side
+        cannot be grouped exactly by operand code width.
+        """
+        ...
 
 @final
 class Circuit:
