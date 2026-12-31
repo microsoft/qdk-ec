@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+from deq.circuit.parser import parse
+from deqagram import Instruction, ProgramDefinition
 from generate_circuits import expand, generate
 from lattice_surgery import circuit_source
 from run import Settings
@@ -20,7 +22,10 @@ def test_generated_circuits_share_the_interleaved_layout(tmp_path: Path):
     for control in (0, 2, 4, 6, 8):
         assert f"    RX1_MZZ {control} {control + 1}\n" in expanded_text
         assert f"    MXX_MZ0 IN({control + 1} {control + 2}) OUT({control + 2})\n" in expanded_text
-    assert expanded_text.count("    RX1_MZZ ") == 15
+    program = next(
+        item for item in parse(expanded_text).definitions if isinstance(item, ProgramDefinition)
+    )
+    assert sum(isinstance(item, Instruction) and item.name == "RX1_MZZ" for item in program.body) == 15
     for text in (original_text, expanded_text):
         assert all(
             line.lstrip().startswith("MXX_MZ0 ")

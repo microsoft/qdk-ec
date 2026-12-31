@@ -70,7 +70,9 @@ from deqagram import (
     OutputPort,
     PhysicalMeasurementTarget,
     PropagateStatement,
+    ReadoutStatement,
     ReadoutTarget,
+    ReadoutTargetItem,
     VirtualLogicalStatement,
 )
 from deq.transpiler.circuits.lowering import (
@@ -720,7 +722,7 @@ def link_exclusive_errors(
     ``co`` set to the index of the next member in ``errors``, so following
     the links from the first member visits the whole group in order. Rows
     without the key are independent. The links only guide physical sampling
-    (``deq sample --fast-dem``); decoders and tools may drop them, but must not keep
+    (``deq sample --simulator jit``); decoders and tools may drop them, but must not keep
     them after reordering or merging rows.
     """
     members: dict[int, list[int]] = {}
@@ -1216,8 +1218,9 @@ def _apply_propagations(
     flow-derived row.
 
     ``PROPAGATE`` is authoritative: the user's declared XOR formula is
-    the ground truth for that output row's cp/pc contributions.  For
-    rows without an explicit ``PROPAGATE``, the flow-derived
+    installed for that output row's cp/pc contributions. If the gadget has
+    an ACTION, these rows constrain the subsequent channel synthesis and audit.
+    For rows without an explicit ``PROPAGATE``, the flow-derived
     (natural-Heisenberg + VIRTUAL + measurement-conditioned CONDITIONAL)
     entries are kept.  Readout terms (``R<k>``) are handled by
     :func:`_build_logical_correction` and never touch cp/pc.
@@ -1306,9 +1309,7 @@ def compute_correction_propagation(
     input_ports: Sequence[InputPort],
     output_ports: Sequence[OutputPort],
     unfinished_checks: Sequence[tuple[frozenset[int], bool]],
-    finished_checks: Sequence[tuple[frozenset[int], bool]] = (),
     input_virtual_count: int,
-    ov_start: int | None = None,
     propagations: dict[int, ResolvedPropagation] | None = None,
 ) -> tuple[util_pb.BitMatrix, list[tuple[int, int]]]:
     """Compute the ``correction_propagation`` matrix.
@@ -1380,14 +1381,18 @@ def compute_correction_propagation(
     # Each output logical observable is expressed as an XOR of
     # input-column observables and body measurement outcomes.  This
     # unifies handling of unitary bodies and bodies with internal
-    # measurements.
-    logical_physical, flow_cp_entries, flip_entries = _compute_pc_logical_via_flows(
-        gadget,
-        codes,
-        input_ports=input_ports,
-        output_ports=output_ports,
-        output_layout=output_layout,
-    )
+    # measurements. Authored ACTIONs solve these rows during contract
+    # validation instead.
+    if gadget.action is None:
+        logical_physical, flow_cp_entries, flip_entries = _compute_pc_logical_via_flows(
+            gadget,
+            codes,
+            input_ports=input_ports,
+            output_ports=output_ports,
+            output_layout=output_layout,
+        )
+    else:
+        logical_physical, flow_cp_entries, flip_entries = [], set(), set()
     entries ^= flow_cp_entries
     for row in flip_entries:
         entries ^= {(row, constant_col)}
@@ -1535,3 +1540,55 @@ def compute_implicit_readout_propagation(
             if len(meas_set & flips.flipped_real) % 2 == 1:
                 contributions[row].add(col)
     return contributions
+
+
+def resolved_readout_statements(
+    gadget: GadgetDefinition,
+    codes: dict[str, CodeDefinition],
+    readouts: Sequence[pb.GadgetType.Readout],
+    propagation: util_pb.BitMatrix,
+) -> list[ReadoutStatement]:
+    """Render resolved readout equations without duplicating implicit frame terms."""
+    layout = PortColumnLayout(gadget.input_ports, codes)
+    implicit = compute_implicit_readout_propagation(
+        gadget,
+        codes,
+        input_ports=gadget.input_ports,
+        readout_measurement_sets=[
+            set(readout.measurement_indices) for readout in readouts
+        ],
+    )
+    columns: list[set[int]] = [set() for _ in readouts]
+    for row, column in zip(propagation.i, propagation.j):
+        columns[row].add(column)
+    statements = []
+    for index, readout in enumerate(readouts):
+        targets: list[ReadoutTargetItem] = [
+            PhysicalMeasurementTarget(measurement)
+            for measurement in readout.measurement_indices
+        ]
+        explicit = (columns[index] - {layout.num_columns}) ^ implicit[index]
+        for column in sorted(explicit):
+            if column in layout.logical_columns:
+                observable, is_x = layout.col_to_obs[column]
+                port, logical = layout.obs_to_port[observable]
+                targets.append(
+                    LogicalPauliTarget(
+                        pauli="Z" if is_x else "X",
+                        index=logical,
+                        port_kind="IN",
+                        port_index=port,
+                    )
+                )
+            else:
+                port, stabilizer = layout.generator_map[column]
+                targets.append(
+                    DestabilizerTarget(port_index=port, stab_index=stabilizer)
+                )
+        statements.append(
+            ReadoutStatement(
+                targets=targets,
+                flip=layout.num_columns in columns[index],
+            )
+        )
+    return statements

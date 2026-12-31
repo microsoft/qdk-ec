@@ -670,8 +670,9 @@ messages, one per shot. Each carries:
 - `outcomes: util_pb2.BitVector` — the physical measurement outcomes
   in order, packed into bytes.
 - Optional `loss_mask: util_pb2.BitVector` — one flag per measurement. A set
-  flag marks an unreliable outcome placeholder. Stim-native samplers omit it;
-  loss-aware QDK samplers use the same `ShotSample` representation.
+  flag marks an unreliable outcome placeholder. The default QDK backend sets
+  it on every shot; the Stim backends (`simulator="stim"` or `"preselect"`,
+  in builds with Stim) omit it.
 
 Pass `raw=True` to skip the proto parse and get a `list[bytes]` instead —
 useful for storage or transport. These are serialized `ShotSample` messages,
@@ -700,6 +701,13 @@ The sampler also exposes:
 
 For in-memory ``.deq`` source text (no file on disk), use
 `Sampler.from_source(deq_source, program=...)`.
+
+Constructing the sampler compiles the physical program using only port and
+measurement/readout-count metadata. It does not validate `ACTION`, resolve
+`READOUT AUTO`, or construct decoder error/loss models. Those steps run lazily
+when you first access `sampler.library`; an invalid logical contract raises
+there even if raw sampling succeeds. CLI `transpile` and `annotate` also use
+the full, contract-checking build.
 
 ### Per-gadget decoding
 
@@ -903,7 +911,7 @@ raw_list = await jit.batch_decode(outcomes_list, raw=True)      # opt out
 | Per-gadget measurement shots from a `.deq` program | standalone `Sampler(deq_path, program="…")` — build per-gadget `Outcomes` with `sampler.split_sample(shot)` and feed them to the coordinator |
 | External processes that also need to talk to it    | `await runtime.bind(addr)`                  |
 | A hot loop that already has serialized bytes       | the `.raw` accessor (or `RawRuntime` direct)|
-| A gRPC service not yet wrapped in Python (e.g. `StaticController`, raw decoder RPCs) | `await runtime.bind(addr)`, then a generated gRPC client against the [`.proto` files](../../../proto/) — same wire format, same semantics |
+| A gRPC service not yet wrapped in Python (e.g. `StaticController`, raw decoder RPCs) | `await runtime.bind(addr)`, then a generated gRPC client against the [`.proto` files](../../../proto/), such as deq's `deq.proto.*_pb2_grpc` stubs (`pip install 'deq[grpc]'`) — same wire format, same semantics |
 
 | Coordinator     | When `decode(outcomes)` returns                                                                |
 | --------------- | ---------------------------------------------------------------------------------------------- |

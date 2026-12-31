@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "deq"
 dynamic = []
-version = "0.9.0.dev3"
+version = "0.9.2"
 description = "deq: quantum error correction decoding system."
 readme = "README.md"
 license = { text = "MIT" }
@@ -25,18 +25,17 @@ classifiers = [
 dependencies = [
     "arguably>=1.0,<2.0",
     "tqdm",
-    # protobuf runtime must be >= the gencode version produced by grpcio-tools
-    # at build time. grpcio-tools 1.83.1 emits gencode 7.35.1.
+    # The protobuf runtime must be >= the gencode version of the stubs that
+    # grpcio-tools generates at build time ([build-system] requires).
+    # grpcio-tools 1.83.1 through 1.86.1 emit gencode 7.35.1.
     # See https://protobuf.dev/support/cross-version-runtime-guarantee.
     "protobuf>=7.35.1,<8",
-    "grpcio>=1.83.1",
-    "grpcio-tools>=1.83.1,<1.87",
-    "deqagram==0.9.0.dev3",
-    "deq-runtime==0.9.0.dev3",
+    "deqagram==0.9.2",
+    "deq-runtime==0.9.2",
     "mako",
     "networkx",
     "binar>=0.1.7,<0.2",
-    "paulimer>=0.2.8,<0.3",
+    "paulimer>=0.2.11,<0.3",
     "qdk>=1.32,<2",
 ]
 
@@ -59,8 +58,11 @@ document = [
     "sympy",
     "holoviews",
     "matplotlib",
+    # API docs import the generated gRPC stubs.
+    "deq[grpc]",
 ]
 test = [
+    "deq[grpc]",
     "pytest",
     "pytest-asyncio",
     "pytest-cov",
@@ -72,6 +74,9 @@ test = [
     "types-tqdm",
 ]
 stim = ["stim>=1.16,<1.17"]
+# The generated gRPC client stubs (deq.proto.*_pb2_grpc) and regenerating the
+# stubs with deq/proto/compile.py.
+grpc = ["grpcio>=1.83.1", "grpcio-tools>=1.83.1,<1.87"]
 
 [project.scripts]
 deq = "deq.cli:run"

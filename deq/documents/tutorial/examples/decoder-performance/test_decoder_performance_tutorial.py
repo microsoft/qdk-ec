@@ -46,9 +46,12 @@ def test_default_measurement_contract():
     )
     assert settings.stop_mean_ms == 1_000
     assert settings.max_width is None
-    assert settings.series == [series.key for series in runner.SERIES]
-    assert [series.coordinator for series in runner.SERIES] == [
+    assert settings.series == list(runner.DEFAULT_SERIES)
+    assert [series.coordinator for series in settings.chosen_series()] == [
         "window", "window", "window", "window", "block", "block"
+    ]
+    assert [series.key for series in runner.SERIES if series.decoder == "pymatching"] == [
+        "pymatching", "persistent_pymatching", "block_pymatching"
     ]
 
 
@@ -200,7 +203,7 @@ def test_width_limit_stops_sampling_without_legend_suffix(tmp_path, monkeypatch)
     document = runner.evaluate(runner.Settings(max_width=2), output)
     assert document["status"] == "complete"
     assert max(widths) == 2
-    assert len(document["points"]) == 2 * len(runner.SERIES)
+    assert len(document["points"]) == 2 * len(runner.DEFAULT_SERIES)
     assert all(stop["reason"] == "width_limit" for stop in document["stopped"].values())
     data = summarizer.summary_path(output)
     labels = []
@@ -213,7 +216,7 @@ def test_width_limit_stops_sampling_without_legend_suffix(tmp_path, monkeypatch)
 
     monkeypatch.setattr(plotter.plt.Figure, "legend", capture_legend)
     plotter.plot(data, tmp_path / "capped.png")
-    assert len(labels) == len(runner.SERIES)
+    assert len(labels) == len(runner.DEFAULT_SERIES)
     assert set(labels) == {series["label"] for series in document["series"]}
     assert all("MWPF" in label for label in labels[::2])
     assert all("MWPM" in label for label in labels[1::2])
@@ -243,6 +246,7 @@ def test_selected_series_combine_into_one_figure(tmp_path, monkeypatch):
     for name, keys in (
         ("window", ["mwpf", "mwpm", "persistent", "persistent_mwpf"]),
         ("block", ["block_mwpf", "block"]),
+        ("pymatching", ["pymatching", "persistent_pymatching", "block_pymatching"]),
     ):
         output = tmp_path / name / "results.json"
         document = runner.evaluate(runner.Settings(max_width=2, series=keys), output)
@@ -253,6 +257,8 @@ def test_selected_series_combine_into_one_figure(tmp_path, monkeypatch):
     legend = plotter.plt.Figure.legend
 
     def capture_legend(figure, *args, **kwargs):
+        # One column per configuration, with its MWPF, MWPM, and PyMatching curves.
+        assert kwargs["ncol"] == 3
         labels.extend(handle.get_label() for handle in kwargs["handles"])
         return legend(figure, *args, **kwargs)
 
@@ -477,15 +483,23 @@ def test_host_tuning_reaches_jobs_and_guards_resume(tmp_path, monkeypatch):
     assert [job.get("tuning") for job in jobs] == [None, tuning, None, tuning]
     with pytest.raises(ValueError, match="same host tuning"):
         runner.evaluate(settings, output, resume=True)
-    with pytest.raises(ValueError, match="only to block"):
-        runner.evaluate(
-            runner.Settings(series=["mwpm"]), tmp_path / "window.json", tuning=tuning
-        )
+    before = len(jobs)
+    runner.evaluate(
+        runner.Settings(max_width=1, series=["mwpm", "block"]),
+        tmp_path / "mixed" / "results.json",
+        tuning=tuning,
+    )
+    assert [(job["task"], job.get("tuning")) for job in jobs[before:]] == [
+        ("prepare", None),
+        ("mwpm", None),
+        ("block", tuning),
+    ]
     with pytest.raises(ValueError, match="unknown host tuning"):
         runner.evaluate(settings, tmp_path / "unknown.json", tuning={"threads": 2})
     assert runner.parse_cpus("0-2,5") == {0, 1, 2, 5}
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="CPU-pinned decoder pools require Linux")
 def test_tuned_block_run_uses_given_placement(tmp_path: Path):
     settings = runner.Settings(threads=2, distance=3, layers=2, interval_ms=2)
     job = {
@@ -499,6 +513,7 @@ def test_tuned_block_run_uses_given_placement(tmp_path: Path):
         "coordinator_config": {"worker_threads": 1, "cpus": "inherit", "idle_spin_us": 0},
         "decoder_config": {"pools": [{"name": "tuned", "cpus": "0"}]},
         "environment": {"DEQ_TUNING_MARKER": "1"},
+        "keep_awake": "0",
     }
     job |= {
         "task": "block",
@@ -513,6 +528,7 @@ def test_tuned_block_run_uses_given_placement(tmp_path: Path):
     result = runner.perform_task(job)
     run = Path(result["run_directory"])
     command = json.loads((run / "command.json").read_text())
+    assert "--fixed-gauge" in command, "a ladder without feedforward needs fixed-gauge samples"
     assert json.loads(command[command.index("--coordinator-config") + 1]) == (
         tuning["coordinator_config"]
     )
@@ -538,7 +554,11 @@ def test_current_configurations_run_from_generated_inputs(tmp_path: Path):
         "final": 4,
         "intermediate": 3 * configuration["cnot_count"],
     }
+    import deq_runtime
+
     for series in runner.SERIES:
+        if series.decoder == "pymatching" and not deq_runtime.HAS_PYMATCHING:
+            continue
         job["task"] = series.key
         result = runner.perform_task(job)
         assert result["series"] == series.key
@@ -636,7 +656,7 @@ def test_resume_requires_identical_sources_and_builds():
         "schema_version": 3,
         "input_protocol": runner.INPUT_PROTOCOL,
         "settings": asdict(settings),
-        "series": [asdict(series) for series in runner.SERIES],
+        "series": [asdict(series) for series in settings.chosen_series()],
         "provenance": original,
         "points": [{"latency": 7}],
     }

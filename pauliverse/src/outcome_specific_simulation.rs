@@ -99,34 +99,34 @@ impl Default for OutcomeSpecificSimulation {
 }
 
 impl OutcomeSpecificSimulation {
-    #[deprecated(note = "use branch_bit_count")]
+    #[deprecated(since = "0.1.8", note = "use branch_bit_count")]
     #[must_use]
     pub fn random_outcome_count(&self) -> usize {
         self.branch_bit_count()
     }
 
-    #[deprecated(note = "use outcome_introduces_branch_bit")]
+    #[deprecated(since = "0.1.8", note = "use outcome_introduces_branch_bit")]
     #[must_use]
     pub fn random_outcome_indicator(&self) -> &[bool] {
         self.outcome_introduces_branch_bit()
     }
 
-    #[deprecated(note = "use new_with_zero_samples")]
+    #[deprecated(since = "0.1.8", note = "use new_with_zero_samples")]
     pub fn new_with_zero_outcomes(num_qubits: usize) -> Self {
         Self::new_with_zero_samples(num_qubits)
     }
 
-    #[deprecated(note = "use new_with_random_samples")]
+    #[deprecated(since = "0.1.8", note = "use new_with_random_samples")]
     pub fn new_with_random_outcomes(num_qubits: usize) -> Self {
         Self::new_with_random_samples(num_qubits)
     }
 
-    #[deprecated(note = "use new_with_seeded_random_samples")]
+    #[deprecated(since = "0.1.8", note = "use new_with_seeded_random_samples")]
     pub fn new_with_seeded_random_outcomes(num_qubits: usize, seed: u64) -> Self {
         Self::new_with_seeded_random_samples(num_qubits, seed)
     }
 
-    #[deprecated(note = "use with_zero_samples_and_capacity")]
+    #[deprecated(since = "0.1.8", note = "use with_zero_samples_and_capacity")]
     pub fn with_zero_outcomes_and_capacity(num_qubits: usize, num_outcomes: usize) -> Self {
         Self::with_zero_samples_and_capacity(num_qubits, num_outcomes)
     }

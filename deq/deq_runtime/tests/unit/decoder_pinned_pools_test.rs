@@ -262,7 +262,13 @@ mod linux {
         assert_eq!(DESTROYED.load(Ordering::Relaxed), 2);
     }
 
-    #[cfg(any(feature = "relay-bp", feature = "mwpm", feature = "mwpf", feature = "tesseract"))]
+    #[cfg(any(
+        feature = "relay-bp",
+        feature = "mwpm",
+        feature = "mwpf",
+        all(feature = "pymatching", not(all(windows, target_arch = "aarch64"))),
+        feature = "tesseract"
+    ))]
     #[tokio::test]
     async fn pooled_native_backends_preserve_protocol_results() {
         use crate::decoder::DecoderType;
@@ -273,6 +279,8 @@ mod linux {
         kinds.extend([DecoderType::BlackBoxMwpm, DecoderType::BlackBoxUf]);
         #[cfg(feature = "mwpf")]
         kinds.extend([DecoderType::BlackBoxMwpf, DecoderType::BlackBoxHuf]);
+        #[cfg(all(feature = "pymatching", not(all(windows, target_arch = "aarch64"))))]
+        kinds.push(DecoderType::BlackBoxPyMatching);
         #[cfg(feature = "tesseract")]
         kinds.push(DecoderType::BlackBoxTesseract);
         for kind in kinds {

@@ -393,7 +393,7 @@ fn operand_supports_consume_whole_wires_in_order() {
         .replace("blocks: {qubit: 1}", "blocks: {qubit: 1, pair: 2}")
         .replace(
             "  circuit: ../source",
-            "  circuit:\n    source: ../source\n    in: [c: pair, d: qubit, a: pair, b: qubit]\n    out: []",
+            "  circuit:\n    source: ../source\n    in: [c: qubit, d: pair, a: qubit, b: qubit, e: qubit]\n    out: []",
         );
     let protocol = Qodec::from_bundle_str(&text).unwrap();
     let mut gadget = idle(&protocol).clone();
@@ -405,22 +405,24 @@ fn operand_supports_consume_whole_wires_in_order() {
             .unwrap_err()
             .contains("not enough circuit output wires")
     );
+    gadget.circuit.outputs = gadget.circuit.inputs.clone();
+    assert!(
+        gadget
+            .output_supports()
+            .unwrap_err()
+            .contains("unused circuit output wire")
+    );
     gadget.circuit.inputs.swap(1, 2);
-    assert!(gadget.input_supports().unwrap_err().contains("operand 0"));
+    assert_eq!(
+        gadget.input_supports().unwrap_err(),
+        "circuit input wire 'd' has width 2, but operand 0 has remaining width 1"
+    );
     gadget.inputs.clear();
     assert!(
         gadget
             .input_supports()
             .unwrap_err()
             .contains("0 input codes for 2 operands")
-    );
-    gadget.circuit.outputs = gadget.circuit.inputs.clone();
-    gadget.circuit.outputs.swap(1, 2);
-    assert!(
-        gadget
-            .output_supports()
-            .unwrap_err()
-            .contains("unused circuit output wire")
     );
 }
 

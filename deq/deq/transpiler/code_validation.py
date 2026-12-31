@@ -4,20 +4,79 @@ Checks that stabilizers and logical operators satisfy the required
 commutation relations of a valid stabilizer code:
 
 - All stabilizer and logical operator qubit indices are within ``[0, n)``.
+- Non-identity terms within one Pauli product have distinct qubit indices.
 - All stabilizers commute pairwise.
 - All stabilizers commute with every logical operator.
 - Within each logical qubit, the X and Z operators anticommute.
 - Logical operators of *different* logical qubits commute.
+
+Also resolves port codes and validates physical gadget port interfaces.
 """
 
 
 import math
+from collections.abc import Mapping
 
 from paulimer import SparsePauli
 
-from deqagram import CodeDefinition, PauliProduct
+from deqagram import (
+    CodeDefinition,
+    GadgetDefinition,
+    InputPort,
+    OutputPort,
+    PauliProduct,
+)
 
 _PAULI_CTORS = {"X": SparsePauli.x, "Y": SparsePauli.y, "Z": SparsePauli.z}
+
+
+class MissingDefinitionError(ValueError):
+    """A referenced code or gadget is absent from the source definitions."""
+
+
+def port_code(
+    port: InputPort | OutputPort,
+    codes: Mapping[str, CodeDefinition],
+    owner: str,
+) -> CodeDefinition:
+    """Resolve a port's code with the same diagnostic in every consumer."""
+    if port.code_name not in codes:
+        known = ", ".join(repr(name) for name in sorted(codes)) or "(none)"
+        kind = "INPUT" if isinstance(port, InputPort) else "OUTPUT"
+        raise MissingDefinitionError(
+            f"{kind} port in {owner} references undefined "
+            f"CODE {port.code_name!r}. Known CODE names: {known}.\n"
+            f"  Hint: define a 'CODE {port.code_name} [[n,k,d]] {{ ... }}' "
+            f"block, or change the {kind} port to reference an existing code."
+        )
+    return codes[port.code_name]
+
+
+def validate_gadget_ports(
+    gadget: GadgetDefinition, codes: Mapping[str, CodeDefinition]
+) -> None:
+    """Check code references, physical port sizes, and disjoint nonnegative labels."""
+    for kind, ports in (("INPUT", gadget.input_ports), ("OUTPUT", gadget.output_ports)):
+        occupied: set[int] = set()
+        for port in ports:
+            code = port_code(port, codes, f"GADGET {gadget.name!r}")
+            if len(port.qubit_indices) != code.n:
+                raise ValueError(
+                    f"{kind} port '{port.code_name}' in GADGET {gadget.name!r} declares "
+                    f"{len(port.qubit_indices)} qubit(s), but code "
+                    f"'{code.name}' has n={code.n}"
+                )
+            if any(qubit < 0 for qubit in port.qubit_indices):
+                raise ValueError(
+                    f"{kind} ports in GADGET {gadget.name!r}: physical qubit labels must be nonnegative"
+                )
+            if len(set(port.qubit_indices)) != code.n or occupied.intersection(
+                port.qubit_indices
+            ):
+                raise ValueError(
+                    f"{kind} ports in GADGET {gadget.name!r} must have disjoint physical labels"
+                )
+            occupied.update(port.qubit_indices)
 
 
 def _to_sparse(product: PauliProduct) -> SparsePauli:
@@ -47,8 +106,8 @@ def _code_location(code: CodeDefinition) -> str:
     return ""
 
 
-def _check_qubit_indices_in_range(code: CodeDefinition) -> None:
-    """Raise ``ValueError`` if any qubit index in stabilizers or logicals is >= n.
+def _validate_pauli_terms(code: CodeDefinition) -> None:
+    """Reject repeated or out-of-range non-identity Pauli terms.
 
     This catches a common authoring mistake where ``[[n,k,d]]`` does not
     match the qubit indices actually used in the ``STABILIZER`` /
@@ -69,10 +128,22 @@ def _check_qubit_indices_in_range(code: CodeDefinition) -> None:
         )
 
     max_used = -1
-    for _, op in operators:
+    for label, op in operators:
+        seen: set[int] = set()
         for term in op.terms:
             if term.pauli == "I":
                 continue
+            if term.index in seen:
+                raise ValueError(
+                    f"CODE {code.name!r}{_code_location(code)}: duplicate physical index "
+                    f"{term.index} in {label}"
+                )
+            if term.index < 0:
+                raise ValueError(
+                    f"CODE {code.name!r}{_code_location(code)}: {label} uses negative "
+                    f"qubit index {term.index}, which is out of range [0, {n})"
+                )
+            seen.add(term.index)
             if term.index > max_used:
                 max_used = term.index
 
@@ -107,7 +178,7 @@ def validate_code(code: CodeDefinition) -> None:
     # This must run before commutation checks; otherwise an out-of-range
     # index later surfaces as a bare ``IndexError`` from the JIT
     # transpiler with no hint at the offending CODE.
-    _check_qubit_indices_in_range(code)
+    _validate_pauli_terms(code)
 
     # 1. Stabilizers commute pairwise.
     stabilizers = [_to_sparse(stab) for stab in code.stabilizers]

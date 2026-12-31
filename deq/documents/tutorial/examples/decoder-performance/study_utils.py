@@ -131,6 +131,30 @@ def thread_plan() -> dict:
     return json.loads(result.stdout)
 
 
+@contextmanager
+def keep_awake(cpus: Iterable[int]) -> Iterator[None]:
+    """Busy-loop at idle priority on ``cpus``, so that the OS never halts them.
+
+    Threads that wake on a halted virtual CPU wait for it to resume; the loops
+    yield to every other thread.
+    """
+    script = (
+        "import os, sys\n"
+        "os.sched_setaffinity(0, {int(sys.argv[1])})\n"
+        "os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))\n"
+        "while True:\n"
+        "    pass\n"
+    )
+    loops = [subprocess.Popen([sys.executable, "-c", script, str(cpu)]) for cpu in cpus]
+    try:
+        yield
+    finally:
+        for loop in loops:
+            loop.terminate()
+        for loop in loops:
+            loop.wait()
+
+
 def save_json(path: Path, value: object) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(value, indent=2) + "\n")

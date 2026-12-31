@@ -146,7 +146,8 @@ fn always_pass_policy(_problem: &str, _case: &str, _path: Path) -> bool {
     true
 }
 
-#[cfg(feature = "mwpm")]
+/// Policy for matching decoders, which drop hyperedges of more than two checks.
+#[cfg(any(feature = "mwpm", all(feature = "pymatching", not(all(windows, target_arch = "aarch64")))))]
 fn mwpm_policy(problem: &str, case: &str, _path: Path) -> bool {
     problem != "single_hyperedge_3" || case == "zero"
 }
@@ -259,6 +260,16 @@ async fn test_mock_decoder() {
 #[tokio::test]
 async fn test_mwpm_decoder() {
     let decoder = deq_runtime::decoder::DecoderType::BlackBoxMwpm.create(serde_json::json!({}));
+    assert_accepts_isolated_zero_vertex(&decoder).await;
+    let report = run_standard_suite(&decoder).await;
+    assert_full_coverage(&report);
+    assert_matches_policy(&report, mwpm_policy);
+}
+
+#[cfg(all(feature = "pymatching", not(all(windows, target_arch = "aarch64"))))]
+#[tokio::test]
+async fn test_pymatching_decoder() {
+    let decoder = deq_runtime::decoder::DecoderType::BlackBoxPyMatching.create(serde_json::json!({}));
     assert_accepts_isolated_zero_vertex(&decoder).await;
     let report = run_standard_suite(&decoder).await;
     assert_full_coverage(&report);

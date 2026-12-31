@@ -13,9 +13,9 @@ From the repository root:
 ```bash
 export RUSTFLAGS="-C target-cpu=native"
 (cd deq/deqagram/bindings/python && python -m maturin develop --release)
-(cd deq/deq_runtime && python -m maturin develop --release)
+(cd deq/deq_runtime && python -m maturin develop --release --features python_wheel,stim,pymatching)
+python -m pip install -e './deq[benchmark,grpc]'
 python deq/deq/proto/compile.py
-python -m pip install -e './deq[benchmark]'
 ```
 
 `target-cpu=native` tunes the build to this machine; rebuild on every host you
@@ -24,19 +24,43 @@ during a measurement.
 
 ## Latency sweep
 
+The figure combines two runs on the same workload: the window-coordinator
+configurations, and the block-coordinator ones placed on the host by a tuning
+file. On the 48-CPU, two-node Xeon 6973P-C VM, with the rest of the host
+confined to CPU 47 as described in
+[`run-block-latency-timeline/run.py`](run-block-latency-timeline/run.py):
+
 ```bash
 python deq/documents/tutorial/examples/decoder-performance/run.py \
-    --threads 24 --memory-gib 48 --max-width 1024
+    --threads 24 --memory-gib 48 --max-width 1024 \
+    --series mwpf mwpm persistent persistent_mwpf pymatching persistent_pymatching \
+    --results target/decoder-performance/window/results.json
+python deq/documents/tutorial/examples/decoder-performance/run.py \
+    --threads 24 --memory-gib 48 --max-width 1024 \
+    --series block block_mwpf block_pymatching \
+    --tuning @deq/documents/tutorial/examples/decoder-performance/tuning-xeon-6973p.json \
+    --results target/decoder-performance/block/results.json
 python deq/documents/tutorial/examples/decoder-performance/plot.py \
-    --data deq/documents/tutorial/examples/decoder-performance/performance-data.json \
+    --data target/decoder-performance/window/performance-data.json \
+    target/decoder-performance/block/performance-data.json \
     --output deq/documents/tutorial/examples/decoder-performance/performance.png
 ```
 
-Each decoder configuration (`--series`: `mwpf`, `mwpm`, `persistent`,
-`persistent_mwpf`, `block`, `block_mwpf`) runs `deq simulate ler --strict-timing`
-on ladders of width 1, 2, 4, ... with distance 7, `p=0.001`, and 50 layers.
-`--fast-dem` draws fresh samples for every run from the program's error model,
-on every CPU before the shot's clock starts, so no Stim circuit is built. Each gadget is announced two blocks before its
+Each decoder configuration (`--series`: `mwpf`, `mwpm`, `pymatching`,
+`persistent`, `persistent_mwpf`, `persistent_pymatching`, `block`,
+`block_mwpf`, `block_pymatching`) runs `deq simulate ler --strict-timing` on
+ladders of width 1, 2, 4, ... with distance 7, `p=0.001`, and 50 layers. The
+PyMatching series need a runtime built with the `pymatching` feature
+(`deq_runtime.HAS_PYMATCHING`, not on Windows ARM64), so they run only when
+selected.
+The ladder applies no classical feedforward: its CNOTs' corrections are Paulis,
+which a client can apply to the readouts in post-processing, and each layer
+calls its merges with even controls before odd ones, so no readout waits for
+another along the ladder (`--feedforward` restores the `CONDITIONAL`
+corrections). `--fast-dem --fixed-gauge` draws fresh samples for every run from
+the program's error model, with every random outcome fixed to 0 so that the
+assertions hold without the corrections, on every CPU before the shot's clock
+starts; no Stim circuit is built. Each gadget is announced two blocks before its
 measurements arrive. A readout's latency runs from its last scheduled input to
 the moment its window commits. Each run starts with one extra shot that is not
 measured: a program's final windows occur once per shot, so the first shot
@@ -44,10 +68,19 @@ builds their decoders while its final readouts wait. A configuration stops after
 a mean latency above one second, or at W=1024. Every task runs in its own process under
 memory and time limits; `--resume` continues an interrupted sweep.
 
-`plot.py` can combine several data files measured on the same workload. The
-JSON outputs stay with the run; only the figures are checked in. On a larger
-machine, scale `--threads` and `--memory-gib` and write to a fresh `--results`
-directory. To see how long individual solver calls take in a run's trace:
+`--tuning` places only the block-coordinator runs; the window coordinator uses
+`--threads` decoder workers. The tuning file for this VM follows the
+[timeline's placement](run-block-latency-timeline/run.py): six block workers,
+the owner, and the planner on CPUs 0-7; the CLI, the simulator, and the other
+runtime threads on 8-23, which idle-priority busy loops keep from halting
+(`keep_awake`); a decoder pool on the other node's CPUs 24-46; and jemalloc
+preloaded. Copy and adjust it for another host (see
+[tuning the host](#tuning-the-host)).
+
+`plot.py` combines data files measured on the same workload. The JSON outputs
+stay with the run; only the figures are checked in. On a larger machine, scale
+`--threads` and `--memory-gib` and write to a fresh `--results` directory. To
+see how long individual solver calls take in a run's trace:
 
 ```bash
 python deq/documents/tutorial/examples/decoder-performance/readout_latency.py \
@@ -62,7 +95,7 @@ python deq/documents/tutorial/examples/decoder-performance/evaluate_ler.py \
 ```
 
 MWPM and MWPF each run `deq simulate ler` three times: with the window
-coordinator on Stim samples and on fast-DEM samples (`--fast-dem`), and with
+coordinator on Stim samples (`--sampler stim`) and on fast-DEM samples (`--fast-dem`), and with
 the block coordinator on fast-DEM samples. Each point collects 50 logical
 errors; widths double until the whole-program error rate exceeds 80% or W
 reaches 32. Matching curves check that the fast-DEM sampler, which takes its
@@ -81,7 +114,7 @@ Stim does not scale to millions of CNOTs. Three streaming steps do:
 ```bash
 python deq/documents/tutorial/examples/decoder-performance/generate_large_jit.py \
     --directory target/gigaquop/10m --width 2048 --layers 4886
-deq sample target/gigaquop/10m/circuit.deq.jit.gz --fast-dem \
+deq sample target/gigaquop/10m/circuit.deq.jit.gz --simulator jit \
     --b8 target/gigaquop/10m/samples.b8 --seed 2026
 deq simulate timing target/gigaquop/10m/circuit.deq.jit.gz target/gigaquop/10m/samples.b8 \
     --untimed --decoder-config '{"parallel": 22}' \
@@ -89,10 +122,10 @@ deq simulate timing target/gigaquop/10m/circuit.deq.jit.gz target/gigaquop/10m/s
 ```
 
 `generate_large_jit.py` compiles a short template and repeats its one-layer
-period, so generation never compiles the whole program. `deq sample --fast-dem`
+period, so generation never compiles the whole program. `deq sample --simulator jit`
 samples from the program's error model and its `ASSERT_EQ` values, which must
 therefore be correct, on every CPU unless `--jobs` limits it (see
-[timed simulation](../../chapters/timed-simulation.md#sampling-programs-too-large-for-stim)).
+[timed simulation](../../chapters/timed-simulation.md#sampling-programs-too-large-for-circuit-simulation)).
 Each step uses memory independent of the program's length. Drop `--untimed` and
 add `--registration-lead-seconds 0.14` to deliver measurements on schedule.
 
@@ -213,8 +246,11 @@ deq-runtime-cli thread-plan
 - On a uniform CPU, the cores are split in half.
 
 Configurations that say `"auto"` (decoder `pools`, block coordinator `cpus`)
-use this plan; copy it from the output to adjust it. The plan reads the job's
-cpuset, so check what the job may use (`grep Cpus_allowed_list /proc/self/status`)
+use this plan; copy it from the output to adjust it. Block coordinator decoders
+without `pools` or `parallel` default to `"pools": "auto"` on Linux; pools are
+Linux only, so elsewhere they default to a `parallel` Rayon pool. The plan
+reads the job's cpuset, so check what the job may use
+(`grep Cpus_allowed_list /proc/self/status`)
 and allocate it the frontend and the pools together. Keep each pool within one
 NUMA node, and use one worker per physical core.
 
@@ -273,6 +309,7 @@ diagnostic runs short and compare them with an uninstrumented run.
 | File | Purpose |
 | --- | --- |
 | `run.py` | Latency sweep: isolated tasks, provenance, and resume |
+| `tuning-xeon-6973p.json` | The block-coordinator runs' placement on the 48-CPU Xeon 6973P-C VM (`run.py --tuning`) |
 | `study_utils.py` | Sample quotas, atomic JSON writes, and process guards |
 | `lattice_surgery_latency.py` | Runs one configuration through the CLI and validates its readouts |
 | `readout_latency.py` | Readout latencies and solver-call distributions from traces |
@@ -280,11 +317,24 @@ diagnostic runs short and compare them with an uninstrumented run.
 | `evaluate_ler.py` | Logical-error-rate sweep and figure |
 | `generate_large_jit.py` | Long ladder programs, as JIT or compact static libraries |
 | `generate_circuits.py`, `draw_circuits.py` | Workload circuits and the chapter's diagrams |
-| `run-block-latency-timeline/run.py`, `plot.py` | Latency and server memory over time in real-time GigaQuop shots (W=32 and 128, MWPM, block coordinator) |
+| `run-block-latency-timeline/run.py`, `plot.py` | Latency and server memory over time in real-time GigaQuop shots (W=32 and 128, PyMatching, block coordinator) |
 | `run-block-100us/run.py`, `plot.py` | The block-coordinator sweep with 100 µs rounds and 10,000-layer shots, showing where each configuration stops keeping up |
+| `run-random-block-latency-timeline/run.py` | The timeline on a seeded random circuit of MZZ/MXX merges, resets, and idles (W=256, p=1e-5, 1,000,007 one-block layers), to measure the server's memory |
 
 The circuits themselves come from the shared
-[lattice-surgery helper](../jit-basics/lattice_surgery.py). Run the tests with:
+[lattice-surgery helper](../jit-basics/lattice_surgery.py). Every generated gadget
+and composition declares an ACTION, including signed preparations and the
+branch-preserving joint measurements. Unless built without feedforward, the timed
+CNOT program keeps its explicit corrections between gadgets; ACTION validation
+runs offline before benchmarking.
+
+Regenerate compiled templates and samples after updating the generator. Physical
+gates and timing are unchanged by these contracts, but frame equations and
+projected error models can change; saved measurements should not be mixed with
+a different compiled library. Recorded performance figures are not remeasurements
+of each source revision.
+
+Run the tests with:
 
 ```bash
 (cd deq && python -m pytest documents/tutorial/examples/decoder-performance -q)

@@ -195,10 +195,11 @@ async fn shot_resets_retain_history_only_when_tracing_is_enabled() {
 #[cfg(feature = "relay-bp")]
 #[tokio::test]
 async fn a_panicking_queued_decode_cancels_dependent_waiters() {
-    let window = Arc::new(WindowCoordinator::new(
+    let window = WindowCoordinator::new(
         serde_json::json!({}),
         crate::decoder::DecoderType::BlackBoxRelayBP.create(serde_json::json!({"parallel": 1})),
-    ));
+    )
+    .into_shared();
     window.gadget_types.write().await.insert(
         0,
         Arc::new(bin::GadgetType {
@@ -295,7 +296,7 @@ async fn local_decode_entry_points_queue_only_when_a_caller_slot_is_available() 
                 .build()
                 .unwrap(),
         );
-        let window = Arc::new(WindowCoordinator::new(
+        let window = WindowCoordinator::new(
             serde_json::json!({}),
             crate::decoder::DecoderType::BlackBoxRelayBP.create_with_executor(
                 serde_json::json!({}),
@@ -303,7 +304,8 @@ async fn local_decode_entry_points_queue_only_when_a_caller_slot_is_available() 
                     crate::decoder::RayonExecutor::with_pool(Arc::clone(&pool)),
                 ))),
             ),
-        ));
+        )
+        .into_shared();
         let client = coordinator::CoordinatorClient::Local(coordinator::DynCoordinator::Window(Arc::clone(&window)));
         crate::misc::pool_executor::block_on(&pool, &runtime, async {
             let request = || coordinator::Outcomes {
@@ -354,7 +356,7 @@ async fn reset_waits_for_admitted_work_that_has_not_been_polled() {
             waiting.recv().unwrap();
         });
         ready.await.unwrap();
-        let window = Arc::new(WindowCoordinator::new(serde_json::json!({}), DynDecoder::Native(decoder)));
+        let window = WindowCoordinator::new(serde_json::json!({}), DynDecoder::Native(decoder)).into_shared();
         let mut decoding = Box::pin(
             window
                 .queue_decode(
@@ -2340,10 +2342,11 @@ async fn collection_preserves_overlapping_in_flight_pins_and_releases_cancelled_
     use crate::coordinator::coordinator_server::Coordinator;
     use futures_util::FutureExt;
 
-    let coordinator = Arc::new(WindowCoordinator::new(
+    let coordinator = WindowCoordinator::new(
         serde_json::json!({"buffer_radius": 0, "persistent_decoder": false}),
         DynDecoder::Mock(Arc::new(MockDecoder::new())),
-    ));
+    )
+    .into_shared();
     coordinator.gadget_types.write().await.insert(0, empty_readout_gadget_type());
     coordinator
         .execute(Request::new(bin::Instruction {
@@ -2827,10 +2830,10 @@ async fn shared_context_coordinator(
 ) -> (Arc<WindowCoordinator>, Arc<crate::decoder::MockDecoder>) {
     let mock = Arc::new(crate::decoder::MockDecoder::new());
     mock.set_response(vec![0x80], vec![0]).await;
-    let coordinator = Arc::new(WindowCoordinator::new(
+    let coordinator = WindowCoordinator::new(
         serde_json::json!({"buffer_radius": 1, "lookahead_radius": 0, "persistent_decoder": persistent_decoder, "merge_hyperedges": false, "loss_strategy": "ignore"}),
         DynDecoder::Mock(Arc::clone(&mock)),
-    ));
+    ).into_shared();
     let gadget_type = empty_readout_gadget_type();
     coordinator.gadget_types.write().await.insert(0, Arc::clone(&gadget_type));
     add_shared_context_gadgets(&coordinator, &gadget_type, disconnected).await;

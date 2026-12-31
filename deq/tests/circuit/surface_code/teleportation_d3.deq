@@ -14,15 +14,8 @@
 # Two equivalent ways to express the conditional Pauli frame update are
 # provided:
 #
-#   1. ``@REPROPAGATE`` re-derives the propagation matrices from the
-#      flat inlined body's Heisenberg flow.  The teleportation
-#      protocol's measurement-dependent Pauli flips (m_XX → Z on the
-#      output, m_ZZ → X on the output) fall out of that flow as
-#      ``physical_correction`` entries; no explicit ``CONDITIONAL``
-#      statement is present or needed — in fact ``@REPROPAGATE``
-#      *rejects* any ``CONDITIONAL`` in the compose or its sub-gadgets
-#      because the flat-body Heisenberg pass has no way to reconstruct
-#      a user-authored ``lc`` entry from circuit flow alone.
+#   1. ``ACTION`` declares identity plus the two independent Bell readouts.
+#      Whole-circuit synthesis finds and verifies the required corrections.
 #   2. Explicit ``CONDITIONAL rec[-k] <pauli> <wire>`` statements emit a
 #      synthesized identity gadget that hosts a
 #      ``remote_conditional_correction`` modifier; ``merge()`` preserves
@@ -87,33 +80,27 @@ COMPOSE MeasureBell {
 }
 
 # -----------------------------------------------------------------------------
-# 4.  TeleportRepropagate — Bell-pair teleportation, letting
-#     ``@REPROPAGATE`` re-derive the propagation matrices from the
-#     flat inlined body.
-#
-#     The compose builder inlines every sub-gadget's body and runs
-#     Heisenberg flow analysis on the resulting flat circuit.  The
-#     teleportation's measurement-conditioned Pauli flips (``m_XX →
-#     Z_out``, ``m_ZZ → X_out``) fall out as ``physical_correction``
-#     entries automatically — no user-visible ``CONDITIONAL`` needed
-#     (and none permitted: ``@REPROPAGATE`` rejects them).
+# 4. Bell-pair teleportation with an explicit composite contract.
 # -----------------------------------------------------------------------------
-@REPROPAGATE
-COMPOSE TeleportRepropagate {
+COMPOSE TeleportAction {
     INPUT SurfaceCode 0
     PrepareBell 1 2
     MeasureBell 0 1
     OUTPUT SurfaceCode 2
+} ACTION {
+    INPUT SurfaceCode 0
+    REPEAT 2 { R 1 MX 1 }
+    OUTPUT SurfaceCode 0
 }
 
 # -----------------------------------------------------------------------------
 # 5.  TeleportConditional — same teleportation written with explicit
-#     ``CONDITIONAL`` statements (no ``@REPROPAGATE``).  ``merge()``
+#     ``CONDITIONAL`` statements (no outer ``ACTION``). ``merge()``
 #     preserves the conditional contributions verbatim in the merged
 #     ``logical_correction``; the runtime applies them via
 #     ``residual ^= lc · readouts``, giving the same runtime behavior as
-#     ``TeleportRepropagate`` (whose corrections were folded into cp/pc
-#     by @REPROPAGATE's Heisenberg pass).
+#     ``TeleportAction`` (whose corrections were folded into cp/pc
+#     by ACTION synthesis).
 #
 #     Standard teleportation correction:
 #       m_XX = 1   ⇒   apply Z on output patch (wire 2)
@@ -128,10 +115,10 @@ COMPOSE TeleportConditional {
     OUTPUT SurfaceCode 2
 }
 
-COMPOSE DoubleTeleportRepropagate {
+COMPOSE DoubleTeleportAction {
     INPUT SurfaceCode 0
-    TeleportRepropagate 0
-    TeleportRepropagate 0
+    TeleportAction 0
+    TeleportAction 0
     OUTPUT SurfaceCode 0
 }
 
@@ -142,10 +129,10 @@ COMPOSE DoubleTeleportConditional {
     OUTPUT SurfaceCode 0
 }
 
-COMPOSE TripleTeleportRepropagate {
+COMPOSE TripleTeleportAction {
     INPUT SurfaceCode 0
-    DoubleTeleportRepropagate 0
-    TeleportRepropagate 0
+    DoubleTeleportAction 0
+    TeleportAction 0
     OUTPUT SurfaceCode 0
 }
 
@@ -164,9 +151,9 @@ COMPOSE TripleTeleportConditional {
 #     state is |0_L⟩, so ``MeasureZ`` must read 0 deterministically.
 #     Likewise for |+_L⟩ → ``MeasureX`` → 0.
 # -----------------------------------------------------------------------------
-PROGRAM TeleportRepropagateMemoryZ {
+PROGRAM TeleportActionMemoryZ {
     PrepareZ 0
-    TeleportRepropagate 0
+    TeleportAction 0
     MeasureZ 0
     ASSERT_EQ rec[-1] 0
 }
@@ -178,9 +165,9 @@ PROGRAM TeleportConditionalMemoryZ {
     ASSERT_EQ rec[-1] 0
 }
 
-PROGRAM TeleportRepropagateMemoryX {
+PROGRAM TeleportActionMemoryX {
     PrepareX 0
-    TeleportRepropagate 0
+    TeleportAction 0
     MeasureX 0
     ASSERT_EQ rec[-1] 0
 }

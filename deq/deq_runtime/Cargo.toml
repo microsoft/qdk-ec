@@ -1,6 +1,6 @@
 [package]
 name = "deq-runtime"
-version = "0.9.0-dev.3"
+version = "0.9.2"
 edition = "2024"
 authors = ["Microsoft Corporation"]
 description = "deq: Real-time Quantum Error Correction Decoding System"
@@ -15,6 +15,7 @@ include = [
     "src/**/*",
     "tests/**/*",
     "benches/**/*",
+    "examples/**/*",
     "Cargo.toml",
     "build.rs",
     "cpp/tesseract/**/*",
@@ -49,19 +50,39 @@ python_binding = ["python"] # bind to Python as extension module
 tesseract = ["dep:cxx"] # enable Google's Tesseract beam-search decoder
 mwpm = ["dep:fusion-blossom"] # enable Fusion Blossom MWPM and union-find decoders
 mwpf = ["dep:mwpf"] # enable MWPF and hypergraph union-find decoders
+# PyMatching's sparse-blossom MWPM (C++ with vendored Stim); a no-op on Windows
+# ARM64, where Stim's C++ does not build
+pymatching = ["dep:pymatching-cxx"]
 relay-bp = ["dep:relay-bp", "dep:ndarray", "dep:sprs"] # opt-in native Relay-BP decoders
 simulator = [
-    "dep:stim",
     "dep:rhai",
     "dep:flate2",
-] # enable simulation (Stim sampling + Rhai scripting) and gzip program/sample files
+] # enable simulation (Rhai scripting, QDK sampling with `python`) and gzip program/sample files
+# Stim circuit sampling and the preselect simulator; Stim's vendored C++ does
+# not build for Windows ARM64
+stim = ["simulator", "dep:stim"]
 python_all = [
     "python_binding",
     "simulator",
+    "stim",
     "cli",
     "mwpm",
     "mwpf",
+    "pymatching",
     "tesseract",
+    "relay-bp",
+]
+# features of the published Python wheels (pyproject.toml [tool.maturin]).
+# maturin's `--features` replaces that list, so builds with Stim pass
+# `--features python_wheel,stim`.
+python_wheel = [
+    "python_binding",
+    "cli",
+    "mwpm",
+    "mwpf",
+    "simulator",
+    "tesseract",
+    "dylib",
     "relay-bp",
 ]
 # load decoder plugins from binary-only shared libraries at runtime via the
@@ -75,10 +96,10 @@ bench-internals = []
 bitflags = "2.13.0"
 num-traits = "0.2.19"
 serde = { version = "1.0.217", features = ["derive", "rc"] }
-serde_json = { version = ">=1.0.138, <1.0.142", features = [
+serde_json = { version = ">=1.0.138, <1.0.158", features = [
     "arbitrary_precision",
 ] }
-hashbrown = "0.16.0"
+hashbrown = "0.17.2"
 ordered-float = "5.1.0"
 pyo3 = { version = "0.30", features = [
     "abi3-py39",
@@ -113,10 +134,10 @@ log = { version = "0.4.28", optional = true }
 rand_distr = "0.6.0"
 binar = { version = "0.1.1", path = "../../binar" }
 ctrlc = { version = "3.4.0", optional = true }
-relay-bp = { version = "0.2.2", optional = true }
-crc32fast = "=1.5.0"
-ndarray = { version = "=0.16.1", optional = true }
-sprs = { version = "=0.11.3", optional = true }
+relay-bp = { version = "0.3.0", optional = true }
+crc32fast = "=1.5.6"
+ndarray = { version = "=0.17.2", optional = true }
+sprs = { version = "=0.11.6", optional = true }
 fastrace = { version = "0.7.14", features = ["enable"], optional = true }
 stim = { version = "0.4.1", optional = true }
 rhai = { version = "1", features = ["sync"], optional = true }
@@ -125,11 +146,15 @@ deq-decoder-abi = { version = "0.3.0", path = "../deq_decoder_abi", features = [
 fusion-blossom = { version = "0.2.12", features = ["disable_visualizer"], optional = true }
 mwpf = { version = "0.2.16", default-features = false, features = ["f64_weight"], optional = true }
 rangemap = "1.7.1"
-lru = "0.16"
+lru = "0.19"
 flate2 = { version = "1", optional = true }
+async-lock = "3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[target.'cfg(not(all(windows, target_arch = "aarch64")))'.dependencies]
+pymatching-cxx = { version = "0.1.0", optional = true }
 
 [build-dependencies]
 tonic-prost-build = "0.14.2"
@@ -139,7 +164,7 @@ cxx-build = "1.0"
 
 [dev-dependencies]
 tempfile = "3"
-criterion = { version = "0.5", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 flate2 = "1"
 
 [[bench]]

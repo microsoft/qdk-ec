@@ -4,6 +4,11 @@ rustflags = ["-C", "target-cpu=native"]
 [net]
 git-fetch-with-cli = true
 
+[env]
+# Compile PyMatching from its vendored source instead of downloading a
+# prebuilt library during the build.
+PYMATCHING_RS_BUILD_FROM_SOURCE = "1"
+
 [profile.release]
 debug = true
 

@@ -9,7 +9,7 @@ readout until it is decoded. Answering that needs three things:
 2. a simulator that **delivers measurements on that schedule** and times the
    readouts (`--strict-timing`);
 3. for very long programs, **samples that do not require simulating the whole
-   circuit** (`deq sample --fast-dem`).
+   circuit** (`deq sample --simulator jit`).
 
 This chapter takes them in turn, then lists the metadata keys deq tools read.
 Measured results are in [decoder performance](decoder-performance.md).
@@ -88,16 +88,17 @@ knows its program would, so it can prepare its windows in advance. Add
 `--trace timing.pb` to record every readout's latency. Without
 `--strict-timing`, the program is decoded as fast as possible.
 
-## Sampling programs too large for Stim
+## Sampling programs too large for circuit simulation
 
-`deq simulate ler` samples with Stim, which first simulates the whole circuit to
-find a noiseless reference. Beyond a few thousand logical gates, that no longer
-fits in time or memory. `deq sample --fast-dem` samples directly from the
+`deq simulate ler` simulates the whole circuit for every shot, with QDK by
+default or with Stim (`--sampler stim`), which first simulates it once to find a
+noiseless reference. Beyond a few thousand logical gates, that no longer
+fits in time or memory. `deq sample --simulator jit` samples directly from the
 `.deq.jit` program instead:
 
 ```sh
 deq transpile timed.deq --out timed.deq.jit --program Timed
-deq sample timed.deq.jit --fast-dem --b8 samples.b8 --shots 20 --seed 1
+deq sample timed.deq.jit --simulator jit --b8 samples.b8 --shots 20 --seed 1
 deq simulate timing timed.deq.jit samples.b8 --registration-lead-seconds 0.002
 ```
 
@@ -124,11 +125,13 @@ gadget, it:
 The output is Stim's `b8` format, gzip-compressed if its name ends in `.gz`.
 Random free bits make samples incompressible; `--fixed-gauge` sets them to 0
 without changing the detection events or logical outcomes, and shrinks a
-10-million-CNOT shot from 40 GB to 1.5 GB. The sampler is also available as
-`deq_runtime.sample_jit` in Python and `deq-runtime-cli sample-jit`.
+10-million-CNOT shot from 40 GB to 1.5 GB. The sampler is also available in
+Python as `deq.sampler.JitCompiledSampler` and `deq_runtime.sample_jit`, and as
+`deq-runtime-cli sample-jit`. The former spelling `deq sample --fast-dem` is a
+deprecated alias of `--simulator jit`.
 
-`deq simulate ler --fast-dem` samples each batch this way instead of with Stim,
-which makes timed runs of wide programs practical. `deq simulate timing`
+`deq simulate ler --fast-dem` samples each batch this way instead of with its
+circuit sampler, which makes timed runs of wide programs practical. `deq simulate timing`
 streams the program and samples (a file or a FIFO) into
 the decoder on the program's schedule, or as fast as possible with `--untimed`,
 and reports how late each shot's readouts were. The
@@ -143,8 +146,8 @@ that the transpiler writes:
 | Key | On | Written from | Read by |
 | --- | --- | --- | --- |
 | `timing` | Gadget instances | `@START` / `@DELAY` | Timed simulators and replays |
-| `assertions` | Gadget instances | `ASSERT_EQ` | `--fast-dem` sampler |
-| `co` | Error rows | `PAULI_CHANNEL_1/2` targets and `E` / `ELSE_CORRELATED_ERROR` chains | `--fast-dem` sampler |
+| `assertions` | Gadget instances | `ASSERT_EQ` | JIT sampler |
+| `co` | Error rows | `PAULI_CHANNEL_1/2` targets and `E` / `ELSE_CORRELATED_ERROR` chains | JIT sampler |
 
 - `timing` holds each gadget's start and duration in nanoseconds, written only
   from `@START` and `@DELAY`; it is reserved, see
@@ -156,4 +159,4 @@ that the transpiler writes:
   not for general Pauli channels or correlated-error chains. `deq annotate`
   writes the links back as `@METADATA_OVERRIDE(co=...)` on `ERROR` lines, so an
   annotated source keeps its correlations. Tools that reorder error rows must
-  rewrite or drop the links; dropping them affects only `--fast-dem` sampling.
+  rewrite or drop the links; dropping them affects only JIT sampling.

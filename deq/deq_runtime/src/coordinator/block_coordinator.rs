@@ -74,7 +74,13 @@ pub struct BlockCoordinatorConfig {
     /// owner get a CPU of their own, and sleeps at once otherwise.
     pub idle_spin_us: Option<u64>,
     /// Reject programs exceeding this number of distinct decoder templates
-    /// (default [`DEFAULT_MAX_TEMPLATES`]).
+    /// (default [`DEFAULT_MAX_TEMPLATES`]). Windows share a template when
+    /// their read checks have the same counts, their own errors the same type
+    /// and placement, and the other error models touching them add the same
+    /// hyperedges, whatever those models' types. Error models of gadgets
+    /// outside the window, such as its successors' other predecessors,
+    /// committed or not, add one boundary hyperedge on each check their errors
+    /// touch. The limit also bounds the distinct placements of those models.
     pub max_templates: usize,
     /// Gadgets live at once, each holding the measurements of the library's
     /// largest type. A gadget is live from its execution until it is decoded

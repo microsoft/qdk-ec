@@ -208,6 +208,8 @@ def evaluate(
                 ]
                 if sampler == "fast-dem":
                     command.append("--fast-dem")
+                else:
+                    command.extend(["--sampler", "stim"])
                 save_json(run / "command.json", command)
                 print(
                     f"W={width} {label(decoder, sampler, coordinator)}: "

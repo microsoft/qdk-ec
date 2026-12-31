@@ -25,6 +25,9 @@ COLORS = {
     "persistent_mwpf": PERSISTENT,
     "block": BLOCK,
     "block_mwpf": BLOCK,
+    "pymatching": BASIC,
+    "persistent_pymatching": PERSISTENT,
+    "block_pymatching": BLOCK,
 }
 MARKERS = {
     "mwpf": "^",
@@ -33,19 +36,25 @@ MARKERS = {
     "persistent_mwpf": "^",
     "block": "o",
     "block_mwpf": "^",
+    "pymatching": "s",
+    "persistent_pymatching": "s",
+    "block_pymatching": "s",
 }
 # Results without a recorded series selection predate the block configurations.
 LEGACY_SERIES = ("mwpf", "mwpm", "persistent", "persistent_mwpf")
-# Matplotlib fills legend columns top to bottom.
+# Matplotlib fills legend columns top to bottom: one column per configuration.
 LEGEND_ORDER = (
     "mwpf",
     "mwpm",
+    "pymatching",
     "persistent_mwpf",
     "persistent",
+    "persistent_pymatching",
     "block_mwpf",
     "block",
+    "block_pymatching",
 )
-WORKLOAD_SETTINGS = ("distance", "probability", "layers", "interval_ms", "seed")
+WORKLOAD_SETTINGS = ("distance", "probability", "layers", "feedforward", "interval_ms", "seed")
 
 
 def load_data(path: Path) -> dict:
@@ -218,7 +227,7 @@ def plot(data: Path | list[Path], output: Path) -> None:
             for series in document["series"]
         ],
         loc="upper center",
-        ncol=math.ceil(len(document["series"]) / 2),
+        ncol=len({COLORS[series["key"]] for series in document["series"]}),
         frameon=False,
         fontsize=9,
     )

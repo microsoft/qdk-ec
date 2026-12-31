@@ -308,7 +308,7 @@ pub trait Simulation: Default {
     fn outcome_capacity(&self) -> usize;
 
     /// Get the capacity for independent binary branch coordinates.
-    #[deprecated(note = "use branch_bit_capacity")]
+    #[deprecated(since = "0.1.8", note = "use branch_bit_capacity")]
     fn random_outcome_capacity(&self) -> usize;
 
     /// Get the capacity for independent branch coordinates.

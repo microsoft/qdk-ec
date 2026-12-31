@@ -50,13 +50,14 @@ def test_generated_artifacts_are_ignored_and_separate_from_rust_sources():
         str(Path(__file__).with_name("results") / "jit_compiler_baseline.json"),
     ]
     ignored = subprocess.run(
-        ["git", "check-ignore", "--", *artifacts],
+        ["git", "check-ignore", "-z", "--stdin"],
+        input="".join(f"{artifact}\0" for artifact in artifacts),
         cwd=ROOT,
         check=True,
         capture_output=True,
         text=True,
     )
-    assert ignored.stdout.splitlines() == artifacts
+    assert ignored.stdout.split("\0")[:-1] == artifacts
 
 
 def test_fixture_generation_needs_only_the_jit_example(tmp_path: Path):

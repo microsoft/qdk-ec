@@ -225,6 +225,33 @@ def test_qdk_sampling_preserves_valid_instruction_head_spacing(source, expected)
     assert [parse_bits(sample, len(expected)) for sample in samples] == [expected] * 2
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "M 0 1",
+        "  m(0.25) 0",
+        "MPAD[tag with spaces#inside] 0 1 # outside",
+        "HERALDED_PAULI_CHANNEL_1(0, 1, 0, 0) 0",
+        "REPEAT[round #1] 2 {",
+        "MPP X0*X1 Z2",
+        "}",
+        "# comment",
+        "",
+    ],
+)
+def test_qdk_adapter_splits_instructions_like_the_transpiler(line):
+    """The embedded QDK adapter cannot import deq, so it carries its own copy
+    of the instruction pattern; both must split lines identically."""
+    import deq_runtime
+    from deq.transpiler.circuits.metadata import split_stim_instruction
+
+    adapter = deq_runtime.builtin_sampler("qdk_sampler")
+    expected = split_stim_instruction(line)
+    assert adapter._split_instruction(line) == (
+        None if expected is None else tuple(expected)
+    )
+
+
 def test_padding_scratch_allocation_ignores_repeat_counts():
     lowered = lower_for_qdk("REPEAT 1000 {\nMPAD 0 1\n}")
     assert lowered == "REPEAT 1000 {\nR 0\nM 0\nR 0\nM !0\n}"

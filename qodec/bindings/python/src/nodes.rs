@@ -457,10 +457,8 @@ fn live_field(object: &Bound<'_, PyAny>, field: &str) -> bool {
             field,
             "implements" | "circuit" | "parameter_bindings" | "checks" | "readouts" | "frames" | "metadata"
         )
-    } else if object.is_instance_of::<PyCircuit>() {
-        matches!(field, "instruction_set" | "source" | "format")
     } else {
-        false
+        object.is_instance_of::<PyCircuit>() && matches!(field, "instruction_set" | "source" | "format")
     }
 }
 

@@ -23,6 +23,9 @@ GADGET Idle {
     MPP(0.001) Z0*Z2*Z4*Z6*Z8*Z10*Z12*Z14 Z1*Z2*Z5*Z6*Z9*Z10*Z13*Z14 Z3*Z4*Z5*Z6*Z11*Z12*Z13*Z14 Z7*Z8*Z9*Z10*Z11*Z12*Z13*Z14
     MPP(0.001) X0*X2*X4*X6*X8*X10*X12*X14 X1*X2*X5*X6*X9*X10*X13*X14 X3*X4*X5*X6*X11*X12*X13*X14 X7*X8*X9*X10*X11*X12*X13*X14
     OUTPUT QuantumHamming 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14
+} ACTION {
+    INPUT QuantumHamming 0 1 2 3 4 5 6
+    OUTPUT QuantumHamming 0 1 2 3 4 5 6
 }
 
 GADGET PrepareZAll {
@@ -32,6 +35,9 @@ GADGET PrepareZAll {
     MPP(0.001) Z0*Z2*Z4*Z6*Z8*Z10*Z12*Z14 Z1*Z2*Z5*Z6*Z9*Z10*Z13*Z14 Z3*Z4*Z5*Z6*Z11*Z12*Z13*Z14 Z7*Z8*Z9*Z10*Z11*Z12*Z13*Z14
     MPP(0.001) X0*X2*X4*X6*X8*X10*X12*X14 X1*X2*X5*X6*X9*X10*X13*X14 X3*X4*X5*X6*X11*X12*X13*X14 X7*X8*X9*X10*X11*X12*X13*X14
     OUTPUT QuantumHamming 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14
+} ACTION {
+    RZ 0 1 2 3 4 5 6
+    OUTPUT QuantumHamming 0 1 2 3 4 5 6
 }
 
 GADGET MeasureZAll {
@@ -44,6 +50,9 @@ GADGET MeasureZAll {
     READOUT rec[-11] rec[-10] rec[-9] rec[-7] rec[-3]  # L4: Z4*Z5*Z6*Z8*Z12
     READOUT rec[-9] rec[-7] rec[-2]                 # L5: Z6*Z8*Z13
     READOUT rec[-10] rec[-7] rec[-1]                # L6: Z5*Z8*Z14
+} ACTION {
+    INPUT QuantumHamming 0 1 2 3 4 5 6
+    MZ 0 1 2 3 4 5 6
 }
 
 PROGRAM MemoryExperiment {

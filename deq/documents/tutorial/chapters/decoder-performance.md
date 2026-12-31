@@ -98,6 +98,14 @@ the ladder, no patch is ever idle, and a layer takes 2d rounds (14 for d=7).
 The library keeps the separate `PrepareXNonFT`, `MZZ`, `MXX`, and `MeasureZ`
 gadgets as well.
 
+Every gadget and composition in the generated library declares an ACTION.
+Preparations specify their logical basis and sign, syndrome rounds preserve the
+state, and `MZZ`/`MXX` preserve the parity branch reported by their readout.
+The integrated ladder contracts include ancilla preparation or destruction;
+`MXX_MZ0` also supplies the target's correction from the ancilla-Z result.
+The compiler verifies these contracts and derives the required frame updates
+before the timed run; no manual frame overrides are needed inside those gadgets.
+
 The library expresses the CNOT as a reusable DEQ subprogram:
 
 ```deq
@@ -129,6 +137,19 @@ merge. That merge does not wait: a correction completes at its latest
 dependency, and the next gadget on its wire may run meanwhile, because the
 decoder propagates the pending correction through it.
 
+These program-level corrections are intentional: PROGRAM has no ACTION block,
+and keeping the surgery calls separate preserves their timing and decoding
+boundaries.
+
+Both corrections are Paulis and the circuit is Clifford, so they need not be
+applied during the program at all: a client can track them as a Pauli frame and
+apply it to the readouts afterwards. The latency evaluation does so. Its ladder
+calls the two merges directly, without the `CONDITIONAL` statements, and lists
+each layer's ZZ merges, then its XX merges, with even controls before odd ones.
+This only works for Pauli corrections; a non-Pauli correction, such as the S
+correction of a T gate by teleportation, changes later operations and must be
+fed forward in the middle of the circuit.
+
 These annotations author the physical schedule, not a post-export timing pass.
 `@START` sets the local source cursor and the duration of that call only.
 `@DELAY(seconds)` advances that cursor for following source statements.
@@ -144,22 +165,28 @@ For W patches and L layers, the program has (W−1)·L CNOTs, so (W−1)·L
 **final readout**. With initial data preparation and final measurement, 50
 layers produce **102 blocks** of d rounds.
 
-## Six decoder configurations to run the same circuit
+## Nine decoder configurations to run the same circuit
+
+Three execution configurations each run three decoders:
 
 | Configuration | Details |
 | --- | --- |
-| MWPF c=10 | runtime JIT compilation; a hypergraph decoder with `cluster_node_limit=10` |
-| MWPM | runtime JIT compilation; matching on graphlike errors |
-| Static + persistent MWPM | Compile the static program ahead of time; reuse loaded graphs and solver instances |
-| Static + persistent MWPF c=10 | The same static execution and persistence, with MWPF and `cluster_node_limit=10` |
-| Block MWPM | The static program on the `block` coordinator: windows, dependencies, and frame transforms are compiled as the program arrives, and windows decode asynchronously on the decoder pools |
-| Block MWPF c=10 | The same block coordinator with MWPF and `cluster_node_limit=10` |
+| JIT | Runtime JIT compilation; the window coordinator builds a solver for each window |
+| Static + persistent | Compile the static program ahead of time; reuse loaded graphs and solver instances |
+| Block | The static program on the `block` coordinator: windows, dependencies, and frame transforms are compiled as the program arrives, and windows decode asynchronously on the decoder pools |
 
-MWPF can represent errors involving more than two checks; MWPM filters out
-unsupported hyperedges. The MWPF search limit controls work, not elapsed time.
-Decoder choice can therefore affect accuracy as well as speed.
+| Decoder | Details |
+| --- | --- |
+| MWPF c=10 | A hypergraph decoder with `cluster_node_limit=10` |
+| MWPM | Fusion Blossom's matching on graphlike errors (`--decoder mwpm`) |
+| PyMatching | PyMatching's sparse-blossom matching on the same graph (`--decoder pymatching`) |
 
-All six share immutable graph preparation where possible. Persistence goes
+MWPF can represent errors involving more than two checks; both matching
+decoders filter out unsupported hyperedges, so they find corrections of the
+same weight. The MWPF search limit controls work, not elapsed time. Decoder
+choice can therefore affect accuracy as well as speed.
+
+All nine share immutable graph preparation where possible. Persistence goes
 further by reusing mutable solver instances. Static execution also removes JIT
 compilation from the online path, making it attractive for known, repetitive
 programs. The compiled coordinator additionally removes dynamic window discovery
@@ -170,25 +197,43 @@ and per-gadget async tasks: its window plans are fixed before inputs arrive.
 How long does a logical readout wait for its decoder? We run each configuration
 on ladders of growing width W = 1, 2, 4, ..., with physical measurements
 delivered at their scheduled times (70 ms per block of d=7 rounds, `p=0.001`).
-A readout's latency is the time from its last scheduled input to the moment its
-window commits, so it counts queueing, compilation, and graph preparation as
-well as the solver. Each curve stops once its mean latency exceeds 1 s or W
-reaches 1024.
+The fast-DEM samples fix every random outcome to 0, so the program's assertions
+hold without the postponed corrections. A readout's latency is the time from its
+last scheduled input to the moment its window commits, so it counts queueing,
+compilation, and graph preparation as well as the solver. Each curve stops once
+its mean latency exceeds 1 s or W reaches 1024. The measurements ran on a
+48-CPU, two-node Xeon 6973P-C VM: the window coordinator with 24 decoder
+threads, and the block coordinator with six workers on one node and a decoder
+pool of 23 CPUs on the other (see the
+[evaluation guide](../examples/decoder-performance/README.md#latency-sweep)).
 
 ![Native PROGRAM timing latency through overload or the W=1024 width limit](../examples/decoder-performance/performance.png)
 
-Two lessons stand out. First, the solver is not the whole story: the same MWPM
-solver overloads at W=64 with JIT compilation and at W=512 with a static program,
+Three lessons stand out. First, the solver is not the whole story: the same MWPM
+solver overloads at W=8 with JIT compilation and at W=512 with a static program,
 but reaches W=1024 on the block coordinator, which moves compilation and window
 bookkeeping off the critical path. MWPF's more expensive search overloads earlier
-in every configuration.
+in every configuration: at W=4, W=128, and W=512.
 
-Second, the circuit's classical dependencies cost latency too. Each XX readout
-needs the Pauli frame of its target, which depends on the decoded XX readout of
-the next CNOT along the ladder, and so on to its end. A layer's readouts are
-therefore ready one after another: at W=256 on the block coordinator, mean
-latency rises from 2 ms at the last pair to 80 ms at the first. That is why
-latency grows with width even where the decoders keep up (289 ms at W=1024).
+Second, readouts that wait for each other cost latency even when the decoders
+keep up. With the `CONDITIONAL` corrections, each XX readout needs the Pauli
+frame of its target, which depends on the decoded XX readout of the next CNOT
+along the ladder, and so on to its end; on the block coordinator, median
+latency then grew from 0.4 ms at W=2 to about 350 ms at W=1024. Without them,
+and with each layer's merges in even-then-odd order, no window waits for a
+chain of windows along the ladder. The block coordinator's median intermediate
+latency is then almost flat, 0.37 to 0.51 ms from W=2 to W=16. Beyond that, a
+layer's 2(W−1) merges, which all complete together, share the decoder pool, and
+latency grows to 1.9 ms at W=128 and 12 ms at W=1024.
+
+Third, a faster solver pays off only where solving takes most of the time.
+PyMatching cuts the block coordinator's median intermediate latency about
+fourfold: 0.078 ms at W=2, 0.14 ms at W=16, and 3.2 ms at W=1024, against
+0.37, 0.51, and 12 ms with MWPM. With a static program on the window
+coordinator it is faster only at small widths (0.78 against 1.12 ms at W=2),
+and both decoders overload at W=512. With JIT compilation, which builds a new
+solver for every window, setting up PyMatching's graph costs more than its
+search saves: 10.5 against 3.4 ms at W=2, and both overload at W=8.
 
 ## Logical error rate
 
@@ -198,8 +243,9 @@ Each decoder decodes two kinds of samples: Stim's, from simulating the physical
 circuit, and fast-DEM's, drawn from the program's error model with the
 assertions as the noiseless reference. A third curve per decoder decodes
 fast-DEM samples with the block coordinator, checking that its fixed windows
-are as accurate as the window coordinator's. Widths stop at W=32 to bound the
-sweep's time.
+are as accurate as the window coordinator's. Stim's samples have random
+outcomes, so this sweep keeps the `CONDITIONAL` corrections. Widths stop at W=32
+to bound the sweep's time.
 
 ![Whole-program logical error rate versus width for MWPM and MWPF, with Stim and fast-DEM samples and with the block coordinator](../examples/decoder-performance/logical-error-rate.png)
 

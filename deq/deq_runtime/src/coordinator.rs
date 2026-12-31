@@ -403,7 +403,7 @@ impl CoordinatorClient {
         .map(|v| v.into_inner())
     }
 
-    /// Execute instructions in order and return their IDs.
+    /// Execute `instructions` in order and return their IDs.
     ///
     /// # Errors
     /// Returns the coordinator's status for the first rejected instruction.

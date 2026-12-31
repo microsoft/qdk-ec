@@ -8,12 +8,30 @@ from the JIT transpiler that give no hint at the offending CODE,
 operator, or GADGET.
 """
 
-import pytest
+import dataclasses
 
-from deqagram import PauliProduct, PauliTerm
+import pytest
+from paulimer import SparsePauli
+
+from deqagram import (
+    CodeDefinition,
+    ComposeDefinition,
+    GadgetDefinition,
+    PauliProduct,
+    PauliTerm,
+)
 from deq.circuit.parser import parse
-from deq.transpiler.code_validation import _pauli_products_commute, validate_code
-from deq.transpiler.jit_library_builder import build_jit_library
+from deq.transpiler.actions.analysis import compose_action, gadget_action
+from deq.transpiler.actions.synthesis import synthesize_action_circuit
+from deq.transpiler.code_validation import (
+    MissingDefinitionError,
+    _pauli_products_commute,
+    port_code,
+    validate_code,
+    validate_gadget_ports,
+)
+from deq.transpiler.jit_library_builder import build_jit_library, build_jit_program
+from deq.transpiler.loss.model_none import NoLossModel
 
 
 class TestQubitIndexRangeValidation:
@@ -184,3 +202,219 @@ class TestPauliProductsCommute:
         x0 = PauliProduct(terms=(PauliTerm("X", 0),))
         z0 = PauliProduct(terms=(PauliTerm("Z", 0),))
         assert not _pauli_products_commute(x0, z0)
+
+
+def _definitions(source):
+    document = parse(source)
+    return document, {
+        kind: {
+            item.name: item for item in document.definitions if isinstance(item, kind)
+        }
+        for kind in (CodeDefinition, GadgetDefinition, ComposeDefinition)
+    }
+
+
+@pytest.mark.parametrize(
+    "source,message",
+    [
+        (
+            "CODE Q [[1,1]] { LOGICAL X0 X0 } GADGET G { INPUT Q 0 OUTPUT Q 0 }",
+            "must anticommute",
+        ),
+        (
+            "CODE Q [[1,1]] { LOGICAL X1 Z1 } GADGET G { INPUT Q 0 OUTPUT Q 0 }",
+            "out of range",
+        ),
+        (
+            "CODE Q [[1,1]] { LOGICAL X0*Z0 Z0 } GADGET G { INPUT Q 0 OUTPUT Q 0 }",
+            "duplicate physical index 0 in LOGICAL X0",
+        ),
+        (
+            "CODE Q [[2,1]] { LOGICAL X0 Z0 STABILIZER X1 Z1 } GADGET G { INPUT Q 0 1 OUTPUT Q 0 1 }",
+            "do not commute",
+        ),
+        (
+            "CODE Q [[2,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Q 0 OUTPUT Q 0 }",
+            "has n=2",
+        ),
+        (
+            "CODE Q [[1,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Q 0 INPUT Q 0 OUTPUT Q 0 OUTPUT Q 1 }",
+            "disjoint physical labels",
+        ),
+        (
+            "CODE Q [[1,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Q 0 INPUT Q 1 OUTPUT Q 0 OUTPUT Q 0 }",
+            "disjoint physical labels",
+        ),
+        (
+            "CODE Q [[2,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Q 0 0 OUTPUT Q 0 1 }",
+            "disjoint physical labels",
+        ),
+        (
+            "CODE Q [[1,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Unknown 0 OUTPUT Q 0 }",
+            "undefined CODE",
+        ),
+    ],
+)
+def test_compiler_and_inspector_share_sanity_checks(source, message):
+    document, definitions = _definitions(source)
+    codes = definitions[CodeDefinition]
+    gadget = definitions[GadgetDefinition]["G"]
+    diagnostics = []
+    for build in (
+        lambda: build_jit_library(document, loss_model=NoLossModel()),
+        lambda: build_jit_program(document),
+        lambda: gadget_action(gadget, codes),
+        lambda: synthesize_action_circuit(gadget, codes, {gadget.name: gadget}, {}),
+    ):
+        with pytest.raises(ValueError, match=message) as error:
+            build()
+        diagnostics.append(str(error.value))
+    assert len(set(diagnostics)) == 1
+
+
+def test_negative_code_qubit_index_is_rejected():
+    code = parse("CODE Q [[1,1]] { LOGICAL X0 Z0 }").definitions[0]
+    assert isinstance(code, CodeDefinition)
+    code.logicals[0] = dataclasses.replace(
+        code.logicals[0], x_operator=PauliProduct(terms=(PauliTerm("X", -1),))
+    )
+    with pytest.raises(ValueError, match="LOGICAL X0 .* negative qubit index -1"):
+        validate_code(code)
+
+
+def test_identity_terms_do_not_clear_repeated_indices():
+    gadget = "GADGET G { INPUT Q 0 OUTPUT Q 0 }"
+    plain = parse(f"CODE Q [[1,1]] {{ LOGICAL X0 Z0 }} {gadget}")
+    padded, definitions = _definitions(f"CODE Q [[1,1]] {{ LOGICAL X0*I0 Z0 }} {gadget}")
+    action = gadget_action(definitions[GadgetDefinition]["G"], definitions[CodeDefinition])
+    assert action.mapping == {
+        SparsePauli.x(0): SparsePauli.x(0),
+        SparsePauli.z(0): SparsePauli.z(0),
+    }
+    assert (
+        build_jit_library(padded, loss_model=NoLossModel()).gadget_types
+        == build_jit_library(plain, loss_model=NoLossModel()).gadget_types
+    )
+
+
+def test_negative_physical_port_labels_are_rejected_by_all_consumers():
+    document, definitions = _definitions(
+        "CODE Q [[1,1]] { LOGICAL X0 Z0 } GADGET G { INPUT Q 0 OUTPUT Q 0 }"
+    )
+    codes = definitions[CodeDefinition]
+    gadget = definitions[GadgetDefinition]["G"]
+    gadget.input_ports[0].qubit_indices[0] = -1
+    for build in (
+        lambda: build_jit_library(document, loss_model=NoLossModel()),
+        lambda: build_jit_program(document),
+        lambda: gadget_action(gadget, codes),
+        lambda: synthesize_action_circuit(gadget, codes, {gadget.name: gadget}, {}),
+    ):
+        with pytest.raises(ValueError, match="physical qubit labels must be nonnegative"):
+            build()
+
+
+@pytest.mark.parametrize(
+    "codes,port,known",
+    [
+        ({}, "INPUT Missing 0", "(none)"),
+        ({"Zeta": None, "Alpha": None}, "OUTPUT Missing 0", "'Alpha', 'Zeta'"),
+    ],
+)
+def test_missing_port_code_names_the_port_and_known_codes(codes, port, known):
+    gadget = parse(f"GADGET G {{ {port} }}").definitions[0]
+    assert isinstance(gadget, GadgetDefinition)
+    (declared,) = gadget.input_ports or gadget.output_ports
+    with pytest.raises(MissingDefinitionError) as error:
+        port_code(declared, codes, "GADGET 'G'")
+    kind = port.split()[0]
+    assert str(error.value) == (
+        f"{kind} port in GADGET 'G' references undefined CODE 'Missing'. "
+        f"Known CODE names: {known}.\n"
+        "  Hint: define a 'CODE Missing [[n,k,d]] { ... }' block, "
+        f"or change the {kind} port to reference an existing code."
+    )
+
+
+@pytest.mark.parametrize(
+    "ports,message",
+    [
+        ("INPUT Q 0 INPUT Q 0 OUTPUT Q 0 OUTPUT Q 1", "INPUT ports .* disjoint"),
+        ("INPUT Q 0 INPUT Q 1 OUTPUT Q 0 OUTPUT Q 0", "OUTPUT ports .* disjoint"),
+        ("INPUT P 0 0 OUTPUT P 0 1", "INPUT ports .* disjoint"),
+        ("INPUT P 0 1 OUTPUT P 1 1", "OUTPUT ports .* disjoint"),
+        ("INPUT P 0 OUTPUT P 0 1", "INPUT port 'P' in GADGET 'G' declares 1 qubit"),
+        ("INPUT P 0 1 OUTPUT P 0 1 2", "OUTPUT port 'P' .* declares 3 qubit"),
+    ],
+)
+def test_gadget_ports_need_disjoint_physical_labels(ports, message):
+    _, definitions = _definitions(
+        "CODE Q [[1,1]] { LOGICAL X0 Z0 } "
+        "CODE P [[2,1]] { LOGICAL X0 Z0 } "
+        f"GADGET G {{ {ports} }}"
+    )
+    codes = definitions[CodeDefinition]
+    with pytest.raises(ValueError, match=message):
+        validate_gadget_ports(definitions[GadgetDefinition]["G"], codes)
+
+
+def test_input_and_output_ports_may_share_nonnegative_labels():
+    _, definitions = _definitions(
+        "CODE Q [[1,1]] { LOGICAL X0 Z0 } "
+        "CODE P [[2,1]] { LOGICAL X0 Z0 } "
+        "GADGET G { INPUT Q 0 INPUT P 1 2 OUTPUT Q 0 OUTPUT P 2 1 }"
+    )
+    gadget = definitions[GadgetDefinition]["G"]
+    codes = definitions[CodeDefinition]
+    validate_gadget_ports(gadget, codes)
+    for ports in (gadget.input_ports, gadget.output_ports):
+        label = ports[1].qubit_indices[1]
+        ports[1].qubit_indices[1] = -1
+        with pytest.raises(ValueError, match="labels must be nonnegative"):
+            validate_gadget_ports(gadget, codes)
+        ports[1].qubit_indices[1] = label
+    validate_gadget_ports(gadget, codes)
+
+
+def test_native_composition_validates_internal_code_algebra():
+    _, definitions = _definitions('''
+        CODE Good [[1,1]] { LOGICAL X0 Z0 }
+        CODE Bad [[1,1]] { LOGICAL X0 X0 }
+        GADGET Encode { INPUT Good 0 OUTPUT Bad 0 }
+        GADGET Decode { INPUT Bad 0 OUTPUT Good 0 }
+        COMPOSE G { INPUT Good 0 Encode 0 Decode 0 OUTPUT Good 0 }
+    ''')
+    composes = definitions[ComposeDefinition]
+    with pytest.raises(ValueError, match="CODE Bad.*must anticommute"):
+        compose_action(
+            composes["G"],
+            definitions[CodeDefinition],
+            definitions[GadgetDefinition],
+            composes,
+        )
+
+
+@pytest.mark.parametrize("stabilizers", ["X0*X1 Y0*Y1 Z0*Z1", "Z0*Z1 Y0*Y1 X0*X1"])
+def test_stabilizer_observables_can_have_odd_redundancy(stabilizers):
+    from deq.transpiler.jit_transpiler import derive_checks_auto
+
+    document = parse(f"""
+        CODE Redundant [[2,0]] {{ STABILIZER {stabilizers} }}
+        GADGET G {{ INPUT Redundant 0 1 OUTPUT Redundant 0 1 }}
+    """)
+    code, gadget = document.definitions
+    assert isinstance(code, CodeDefinition) and isinstance(gadget, GadgetDefinition)
+    validate_code(code)
+    build_jit_library(document, loss_model=NoLossModel())
+    build_jit_program(document)
+    checks, count = derive_checks_auto(gadget, {code.name: code})
+    assert count == 6
+    assert any(parity for _, parity in checks)
+
+
+def test_consistent_redundant_stabilizers_still_validate():
+    code = parse(
+        "CODE Valid [[3,0]] { STABILIZER Z0*Z1 Z1*Z2 Z0*Z2 Z0*Z1 }"
+    ).definitions[0]
+    assert isinstance(code, CodeDefinition)
+    validate_code(code)

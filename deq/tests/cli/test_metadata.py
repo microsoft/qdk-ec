@@ -119,6 +119,44 @@ def test_annotation_roundtrip_retains_custom_metadata():
     check_outputs(artifacts.library, static_jit_compiler(artifacts.library))
 
 
+def test_action_auto_readouts_and_composed_checks_preserve_metadata():
+    from deq.transpiler.jit_annotate import annotate
+
+    source = parse('''
+CODE Q [[1,1]] { LOGICAL X0 Z0 }
+@CHECKS("manual")
+GADGET Child {
+    INPUT Q 0
+    @METADATA(measure="z")
+    M 0 0
+    @METADATA(readout="logical-z")
+    READOUT AUTO
+    @METADATA(check="repeat-z")
+    CHECK M0 M1
+    OUTPUT Q 0
+} ACTION { INPUT Q 0 M 0 OUTPUT Q 0 }
+@METADATA(type="outer")
+COMPOSE Outer {
+    @METADATA(port="input")
+    INPUT Q 0
+    Child 0
+    @METADATA(port="output")
+    OUTPUT Q 0
+} ACTION { INPUT Q 0 M 0 OUTPUT Q 0 }
+''')
+    for document in (source, parse(annotate(source, loss_model=NoLossModel()))):
+        library = build_jit_library(document, loss_model=NoLossModel())
+        kinds = {item.base.name: item for item in library.gadget_types}
+        for name in ("Child", "Outer"):
+            gadget = kinds[name]
+            assert annotations(gadget.base.readouts[0]) == {"readout": "logical-z"}
+            assert annotations(gadget.finished_checks[0].base) == {"check": "repeat-z"}
+            assert all(annotations(item) == {"measure": "z"} for item in gadget.base.measurements)
+        assert annotations(kinds["Outer"].base) == {"type": "outer"}
+        assert annotations(kinds["Outer"].base.inputs[0]) == {"port": "input"}
+        assert annotations(kinds["Outer"].base.outputs[0]) == {"port": "output"}
+
+
 def test_metadata_reaches_cli_output_files(tmp_path: Path):
     source = tmp_path / "source.deq"
     source.write_text(SOURCE)

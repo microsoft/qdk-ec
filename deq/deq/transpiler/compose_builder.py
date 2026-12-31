@@ -28,7 +28,7 @@ from deqagram import (
     ComposeDefinition,
     ComposeStatement,
     ConditionalCorrection,
-    ConditionalStatement,
+    ErrorStatement,
     GadgetApplication,
     GadgetDefinition,
     GadgetStatement,
@@ -39,6 +39,7 @@ from deqagram import (
     OutputPort,
     PauliTarget,
     LossTarget,
+    LossStatement,
     PhysicalMeasurementTarget,
     PreselectStatement,
     QubitTarget,
@@ -69,8 +70,8 @@ def validate_compose(
 ) -> None:
     """Validate a ``COMPOSE`` definition or raise ``ValueError``.
 
-    Rejects decorators other than ``@GTYPE``, ``@REPROPAGATE``, ``@PRIVATE``,
-    ``@METADATA``, and ``@METADATA_OVERRIDE``,
+    Rejects decorators other than ``@GTYPE``, ``@PRIVATE``, ``@METADATA``,
+    and ``@METADATA_OVERRIDE``,
     raw Stim instructions, forward references, and unsupported statement
     types.  Also checks that each gadget/compose application has a
     target count consistent with the sub-definition's port counts.
@@ -79,24 +80,23 @@ def validate_compose(
     declared* gadget/compose names visible to ``compose``. Names declared
     later in the file are not visible.
     """
+    if any(decorator.name == "REPROPAGATE" for decorator in compose.decorators):
+        raise ValueError(
+            f"COMPOSE {compose.name!r}: @REPROPAGATE was removed in 0.9; "
+            "append ACTION { ... } to declare the composite logical operation, "
+            "including all child readouts in their existing order"
+        )
     unsupported = [
-        d for d in compose.decorators if d.name not in {"GTYPE", "REPROPAGATE", "PRIVATE"} | METADATA_DECORATORS
+        d for d in compose.decorators if d.name not in {"GTYPE", "PRIVATE"} | METADATA_DECORATORS
     ]
     if unsupported:
         names = ", ".join(d.name for d in unsupported)
         raise ValueError(
-            f"COMPOSE {compose.name!r}: only @GTYPE, @REPROPAGATE, @PRIVATE, @METADATA and @METADATA_OVERRIDE are "
+            f"COMPOSE {compose.name!r}: only @GTYPE, @PRIVATE, @METADATA and @METADATA_OVERRIDE are "
             f"supported on COMPOSE definitions (got @{names})"
         )
 
     is_private(compose.decorators)
-    for deco in compose.decorators:
-        if deco.name == "REPROPAGATE" and deco.arguments:
-            raise ValueError(
-                f"COMPOSE {compose.name!r}: @REPROPAGATE takes no arguments "
-                f"(got {deco.arguments!r})"
-            )
-
     declared_names = set(gadget_definitions) | set(compose_definitions)
 
     def _lookup(name: str) -> GadgetDefinition | ComposeDefinition:
@@ -291,6 +291,62 @@ def _expand_compose_body(
                     _walk(stmt.body)
 
     _walk(body)
+    return inputs, outputs, items
+
+
+def validated_compose_body(
+    compose: ComposeDefinition,
+    *,
+    gadget_definitions: Mapping[str, GadgetDefinition],
+    compose_definitions: Mapping[str, ComposeDefinition],
+) -> tuple[
+    list[InputPort],
+    list[OutputPort],
+    list[GadgetApplication | ConditionalCorrection],
+]:
+    """Expand applications and validate their shared port/wire interface."""
+    validate_compose(
+        compose,
+        gadget_definitions=gadget_definitions,
+        compose_definitions=compose_definitions,
+    )
+    inputs, outputs, items = _expand_compose_body(
+        list(compose.body),
+        gadget_definitions=gadget_definitions,
+        compose_definitions=compose_definitions,
+    )
+    # The validators only care about real gadget applications; conditional
+    # corrections sit between gadgets and do not change the wire's port
+    # type or producer/consumer count.
+    apps = [it for it in items if isinstance(it, GadgetApplication)]
+
+    # ── Validate port-type compatibility between consecutive gadgets ──
+    _validate_compose_port_types(
+        compose,
+        inputs,
+        apps,
+        gadget_definitions=gadget_definitions,
+        compose_definitions=compose_definitions,
+    )
+
+    # ── Validate that no wire is bound to multiple INPUT or OUTPUT ──
+    # ports.  Duplicate bindings (especially on OUTPUT) collapse in the
+    # set-based dangling-output check below, but cause the Rust JIT
+    # compiler to panic when the second consumer of the same source
+    # port indexes an already-emptied check vector.
+    _validate_compose_no_duplicate_port_wires(compose, inputs, outputs)
+
+    # ── Validate that all live wires are declared as OUTPUT ──
+    # Without this, a dangling wire causes the JIT compiler to block
+    # forever waiting for a consumer of that port.
+    _validate_compose_no_dangling_outputs(
+        compose,
+        inputs,
+        outputs,
+        apps,
+        gadget_definitions=gadget_definitions,
+        compose_definitions=compose_definitions,
+    )
     return inputs, outputs, items
 
 
@@ -529,9 +585,8 @@ def _validate_compose_no_dangling_outputs(
 #
 # These helpers inline a COMPOSE body into a flat
 # (input_ports, circuit, output_ports) triple as if it were a single
-# GADGET.  They are used both by the annotate tool (to render a COMPOSE
-# as an inlined GADGET block) and by the @REPROPAGATE compose path
-# (to recompute propagation matrices from circuit flow).
+# GADGET.  They are used by the annotate tool (to render a COMPOSE
+# as an inlined GADGET block) and by COMPOSE ACTION synthesis.
 
 
 def _flatten_compose_apps_with_bindings(
@@ -643,6 +698,7 @@ def _relativize_readout(stmt: ReadoutStatement, running: int) -> ReadoutStatemen
         targets=new_targets,
         flip=stmt.flip,
         decorators=list(stmt.decorators),
+        auto=stmt.auto,
     )
 
 
@@ -756,8 +812,8 @@ def expand_compose_circuit(
         wire_qubits[w] = list(range(off, off + n))
 
     # Persistent wire qubits must remain live across subsequent sub-gadgets.
-    # Scratch ancillas are allocated separately for each application and may
-    # reuse ids once that application's circuit has finished.
+    # Scratch ancillas are fresh for each application: an unreset ancillary
+    # state must not leak from one independently defined gadget into the next.
     next_wire_qubit = total_data
 
     circuit: list[GadgetStatement] = []
@@ -807,11 +863,10 @@ def expand_compose_circuit(
 
         # Non-port qubits → ancilla indices after data qubits.
         all_qs = _collect_qubit_indices_from_stmts(sub_stmts)
-        ancilla_cursor = next_wire_qubit
         for q in sorted(all_qs):
             if q not in qmap:
-                qmap[q] = ancilla_cursor
-                ancilla_cursor += 1
+                qmap[q] = next_wire_qubit
+                next_wire_qubit += 1
 
         # Snapshot the cumulative measurement count at the moment this
         # sub-gadget starts inlining so that every PRESELECT authored
@@ -860,7 +915,7 @@ def _collect_qubit_indices_from_stmts(
     """Collect all qubit indices referenced in instructions."""
     indices: set[int] = set()
     for stmt in stmts:
-        if isinstance(stmt, Instruction):
+        if isinstance(stmt, Instruction) and stmt.name.upper() != "MPAD":
             for t in stmt.targets:
                 if isinstance(t, (QubitTarget, PauliTarget, LossTarget)):
                     indices.add(t.index)
@@ -871,7 +926,7 @@ def _remap_instruction(stmt: Instruction, qmap: dict[int, int]) -> Instruction:
     """Return a copy of *stmt* with qubit indices remapped via *qmap*."""
     new_targets: list[Target] = []
     for t in stmt.targets:
-        if isinstance(t, QubitTarget):
+        if isinstance(t, QubitTarget) and stmt.name.upper() != "MPAD":
             new_targets.append(
                 QubitTarget(index=qmap.get(t.index, t.index), inverted=t.inverted)
             )
@@ -926,80 +981,56 @@ def _rebase_preselect(
 
 
 # ===================================================================
-# @REPROPAGATE: inline-circuit compose builder
+# Composite ACTION: whole-circuit synthesis with merged checks and readouts
 # ===================================================================
 
 
-def has_repropagate(compose: ComposeDefinition) -> bool:
-    """Return ``True`` if *compose* carries an ``@REPROPAGATE`` decorator."""
-    return any(d.name == "REPROPAGATE" for d in compose.decorators)
-
-
-def _reject_conditionals_under_repropagate(
+def _first_descendant(
     compose: ComposeDefinition,
     gadget_definitions: Mapping[str, GadgetDefinition],
     compose_definitions: Mapping[str, ComposeDefinition],
-) -> None:
-    """Raise :class:`ValueError` if *compose* (or any reachable
-    sub-COMPOSE / sub-GADGET) carries a CONDITIONAL frame correction.
-
-    ``@REPROPAGATE`` recomputes propagation matrices from circuit flow
-    on the inlined body.  Any ``CONDITIONAL rec[-k]`` (COMPOSE-level
-    :class:`ConditionalCorrection`) or ``CONDITIONAL R<j>`` (GADGET-
-    level :class:`ConditionalStatement`) is a readout-conditioned frame
-    flip that lives in ``logical_correction`` — mixing it with
-    circuit-flow re-derivation has unclear semantics: the CONDITIONAL's
-    frame flip cannot be reconstructed from the flat inlined body's
-    Heisenberg propagation alone.
-
-    Rather than silently drop or fragile-inject those contributions,
-    reject the combination up front and direct the user to the plain
-    COMPOSE + CONDITIONAL idiom (where the correction is preserved
-    verbatim in the merged ``logical_correction`` and evaluated at
-    runtime via ``residual ^= lc · readouts``).
-    """
+    matches: Callable[[GadgetDefinition | ComposeDefinition], bool],
+) -> str | None:
+    """Describe the first applied GADGET or COMPOSE, at any depth, that *matches*."""
     visited: set[str] = set()
+    known_names = set(gadget_definitions) | set(compose_definitions)
 
-    def _reject_in_gadget(gadget: GadgetDefinition) -> None:
-        for stmt in flatten_body(list(gadget.body)):
-            if isinstance(stmt, ConditionalStatement):
-                raise ValueError(
-                    f"COMPOSE {compose.name!r} @REPROPAGATE: sub-GADGET "
-                    f"{gadget.name!r} contains a CONDITIONAL frame "
-                    f"correction, which @REPROPAGATE cannot re-derive "
-                    f"from circuit flow. Either drop @REPROPAGATE and "
-                    f"rely on merge-based composition, or move the "
-                    f"CONDITIONAL out of {gadget.name!r} into a plain "
-                    f"(non-@REPROPAGATE) COMPOSE that wraps it."
-                )
-
-    def _reject_in_compose(sub: ComposeDefinition, is_root: bool) -> None:
+    def visit(sub: ComposeDefinition) -> str | None:
         if sub.name in visited:
-            return
-        visited.add(sub.name)
-        for stmt in flatten_body(list(sub.body)):
-            if isinstance(stmt, ConditionalCorrection):
-                where = "its own body" if is_root else f"sub-COMPOSE {sub.name!r}"
-                raise ValueError(
-                    f"COMPOSE {compose.name!r} @REPROPAGATE: {where} "
-                    f"contains a CONDITIONAL frame correction, which "
-                    f"@REPROPAGATE cannot re-derive from circuit flow. "
-                    f"Either drop @REPROPAGATE and rely on merge-based "
-                    f"composition, or restructure to keep CONDITIONAL "
-                    f"statements outside any @REPROPAGATE compose."
-                )
-            if isinstance(stmt, GadgetApplication):
-                name = stmt.gadget_name
-            elif isinstance(stmt, Instruction):
-                name = stmt.name
-            else:
-                continue
+            return None
+        visited.add(sub.name)  # pytestmut: skip[stmt.call_remove] -- compositions cannot be cyclic, so revisiting only repeats a search with the same result
+        for name, _, _ in _flatten_compose_apps_with_bindings(sub.body, known_names):
             if name in gadget_definitions:
-                _reject_in_gadget(gadget_definitions[name])
+                if matches(gadget_definitions[name]):
+                    return f"GADGET {name!r}"
             elif name in compose_definitions:
-                _reject_in_compose(compose_definitions[name], is_root=False)
+                child = compose_definitions[name]
+                if matches(child):
+                    return f"COMPOSE {name!r}"
+                source = visit(child)
+                if source is not None:
+                    return source
+        return None
 
-    _reject_in_compose(compose, is_root=True)
+    return visit(compose)
+
+
+def _declared_noise_source(
+    compose: ComposeDefinition,
+    gadget_definitions: Mapping[str, GadgetDefinition],
+    compose_definitions: Mapping[str, ComposeDefinition],
+) -> str | None:
+    """Find an abstract fault model whose physical measurement deltas are unknown."""
+    return _first_descendant(
+        compose,
+        gadget_definitions,
+        compose_definitions,
+        lambda definition: isinstance(definition, GadgetDefinition)
+        and any(
+            isinstance(statement, (ErrorStatement, LossStatement))
+            for statement in flatten_body(definition.body)
+        ),
+    )
 
 
 def compose_to_synthetic_gadget(
@@ -1014,15 +1045,15 @@ def compose_to_synthetic_gadget(
     ``input_ports + circuit + output_ports`` produced by
     :func:`expand_compose_circuit`. Both simulation and decode instruction
     views are retained; consumers select their view with ``flatten_body``.
-    Only ``@PRIVATE`` is preserved; callers re-attach ``@GTYPE`` / ``@CHECKS``
-    as needed.
+    ``@PRIVATE`` and ``@METADATA`` are preserved, as is the COMPOSE ACTION;
+    callers re-attach ``@GTYPE`` / ``@CHECKS`` as needed.
 
-    Used exclusively by the ``@REPROPAGATE`` build/annotate path (see
-    :func:`_build_repropagated_compose`), which requires the body to be
-    free of any CONDITIONAL frame correction.
-    :func:`_reject_conditionals_under_repropagate` runs first at the
-    ``@REPROPAGATE`` dispatch site to enforce that invariant, so no
-    ``ConditionalStatement`` reconstruction is needed here.
+    An outer ACTION is authoritative for the composite channel. Child frame
+    choices are not pinned during whole-circuit synthesis. Physical operations,
+    preselection and the complete ordered readout stream remain in the body.
+    This function only inlines source declarations; call
+    :func:`bind_composed_readouts` with the resolved readout equations before
+    ACTION synthesis or annotation.
     """
     known_names = set(gadget_definitions) | set(compose_definitions)
     input_ports, circuit, output_ports = expand_compose_circuit(
@@ -1039,10 +1070,50 @@ def compose_to_synthetic_gadget(
         decorators=[decorator for decorator in compose.decorators if decorator.name in {"PRIVATE"} | METADATA_DECORATORS],
         source_file=compose.source_file,
         source_line=compose.source_line,
+        action=compose.action,
     )
 
 
-def _build_repropagated_compose(
+def bind_composed_readouts(
+    synthetic: GadgetDefinition,
+    codes: Mapping[str, CodeDefinition],
+    *,
+    readouts: Sequence[pb.GadgetType.Readout],
+    readout_propagation: util_pb.BitMatrix,
+) -> None:
+    """Bind resolved readout equations in place, retaining order and decorators.
+
+    Supply the merged equations for ACTION synthesis or the final compiled
+    equations for annotation. These include inherited frame terms absent from
+    the inlined source declarations.
+    """
+    from deq.transpiler.jit_noise_builder import resolved_readout_statements
+
+    resolved_readouts = resolved_readout_statements(
+        synthetic,
+        dict(codes),
+        readouts,
+        readout_propagation,
+    )
+    readout_index = 0
+    for body_index, statement in enumerate(synthetic.body):
+        if not isinstance(statement, ReadoutStatement):
+            continue
+        if readout_index >= len(readouts):
+            raise ValueError(
+                f"COMPOSE {synthetic.name!r}: inconsistent child readout count"
+            )
+        resolved = resolved_readouts[readout_index]
+        resolved.decorators = list(statement.decorators)
+        synthetic.body[body_index] = resolved
+        readout_index += 1
+    if readout_index != len(readouts):
+        raise ValueError(
+            f"COMPOSE {synthetic.name!r}: inconsistent child readout count"
+        )
+
+
+def _build_action_compose(
     compose: ComposeDefinition,
     *,
     gtype: int,
@@ -1055,42 +1126,34 @@ def _build_repropagated_compose(
     library_has_loss: bool,
     loss_model: "LossModel",
 ) -> "JitGadgetArtifacts":
-    """Build a JitGadgetType for an ``@REPROPAGATE`` COMPOSE.
+    """Build a JitGadgetType satisfying a composite ACTION.
 
-    Routes the COMPOSE through *both* pipelines and combines them:
+    The merge() pipeline supplies the measurements, check basis and readouts,
+    so a composite contract keeps the checks its sub-gadgets define (for
+    example round-to-round comparisons across repeated syndrome extraction).
+    The inlined circuit supplies the propagation matrices and ERROR rows
+    against that check basis, passed to ``_build_jit_gadget_type`` through
+    its ``check_override`` parameter. The merged
+    readout equations are bound into the inlined body first, so
+    ``READOUT AUTO`` and inherited frame terms survive, and the outer ACTION
+    then fixes the composite frames (see
+    :func:`deq.transpiler.actions.validation.synthesize_action`). Child frame
+    declarations (VIRTUAL, CONDITIONAL, PROPAGATE) are not inlined.
 
-    * The merge() / Rust JIT compiler pipeline produces the
-      *structural* output: measurements, finished/unfinished checks,
-      and readouts.  These reflect the sub-gadget composition
-      (e.g. round-to-round comparison checks across repeated syndrome
-      extraction) and must be preserved — otherwise users who add
-      ``@REPROPAGATE`` silently lose the check basis their sub-gadgets
-      define.
-    * The flat-circuit pipeline (inlining the body into a synthetic
-      :class:`GadgetDefinition` and running
-    :func:`_build_jit_gadget_type`) produces the *propagation*
-      output: ``correction_propagation``, ``physical_correction``,
-      ``logical_correction``, and the noise-derived ``ERROR`` rows.
-      These come from circuit-flow analysis on the inlined body and
-      cover conditional logical corrections that matrix composition
-      cannot represent (the teleportation case).
-
-    The merge-derived check basis is fed into ``_build_jit_gadget_type``
-    via its ``check_override`` parameter so the propagation/error
-    derivation references the *same* check indices the merge pipeline
-    produces.  This keeps everything self-consistent.
-
-    Note: a deferred import is used to avoid a circular dependency
-    between this module and ``jit_library_builder``.
+    A sub-GADGET with declared ERROR or LOSS rows has no physical fault sites
+    to reproject. Its merged error model is kept only if the ACTION leaves the
+    linear part of every propagation matrix unchanged; otherwise the
+    composition is rejected.
     """
     from deq.transpiler.jit_library_builder import (  # local import: cycle
+        ErrorOrigin,
+        JitGadgetArtifacts,
         _build_jit_gadget_type,
     )
 
-    _reject_conditionals_under_repropagate(
+    declared_source = _declared_noise_source(
         compose, gadget_definitions, compose_definitions
     )
-
     merge_artifacts = _build_merge_compose(
         compose,
         gtype=gtype,
@@ -1104,18 +1167,81 @@ def _build_repropagated_compose(
     )
     merge_jt = merge_artifacts.jit_type
     synthetic = compose_to_synthetic_gadget(
-        compose, gadget_definitions, compose_definitions, codes
+        compose,
+        gadget_definitions,
+        compose_definitions,
+        codes,
+    )
+    bind_composed_readouts(
+        synthetic,
+        codes,
+        readouts=merge_jt.base.readouts,
+        readout_propagation=merge_jt.base.readout_propagation,
     )
     finished, unfinished = _check_basis_from_jit_gadget_type(merge_jt, synthetic, codes)
-    return _build_jit_gadget_type(
+    artifacts = _build_jit_gadget_type(
         synthetic,
         gtype,
         dict(ptype_of_code),
         dict(codes),
-        library_has_loss=library_has_loss,
+        library_has_loss=library_has_loss and declared_source is None,
         loss_model=loss_model,
         check_override=(finished, unfinished),
     )
+    if len(artifacts.jit_type.base.readouts) != len(merge_jt.base.readouts):
+        raise ValueError(
+            f"COMPOSE {compose.name!r} ACTION changed the number of child readouts"
+        )
+    for kind in ("finished_checks", "unfinished_checks"):
+        for source, target in zip(
+            getattr(merge_jt, kind), getattr(artifacts.jit_type, kind), strict=True  # pytestmut: skip[bool.literal] -- check_override copies the merged check basis, so both lists have equal length
+        ):
+            if source.base.HasField("metadata"):
+                target.base.metadata.CopyFrom(source.base.metadata)
+    if declared_source is not None:
+        fields = (
+            "correction_propagation",
+            "physical_correction",
+            "logical_correction",
+            "readout_propagation",
+        )
+        for field in fields:
+            original = getattr(merge_jt.base, field)
+            derived = getattr(artifacts.jit_type.base, field)
+            affine = field in ("correction_propagation", "readout_propagation")
+            original_linear = {
+                (row, column)
+                for row, column in zip(original.i, original.j)
+                if not affine or column != original.cols - 1
+            }
+            derived_linear = {
+                (row, column)
+                for row, column in zip(derived.i, derived.j)
+                if not affine or column != derived.cols - 1
+            }
+            if original_linear != derived_linear:
+                raise ValueError(
+                    f"COMPOSE {compose.name!r} ACTION: sub-{declared_source} "
+                    "has declared ERROR or LOSS metadata, but the new propagation "
+                    "requires physical fault-site information to reproject it. "
+                    "Use circuit-level noise, or plain COMPOSE to preserve the model."
+                )
+        preserved = jit_pb.JitGadgetType()
+        preserved.CopyFrom(merge_jt)
+        for field in fields:
+            getattr(preserved.base, field).CopyFrom(
+                getattr(artifacts.jit_type.base, field)
+            )
+        body_end = len(flatten_body(synthetic.body))
+        return JitGadgetArtifacts(
+            jit_type=preserved,
+            appended_error_origins=tuple(
+                ErrorOrigin(body_end, index) for index in range(len(preserved.errors))
+            ),
+            source_loss_body_boundaries=(body_end,)
+            * len(preserved.base.loss_model.losses),
+        )
+    return artifacts
 
 
 def transpile_compose_jit_gadget_type(
@@ -1137,8 +1263,8 @@ def transpile_compose_jit_gadget_type(
         gadget_definitions=gadget_definitions,
         compose_definitions=compose_definitions,
     )
-    if has_repropagate(compose):
-        return _build_repropagated_compose(
+    if compose.action is not None:
+        return _build_action_compose(
             compose,
             gtype=gtype,
             gadget_definitions=gadget_definitions,
@@ -1240,43 +1366,12 @@ def _build_merge_compose(
 
     The caller is expected to have already run :func:`validate_compose`.
     """
-    inputs, outputs, items = _expand_compose_body(
-        list(compose.body),
+    inputs, outputs, items = validated_compose_body(
+        compose,
         gadget_definitions=gadget_definitions,
         compose_definitions=compose_definitions,
     )
-    # The validators only care about real gadget applications; conditional
-    # corrections sit between gadgets and do not change the wire's port
-    # type or producer/consumer count.
     apps = [it for it in items if isinstance(it, GadgetApplication)]
-
-    # ── Validate port-type compatibility between consecutive gadgets ──
-    _validate_compose_port_types(
-        compose,
-        inputs,
-        apps,
-        gadget_definitions=gadget_definitions,
-        compose_definitions=compose_definitions,
-    )
-
-    # ── Validate that no wire is bound to multiple INPUT or OUTPUT ──
-    # ports.  Duplicate bindings (especially on OUTPUT) collapse in the
-    # set-based dangling-output check below, but cause the Rust JIT
-    # compiler to panic when the second consumer of the same source
-    # port indexes an already-emptied check vector.
-    _validate_compose_no_duplicate_port_wires(compose, inputs, outputs)
-
-    # ── Validate that all live wires are declared as OUTPUT ──
-    # Without this, a dangling wire causes the JIT compiler to block
-    # forever waiting for a consumer of that port.
-    _validate_compose_no_dangling_outputs(
-        compose,
-        inputs,
-        outputs,
-        apps,
-        gadget_definitions=gadget_definitions,
-        compose_definitions=compose_definitions,
-    )
 
     in_ptypes = [ptype_of_code[p.code_name] for p in inputs]
     in_stabs = [len(codes[p.code_name].stabilizers) for p in inputs]
@@ -1479,8 +1574,9 @@ def _build_merge_compose(
         source_body: list[GadgetStatement] | None = None
         if source_name in gadget_definitions:
             source_body = flatten_body(list(gadget_definitions[source_name].body))
-        elif source_name in compose_definitions and has_repropagate(
-            compose_definitions[source_name]
+        elif (
+            source_name in compose_definitions
+            and compose_definitions[source_name].action is not None
         ):
             synthetic = compose_to_synthetic_gadget(
                 compose_definitions[source_name],

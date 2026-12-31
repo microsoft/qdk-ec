@@ -14,7 +14,7 @@ emphasises the Bell-pair preparation, Bell-basis measurement, and
 classically-conditioned Pauli corrections.
 
 The circuit body matches the gadget body used by every variant in the
-chapter (``TeleportRepropagate`` / ``TeleportConditional`` /
+chapter (``TeleportAction`` / ``TeleportConditional`` /
 ``TeleportProgramConditionalMemoryZ``):
 
 * ``H 1`` + ``CX 1 2``         — prepare Bell pair on q1, q2

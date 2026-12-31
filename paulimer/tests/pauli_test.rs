@@ -9,8 +9,8 @@ use paulimer::StringNotation::{Ascii, Tex, Unicode};
 use paulimer::core::{x, y, z};
 use paulimer::pauli::{
     DensePauli, DensePauliProjective, Pauli, PauliBinaryOps, PauliMutable, PauliUnitary, Phase, SparsePauli,
-    SparsePauliProjective, apply_root_y, commutes_with, generic::PhaseExponent, indexed_anti_commutators_of,
-    indexed_commutators_of,
+    SparsePauliProjective, apply_root_y, are_the_same_group_up_to_phases, commutes_with, generic::PhaseExponent,
+    indexed_anti_commutators_of, indexed_commutators_of,
 };
 use proptest::prelude::*;
 
@@ -556,6 +556,32 @@ fn indexed_commutators_of_empty() {
     let empty: Vec<DensePauli> = vec![];
     let result = indexed_commutators_of(&x, &empty);
     assert_eq!(result.weight(), 0);
+}
+
+fn dense_paulis(strings: &[&str]) -> Vec<DensePauli> {
+    strings.iter().map(|string| string.parse().unwrap()).collect()
+}
+
+#[test]
+fn different_generators_of_the_same_group_are_the_same_group_up_to_phases() {
+    let generators = dense_paulis(&["XX", "ZZ"]);
+    let other_generators = dense_paulis(&["XX", "YY"]);
+    assert!(are_the_same_group_up_to_phases(&generators, &other_generators));
+}
+
+#[test]
+fn groups_of_equal_rank_with_different_elements_differ() {
+    let generators = dense_paulis(&["XX", "ZZ"]);
+    let other_generators = dense_paulis(&["XX", "ZI"]);
+    assert!(!are_the_same_group_up_to_phases(&generators, &other_generators));
+}
+
+#[test]
+fn a_subgroup_is_not_the_same_group() {
+    let generators = dense_paulis(&["XX", "ZZ"]);
+    let subgroup = dense_paulis(&["XX"]);
+    assert!(!are_the_same_group_up_to_phases(&generators, &subgroup));
+    assert!(!are_the_same_group_up_to_phases(&subgroup, &generators));
 }
 
 #[test]

@@ -300,4 +300,7 @@ GADGET MeasureZAll {
     READOUT rec[-4] rec[-8] rec[-9] rec[-12] rec[-17] rec[-18] rec[-23] rec[-24] rec[-25] rec[-28] rec[-29] rec[-30] rec[-33] rec[-39] rec[-45] rec[-49] rec[-50] rec[-53]
     READOUT rec[-4] rec[-5] rec[-6] rec[-7] rec[-9] rec[-10] rec[-11] rec[-17] rec[-18] rec[-22] rec[-26] rec[-29] rec[-43] rec[-45] rec[-52] rec[-57] rec[-63] rec[-68]
 
+} ACTION {
+    INPUT BerylliumCode 0 1 2 3 4 5
+    MZ 0 1 2 3 4 5
 }

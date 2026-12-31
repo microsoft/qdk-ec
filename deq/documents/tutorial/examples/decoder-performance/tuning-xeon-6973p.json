@@ -1,0 +1,11 @@
+{
+  "cpus": "8-23",
+  "keep_awake": "8-23",
+  "coordinator_config": {"worker_threads": 6, "cpus": "0-7"},
+  "decoder_config": {"pools": [{"name": "node-1", "cpus": "24-46", "max_initializations": 2, "idle_spin_us": 1000000}]},
+  "environment": {
+    "LD_PRELOAD": "/usr/lib/x86_64-linux-gnu/libjemalloc.so.2",
+    "MALLOC_CONF": "background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0",
+    "TOKIO_WORKER_THREADS": "2"
+  }
+}

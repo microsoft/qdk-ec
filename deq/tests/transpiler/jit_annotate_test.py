@@ -430,21 +430,24 @@ def test_annotate_readout_no_inputs_no_flips() -> None:
     assert "#" not in readout_lines[0]
 
 
-def test_annotate_constant_readouts_roundtrip() -> None:
-    qfile = parse("""
-        GADGET G {
+@pytest.mark.parametrize("compose", ["", "COMPOSE C { G }"])
+def test_annotate_constant_readouts_roundtrip(compose: str) -> None:
+    qfile = parse(f"""
+        GADGET G {{
             M 0
             READOUT _
             READOUT _ FLIP
-        }
+        }}
+        {compose}
         """)
     annotated = annotate(qfile)
     readout_lines = [line.strip() for line in annotated.splitlines() if "READOUT" in line]
-    assert readout_lines[0] == "READOUT _"
-    assert readout_lines[1].startswith("READOUT _ FLIP")
+    assert readout_lines[-2:] == ["READOUT _", "READOUT _ FLIP"]
     original = build_jit_library(qfile)
     recompiled = build_jit_library(parse(annotated))
-    assert recompiled.gadget_types[0].base.readout_propagation == original.gadget_types[0].base.readout_propagation
+    for before, after in zip(original.gadget_types, recompiled.gadget_types, strict=True):
+        assert after.base.readout_propagation == before.base.readout_propagation
+        assert [readout.tag for readout in before.base.readouts] == ["READOUT _", "READOUT _ FLIP"]
 
 
 def test_annotate_readout_comment_survives_roundtrip() -> None:

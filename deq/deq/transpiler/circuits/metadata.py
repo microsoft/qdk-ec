@@ -441,7 +441,11 @@ class CorrelatedErrorChain:
 def pauli_terms_as_sparse(
     terms: Iterable[tuple[int, str]], num_qubits: int
 ) -> SparsePauli:
-    """Build a sparse Pauli from ``(qubit, Pauli)`` terms."""
+    """Build a sparse Pauli from ``(qubit, Pauli)`` terms.
+
+    ``I`` terms are ignored; a later non-identity term replaces an earlier one
+    on the same qubit.
+    """
     characters: dict[int, str] = {}
     for qubit, pauli in terms:
         if qubit < 0 or qubit >= num_qubits:
@@ -449,9 +453,7 @@ def pauli_terms_as_sparse(
                 f"qubit index {qubit} out of range for gadget with {num_qubits} "
                 f"qubit(s) (valid range: 0..{num_qubits - 1})"
             )
-        if pauli.upper() == "I":
-            characters.pop(qubit, None)
-        else:
+        if pauli.upper() != "I":
             characters[qubit] = pauli.upper()
     return SparsePauli(cast(dict, characters))
 

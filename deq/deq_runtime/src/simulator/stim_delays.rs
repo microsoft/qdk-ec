@@ -22,18 +22,36 @@
 //!
 //! ## Limitations
 //!
-//! `REPEAT` blocks are **not supported** because measurement counting
-//! inside repeated blocks requires expansion.  The parser panics if it
-//! encounters a `REPEAT` instruction.
+//! Circuits with `#!delay` directives must be flat: `REPEAT` blocks are
+//! **not supported** there, because each directive's measurement index
+//! would depend on the iteration.  The parser panics if such a circuit
+//! contains a `REPEAT` instruction.  [`count_measurements`] expands
+//! `REPEAT` blocks.
 
 use super::common::DelayBatch;
 
 /// Stim instruction names that produce measurement bits.
 ///
 /// Each target of these instructions contributes one measurement bit,
-/// except for `MPP` where each complete Pauli product term contributes one.
+/// except for `MPP` where each complete Pauli product term contributes one,
+/// and the two-qubit parity measurements, where each pair contributes one.
+/// Heralded channels record one herald bit per target.
 pub const MEASUREMENT_INSTRUCTIONS: &[&str] = &[
-    "M", "MZ", "MX", "MY", "MR", "MRX", "MRY", "MRZ", "MXX", "MYY", "MZZ", "MPP", "MPAD",
+    "M",
+    "MZ",
+    "MX",
+    "MY",
+    "MR",
+    "MRX",
+    "MRY",
+    "MRZ",
+    "MXX",
+    "MYY",
+    "MZZ",
+    "MPP",
+    "MPAD",
+    "HERALDED_ERASE",
+    "HERALDED_PAULI_CHANNEL_1",
 ];
 
 /// Count measurement bits in a Stim circuit by scanning the text line by line.
@@ -43,43 +61,68 @@ pub const MEASUREMENT_INSTRUCTIONS: &[&str] = &[
 /// etc.); arbitrary unrecognized instructions on other lines are silently
 /// ignored.  This makes the function safe to use on Stim files that contain
 /// extensions not understood by the upstream `stim` crate (e.g. QDK's
-/// `LOSS_ERROR`).
+/// `LOSS_ERROR`).  A `REPEAT` block, which may be nested, multiplies the
+/// measurements of its body; other blocks, such as `SELECT`, count once.
 ///
 /// # Panics
 ///
-/// - If a `REPEAT` instruction is encountered (we do not expand loops; the
-///   measurement count would otherwise depend on dynamic state).
+/// - If the blocks are unbalanced or a `REPEAT` count is not a number.
+/// - If the count overflows `usize`.
 pub fn count_measurements(stim_text: &str) -> usize {
-    let mut measurement_count: usize = 0;
+    let mut blocks: Vec<(usize, usize)> = vec![(1, 0)];
     for line in stim_text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let instr_name = instruction_name(trimmed);
-        if instr_name == "REPEAT" {
-            panic!("REPEAT blocks are not supported.");
-        }
-        let name_upper = instr_name.to_uppercase();
-        if MEASUREMENT_INSTRUCTIONS.contains(&name_upper.as_str()) {
-            measurement_count += count_measurement_targets(trimmed, &name_upper);
-        }
+        let measurements = if trimmed.starts_with('}') {
+            assert!(blocks.len() > 1, "unmatched `}}` in Stim circuit");
+            let (repetitions, measurements) = blocks.pop().expect("an open block");
+            repetitions.checked_mul(measurements)
+        } else {
+            let name = instruction_name(trimmed).to_uppercase();
+            if let Some(header) = instruction_operands(trimmed).strip_suffix('{') {
+                let repetitions = if name == "REPEAT" {
+                    header
+                        .trim()
+                        .parse()
+                        .unwrap_or_else(|_| panic!("invalid REPEAT count in `{trimmed}`"))
+                } else {
+                    1
+                };
+                blocks.push((repetitions, 0));
+                continue;
+            }
+            if !MEASUREMENT_INSTRUCTIONS.contains(&name.as_str()) {
+                continue;
+            }
+            Some(count_measurement_targets(trimmed, &name))
+        };
+        let count = &mut blocks.last_mut().expect("the circuit block").1;
+        *count = measurements
+            .and_then(|measurements| count.checked_add(measurements))
+            .expect("measurement count overflows usize");
     }
-    measurement_count
+    assert_eq!(blocks.len(), 1, "unclosed block in Stim circuit");
+    blocks[0].1
 }
 
 /// Parse `#!delay` directives and measurement instructions from a Stim
 /// circuit's text to build a streaming delay schedule.
 ///
-/// After building the schedule, asserts that the counted measurement total
+/// A circuit without `#!delay` directives has an empty schedule. Otherwise,
+/// after building the schedule, asserts that the counted measurement total
 /// equals `expected_measurements` (typically from
 /// `stim::Circuit::num_measurements()`).
 ///
 /// # Panics
 ///
-/// - If a `REPEAT` instruction is encountered.
+/// - If a circuit with `#!delay` directives contains a `REPEAT` instruction.
 /// - If the counted measurement total does not match `expected_measurements`.
 pub(crate) fn extract_delay_schedule(stim_text: &str, expected_measurements: usize) -> Vec<DelayBatch> {
+    if !stim_text.lines().any(|line| line.trim().starts_with("#!delay")) {
+        return vec![];
+    }
     let mut delays: Vec<(usize, u64)> = Vec::new();
     let mut measurement_count: usize = 0;
 
@@ -150,17 +193,7 @@ pub(crate) fn extract_delay_schedule(stim_text: &str, expected_measurements: usi
 /// instruction line.  `instr_name` must be the uppercased opcode from
 /// [`MEASUREMENT_INSTRUCTIONS`]; the caller is responsible for that check.
 pub fn count_measurement_targets(line: &str, instr_name: &str) -> usize {
-    let line = line.trim();
-    let mut targets_str = line[instruction_name(line).len()..].trim_start();
-    while let Some(closing) = match targets_str.as_bytes().first() {
-        Some(b'[') => Some(']'),
-        Some(b'(') => Some(')'),
-        _ => None,
-    } {
-        let end = targets_str.find(closing).expect("unterminated Stim tag or arguments");
-        targets_str = targets_str[end + 1..].trim_start();
-    }
-    let targets_str = targets_str.split('#').next().unwrap_or("").trim();
+    let targets_str = instruction_operands(line);
 
     if targets_str.is_empty() {
         return 0;
@@ -191,6 +224,22 @@ fn instruction_name(line: &str) -> &str {
     line.split(|character: char| character.is_whitespace() || character == '(' || character == '[')
         .next()
         .unwrap_or("")
+}
+
+/// The operands of an instruction line: the text after its name, tag and
+/// arguments, without a trailing comment.
+fn instruction_operands(line: &str) -> &str {
+    let line = line.trim();
+    let mut operands = line[instruction_name(line).len()..].trim_start();
+    while let Some(closing) = match operands.as_bytes().first() {
+        Some(b'[') => Some(']'),
+        Some(b'(') => Some(')'),
+        _ => None,
+    } {
+        let end = operands.find(closing).expect("unterminated Stim tag or arguments");
+        operands = operands[end + 1..].trim_start();
+    }
+    operands.split('#').next().unwrap_or("").trim()
 }
 
 fn parse_delay_ns(seconds: &str) -> Result<u64, &'static str> {
@@ -391,6 +440,7 @@ M 1
     fn repeat_block_panics() {
         let stim = "\
 M 0
+#!delay 0.1
 REPEAT 10 {
     M 0
 }
@@ -401,7 +451,7 @@ REPEAT 10 {
     #[test]
     #[should_panic(expected = "Measurement count mismatch")]
     fn measurement_count_mismatch_panics() {
-        let stim = "M 0 1\n";
+        let stim = "#!delay 0.1\nM 0 1\n";
         extract_delay_schedule(stim, 5); // claim 5, but only 2
     }
 
@@ -467,5 +517,24 @@ REPEAT 10 {
     #[should_panic(expected = "cumulative duration overflows")]
     fn cumulative_nanosecond_overflow_is_rejected() {
         extract_delay_schedule("#!delay 9223372036.854775807\n#!delay 0.000000001\n", 0);
+    }
+
+    #[test]
+    fn nested_repeat_blocks_multiply_their_measurements() {
+        let text = "M 0\nREPEAT 2 {\n    M 0 1\n    REPEAT[round #1] 3 { # inner\n        MR 2\n    }\n}\nSELECT {\nM 3\nREQUIRE rec[-1]\n}\n";
+        assert_eq!(count_measurements(text), 1 + 2 * (2 + 3) + 1);
+    }
+
+    #[test]
+    fn heralded_channels_produce_one_measurement_per_target() {
+        assert_eq!(
+            count_measurements("HERALDED_ERASE(0.1) 0 1\nHERALDED_PAULI_CHANNEL_1(0, 0.1, 0, 0) 2\n"),
+            3
+        );
+    }
+
+    #[test]
+    fn circuits_without_delays_need_no_flat_schedule() {
+        assert!(extract_delay_schedule("REPEAT 2 {\nM 0\n}\n", 2).is_empty());
     }
 }

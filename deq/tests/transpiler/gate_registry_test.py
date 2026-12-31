@@ -154,10 +154,10 @@ def test_split_stim_instruction_keeps_tag_contents_out_of_fields() -> None:
     assert repeat_block_count(split_stim_instruction("REPEAT 12 {")) == 12
 
 
-def test_pauli_helpers_follow_the_last_term_and_format_signs() -> None:
+def test_pauli_helpers_ignore_identity_terms_and_format_signs() -> None:
     pauli = pauli_terms_as_sparse([(0, "x"), (2, "Z"), (0, "I"), (1, "Y")], 3)
-    assert format_sparse_pauli(pauli) == "Y1*Z2"
-    assert format_sparse_pauli(-pauli) == "-Y1*Z2"
+    assert format_sparse_pauli(pauli) == "X0*Y1*Z2"
+    assert format_sparse_pauli(-pauli) == "-X0*Y1*Z2"
     assert format_sparse_pauli(pauli_terms_as_sparse([], 0)) == "I"
     with pytest.raises(ValueError, match=r"qubit index 3 out of range .*0\.\.2"):
         pauli_terms_as_sparse([(3, "X")], 3)

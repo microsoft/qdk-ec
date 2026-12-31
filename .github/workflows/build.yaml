@@ -161,7 +161,7 @@ jobs:
           toolchain: stable
 
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-mutants@27.1.0
 
@@ -203,7 +203,7 @@ jobs:
           toolchain: stable
 
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-mutants@27.1.0
 
@@ -411,14 +411,14 @@ jobs:
         shell: bash
         working-directory: deq/deq_runtime
         run: |
-          maturin develop --profile ci-test
-          python -c "import deq_runtime; print('deq_runtime imported successfully')"
+          maturin develop --profile ci-test --features python_wheel,stim,pymatching
+          python -c "import deq_runtime; assert deq_runtime.HAS_STIM and deq_runtime.HAS_PYMATCHING; print('deq_runtime imported successfully')"
 
       - name: Install deq Python package
         shell: bash
         working-directory: deq
         run: |
-          pip install -e ".[stim]"
+          pip install -e ".[grpc,stim]"
 
       - name: Check tutorial examples and highlights are up to date
         if: runner.os == 'Linux'
@@ -435,6 +435,15 @@ jobs:
             echo "::error::Tutorial examples or highlights are out of date. Run 'python run_generators.py && python highlight_deq.py' in deq/documents/tutorial/scripts and commit the changes."
             exit 1
           }
+
+      - name: Test tutorial examples
+        if: runner.os == 'Linux'
+        shell: bash
+        working-directory: deq
+        run: |
+          source ../qdk_env/bin/activate
+          python -m pip install psutil pytest-xdist
+          pytest documents -n auto
 
       - name: Run stubtest for binar
         shell: bash
@@ -491,7 +500,8 @@ jobs:
           python -m pip wheel --no-deps ./deq --wheel-dir "$RUNNER_TEMP/deq-wheels"
           python -m pip uninstall --yes deq
           python -m pip install "protobuf==6.33.5" "grpcio==1.81.1" "grpcio-tools==1.81.1"
-          python -m pip install --upgrade "$RUNNER_TEMP"/deq-wheels/deq-*.whl
+          wheels=("$RUNNER_TEMP"/deq-wheels/deq-*.whl)
+          python -m pip install --upgrade "${wheels[0]}[grpc]"
           cd "$RUNNER_TEMP"
           deq --help
           python -m pip install "protobuf==7.35.1" "grpcio==1.83.1" "grpcio-tools==1.83.1"
@@ -553,6 +563,7 @@ jobs:
           # The tutorial depends on deq-runtime; apply pedantic only to selected packages.
           cargo clippy --profile ci-test --workspace --exclude deq-runtime --all-targets --all-features --no-deps -- -D clippy::pedantic
           cargo clippy --profile ci-test --package deq-runtime --all-targets --all-features -- -D warnings
+          cargo clippy --profile ci-test --package deq-runtime --all-targets --no-deps -- -D warnings
           cargo clippy --locked --manifest-path qodec/Cargo.toml --profile ci-test --workspace --all-targets --all-features -- -D clippy::pedantic
 
       - name: Build benchmarks

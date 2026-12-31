@@ -1,4 +1,7 @@
-"""Drive a JIT program with zero outcomes to illustrate window scheduling."""
+"""Drive a JIT program with zero outcomes to illustrate window scheduling.
+
+Needs the generated gRPC client stubs' runtime: ``pip install 'deq[grpc]'``.
+"""
 
 # pylint: disable=no-member
 

@@ -18,6 +18,10 @@ The `annotate` tool rewrites your `.deq` file into an annotated form that mirror
 compiled JIT structure. It shows you **exactly what the transpiler derived** from your
 circuit — checks, propagated errors, measurement counts — all at the source level.
 
+For a compact logical-circuit view instead, use
+[`deq logical-action`](logical-action.md). It preserves a validated authored
+ACTION or infers one from the compiled frame convention.
+
 ```sh
 deq annotate 03_with_idle.deq
 ```
@@ -55,6 +59,9 @@ GADGET PrepareZ {
     #   weight distribution: { 1:2 }
     # errors: 3
     #   check-weight distribution: { 1:2, 2:1 }
+} ACTION {
+    RZ 0
+    OUTPUT RepetitionCode 0
 }
 
 @GTYPE(2)
@@ -90,6 +97,9 @@ GADGET Idle {
     #   weight distribution: { 2:2 }
     # errors: 5
     #   check-weight distribution: { 1:2, 2:3 }
+} ACTION {
+    INPUT RepetitionCode 0
+    OUTPUT RepetitionCode 0
 }
 
 @GTYPE(3)
@@ -113,6 +123,9 @@ GADGET MeasureZ {
     # unfinished checks: 0
     # errors: 3
     #   check-weight distribution: { 1:2, 2:1 }
+} ACTION {
+    INPUT RepetitionCode 0
+    MZ 0
 }
 
 PROGRAM Simulation {
