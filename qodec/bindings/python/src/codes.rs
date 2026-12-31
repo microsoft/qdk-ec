@@ -26,10 +26,10 @@ impl PyCode {
         update(Arc::make_mut(&mut code));
     }
 
-    /// Build a `PyCode` cell from a Rust `Code` snapshot.
-    pub fn from_inner(inner: qodec::Code) -> Self {
+    /// Start an independent edit history without copying an existing snapshot.
+    pub fn from_inner(inner: impl Into<Arc<qodec::Code>>) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(Arc::new(inner))),
+            inner: Arc::new(RwLock::new(inner.into())),
         }
     }
 }
@@ -187,9 +187,7 @@ impl PyCode {
 
     #[pyo3(name = "_copy_shell")]
     fn copy_shell(&self) -> Self {
-        Self {
-            inner: Arc::new(RwLock::new(self.to_arc())),
-        }
+        Self::from_inner(self.to_arc())
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -420,6 +421,10 @@ fn extract_circuit_wires(value: &Bound<'_, PyAny>, instruction_set: &PyInstructi
     Ok(wires)
 }
 
+fn code_snapshots(py: Python<'_>, codes: &[Py<PyCode>]) -> impl ExactSizeIterator<Item = Arc<qodec::Code>> {
+    codes.iter().map(move |code| code.borrow(py).to_arc())
+}
+
 fn default_wires_for_codes(
     py: Python<'_>,
     codes: &[Py<PyCode>],
@@ -431,7 +436,7 @@ fn default_wires_for_codes(
     let [sole] = instruction_set.blocks.as_slice() else {
         return None;
     };
-    let widths = codes.iter().map(|code| code.borrow(py).to_arc().physical_qubit_count());
+    let widths = code_snapshots(py, codes).map(|code| code.physical_qubit_count());
     let count = wires::count(sole, widths).ok()?;
     wires::sequential(sole, count).ok()
 }
@@ -764,12 +769,13 @@ pub struct PyOperandEncoding {
     index: usize,
 }
 
-/// Supplying an encoding as a code must not bind its source gadget to the new owner.
-pub(crate) fn declaration(py: Python<'_>, code: Py<PyCode>) -> Py<PyCode> {
-    if let Ok(encoding) = code.bind(py).cast::<PyOperandEncoding>() {
-        encoding.borrow().code.clone_ref(py)
-    } else {
-        code
+/// Keep the shared code, not the operand's link to its original gadget.
+pub(crate) fn unwrap_operand_codes<'a>(py: Python<'_>, codes: impl IntoIterator<Item = &'a mut Py<PyCode>>) {
+    for code in codes {
+        if let Ok(encoding) = code.bind(py).cast::<PyOperandEncoding>() {
+            let declaration = encoding.borrow().code.clone_ref(py);
+            *code = declaration;
+        }
     }
 }
 
@@ -793,7 +799,7 @@ impl PyOperandEncoding {
         } else {
             ("output", circuit.output_wires())
         };
-        let widths = codes.iter().map(|code| code.borrow(py).to_arc().physical_qubit_count());
+        let widths = code_snapshots(py, codes).map(|code| code.physical_qubit_count());
         let target = circuit.instruction_set.borrow(py);
         let supports =
             wires::partition(side, codes.len(), widths, wires, &target.blocks).map_err(PyValueError::new_err)?;
@@ -884,8 +890,8 @@ impl PyGadget {
         qodec::Gadget {
             implements,
             circuit,
-            inputs: self.inputs.iter().map(|code| code.borrow(py).to_arc()).collect(),
-            outputs: self.outputs.iter().map(|code| code.borrow(py).to_arc()).collect(),
+            inputs: code_snapshots(py, &self.inputs).collect(),
+            outputs: code_snapshots(py, &self.outputs).collect(),
             parameter_bindings: self.parameter_bindings.clone(),
             checks,
             readouts,
@@ -894,21 +900,13 @@ impl PyGadget {
         }
     }
 
-    /// Build a `PyGadget` from a resolved `Gadget`, sharing the supplied
-    /// instruction, instruction set, and code cells for identity.
+    /// Wrap a loaded gadget. Its layer binds the operand codes on attachment.
     pub fn from_resolved(
         gadget: &qodec::Gadget,
         implements: Py<PyInstruction>,
         instruction_set: Py<PyInstructionSet>,
-        codes_by_name: &BTreeMap<String, Py<PyCode>>,
         py: Python<'_>,
     ) -> PyResult<Self> {
-        let shared_code = |code: &std::sync::Arc<qodec::Code>| {
-            codes_by_name
-                .get(&code.name)
-                .map(|shared| shared.clone_ref(py))
-                .ok_or_else(|| PyValueError::new_err(format!("internal: code '{}' not found", code.name)))
-        };
         let circuit = Py::new(
             py,
             PyCircuit {
@@ -922,8 +920,8 @@ impl PyGadget {
         Ok(Self {
             implements,
             circuit,
-            inputs: gadget.inputs.iter().map(shared_code).collect::<PyResult<_>>()?,
-            outputs: gadget.outputs.iter().map(shared_code).collect::<PyResult<_>>()?,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
             parameter_bindings: gadget.parameter_bindings.clone(),
             checks: gadget.checks.clone(),
             readouts: gadget.readouts.iter().map(qodec::Readout::to_spec).collect(),
@@ -950,14 +948,8 @@ impl PyGadget {
     pub(crate) fn struct_eq(&self, other: &PyGadget, py: Python<'_>) -> bool {
         self.implements.borrow(py).inner == other.implements.borrow(py).inner
             && circuit_struct_eq(&self.circuit.borrow(py), &other.circuit.borrow(py), py)
-            && self.inputs.len() == other.inputs.len()
-            && self.outputs.len() == other.outputs.len()
-            && self
-                .inputs
-                .iter()
-                .chain(&self.outputs)
-                .zip(other.inputs.iter().chain(&other.outputs))
-                .all(|(a, b)| a.borrow(py).to_arc() == b.borrow(py).to_arc())
+            && code_snapshots(py, &self.inputs).eq(code_snapshots(py, &other.inputs))
+            && code_snapshots(py, &self.outputs).eq(code_snapshots(py, &other.outputs))
             && self.parameter_bindings == other.parameter_bindings
             && self.checks == other.checks
             && self.readouts == other.readouts
@@ -992,8 +984,8 @@ impl PyGadget {
         py: Python<'_>,
         implements: Py<PyInstruction>,
         circuit: Py<PyCircuit>,
-        inputs: Option<Vec<Py<PyCode>>>,
-        outputs: Option<Vec<Py<PyCode>>>,
+        mut inputs: Option<Vec<Py<PyCode>>>,
+        mut outputs: Option<Vec<Py<PyCode>>>,
         checks: Vec<Vec<ParityTermArg>>,
         readouts: Option<Vec<Bound<'_, PyAny>>>,
         frames: Option<FramesArg>,
@@ -1002,18 +994,18 @@ impl PyGadget {
     ) -> PyResult<Self> {
         let instruction = implements.borrow(py);
         for (side, codes, operands) in [
-            ("inputs", &inputs, &instruction.inner.inputs),
-            ("outputs", &outputs, &instruction.inner.outputs),
+            ("inputs", &mut inputs, &instruction.inner.inputs),
+            ("outputs", &mut outputs, &instruction.inner.outputs),
         ] {
-            if let Some(codes) = codes
-                && codes.len() != operands.len()
-            {
+            let Some(codes) = codes else { continue };
+            if codes.len() != operands.len() {
                 return Err(PyValueError::new_err(format!(
                     "{side} must contain one code per operand: expected {}, got {}",
                     operands.len(),
                     codes.len()
                 )));
             }
+            unwrap_operand_codes(py, codes);
         }
         drop(instruction);
         let readouts = match readouts {
@@ -1023,16 +1015,8 @@ impl PyGadget {
         let gadget = Self {
             implements,
             circuit: PyCircuit::owned_copy(py, &circuit)?,
-            inputs: inputs
-                .unwrap_or_default()
-                .into_iter()
-                .map(|code| declaration(py, code))
-                .collect(),
-            outputs: outputs
-                .unwrap_or_default()
-                .into_iter()
-                .map(|code| declaration(py, code))
-                .collect(),
+            inputs: inputs.unwrap_or_default(),
+            outputs: outputs.unwrap_or_default(),
             parameter_bindings: parameter_bindings.unwrap_or_default(),
             checks: equations_from_py(checks),
             readouts,

@@ -123,11 +123,8 @@ impl PythonDefinitions {
             .collect::<PyResult<_>>()?;
         let codes = model
             .codes()
-            .iter()
-            .map(|(name, code)| {
-                let py_code = Py::new(py, PyCode::from_inner((**code).clone()))?;
-                Ok::<_, PyErr>((name.clone(), py_code))
-            })
+            .into_iter()
+            .map(|(name, code)| Ok((name, Py::new(py, PyCode::from_inner(code))?)))
             .collect::<PyResult<_>>()?;
         Ok(Self {
             instruction_sets,
@@ -161,28 +158,29 @@ impl PythonDefinitions {
                     self.instruction_set(py, &gadget.circuit.instruction_set.name, "gadget instruction_set")?;
                 let value = Py::new(
                     py,
-                    PyGadget::from_resolved(gadget, definition.clone_ref(py), target, &self.codes, py)?,
+                    PyGadget::from_resolved(gadget, definition.clone_ref(py), target, py)?,
                 )?;
                 Ok((mnemonic.clone(), value))
             })
             .collect::<PyResult<_>>()?;
-        Py::new(
-            py,
-            PyLayer {
-                instruction_set,
-                codes: layer
+        let codes = layer
+            .codes
+            .iter()
+            .map(|(block, code)| {
+                let code = self
                     .codes
-                    .iter()
-                    .map(|(block, code)| {
-                        let code = self.codes.get(&code.name).ok_or_else(|| {
-                            PyValueError::new_err(format!("internal: code '{}' not found", code.name))
-                        })?;
-                        Ok((block.clone(), code.clone_ref(py)))
-                    })
-                    .collect::<PyResult<_>>()?,
-                gadgets,
-            },
-        )
+                    .get(&code.name)
+                    .ok_or_else(|| PyValueError::new_err(format!("internal: code '{}' not found", code.name)))?;
+                Ok((block.clone(), code.clone_ref(py)))
+            })
+            .collect::<PyResult<_>>()?;
+        let layer = PyLayer {
+            instruction_set,
+            codes,
+            gadgets,
+        };
+        layer.sync_gadgets(py);
+        Py::new(py, layer)
     }
 }
 
@@ -610,11 +608,9 @@ impl PyLayer {
     }
 
     fn extract_codes(value: &Bound<'_, PyAny>) -> PyResult<BTreeMap<String, Py<PyCode>>> {
-        let codes = crate::collections::mapping(value)?.extract::<BTreeMap<String, Py<PyCode>>>()?;
-        Ok(codes
-            .into_iter()
-            .map(|(block, code)| (block, crate::gadgets::declaration(value.py(), code)))
-            .collect())
+        let mut codes = crate::collections::mapping(value)?.extract::<BTreeMap<String, Py<PyCode>>>()?;
+        crate::gadgets::unwrap_operand_codes(value.py(), codes.values_mut());
+        Ok(codes)
     }
 
     fn code_bindings<'py>(&'py self, py: Python<'py>) -> impl Iterator<Item = (&'py String, &'py Py<PyCode>)> {
