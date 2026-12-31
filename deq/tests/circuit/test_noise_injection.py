@@ -43,6 +43,170 @@ IMPORT "last.deq"
     parse(result)
 
 
+# ── Lines shared with a block brace ──────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("source", "expanded"),
+    [
+        pytest.param(
+            "GADGET G {\n    REPEAT 2 { X 0 }\n    M 0\n}\n",
+            "GADGET G {\n    REPEAT 2 {\n        X 0\n    }\n    M 0\n}\n",
+            id="single-line-repeat",
+        ),
+        pytest.param(
+            "GADGET G { X 0 }\n", "GADGET G {\n X 0\n}\n", id="single-line-gadget"
+        ),
+        pytest.param(
+            "GADGET G { X 0 }  # ${n}\n",
+            "GADGET G {\n X 0\n}  # ${n}\n",
+            id="template-in-comment",
+        ),
+        pytest.param(
+            "GADGET G { R 0\n    X 0\n    M 0 }\n",
+            "GADGET G {\n R 0\n X 0\n M 0\n}\n",
+            id="first-and-last-line",
+        ),
+        pytest.param(
+            "GADGET G {\n    REPEAT 2 { X 0\n    }\n}\n",
+            "GADGET G {\n REPEAT 2 {\n X 0\n }\n}\n",
+            id="opening-line",
+        ),
+        pytest.param(
+            "GADGET G {\n    X 0 }\n", "GADGET G {\n X 0\n}\n", id="closing-line"
+        ),
+        pytest.param(
+            "GADGET G {\n    REPEAT 2 { REPEAT 3 { X 0 } }\n}\n",
+            "GADGET G {\n REPEAT 2 {\n REPEAT 3 {\n X 0\n }\n }\n}\n",
+            id="nested",
+        ),
+        pytest.param(
+            "GADGET G {\n    H 0 REPEAT 2 {\n        X 1\n    }\n}\n",
+            "GADGET G {\n H 0\n REPEAT 2 {\n X 1\n }\n}\n",
+            id="before-repeat",
+        ),
+        pytest.param(
+            "GADGET G\n{\n    X 0\n}\n",
+            "GADGET G {\n X 0\n}\n",
+            id="brace-on-next-line",
+        ),
+        pytest.param(
+            "GADGET\nG\n{ X 0 }\n", "GADGET G {\n X 0\n}\n", id="header-on-three-lines"
+        ),
+        pytest.param(
+            "GADGET G {\n    @d(\n        1\n    ) REPEAT 2 { X 0 }\n}\n",
+            "GADGET G {\n @d(\n 1\n )\n REPEAT 2 {\n X 0\n }\n}\n",
+            id="after-multi-line-decorator",
+        ),
+    ],
+)
+def test_instruction_sharing_a_line_with_a_brace_gets_noise(source, expanded):
+    result = inject_si1000(source, 0.001)
+    assert result.split() == inject_si1000(expanded, 0.001).split()
+    assert "(0.001)" in result
+    parse(result)
+
+
+def test_split_line_keeps_indentation_comment_and_line_endings():
+    source = "GADGET G {\r\n    REPEAT 2 { H 0 }  # } twice {\r\n    H 1 }"
+    assert inject_si1000(source, 0.001) == (
+        "GADGET G {\r\n"
+        "    REPEAT 2 {\r\n"
+        "        H 0\r\n"
+        "        DEPOLARIZE1(0.001) 0\r\n"
+        "    }  # } twice {\r\n"
+        "    H 1\r\n"
+        "    DEPOLARIZE1(0.001) 1\r\n"
+        "}"
+    )
+
+
+def test_closing_braces_on_an_indented_line_are_outdented():
+    source = "GADGET G {\n    REPEAT 2 {\n        REPEAT 3 {\n            X 0 } }\n}\n"
+    assert inject_si1000(source, 0.001) == (
+        "GADGET G {\n"
+        "    REPEAT 2 {\n"
+        "        REPEAT 3 {\n"
+        "            X 0\n"
+        "            DEPOLARIZE1(0.001) 0\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+    )
+
+
+def test_split_line_without_line_ending():
+    assert inject_si1000("GADGET G { X 0 }", 0.001) == (
+        "GADGET G {\n    X 0\n    DEPOLARIZE1(0.001) 0\n}"
+    )
+
+
+def test_line_without_a_brace_keeps_its_spacing():
+    result = inject_si1000("GADGET G {\n    H 0 # one space \n}\n", 0.001)
+    assert "    H 0 # one space \n" in result
+
+
+@pytest.mark.parametrize(
+    "decorator",
+    ['@d({"a": 1})', '@d("a) {}")', '@d("\\") {}")', '@e(1) @d({"a": 1})'],
+    ids=["dictionary", "string", "escaped-quote", "second-decorator"],
+)
+def test_brace_in_decorator_argument_is_not_a_block_brace(decorator):
+    result = inject_si1000(
+        f"GADGET G {{\n    {decorator} REPEAT 2 {{ X 0 }}\n}}\n", 0.001
+    )
+    assert result == (
+        "GADGET G {\n"
+        f"    {decorator}\n"
+        "    REPEAT 2 {\n"
+        "        X 0\n"
+        "        DEPOLARIZE1(0.001) 0\n"
+        "    }\n"
+        "}\n"
+    )
+    parse(result)
+
+
+def test_brace_in_tag_is_not_a_block_brace():
+    result = inject_si1000("GADGET G {\n    REPEAT 2 { X 0 } H[{}] 1\n}\n", 0.001)
+    assert "    }\n    H[{}] 1\n" in result
+    assert "DEPOLARIZE1(0.001) 0" in result
+    parse(result)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "COMPOSE C { REPEAT 2 { X 0 } }\n",
+        "PROGRAM P { X 0 }\n",
+        "GADGET G { TICK }\n",
+        "GADGET G {\n    REPEAT 2 { TICK }  # X 0 }\n}\n",
+        "GADGET G {\n    TICK  # { X 0 }\n}\n",
+        "GADGET G {\n    M ${n}\n}\n",
+        "GADGET G {\n} ACTION { H 0 }\n",
+        "GADGET G {\n}\nACTION\n{ H 0 }\n",
+    ],
+    ids=[
+        "compose",
+        "program",
+        "nothing-to-noise",
+        "comment-after-brace",
+        "comment",
+        "template-expression",
+        "action",
+        "action-next-line",
+    ],
+)
+def test_line_that_gets_no_noise_is_unchanged(source):
+    assert inject_si1000(source, 0.001) == source
+
+
+def test_gadget_keyword_applies_to_one_brace_only():
+    # The dictionary's braces must not inherit the keyword of the gadget above.
+    source = 'GADGET A {\n}\n@d({\n"a": [\ntrue\n]\n})\nGADGET B {\n}\n'
+    assert inject_si1000(source, 0.001) == source
+
+
 # ── Basic gate noise ─────────────────────────────────────────────────
 
 

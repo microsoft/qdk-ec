@@ -6,6 +6,7 @@ to apply it to a ``.deq`` source string.
 """
 
 from abc import ABC, abstractmethod
+import re
 
 from .common import (
     ALL_KNOWN_GADGET_INSTRUCTIONS,
@@ -74,20 +75,103 @@ class NoiseEmitter(ABC):
         return False
 
 
+# Strings, tags and comments are matched as a whole so that a brace inside them
+# is not taken for a block brace. Parentheses are tracked for the same reason:
+# decorator arguments may hold a dictionary.
+_BLOCK_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|\[[^\]]*\]|#.*|\bREPEAT\b|[(){}]')
+
+
+def _split_block_line(line: str, newline: str) -> list[str]:
+    """Split *line* so that no instruction shares a line with a block brace.
+
+    Returns ``[line]`` when there is nothing to separate.  *newline* is used
+    between the parts if *line* itself has no line ending.
+    """
+    body = line.rstrip("\r\n")
+    ending = line[len(body) :]
+    indent = body[: len(body) - len(body.lstrip())]
+    # Mako templates are not supported, so their ``${...}`` lines stay as they are.
+    if "${" in strip_comment(line):
+        return [line]
+
+    pieces: list[str] = []
+    comment = ""
+    start = 0
+    parens = 0
+    for match in _BLOCK_TOKEN_RE.finditer(body):
+        token = match.group()
+        if token == "(":
+            parens += 1
+        elif token == ")":
+            parens -= 1
+        elif token.startswith("#"):
+            comment = "  " + token
+            body = body[: match.start()]
+        elif parens > 0:
+            continue
+        elif token == "{":
+            pieces.append(body[start : match.end()])
+            start = match.end()
+        elif token == "}":
+            pieces += [body[start : match.start()], token]
+            start = match.end()
+        elif token == "REPEAT":
+            pieces.append(body[start : match.start()])
+            start = match.start()
+    pieces = [piece.strip() for piece in [*pieces, body[start:]] if piece.strip()]
+    if len(pieces) < 2:
+        return [line]
+
+    segments: list[str] = []
+    depth = 0
+    for piece in pieces:
+        if piece == "}":
+            depth -= 1
+        pad = indent + "    " * depth if depth >= 0 else indent[: 4 * depth]
+        segments.append(pad + piece + (ending or newline))
+        if piece.endswith("{"):
+            depth += 1
+    segments[-1] = segments[-1].rstrip("\r\n") + comment + ending
+    return segments
+
+
 def inject_noise(text: str, emitter: NoiseEmitter) -> str:
-    """Walk a ``.deq`` source and insert noise via *emitter* callbacks."""
-    lines = text.splitlines(keepends=True)
+    """Walk a ``.deq`` source and insert noise via *emitter* callbacks.
+
+    An instruction that shares a line with a block brace is moved to its own
+    line to get its noise. A line that gets no noise is kept as written.
+    """
     result: list[str] = []
     block_stack: list[bool] = []
+    pending_kind: list[str] = []
+    newline = "\r\n" if "\r\n" in text else "\n"
+
+    for line in text.splitlines(keepends=True):
+        segments = _split_block_line(line, newline)
+        noisy = _inject_segments(segments, emitter, block_stack, pending_kind)
+        result.extend([line] if noisy == segments else noisy)
+
+    return "".join(result)
+
+
+def _inject_segments(
+    lines: list[str],
+    emitter: NoiseEmitter,
+    block_stack: list[bool],
+    pending_kind: list[str],
+) -> list[str]:
+    """Insert noise into *lines*.
+
+    *block_stack* (the open blocks) and *pending_kind* (a top-level keyword
+    whose brace has not been seen yet) carry over between calls.
+    """
+    result: list[str] = []
 
     for line in lines:
         opens, closes = count_braces(line)
-        code = strip_comment(line).lstrip()
-        while code.startswith("}"):
-            if block_stack:
-                block_stack.pop()
-            code = code[1:].lstrip()
-        block_kind_match = BLOCK_OPEN_RE.match(code) if opens else None
+        block_kind_match = BLOCK_OPEN_RE.match(strip_comment(line))
+        if block_kind_match and not block_stack:
+            pending_kind[:] = [block_kind_match.group("kind")]
 
         if opens:
             if block_kind_match:
@@ -98,14 +182,18 @@ def inject_noise(text: str, emitter: NoiseEmitter) -> str:
                     is_gadget = block_stack[-1] if block_stack else False
                 else:
                     is_gadget = False
+            elif block_stack:
+                is_gadget = block_stack[-1]
             else:
-                is_gadget = block_stack[-1] if block_stack else False
+                # The brace is on a later line than the block's keyword.
+                is_gadget = pending_kind == ["GADGET"]
+            pending_kind.clear()
             for _ in range(opens):
                 block_stack.append(is_gadget)
 
         in_gadget = bool(block_stack) and block_stack[-1]
 
-        for _ in range(code.count("}")):
+        for _ in range(closes):
             if block_stack:
                 block_stack.pop()
 
@@ -186,4 +274,4 @@ def inject_noise(text: str, emitter: NoiseEmitter) -> str:
         elif targets and name_upper in Y_BASIS_RESET:
             result.extend(emitter.emit_after_reset(targets, "Y", indent, ending))
 
-    return "".join(result)
+    return result
