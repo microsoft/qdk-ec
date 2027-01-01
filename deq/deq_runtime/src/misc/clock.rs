@@ -32,8 +32,8 @@ pub struct Clock {
 
 #[derive(Clone, Debug)]
 enum Pace {
-    /// Without a ticker until it is started.
-    Paced(Arc<OnceLock<Ticker>>),
+    /// The start is empty until somebody starts it. Every clone has a ticker of its own.
+    Paced(Arc<OnceLock<Instant>>, Box<Ticker>),
     Manual(Arc<Manual>),
     Unpaced,
 }
@@ -72,7 +72,7 @@ impl Clock {
     /// Panics like [`Self::paced`].
     #[must_use]
     pub fn stopped(cycle: Duration) -> Self {
-        Self::new(cycle, Pace::Paced(Arc::default()))
+        Self::new(cycle, Pace::Paced(Arc::default(), Box::new(Ticker::new())))
     }
 
     /// Let cycle 0 begin at `start`, for all clones. Threads that sleep until an early cycle can need a tenth of a millisecond to
@@ -81,10 +81,10 @@ impl Clock {
     /// # Panics
     /// Panics if this clock was started before or is not one of [`Self::stopped`].
     pub fn start(&self, start: Instant) {
-        let Pace::Paced(ticker) = &self.pace else {
+        let Pace::Paced(started, _) = &self.pace else {
             panic!("only a clock that runs by itself can be started");
         };
-        assert!(ticker.set(Ticker::new(start)).is_ok(), "the clock runs already");
+        assert!(started.set(start).is_ok(), "the clock runs already");
     }
 
     /// A clock that stands still, before cycle 0, until [`Self::advance_to`] moves it. `cycle` only matters for
@@ -141,7 +141,9 @@ impl Clock {
     #[must_use]
     pub fn next(&self) -> Cycle {
         match &self.pace {
-            Pace::Paced(ticker) => elapsed(ticker).map_or(0, |elapsed| (elapsed / self.cycle_ns).saturating_add(1)),
+            Pace::Paced(start, ticker) => {
+                elapsed(start, ticker).map_or(0, |elapsed| (elapsed / self.cycle_ns).saturating_add(1))
+            }
             Pace::Manual(manual) => *manual.begun(),
             Pace::Unpaced => 0,
         }
@@ -151,8 +153,8 @@ impl Clock {
     #[must_use]
     pub fn late(&self, over: Cycle) -> Duration {
         match &self.pace {
-            Pace::Paced(ticker) => {
-                let elapsed = elapsed(ticker).unwrap_or(0);
+            Pace::Paced(start, ticker) => {
+                let elapsed = elapsed(start, ticker).unwrap_or(0);
                 Duration::from_nanos(elapsed.saturating_sub(self.nanoseconds(over)))
             }
             Pace::Manual(_) => self.duration(self.now().saturating_sub(over)),
@@ -189,16 +191,16 @@ impl Clock {
 
     /// For how long a thread can sleep that waits until `over` cycles are over, as it takes some time to wake up.
     fn rest(&self, over: Cycle) -> Duration {
-        let ticker = match &self.pace {
-            Pace::Paced(ticker) => ticker.get(),
+        let elapsed = match &self.pace {
+            Pace::Paced(start, ticker) => start.get().map(|&start| ticker.elapsed(start)),
             Pace::Manual(_) => None,
             Pace::Unpaced => return Duration::ZERO,
         };
-        let Some(ticker) = ticker else {
+        let Some(elapsed) = elapsed else {
             // Whoever moves or starts the clock does not know this thread, so it has to look now and then.
             return Duration::from_micros(100);
         };
-        let left = self.nanoseconds(over).saturating_add_signed(-ticker.elapsed());
+        let left = self.nanoseconds(over).saturating_add_signed(-elapsed);
         Duration::from_nanos(left).saturating_sub(DeadlineTimer::BLOCKING_PRECISION_WINDOW)
     }
 
@@ -225,8 +227,8 @@ impl Clock {
 }
 
 /// Nanoseconds since the start, if it is over.
-fn elapsed(ticker: &OnceLock<Ticker>) -> Option<u64> {
-    u64::try_from(ticker.get()?.elapsed()).ok()
+fn elapsed(start: &OnceLock<Instant>, ticker: &Ticker) -> Option<u64> {
+    u64::try_from(ticker.elapsed(*start.get()?)).ok()
 }
 
 #[cfg(test)]

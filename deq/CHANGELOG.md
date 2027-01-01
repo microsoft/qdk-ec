@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same work.
   In Python, `deq_runtime.LiveMachine` and `deq_runtime.LiveDecoder` offer the
   same with `await`, unstable as well.
+  With this feature, `Clock` reads the processor's time stamp counter on Linux
+  on x86, where the system trusts it, and corrects it with `Instant`.
 - `deadline` decoder: a deadline for any other decoder. It wraps the decoder
   that its configuration names, as in `{"decoder": "pymatching",
   "decoder_config": {"pools": "auto"}, "deadline_us": 500}`, and returns the

@@ -191,9 +191,11 @@ fn all_threads_see_real_time() {
     let clock = Clock::paced(begin, Duration::from_nanos(1));
     let pauses = [0, 0, 0, 10, 300, 1_100, 2_500, 20_000];
     std::thread::scope(|scope| {
-        for pause in pauses {
-            let clock = &clock;
+        for (index, pause) in pauses.into_iter().enumerate() {
+            // Whether threads share a clock or have clones makes no difference.
+            let (shared, own) = (&clock, clock.clone());
             scope.spawn(move || {
+                let clock = if index % 2 == 0 { shared } else { &own };
                 let nanoseconds = || u64::try_from(begin.elapsed().as_nanos()).unwrap();
                 let mut last = 0;
                 while begin.elapsed() < Duration::from_millis(400) {
