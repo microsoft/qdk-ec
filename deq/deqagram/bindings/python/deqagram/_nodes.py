@@ -914,7 +914,7 @@ class DeqFile:
 def _format_float(value: float) -> str:
     if value == int(value):
         return str(int(value))
-    return f"{value:g}"
+    return repr(value)
 
 
 def _indent(text: str) -> str:
