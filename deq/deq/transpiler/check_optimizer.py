@@ -12,7 +12,7 @@ tries every legal XOR-donor and accepts strict lexicographic
 decreases of ``(input_virtual_count, physical_count)``.  Two
 multi-donor passes follow it: an exact weight-0/weight-1 reduction of
 each row's physical part modulo the physical-only finished rows, and a
-per-row RREF reduction against all finished rows.
+per-row RREF reduction against the finished rows.
 
 Index layout (matches the rest of the JIT pipeline):
 
@@ -34,6 +34,7 @@ Constraints honoured by the optimizer:
 
 from typing import Callable, Iterable, Sequence
 
+import networkx
 from binar import BitMatrix
 
 from deq.transpiler.jit_transpiler import Check
@@ -239,7 +240,7 @@ def rref_reduce_with_priority(
 
     remapped_donors = [_remap(m) for m in donor_masks if m]
     result = rref_reduce_with_marker(
-        remapped_donors, _remap(target_mask), 1 << marker_col
+        remapped_donors, _remap(target_mask), 1 << marker_col, (1 << len(col_order)) - 1
     )
     if result is None:
         return None
@@ -257,6 +258,7 @@ def rref_reduce_with_marker(
     donor_masks: list[int],
     target_mask: int,
     marker_bit: int,
+    column_mask: int,
 ) -> int | None:
     """RREF-reduce a *target* row against *donor_masks* using GF(2) elimination.
 
@@ -266,7 +268,9 @@ def rref_reduce_with_marker(
     after stripping the marker).
 
     ``target_mask`` must have ``marker_bit`` set.  Donors must **not**
-    have ``marker_bit`` set.
+    have ``marker_bit`` set.  Only columns in ``column_mask`` become pivots:
+    a parity bit must not, because a target without any other member is
+    already as light as possible.
 
     The caller is responsible for column remapping (to control column
     ordering) and for interpreting the result bitmask back into
@@ -281,11 +285,10 @@ def rref_reduce_with_marker(
         for col in sorted(pivots):
             if r & (1 << col):
                 r ^= rows[pivots[col]]
-        if r == 0:
-            rows[ri] = 0
+        rows[ri] = r
+        if not r & column_mask:
             continue
         lead = (r & -r).bit_length() - 1
-        rows[ri] = r
         for col, pri in list(pivots.items()):
             if rows[pri] & (1 << lead):
                 rows[pri] ^= r
@@ -295,6 +298,24 @@ def rref_reduce_with_marker(
         if row & marker_bit:
             return row & ~marker_bit
     return None
+
+
+def _donor_blocks(
+    donors: Sequence[tuple[set[int], bool]], ov_start: int
+) -> dict[int, tuple[set[int], set[int]]]:
+    """Map each non-OV column to the donors and the columns connected to it.
+
+    Two donors are connected if they share a non-OV column.
+    """
+    graph = networkx.Graph()
+    for d_idx, (members, _parity) in enumerate(donors):
+        graph.add_edges_from((idx, ("donor", d_idx)) for idx in members if idx < ov_start)
+    block_of: dict[int, tuple[set[int], set[int]]] = {}
+    for component in networkx.connected_components(graph):
+        columns = {node for node in component if isinstance(node, int)}
+        block = {node[1] for node in component - columns}, columns
+        block_of.update(dict.fromkeys(columns, block))
+    return block_of
 
 
 def rref_reduce_check_targets(
@@ -317,6 +338,9 @@ def rref_reduce_check_targets(
     When ``donors is targets``, each target is reduced against the
     other rows only, so the basis keeps its rank.
 
+    Donors that are not connected to a target through shared columns cannot
+    change its result, so the elimination leaves them out.
+
     Public API: deterministic — column ordering is fixed by sorted
     iteration over the target's set bits.
     """
@@ -338,9 +362,7 @@ def rref_reduce_check_targets(
 
     donor_masks = [_nonov_mask(members, parity) for members, parity in donors]
 
-    nonov_cols = list(range(ov_start))
-    iv_cols = list(range(input_virtual_count))
-    physical_cols = list(range(input_virtual_count, ov_start))
+    block_of = _donor_blocks(donors, ov_start)
 
     for t_idx, (t_members, t_parity) in enumerate(targets):
         t_w = _weight(t_members, input_virtual_count, ov_start)
@@ -352,11 +374,21 @@ def rref_reduce_check_targets(
         t_iv = [idx for idx in t_nonov if idx < input_virtual_count]
         t_physical = [idx for idx in t_nonov if idx >= input_virtual_count]
 
+        near_donors: set[int] = set()
+        near_columns: set[int] = set()
+        for idx in t_nonov:
+            if idx in block_of and idx not in near_columns:
+                block_donors, block_columns = block_of[idx]
+                near_donors |= block_donors
+                near_columns |= block_columns
+        if donors_are_targets:
+            near_donors.discard(t_idx)
+        others = sorted(near_columns.difference(t_nonov))
         col_order = (
             t_iv
-            + [idx for idx in iv_cols if idx not in t_members]
+            + [idx for idx in others if idx < input_virtual_count]
             + t_physical
-            + [idx for idx in physical_cols if idx not in t_members]
+            + [idx for idx in others if idx >= input_virtual_count]
         )
 
         t_mask = 1 << marker_col
@@ -366,16 +398,14 @@ def rref_reduce_check_targets(
             t_mask |= parity_bit
 
         result_mask = rref_reduce_with_priority(
-            donor_masks[:t_idx] + donor_masks[t_idx + 1 :]
-            if donors_are_targets
-            else donor_masks,
+            [donor_masks[d_idx] for d_idx in sorted(near_donors)],
             t_mask,
             col_order=col_order,
             parity_col=parity_col,
             marker_col=marker_col,
         )
         if result_mask is not None:
-            new_nonov = {idx for idx in nonov_cols if result_mask & (1 << idx)}
+            new_nonov = {idx for idx in col_order if result_mask & (1 << idx)}
             new_parity = bool(result_mask & parity_bit)
             new_members = new_nonov | t_ov
             new_w = _weight(new_members, input_virtual_count, ov_start)

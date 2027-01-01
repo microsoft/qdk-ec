@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Compiling large syndrome-extraction gadgets is much faster: each check is
+  reduced only against the checks that it is connected to through shared
+  measurements. Some checks get lighter.
+
 ## [0.9.2] - 2026-12-27
 
 ### Added
