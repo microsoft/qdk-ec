@@ -57,6 +57,7 @@ use std::io::{BufWriter, Read, Write};
 use std::ops::Range;
 use std::path::Path;
 
+pub mod checks;
 mod clifford_proxy;
 mod draws;
 mod linear;

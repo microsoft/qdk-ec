@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   threads that share it, in real time or as a test moves it. It can stand still
   until everything is ready (`Clock::stopped`, `Clock::start`). Replaying samples
   with `samples_filepath` waits for its deliveries on it.
+- Rust: `jit::sampler::checks::CheckPlans` finds the checks of a gadget that fire
+  from its measurements, and follows the stabilizers of a patch from gadget to
+  gadget, for programs that act on checks without a decoder.
 - `deadline` decoder: a deadline for any other decoder. It wraps the decoder
   that its configuration names, as in `{"decoder": "pymatching",
   "decoder_config": {"pools": "auto"}, "deadline_us": 500}`, and returns the
