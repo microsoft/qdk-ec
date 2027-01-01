@@ -43,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so that later gadgets can depend on earlier measurements. `apply` returns an
   `AppliedGadget` with the measurements and the logical readouts without errors,
   to score a decoder that runs live. `apply(readouts=...)` assumes values for them.
+- `deq_runtime.sample_survivors` counts the attempts of a post-selected gadget
+  that pass every finished check, by their logical flips and the flipped checks
+  of its output.
 
 ### Changed
 - The JIT sampler computes a gadget on packed words, 64 measurements at a time.

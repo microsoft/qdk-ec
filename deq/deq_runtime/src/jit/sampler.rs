@@ -62,6 +62,7 @@ mod draws;
 mod linear;
 mod loss;
 pub mod session;
+pub mod survivors;
 mod word_plan;
 
 use draws::{Draws, Rate};
@@ -1510,6 +1511,8 @@ struct TypePlan {
     inputs: Vec<PortShape>,
     outputs: Vec<PortShape>,
     num_output_observables: usize,
+    finished: Vec<CheckTerms>,
+    unfinished: Vec<CheckTerms>,
     words: WordPlan,
     correction_propagation: SparseRows,
     readout_propagation: SparseRows,
@@ -1806,6 +1809,8 @@ impl TypePlan {
             inputs,
             outputs,
             num_output_observables,
+            finished,
+            unfinished,
             words,
             correction_propagation,
             readout_propagation,

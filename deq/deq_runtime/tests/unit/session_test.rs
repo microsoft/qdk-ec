@@ -442,6 +442,11 @@ fn gadgets_with_a_loss_model_cannot_be_post_selected() {
         error.contains("a gadget with a loss model cannot be post-selected"),
         "{error}"
     );
+    let error = crate::jit::sampler::survivors::sample_survivors(&library, "Prepare", 10, 1, 1, false)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("has a loss model"), "{error}");
 }
 
 #[test]

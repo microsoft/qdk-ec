@@ -253,15 +253,25 @@ this is a mistake that DEQ reports. Decoders see the proxy's error rows and igno
 the metadata, and so does `deq-runtime` up to 0.9.2: sample such a library with a
 newer version.
 
-A factory gadget is retried until every check passes. Compile the gadget with
-`deq transpile sandwich.deq`, and sample the program live with
-`deq_runtime.JitSamplerSession`.
-Each gadget is applied when its predecessors' measurements are known, so the program
-can retry a factory and choose later gadgets as it runs:
+A factory gadget is retried until every check passes. To get its acceptance and its
+output errors, `deq_runtime.sample_survivors` rejects an attempt at its first flipped
+finished check and skips the measurements. It also returns the flipped checks that the
+gadget leaves to its successor; `reject_unfinished=True` rejects these attempts, too.
+`PRESELECT` statements are not part of the compiled gadget and reject nothing. Compile
+the gadget with `deq transpile sandwich.deq`, and then:
 
 ```python
 import deq_runtime
 
+survivors = deq_runtime.sample_survivors("sandwich.deq.jit", "Sandwich", attempts=1_000_000)
+print(sum(count for *_, count in survivors) / 1_000_000)  # 0.95
+```
+
+To use the surviving state, sample the program live with `deq_runtime.JitSamplerSession`.
+Each gadget is applied when its predecessors' measurements are known, so the program
+can retry a factory and choose later gadgets as it runs:
+
+```python
 session = deq_runtime.JitSamplerSession("sandwich.deq.jit", seed=1)
 sandwich = session.apply("Sandwich", max_attempts=100)
 assert sandwich.measurements == b"\x00"  # M0, the only check, passed.

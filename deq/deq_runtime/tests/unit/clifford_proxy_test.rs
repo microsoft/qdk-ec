@@ -270,6 +270,7 @@ fn quarter_turns_of_a_magic_state_are_pauli_frames() {
     assert_uniform(&along_y, &[1], &[LOGICAL_Z]);
     assert_uniform(&along_y, &[2], &[LOGICAL_X]);
     assert_uniform(&along_y, &[3], &[NONE]);
+    assert_eq!(along_y.rotation_count(), 4);
     let along_x = parse(axes(4), Some(magic_output(&[0.0], false, &[1.0])), rotations);
     assert_uniform(&along_x, &[0], &[LOGICAL_Y]);
     assert_uniform(&along_x, &[1], &[LOGICAL_Z]);

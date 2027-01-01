@@ -364,6 +364,35 @@ class JitSamplerSession:
         ...
 
 
+def sample_survivors(
+    jit_path: str | os.PathLike[str],
+    gadget: str,
+    *,
+    attempts: int,
+    seed: Optional[int] = None,
+    threads: int = 0,
+    reject_unfinished: bool = False,
+) -> list[tuple[list[int], list[int], list[int], int]]:
+    """Count the attempts of one gadget that flip none of its finished checks, by their flips.
+
+    For gadgets without input ports that are retried until every check passes, such as
+    magic-state cultivation. An attempt is rejected at the first flipped finished check, like
+    by ``JitSamplerSession.apply(max_attempts=...)``, and no measurements are synthesized, which
+    makes it far cheaper than an attempt of :func:`sample_jit`. ``PRESELECT`` statements are not
+    part of ``jit_path`` and reject nothing. The errors are the same, including the
+    exact native outcomes of ``@CLIFFORD_PROXY`` rotations. Only the gadget and port types of
+    ``jit_path`` are read; it needs no program. A gadget with a loss model is rejected.
+
+    Returns ``(readout_flips, residual, unfinished_flips, count)`` for each combination that
+    occurs. ``residual`` lists the flipped output observables, and ``unfinished_flips`` the flipped
+    unfinished checks of the output port, which the next gadget would report. They are part of the
+    syndrome that a decoder needs to correct ``residual``. With ``reject_unfinished``, such an
+    attempt is rejected, too, as if the output were measured without errors. Results do not depend
+    on ``threads`` (0 uses every available CPU).
+    """
+    ...
+
+
 class Sampler:
     """Low-level Rust binding for the measurement sampler.
 

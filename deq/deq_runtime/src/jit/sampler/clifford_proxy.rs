@@ -148,8 +148,18 @@ impl CliffordProxy {
     }
 
     /// The rotations inverted by an error row.
-    fn inverted_by(&self, error: usize) -> &[u32] {
+    pub(super) fn inverted_by(&self, error: usize) -> &[u32] {
         &self.inverted_by_error[error]
+    }
+
+    /// The number of rotations that errors can invert.
+    pub(super) fn rotation_count(&self) -> usize {
+        self.axes.len() - usize::from(self.odd_turn_frame.is_some())
+    }
+
+    /// Everything that inverted rotations can flip.
+    pub(super) fn footprints(&self) -> impl Iterator<Item = &ErrorEffect> {
+        self.axes.iter().map(|axis| &axis.footprint).chain(&self.odd_turn_frame)
     }
 
     /// Draw the extra effects of the rotations inverted by the `fired` errors, with the words of `random`.
@@ -175,6 +185,30 @@ impl CliffordProxy {
             .map(|&(rotation, _)| &self.axes[rotation].footprint)
             .chain(outcomes.frame)
             .collect()
+    }
+
+    /// The outcomes of a nonempty set of inverted `rotations`: `base`, XORed with a uniformly random subset
+    /// of `generators`, both encoded as sets of flips by `encode`.
+    pub(super) fn law<const WORDS: usize>(
+        &self,
+        rotations: Vec<usize>,
+        encode: impl Fn(&ErrorEffect) -> [u64; WORDS],
+    ) -> Law<WORDS> {
+        let outcomes = self.outcomes(rotations);
+        let mut base = outcomes.frame.map_or([0; WORDS], &encode);
+        let mut generators = vec![[0; WORDS]; self.branch_count];
+        for (rotation, constant) in outcomes.terms {
+            let axis = &self.axes[rotation];
+            let footprint = encode(&axis.footprint);
+            if constant {
+                xor(&mut base, &footprint);
+            }
+            axis.branches
+                .ones()
+                .for_each(|branch| xor(&mut generators[branch], &footprint));
+        }
+        generators.retain(|generator| *generator != [0; WORDS]);
+        Law { base, generators }
     }
 
     /// Resolve which footprints a nonempty set of inverted rotations applies.
@@ -274,6 +308,18 @@ fn reduce(rows: &mut [u64], stride: usize, columns: usize) {
             }
         }
         start += stride;
+    }
+}
+
+/// The affine space of flips that a set of inverted rotations can cause.
+pub(super) struct Law<const WORDS: usize> {
+    pub(super) base: [u64; WORDS],
+    pub(super) generators: Vec<[u64; WORDS]>,
+}
+
+pub(super) fn xor<const WORDS: usize>(target: &mut [u64; WORDS], other: &[u64; WORDS]) {
+    for (word, other) in target.iter_mut().zip(other) {
+        *word ^= other;
     }
 }
 

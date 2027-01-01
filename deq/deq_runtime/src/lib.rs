@@ -70,6 +70,7 @@ fn deq_runtime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(jit::sampler::py_sample_jit, m)?)?;
     m.add_class::<jit::sampler::session::PyAppliedGadget>()?;
     m.add_class::<jit::sampler::session::PyJitSamplerSession>()?;
+    m.add_function(wrap_pyfunction!(jit::sampler::survivors::py_sample_survivors, m)?)?;
     #[cfg(feature = "simulator")]
     m.add_function(wrap_pyfunction!(simulator::python_sampler::py_builtin_sampler, m)?)?;
     m.add("HAS_STIM", cfg!(feature = "stim"))?;

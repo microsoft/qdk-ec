@@ -20,6 +20,7 @@ from deq.transpiler.jit_library_builder import build_jit_library
 COPIES = 128
 SHOTS = 8
 TRIALS = COPIES * SHOTS
+ATTEMPTS = 100_000
 
 Bits = tuple[int, ...]
 
@@ -180,11 +181,25 @@ def sampled_counts(records: np.ndarray, parities: list[tuple[list[int], bool]]) 
     return Counter(tuple(map(int, row)) for row in np.stack(columns, axis=1))
 
 
-def assert_same_law(counts: Counter[Bits], law: dict[Bits, float]) -> None:
+def surviving_flips(
+    directory: Path, gadget: str, seed: int, unfinished_count: int, reject_unfinished: bool = False
+) -> Counter[Bits]:
+    """Flips of the unfinished checks and of the logical X and Z, for the attempts that ``sample_survivors`` accepts."""
+    survivors = deq_runtime.sample_survivors(
+        directory / "circuit.deq.jit", gadget, attempts=ATTEMPTS, seed=seed, reject_unfinished=reject_unfinished
+    )
+    counts: Counter[Bits] = Counter()
+    for _, residual, unfinished, count in survivors:
+        checks = (int(check in unfinished) for check in range(unfinished_count))
+        counts[(*checks, int(0 in residual), int(1 in residual))] += count
+    return counts
+
+
+def assert_same_law(counts: Counter[Bits], law: dict[Bits, float], trials: int = TRIALS) -> None:
     assert counts.keys() <= law.keys(), f"sampled impossible flips {counts.keys() - law.keys()}"
     for flips, probability in law.items():
-        sigma = np.sqrt(max(probability * (1 - probability), 1e-9) / TRIALS)
-        rate = counts[flips] / TRIALS
+        sigma = np.sqrt(max(probability * (1 - probability), 1e-9) / trials)
+        rate = counts[flips] / trials
         assert abs(rate - probability) < 5 * sigma + 1e-9, (flips, rate, probability)
 
 
@@ -266,6 +281,8 @@ def assert_checks_match(directory: Path, body: list[str], num_qubits: int, seed:
     applied = [session.apply("G").measurements for _ in range(TRIALS)]
     records = np.unpackbits(np.frombuffer(b"".join(applied), dtype=np.uint8), bitorder="little").reshape(TRIALS, -1)
     assert_same_law(sampled_counts(records, parities), law)
+    unflipped = law.get((0,) * len(parities), 0.0)
+    assert_same_law(surviving_flips(directory, "G", seed, 0), {(0, 0): unflipped}, ATTEMPTS)
     return law
 
 
@@ -358,6 +375,18 @@ def assert_magic_state_matches(directory: Path, prepare: list[str], num_qubits: 
             frames[(*flips, 0)], frames[(*flips, 1)] = sum(weight) - flipped, flipped
         possible = {key: probability for key, probability in frames.items() if probability > 1e-9}
         assert_same_law(sampled_counts(sample_records(directory, source, seed), parities), possible)
+        # Survivors are relative to the noiseless output, itself a fixed Pauli times ``T|+>``.
+        constants = gadget.base.correction_propagation
+        noiseless = {row for row, column in zip(constants.i, constants.j) if column == constants.cols - 1}
+        finished_count = len(gadget.finished_checks)
+        surviving = {key[finished_count:]: rate for key, rate in possible.items() if not any(key[:finished_count])}
+        unflipped = {key: rate for key, rate in surviving.items() if not any(key[:-1])}
+        for reject_unfinished, expected in ((False, surviving), (True, unflipped)):
+            counts: Counter[Bits] = Counter()
+            for (*unfinished, x, z), count in surviving_flips(directory, "Prepare", seed, 2, reject_unfinished).items():
+                frame = [x ^ (0 in noiseless), z ^ (1 in noiseless)]
+                counts[(*unfinished, frame[0] ^ (frame[1] if logical[0] == "Y" else 0))] += count
+            assert_same_law(counts, expected, ATTEMPTS)
 
 
 @pytest.mark.parametrize("seed", range(12))
