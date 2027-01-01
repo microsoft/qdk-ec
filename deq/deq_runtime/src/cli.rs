@@ -63,6 +63,9 @@ enum Commands {
         /// samples do not depend on it)
         #[clap(long, default_value_t = 0)]
         threads: usize,
+        /// optional Stim `b8` file (or `.gz`) receiving the heralded loss mask
+        #[clap(long)]
+        loss_b8: Option<std::path::PathBuf>,
     },
     /// Print the detected CPU topology and the default thread placement as JSON
     ///
@@ -108,6 +111,7 @@ impl Cli {
                 shots,
                 fixed_gauge,
                 threads,
+                loss_b8,
             } => {
                 use rand::Rng;
                 let seed = seed.unwrap_or_else(|| rand::rng().next_u64());
@@ -116,6 +120,7 @@ impl Cli {
                     shots,
                     fixed_gauge,
                     threads,
+                    loss_output: loss_b8,
                 };
                 match crate::jit::sampler::sample_jit_file(&input, &output, &options) {
                     Ok(summary) => println!("{}", summary.to_json(seed)),

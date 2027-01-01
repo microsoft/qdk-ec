@@ -439,9 +439,13 @@ class implementing
 ```python
 class Sampler:
     def __init__(self, circuit_text: str, config: dict) -> None: ...
-    def sample(self) -> str: ...        # length-N string of '0', '1', '-'
+    def sample(self) -> str | bytes | tuple[bytes, bytes]: ...
 ```
-plugs in the same way; the same `loss_mask` plumbing carries through.
+plugs in the same way; the same `loss_mask` plumbing carries through. Each call
+returns one shot of N measurements: a string of N characters `'0'`, `'1'` or `'-'`; or
+the measurements as `bytes`, the first one in the least significant bit, if none is
+lost; or a pair of such `bytes`, where the second one marks the lost measurements,
+which should be 0 in the first one.
 
 Three QDK-specific caveats are worth knowing if you're writing your
 own circuits or adapters:

@@ -12,10 +12,16 @@ from google.protobuf.struct_pb2 import Struct
 MetadataValue = Union[None, bool, str, int, float, list["MetadataValue"], dict[str, "MetadataValue"]]
 METADATA_DECORATORS = frozenset({"METADATA", "METADATA_OVERRIDE"})
 COMPILER_METADATA_KEYS = frozenset({"loss_strategy", "private_gadgets"})
-#: Links an error row to the next mutually exclusive alternative of the same fault.
+#: Links an error row or a loss to the next mutually exclusive alternative of the same fault.
 EXCLUSIVE_LINK_KEY = "co"
+#: Names the error row that happens together with a loss, in a branch such as ``E(p) L0 X1``.
+EXCLUSIVE_COMPANION_PAULI_KEY = "co_pauli"
+#: Lists the ``source_errors`` of a loss that only its companion Pauli contributes.
+EXCLUSIVE_SKIP_SOURCES_KEY = "co_skip"
 #: Keys that regular ``@METADATA`` rejects; annotation renders them with ``@METADATA_OVERRIDE``.
-PROTECTED_METADATA_KEYS = COMPILER_METADATA_KEYS | {EXCLUSIVE_LINK_KEY}
+PROTECTED_METADATA_KEYS = COMPILER_METADATA_KEYS | {
+    EXCLUSIVE_LINK_KEY, EXCLUSIVE_COMPANION_PAULI_KEY, EXCLUSIVE_SKIP_SOURCES_KEY,
+}
 _UNQUOTED_INTEGER_ERROR = "@METADATA integers beyond 2**53 must be quoted to preserve precision"
 
 
@@ -57,6 +63,8 @@ def _value(value: object) -> MetadataValue:
 def _literal(value: MetadataValue) -> DecoratorArgValue:
     if value is None or isinstance(value, (str, bool)):
         return value
+    if isinstance(value, float) and value.is_integer():
+        return Decimal(int(value))  # Protobuf stores every number as a double.
     if isinstance(value, (int, float)):
         return Decimal(str(value))
     if isinstance(value, list):

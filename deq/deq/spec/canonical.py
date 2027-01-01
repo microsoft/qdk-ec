@@ -66,6 +66,11 @@ from google.protobuf.struct_pb2 import Struct
 import deq.proto.deq_bin_pb2 as pb
 import deq.proto.deq_jit_pb2 as jit_pb
 import deq.proto.util_pb2 as util_pb
+from deq.circuit.metadata import (
+    EXCLUSIVE_COMPANION_PAULI_KEY,
+    EXCLUSIVE_LINK_KEY,
+    EXCLUSIVE_SKIP_SOURCES_KEY,
+)
 from deq.spec.program_validator import ExpandedProgram
 from deq.spec.common import (
     Bijection,
@@ -1251,7 +1256,7 @@ def merge(
         pc_set, rows=num_output_obs, cols=num_measurements
     )
 
-    loss_model = _merge_loss_models(
+    loss_model, fresh_loss_index_by_key = _merge_loss_models(
         program=program,
         merge_gids=gid_set,
         ordered_gids=ordered_gids,
@@ -1259,6 +1264,14 @@ def merge(
         output_ports=output_ports,
         measurement_map=measurement_map,
         error_map=error_map,
+    )
+    _remap_exclusive_metadata(
+        program=program,
+        merge_gids=gid_set,
+        merged_errors=merged_errors,
+        error_map=error_map,
+        loss_model=loss_model,
+        fresh_loss_index_by_key=fresh_loss_index_by_key,
     )
     output_physical_qubit_count = sum(
         program.port_types[port.ptype].n for port in output_ports
@@ -1310,7 +1323,7 @@ def _merge_loss_models(
     output_ports: list[_MergeOutputPort],
     measurement_map: "Bijection[MeasurementIndex]",
     error_map: "Bijection[ErrorIndex]",
-) -> pb.GadgetType.LossModel | None:
+) -> tuple[pb.GadgetType.LossModel | None, dict[tuple[int, int], int]]:
     """Compose static loss DAGs while quotienting internal port boundaries.
 
     Loss generators address the first error model attached to each gadget, as
@@ -1330,7 +1343,7 @@ def _merge_loss_models(
         if gadget_type.HasField("loss_model"):
             loss_models[gid] = gadget_type.loss_model
     if not loss_models:
-        return None
+        return None, {}
 
     primary_eid_by_gid: dict[int, int] = {}
     for eid in _eids_in_instantiation_order(program):
@@ -1525,7 +1538,101 @@ def _merge_loss_models(
                 )
             )
 
-    return pb.GadgetType.LossModel(losses=losses, input_losses=input_losses)
+    return (
+        pb.GadgetType.LossModel(losses=losses, input_losses=input_losses),
+        fresh_index_by_key,
+    )
+
+
+def _remap_exclusive_metadata(
+    *,
+    program: ExpandedProgram,
+    merge_gids: frozenset[int],
+    merged_errors: list[MergedError],
+    error_map: "Bijection[ErrorIndex]",
+    loss_model: pb.GadgetType.LossModel | None,
+    fresh_loss_index_by_key: dict[tuple[int, int], int],
+) -> None:
+    """Rewrite the indices in the metadata of exclusive errors and losses.
+
+    Nodes are ``("E", error_index)`` and ``("L", loss_index)``. Losses refer to
+    the first error model attached to their gadget.
+    """
+    first_eid_of: dict[int, int] = {}
+    for eid in _eids_in_instantiation_order(program):
+        gid = program.check_models[program.error_models[eid].cid].gid
+        if gid not in merge_gids:
+            continue
+        metadata_of: dict[tuple[str, int], Struct] = {}
+        merged_index: dict[tuple[str, int], int] = {}
+        for index, error in enumerate(program.modified_error_model_types[eid].errors):
+            metadata_of["E", index] = error.metadata
+            merged = error_map.atob.get(ErrorIndex(eid=eid, error_index=index))
+            if merged is not None:
+                merged_index["E", index] = merged.error_index
+        if first_eid_of.setdefault(gid, eid) == eid:
+            for index, loss in enumerate(program.modified_gadget_types[gid].loss_model.losses):
+                metadata_of["L", index] = loss.metadata
+                merged_index["L", index] = fresh_loss_index_by_key[gid, index]
+        for node, index in merged_index.items():
+            links = _remap_links(node, metadata_of, merged_index)
+            if not links:
+                continue
+            metadata = Struct()
+            metadata.CopyFrom(metadata_of[node])
+            for key, value in links.items():
+                if value is None:
+                    del metadata[key]
+                else:
+                    metadata[key] = value
+            if node[0] == "E":
+                merged_errors[index].metadata = metadata if metadata.fields else None
+            else:
+                assert loss_model is not None
+                loss_model.losses[index].ClearField("metadata")
+                if metadata.fields:
+                    loss_model.losses[index].metadata.CopyFrom(metadata)
+
+
+def _remap_links(
+    node: tuple[str, int],
+    metadata_of: dict[tuple[str, int], Struct],
+    merged_index: dict[tuple[str, int], int],
+) -> dict[str, object]:
+    """Return the links in the metadata of ``node`` with merged indices, ``None`` for those that end.
+
+    Links skip errors that merge dropped because they no longer flip anything.
+    """
+    metadata = metadata_of[node]
+    links: dict[str, object] = {}
+    if EXCLUSIVE_LINK_KEY in metadata:
+        links[EXCLUSIVE_LINK_KEY] = None
+        visited = {node}
+        following = _following_alternative(node, metadata_of)
+        while following is not None and following not in visited:
+            if following in merged_index:
+                index = merged_index[following]
+                links[EXCLUSIVE_LINK_KEY] = index if following[0] == node[0] else f"{following[0]}{index}"
+                break
+            visited.add(following)
+            following = _following_alternative(following, metadata_of)
+    if EXCLUSIVE_COMPANION_PAULI_KEY in metadata:
+        links[EXCLUSIVE_COMPANION_PAULI_KEY] = merged_index.get(("E", metadata[EXCLUSIVE_COMPANION_PAULI_KEY]))
+    if EXCLUSIVE_SKIP_SOURCES_KEY in metadata:
+        sources = [merged_index.get(("E", index)) for index in metadata[EXCLUSIVE_SKIP_SOURCES_KEY]]
+        links[EXCLUSIVE_SKIP_SOURCES_KEY] = sorted(index for index in sources if index is not None) or None
+    return links
+
+
+def _following_alternative(
+    node: tuple[str, int], metadata_of: dict[tuple[str, int], Struct]
+) -> tuple[str, int] | None:
+    """Return the node that ``co`` links to: an index of the same kind, or ``E<k>`` or ``L<k>``."""
+    metadata = metadata_of.get(node)
+    if metadata is None or EXCLUSIVE_LINK_KEY not in metadata:
+        return None
+    link = metadata[EXCLUSIVE_LINK_KEY]
+    return (link[0], int(link[1:])) if isinstance(link, str) else (node[0], link)
 
 
 def _classify_merge_ports(

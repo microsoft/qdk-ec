@@ -157,6 +157,7 @@ fn a_session_samples_what_a_written_program_does() {
         shots: 50,
         fixed_gauge: false,
         threads: 1,
+        loss_output: None,
     };
     sample_jit_file(&program, &samples, &options).unwrap();
     let mut session = JitSamplerSession::new(&written, 0).unwrap();
@@ -326,6 +327,123 @@ fn a_rejected_gadget_leaves_its_inputs_and_counts_as_one() {
     );
 }
 
+/// [`library`], where Prepare may lose the qubit it outputs and a lost qubit is lost everywhere.
+fn lossy_library(probability: f64) -> jit::JitLibrary {
+    let mut library = library(0.0, 0.0);
+    library.port_types[0].base.as_mut().unwrap().n = 1;
+    let follow = |outputs: Vec<u64>| bin::gadget_type::LossModel {
+        input_losses: vec![bin::gadget_type::loss_model::InputLoss {
+            child_output_qubits: outputs,
+            loss_measurements: vec![0],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let prepare = bin::gadget_type::LossModel {
+        losses: vec![bin::gadget_type::loss_model::Loss {
+            probability,
+            child_output_qubits: vec![0],
+            loss_measurements: vec![1],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for (gadget, model) in library
+        .gadget_types
+        .iter_mut()
+        .zip([prepare, follow(vec![0]), follow(vec![])])
+    {
+        gadget.base.as_mut().unwrap().loss_model = Some(model);
+    }
+    library
+}
+
+#[test]
+fn losses_follow_their_qubit_into_later_gadgets() {
+    let mut session = JitSamplerSession::new(&lossy_library(0.5), 1).unwrap();
+    let mut lost = 0;
+    for seed in 0..400 {
+        session.restart(seed);
+        let prepared = session.apply("Prepare", &[], None).unwrap();
+        let is_lost = prepared.loss_words[0] != 0;
+        assert_eq!(prepared.loss_words, [u64::from(is_lost) << 1]);
+        let idle = session.apply("Idle", &[(1, 0)], None).unwrap();
+        assert_eq!(idle.loss_words, [u64::from(is_lost)]);
+        assert_eq!(idle.words[0] & idle.loss_words[0], 0);
+        let measured = session.apply("Measure", &[(2, 0)], None).unwrap();
+        assert_eq!(measured.loss_words, [u64::from(is_lost)]);
+        lost += u64::from(is_lost);
+    }
+    assert!((150..250).contains(&lost), "{lost}");
+}
+
+#[test]
+fn a_missing_qubit_keeps_its_place_among_several_ports() {
+    let mut library = lossy_library(1.0);
+    // The second of two qubits gets lost.
+    library.port_types[0].base.as_mut().unwrap().n = 2;
+    let model = |library: &mut jit::JitLibrary, gadget: usize| {
+        library.gadget_types[gadget].base.as_mut().unwrap().loss_model.take().unwrap()
+    };
+    let mut prepare = model(&mut library, 0);
+    prepare.losses[0].child_output_qubits = vec![1];
+    library.gadget_types[0].base.as_mut().unwrap().loss_model = Some(prepare);
+    let mut measure = model(&mut library, 2);
+    measure
+        .input_losses
+        .insert(0, bin::gadget_type::loss_model::InputLoss::default());
+    library.gadget_types[2].base.as_mut().unwrap().loss_model = Some(measure);
+    let mut intact = library.gadget_types[0].clone();
+    let base = intact.base.as_mut().unwrap();
+    (base.gtype, base.name, base.loss_model) = (4, "PrepareIntact".into(), None);
+    // Exchange two ports without a measurement.
+    let port = |input_port| PresentMeasurement {
+        measurement_index: 0,
+        input_port: Some(input_port),
+    };
+    let goes_to = |output| bin::gadget_type::loss_model::InputLoss {
+        child_output_qubits: vec![output],
+        ..Default::default()
+    };
+    let mut swap = library.gadget_types[1].clone();
+    let base = swap.base.as_mut().unwrap();
+    (base.gtype, base.name, base.measurements) = (5, "Swap".into(), vec![]);
+    base.inputs = vec![base.inputs[0].clone(); 2];
+    base.outputs = base.inputs.clone();
+    base.loss_model.as_mut().unwrap().input_losses = [2, 3, 0, 1].map(goes_to).to_vec();
+    swap.finished_checks.clear();
+    swap.errors.clear();
+    swap.unfinished_checks = [1, 0]
+        .map(|input| jit_gadget_type::Check {
+            measurements: vec![port(input)],
+            ..Default::default()
+        })
+        .to_vec();
+    library.gadget_types.extend([intact, swap]);
+    let mut session = JitSamplerSession::new(&library, 1).unwrap();
+    for missing_first in [true, false] {
+        let missing = session.apply("Prepare", &[], None).unwrap().gid;
+        let intact = session.apply("PrepareIntact", &[], None).unwrap().gid;
+        let inputs = if missing_first { [missing, intact] } else { [intact, missing] };
+        let swapped = session.apply("Swap", &inputs.map(|gid| (gid, 0)), None).unwrap().gid;
+        for (port, is_missing) in [(0, !missing_first), (1, missing_first)] {
+            let measured = session.apply("Measure", &[(swapped, port)], None).unwrap();
+            assert_eq!(measured.loss_words, [u64::from(is_missing)]);
+        }
+    }
+}
+
+#[test]
+fn gadgets_with_a_loss_model_cannot_be_post_selected() {
+    let library = lossy_library(0.5);
+    let mut session = JitSamplerSession::new(&library, 1).unwrap();
+    let error = session.apply("Prepare", &[], Some(10)).err().unwrap().to_string();
+    assert!(
+        error.contains("a gadget with a loss model cannot be post-selected"),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_caller_can_assume_readouts_and_the_others_are_random() {
     // Prepare reads out its unchecked measurement, which an error with probability 0.3 flips.
@@ -384,9 +502,10 @@ fn a_port_of_another_type_is_rejected() {
 #[test]
 fn the_python_class_returns_what_the_session_samples() {
     // Prepare has 10 measurements, more than one byte, and reads out the first one.
-    let mut library = library(0.0, 0.5);
+    let mut library = lossy_library(0.5);
     let prepare = library.gadget_types[0].base.as_mut().unwrap();
     prepare.measurements = vec![gadget_type::Measurement::default(); 10];
+    prepare.loss_model.as_mut().unwrap().losses[0].loss_measurements = vec![1, 9];
     prepare.readouts = vec![gadget_type::Readout {
         measurement_indices: vec![0],
         ..Default::default()
@@ -402,13 +521,14 @@ fn the_python_class_returns_what_the_session_samples() {
             None => expected.apply("Prepare", &[], None),
         }
         .unwrap();
-        let words = applied.words[0].to_le_bytes()[..2].to_vec();
+        let bytes = |word: u64| word.to_le_bytes()[..2].to_vec();
+        let (words, lost) = (bytes(applied.words[0]), bytes(applied.loss_words[0]));
         let readout = applied.readouts[0] == 1;
         pyo3::Python::attach(|py| {
             let applied = session.apply(py, "Prepare", vec![], None, readouts).unwrap();
             let bytes = |bytes: &pyo3::Py<pyo3::types::PyBytes>| bytes.as_bytes(py).to_vec();
             assert_eq!((applied.gid, bytes(&applied.measurements), applied.attempts), (1, words, 1));
-            assert_eq!(applied.measurement_count, 10);
+            assert_eq!((applied.measurement_count, bytes(&applied.loss_mask)), (10, lost));
             assert_eq!(applied.readouts, [readout]);
             let text = applied.__repr__(py);
             let readout = u8::from(readout);

@@ -21,8 +21,8 @@ Two complementary techniques drive the computation:
 - **Batched frame propagation**
   (:func:`~deq.transpiler.circuits.faults.propagate_pauli_mechanisms`)
   pushes many Paulis through the body in one pass, recording which real
-  measurements each flips.  Used by :func:`compute_noise_errors` (each
-  noise mechanism's footprint) and by
+  measurements each flips.  Used by :func:`iter_noise_errors_with_origin`
+  (each noise mechanism's footprint) and by
   :func:`compute_implicit_readout_propagation` (input-port-observable
   readouts).
 - **Choi construction** (:func:`_compute_pc_logical_via_flows`)
@@ -44,8 +44,8 @@ This module provides:
 - :func:`compute_correction_propagation` — assemble the cp matrix
   from flow analysis (logical rows), unfinished checks (stab rows),
   and virtual logical statements (FLIP).
-- :func:`compute_noise_errors` — orchestrate the above to emit a list
-  of ``JitGadgetType.Error`` rows.
+- :func:`iter_noise_errors_with_origin` — orchestrate the above to emit
+  ``JitGadgetType.Error`` rows.
 """
 
 from dataclasses import dataclass
@@ -57,7 +57,11 @@ from paulimer import OutcomeCompleteSimulation, SparsePauli
 import deq.proto.deq_bin_pb2 as pb
 import deq.proto.deq_jit_pb2 as jit_pb
 import deq.proto.util_pb2 as util_pb
-from deq.circuit.metadata import EXCLUSIVE_LINK_KEY
+from deq.circuit.metadata import (
+    EXCLUSIVE_COMPANION_PAULI_KEY,
+    EXCLUSIVE_LINK_KEY,
+    EXCLUSIVE_SKIP_SOURCES_KEY,
+)
 from deqagram import (
     CodeDefinition,
     DestabilizerTarget,
@@ -672,66 +676,64 @@ def _build_real_meas_start_table(
     return starts, running
 
 
-def compute_noise_errors(
-    gadget: GadgetDefinition,
-    codes: dict[str, CodeDefinition],
+def link_exclusive_channels(
     *,
-    output_ports: list[OutputPort],
-    input_virtual_count: int,
-    finished_checks: Sequence[Check],
-    unfinished_checks: Sequence[Check],
-    ov_start: int,
-    readouts: Sequence[pb.GadgetType.Readout],
-    physical_correction: util_pb.BitMatrix,
-) -> list[jit_pb.JitGadgetType.Error]:
-    """Expand every noise instruction in the body into JIT ``Error`` rows.
-
-    Parameters mirror the precomputed state available in
-    :func:`deq.transpiler.jit_library_builder._build_jit_gadget_type`.
-    ``physical_correction`` is the freshly-computed pc matrix and is
-    used to subtract out the runtime's automatic Pauli-frame update on
-    flipped body measurements (see
-    :func:`iter_noise_errors_with_origin` for details).
-    """
-    errors: list[jit_pb.JitGadgetType.Error] = []
-    groups: list[int | None] = []
-    for _body_index, error_row in iter_noise_errors_with_origin(
-        gadget,
-        codes,
-        output_ports=output_ports,
-        input_virtual_count=input_virtual_count,
-        finished_checks=finished_checks,
-        unfinished_checks=unfinished_checks,
-        ov_start=ov_start,
-        readouts=readouts,
-        physical_correction=physical_correction,
-        exclusive_groups=groups,
-    ):
-        errors.append(error_row)
-    link_exclusive_errors(errors, groups)
-    return errors
-
-
-def link_exclusive_errors(
-    errors: Sequence[jit_pb.JitGadgetType.Error], groups: Sequence[int | None]
+    body_flat: Sequence[object],
+    errors: Sequence[jit_pb.JitGadgetType.Error],
+    error_origins: Sequence[tuple[int, int | None]],
+    losses: Sequence[tuple[pb.GadgetType.LossModel.Loss, int, Sequence[int]]] = (),
 ) -> None:
-    """Chain mutually exclusive error rows through ``metadata["co"]``.
+    """Link mutually exclusive Pauli and loss channels across a gadget body.
 
-    Rows sharing a group are alternatives of one fault: at most one of them
-    happens, each with its own probability. Every member except the last gets
-    ``co`` set to the index of the next member in ``errors``, so following
-    the links from the first member visits the whole group in order. Rows
-    without the key are independent. The links only guide physical sampling
-    (``deq sample --simulator jit``); decoders and tools may drop them, but must not keep
-    them after reordering or merging rows.
+    ``error_origins`` has the body index and the exclusive group of each error.
+    ``losses`` has the body index of each loss and those of its ``source_errors``
+    that only its companion Pauli contributes.
+
+    Alternatives of one ``PAULI_CHANNEL_1/2`` or chain of correlated errors link to
+    the next one through ``metadata["co"]``: its index among ``errors`` or
+    ``losses`` if both are of the same kind, or else ``"E<k>"`` or ``"L<k>"``.
+    A correlated branch with both loss and Pauli targets is one alternative, the
+    loss. It names its Pauli row in ``metadata["co_pauli"]``, and the
+    ``source_errors`` that this row replaces in ``metadata["co_skip"]``, so that
+    ``--simulator jit`` applies the Pauli for certain instead of with probability
+    1/2.
     """
-    members: dict[int, list[int]] = {}
-    for index, group in enumerate(groups):
-        if group is not None:
-            members.setdefault(group, []).append(index)
-    for indices in members.values():
-        for current, following in zip(indices, indices[1:]):
-            errors[current].base.metadata[EXCLUSIVE_LINK_KEY] = following
+    chain_by_body: dict[int, int] = {}  # The first instruction of the chain of each correlated error.
+    chain: int | None = None
+    for body_index, stmt in enumerate(body_flat):
+        name = stmt.name.upper() if isinstance(stmt, Instruction) else ""
+        if name in {"E", "CORRELATED_ERROR"}:
+            chain = body_index
+        elif name != "ELSE_CORRELATED_ERROR":
+            chain = None
+        if chain is not None:
+            chain_by_body[body_index] = chain
+
+    error_by_body = {body_index: error_index for error_index, (body_index, _group) in enumerate(error_origins)}
+    companions: set[int] = set()
+    alternatives: dict[tuple[str, int], list[tuple[int, str, int]]] = {}
+    for loss_index, (loss, body_index, skipped_sources) in enumerate(losses):
+        if body_index not in chain_by_body:
+            continue
+        if body_index in error_by_body:
+            loss.metadata[EXCLUSIVE_COMPANION_PAULI_KEY] = error_by_body[body_index]
+            companions.add(error_by_body[body_index])
+        if skipped_sources:
+            loss.metadata[EXCLUSIVE_SKIP_SOURCES_KEY] = list(skipped_sources)
+        alternatives.setdefault(("chain", chain_by_body[body_index]), []).append((body_index, "L", loss_index))
+    for error_index, (body_index, group) in enumerate(error_origins):
+        if error_index in companions:
+            continue
+        if body_index in chain_by_body:
+            alternatives.setdefault(("chain", chain_by_body[body_index]), []).append((body_index, "E", error_index))
+        elif group is not None:
+            alternatives.setdefault(("channel", group), []).append((body_index, "E", error_index))
+
+    for members in alternatives.values():
+        members.sort()
+        for (_, kind, index), (_, next_kind, next_index) in zip(members, members[1:]):
+            metadata = errors[index].base.metadata if kind == "E" else losses[index][0].metadata
+            metadata[EXCLUSIVE_LINK_KEY] = next_index if next_kind == kind else f"{next_kind}{next_index}"
 
 
 @dataclass(frozen=True)

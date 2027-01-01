@@ -58,7 +58,6 @@ impl Rate {
     }
 
     /// Failures before the next success of a Bernoulli(p) sequence.
-    #[cfg(test)]
     pub(super) fn failures(self, rng: &mut Xoshiro256PlusPlus) -> u64 {
         if self.is_certain() { 0 } else { self.exact(rng.next_u64()) }
     }

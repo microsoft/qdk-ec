@@ -27,6 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   worker builds its solver when a graph is loaded, so that no later request
   waits for one. Other requests are served meanwhile. `Decoder::solvers_built`
   counts the solvers.
+- `deq sample --simulator jit`, `deq simulate ler --fast-dem` and
+  `deq_runtime.sample_jit` sample qubit loss. `--loss-b8` (`loss_output`) writes
+  which measurements were lost, and `deq simulate timing --loss-b8` decodes them
+  as lost. Writing samples of a program that can lose qubits to a file needs it,
+  and so does decoding them. Which measurements are lost is exact; the other
+  outcomes follow the loss's Pauli envelope, an approximation.
+- Custom Python samplers may return a pair `(measurements, loss_mask)` of packed
+  `bytes` from `sample()`.
 - `JitSamplerSession`, in Python and Rust, samples a program one gadget at a time,
   so that later gadgets can depend on earlier measurements. `apply` returns an
   `AppliedGadget` with the measurements and the logical readouts without errors,
@@ -34,13 +42,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - The JIT sampler computes a gadget on packed words, 64 measurements at a time.
-  The samples of a seed and a `.deq.jit` library are those of 0.9.2. A program that
-  connects a port to an input of another port type is rejected.
+  The samples of a seed and a `.deq.jit` library are those of 0.9.2, except where
+  qubits are lost. A program that connects a port to an input of another port type
+  is rejected.
+- `deq simulate ler --fast-dem` samples the losses of a program. It used to ignore
+  them.
 - Compiling large syndrome-extraction gadgets is much faster: each check is
   reduced only against the checks that it is connected to through shared
   measurements. Some checks get lighter.
 
 ### Fixed
+- `COMPOSE` rewrites the `co` links between exclusive errors. They kept the error
+  numbers of the original gadgets, so that the JIT sampler drew the errors of a
+  `PAULI_CHANNEL` or a correlated chain in a composed gadget as alternatives of
+  unrelated ones, or rejected the library.
 - The JIT sampler gives a logical readout that the checks determine its only
   possible value. Without an `ASSERT_EQ` for it, sampling failed at random.
 

@@ -31,6 +31,8 @@ pub struct Applied<'a> {
     pub measurement_count: usize,
     /// The measurements, 64 per word with the first in the least significant bit.
     pub words: &'a [u64],
+    /// Which measurements were lost, packed the same way. Lost measurements read 0 in `words`.
+    pub loss_words: &'a [u64],
     pub readout_count: usize,
     /// The logical readouts without any error, assumed or random, packed the same way: what a decoder
     /// should answer.
@@ -157,6 +159,7 @@ impl JitSamplerSession {
             attempts: sampled.attempts,
             measurement_count: plan.num_measurements,
             words: plan.measurements(&self.scratch),
+            loss_words: &self.scratch.losses.measurements,
             readout_count: plan.num_readouts,
             readouts: plan.readouts(&self.scratch),
         })
@@ -178,6 +181,8 @@ pub struct PyAppliedGadget {
     readouts: Vec<bool>,
     /// How often the gadget was attempted; 1 without `max_attempts`.
     attempts: u64,
+    /// Which measurements were lost, packed like `measurements`. Lost measurements read 0.
+    loss_mask: pyo3::Py<pyo3::types::PyBytes>,
 }
 
 #[cfg(feature = "python_binding")]
@@ -260,16 +265,22 @@ impl PyJitSamplerSession {
         };
         let applied = applied.map_err(|error| signal.lock().unwrap().take().unwrap_or_else(|| value_error(error)))?;
         let width = applied.measurement_count.div_ceil(8);
-        let measurements: Vec<u8> = applied.words.iter().flat_map(|word| word.to_le_bytes()).take(width).collect();
+        let bytes = |words| pyo3::types::PyBytes::new(py, &packed_bytes(words, width).collect::<Vec<u8>>()).unbind();
         let readout = |index| super::linear::bit(applied.readouts, index) != 0;
         Ok(PyAppliedGadget {
             gid: applied.gid,
-            measurements: pyo3::types::PyBytes::new(py, &measurements).unbind(),
+            measurements: bytes(applied.words),
             measurement_count: applied.measurement_count,
             readouts: (0..applied.readout_count).map(readout).collect(),
             attempts: applied.attempts,
+            loss_mask: bytes(applied.loss_words),
         })
     }
+}
+
+#[cfg(feature = "python_binding")]
+fn packed_bytes(words: &[u64], width: usize) -> impl Iterator<Item = u8> {
+    words.iter().flat_map(|word| word.to_le_bytes()).take(width)
 }
 
 #[cfg(feature = "python_binding")]

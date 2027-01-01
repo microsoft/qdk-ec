@@ -52,6 +52,11 @@ pub struct JitStaticSimulatorConfig {
     /// sampling the circuit file, and logical errors are judged by the library's assertions
     #[serde(default)]
     pub samples_filepath: Option<String>,
+    /// with `samples_filepath`, a Stim b8 file that tells which of its measurements
+    /// were lost, written by `deq sample --simulator jit --loss-b8`; needed if the
+    /// program can lose qubits
+    #[serde(default)]
+    pub loss_filepath: Option<String>,
     /// Python sampling using the JIT library's measurement count and typed schedule.
     #[cfg(feature = "python")]
     #[serde(default)]
@@ -195,6 +200,7 @@ impl JitStaticSimulator {
             let config = replay::StreamConfig {
                 jit_library_filepath: self.config.jit_library_filepath.clone(),
                 samples_filepath,
+                loss_filepath: self.config.loss_filepath.clone(),
                 registration_lead: lead,
                 common: self.config.common.clone(),
             };

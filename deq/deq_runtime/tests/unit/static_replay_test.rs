@@ -298,6 +298,28 @@ async fn replays_stop_at_their_shot_and_error_limits() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_that_can_lose_qubits_is_rejected() {
+    let directory = tempfile::tempdir().unwrap();
+    let (outcomes, _) = chain_samples(directory.path(), 1);
+    let program = timed_chain(directory.path(), &outcomes, false).await;
+    let mut library = crate::bin::Library::decode(std::fs::read(&program).unwrap().as_slice()).unwrap();
+    library.gadget_types.last_mut().unwrap().loss_model = Some(crate::bin::gadget_type::LossModel {
+        losses: vec![crate::bin::gadget_type::loss_model::Loss {
+            probability: 1e-9,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    std::fs::write(&program, library.encode_to_vec()).unwrap();
+    let (sender, _deliveries) = mpsc::sync_channel(COUNT as usize);
+    let error = schedule_shot(&program, &Schedule::new(1 << 10), &sender).unwrap_err();
+    assert!(
+        error.contains("can lose qubits") && error.contains("deq simulate timing --loss-b8"),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_readout_depending_on_a_gadget_outside_the_window_fails_the_shot() {
     let directory = tempfile::tempdir().unwrap();
     let (outcomes, samples) = chain_samples(directory.path(), 1);

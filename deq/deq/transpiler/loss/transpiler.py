@@ -43,6 +43,7 @@ class LossModelArtifacts:
     model: bin_pb.GadgetType.LossModel | None
     added_errors: tuple[jit_pb.JitGadgetType.Error, ...] = ()
     source_body_boundaries: tuple[int, ...] = ()
+    pauli_only_source_errors: tuple[tuple[int, ...], ...] = ()
 
 
 def _error_footprint(error_row: jit_pb.JitGadgetType.Error) -> tuple:
@@ -121,21 +122,20 @@ def transpile_inferred_loss_model(
     specs: list[tuple[int, str, str]] = []
     mechanisms: list[tuple[int, SparsePauli]] = []
     for event in table.events:
-        for kind, insertions in (
-            ("source", event.source_pauli_insertions),
-            ("continuation", event.continuation_pauli_insertions),
-        ):
-            for insertion in insertions:
-                for generator in insertion.generators:
-                    specs.append((event.event_id, kind, f"loss{event.event_id}"))
-                    mechanisms.append(
-                        (
-                            insertion.boundary,
-                            single_pauli_as_sparse(
-                                generator, insertion.qubit, num_qubits
-                            ),
-                        )
+        insertions = [
+            ("companion" if insertion in event.companion_pauli_insertions else "source", insertion)
+            for insertion in event.source_pauli_insertions
+        ]
+        insertions += [("continuation", insertion) for insertion in event.continuation_pauli_insertions]
+        for kind, insertion in insertions:
+            for generator in insertion.generators:
+                specs.append((event.event_id, kind, f"loss{event.event_id}"))
+                mechanisms.append(
+                    (
+                        insertion.boundary,
+                        single_pauli_as_sparse(generator, insertion.qubit, num_qubits),
                     )
+                )
 
     flips = propagate_pauli_mechanisms(
         mechanisms,
@@ -153,6 +153,7 @@ def transpile_inferred_loss_model(
     for existing_index, existing_error in enumerate(existing_errors):
         index_by_footprint.setdefault(_error_footprint(existing_error), existing_index)
     source_error_indices: dict[int, set[int]] = defaultdict(set)
+    companion_error_indices: dict[int, set[int]] = defaultdict(set)
     continuation_error_indices: dict[int, set[int]] = defaultdict(set)
     for (
         (event_id, kind, site_name),
@@ -180,8 +181,10 @@ def transpile_inferred_loss_model(
         # An entering loss (input_losses) has no source in this gadget: all of its
         # generators are continuation effects, so route its "source" insertions to
         # the continuation set too.
-        is_continuation = kind != "source" or event_id in input_event_ids
-        target = continuation_error_indices if is_continuation else source_error_indices
+        if kind == "continuation" or event_id in input_event_ids:
+            target = continuation_error_indices
+        else:
+            target = companion_error_indices if kind == "companion" else source_error_indices
         target[event_id].add(error_index)
 
     # Flat output-port position of each output physical qubit, so a loss that is
@@ -217,7 +220,7 @@ def transpile_inferred_loss_model(
         losses_pb.append(
             bin_pb.GadgetType.LossModel.Loss(
                 probability=event.loss_probability,
-                source_errors=sorted(source_error_indices[event.event_id]),
+                source_errors=sorted(source_error_indices[event.event_id] | companion_error_indices[event.event_id]),
                 continuation_errors=sorted(continuation_error_indices[event.event_id]),
                 child_losses=_child_losses(event.event_id),
                 child_output_qubits=_exit_slots(event.event_id),
@@ -247,4 +250,8 @@ def transpile_inferred_loss_model(
         model=loss_model,
         added_errors=tuple(errors),
         source_body_boundaries=tuple(event.body_index + 1 for event in fresh_events),
+        pauli_only_source_errors=tuple(
+            tuple(sorted(companion_error_indices[event.event_id] - source_error_indices[event.event_id]))
+            for event in fresh_events
+        ),
     )

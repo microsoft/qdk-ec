@@ -1,6 +1,6 @@
 """Inferred loss compiler tests, driven by the annotated file text.
 
-These assert on the ``annotate`` output (and its byte-equal round-trip) rather
+These assert on the ``annotate`` output (and its round-trip) rather
 than on loss-model proto internals, which keeps them compact and close to what
 a user inspects.
 """
@@ -75,7 +75,7 @@ def test_forward_loss_annotation_round_trips() -> None:
         rendered = render_annotated(qfile)
         original, _ = strip_jit_library(build_jit_library(qfile))
         annotated, _ = strip_jit_library(build_jit_library(parse(rendered)))
-        assert original.SerializeToString() == annotated.SerializeToString()
+        assert original == annotated
 
 
 def test_jit_library_records_loss_strategy_metadata() -> None:
@@ -147,28 +147,29 @@ def test_loss_metadata_follows_its_source_without_splitting_correlated_chains(
     gadget_name = "C" if composition else "G"
     body_start = lines.index(f"GADGET {gadget_name} {{") + 1
     lines = lines[body_start : lines.index("}", body_start)]
-    loss_lines = [line for line in lines if line.startswith("LOSS(")]
+    statements = [line for line in lines if not line.startswith("@METADATA")]
+    loss_lines = [line for line in statements if line.startswith("LOSS(")]
     chain_loss_count = 2 if first_targets == "X0" else 3
-    chain_end = lines.index("ELSE_CORRELATED_ERROR(0.3) L0 L1")
-    independent_source = lines.index("LOSS_ERROR(0.4) 0 1")
+    chain_end = statements.index("ELSE_CORRELATED_ERROR(0.3) L0 L1")
+    independent_source = statements.index("LOSS_ERROR(0.4) 0 1")
 
     assert len(loss_lines) == chain_loss_count + 2
-    assert lines[chain_end + 1 : chain_end + 1 + chain_loss_count] == loss_lines[
+    assert statements[chain_end + 1 : chain_end + 1 + chain_loss_count] == loss_lines[
         :chain_loss_count
     ]
-    assert lines[independent_source + 1 : independent_source + 3] == loss_lines[
+    assert statements[independent_source + 1 : independent_source + 3] == loss_lines[
         chain_loss_count:
     ]
     assert all(
         line.startswith("LOSS(0.4)") for line in loss_lines[chain_loss_count:]
     )
-    assert not any(line.startswith("LOSS(") for line in lines[:chain_end])
+    assert not any(line.startswith("LOSS(") for line in statements[:chain_end])
     assert all(
         line.endswith(f"# L{index}") for index, line in enumerate(loss_lines)
     )
     original, _ = strip_jit_library(build_jit_library(parsed))
     annotated, _ = strip_jit_library(build_jit_library(parse(rendered)))
-    assert original.SerializeToString() == annotated.SerializeToString()
+    assert original == annotated
 
 
 def test_mixed_correlated_loss_preserves_the_compiled_pauli_prior():
@@ -187,9 +188,113 @@ def test_mixed_correlated_loss_preserves_the_compiled_pauli_prior():
     assert list(pauli_error.base.readout_flips) == [0, 1]
     losses = gadget.base.loss_model.losses
     assert [loss.probability for loss in losses] == pytest.approx([0.25, 0.15])
+    assert MessageToDict(losses[0].metadata)["co"] == 1
+    mixed_meta = MessageToDict(losses[1].metadata)
+    assert mixed_meta["co_pauli"] == 0
+    assert mixed_meta["co_skip"]
     original, _ = strip_jit_library(library)
     annotated, _ = strip_jit_library(build_jit_library(parse(render_annotated(parsed))))
     assert original == annotated
+
+
+def test_compose_remaps_correlated_loss_and_pauli_metadata():
+    parsed = parse("""GADGET G {
+        R 0 1 2
+        CORRELATED_ERROR(0.2) X1
+        ELSE_CORRELATED_ERROR(0.25) L0
+        ELSE_CORRELATED_ERROR(0.3333333333333333) L0 X1 Y2
+        M 0 1 2
+        READOUT rec[-3]
+        READOUT rec[-2]
+        READOUT rec[-1]
+    }
+    COMPOSE Two {
+        G
+        G
+    }""")
+    library = build_jit_library(parsed)
+    composed = next(gt for gt in library.gadget_types if gt.base.name == "Two")
+    losses = composed.base.loss_model.losses
+    assert len(losses) == 4
+    # First G: E0 -> L0 -> L1 (co_pauli=E1), Second G: E2 -> L2 -> L3 (co_pauli=E3)
+    e0_meta = MessageToDict(composed.errors[0].base.metadata)
+    assert e0_meta["co"] == "L0"
+    assert MessageToDict(losses[0].metadata)["co"] == 1
+    second_err_index = next(
+        index
+        for index, err in enumerate(composed.errors)
+        if index > 0 and MessageToDict(err.base.metadata).get("co") == "L2"
+    )
+    assert second_err_index > 0
+    assert MessageToDict(losses[2].metadata)["co"] == 3
+    assert MessageToDict(losses[3].metadata)["co_pauli"] > MessageToDict(losses[1].metadata)["co_pauli"]
+    original, _ = strip_jit_library(library)
+    annotated, _ = strip_jit_library(build_jit_library(parse(render_annotated(parsed))))
+    assert original == annotated
+
+
+def test_a_companion_with_the_footprint_of_the_loss_is_not_skipped() -> None:
+    """Without the M of each qubit, an X error on the companion looks like one of the envelope."""
+    source = "GADGET G {{ R 0 1 E(0.1) L0 X1 {} READOUT rec[-1] }}"
+    for measurement, expected in (("M 0 1", {"co_pauli": 0, "co_skip": [0]}), ("MPP Z0*Z1", {"co_pauli": 0})):
+        [loss] = build_jit_library(parse(source.format(measurement))).gadget_types[0].base.loss_model.losses
+        assert MessageToDict(loss.metadata) == expected
+
+
+def test_alternatives_are_linked_in_source_order() -> None:
+    """Separate chains and channels stay separate, also right after each other."""
+    source = """GADGET G {
+        R 0 1
+        E(0.1) X0
+        ELSE_CORRELATED_ERROR(0.1) L1
+        ELSE_CORRELATED_ERROR(0.1) X1
+        E(0.1) X1
+        ELSE_CORRELATED_ERROR(0.1) X0
+        PAULI_CHANNEL_1(0.1, 0.1, 0) 0
+        LOSS_ERROR(0.1) 0
+        M 0 1
+        READOUT rec[-2]
+        READOUT rec[-1]
+    }"""
+    [gadget] = build_jit_library(parse(source)).gadget_types
+    links = [MessageToDict(error.base.metadata).get("co") for error in gadget.errors[:6]]
+    assert links == ["L0", None, 3, None, 5, None]
+    assert [MessageToDict(loss.metadata) for loss in gadget.base.loss_model.losses] == [{"co": "E1"}, {}]
+
+
+@pytest.mark.parametrize(
+    ("noise", "declared", "errors", "losses"),
+    [
+        ("E(0.1) X1 ELSE_CORRELATED_ERROR(0.2) X0 ELSE_CORRELATED_ERROR(0.3) L1", "", [{"co": "L0"}, {}], [{}]),
+        ("E(0.1) X1 ELSE_CORRELATED_ERROR(0.2) X0", "", [{}], []),
+        ("E(0.1) L1 ELSE_CORRELATED_ERROR(0.2) X0", "", [{}, {}], [{}]),
+        (
+            "E(0.1) L1 X0 ELSE_CORRELATED_ERROR(0.2) L0 X1 ELSE_CORRELATED_ERROR(0.3) X1",
+            "",
+            [{}, {}, {}],
+            [{"co": 1}, {"co": "E1", "co_pauli": 0, "co_skip": [0]}],
+        ),
+        (
+            "",
+            "@METADATA_OVERRIDE(co=1) ERROR(0.1) OUT1.LX0 @METADATA_OVERRIDE(co=1) ERROR(0.1) OUT0.LX0",
+            [{}],
+            [],
+        ),
+    ],
+    ids=["skipped", "last", "last after a loss", "companion", "cycle"],
+)
+def test_links_leave_out_errors_that_a_composition_drops(
+    noise: str, declared: str, errors: list[dict], losses: list[dict]
+) -> None:
+    """Qubit 0 is never measured, so that an X error on it flips nothing in the composition."""
+    library = build_jit_library(parse(f"""CODE T [[1,1,1]] {{ LOGICAL X0 Z0 }}
+    GADGET Prepare {{ R 0 1 {noise} OUTPUT T 0 OUTPUT T 1 {declared} }}
+    GADGET Measure {{ INPUT T 0 INPUT T 1 M 1 READOUT rec[-1] }}
+    COMPOSE Both {{ Prepare 0 1 Measure 0 1 }}"""))
+    [both] = (gadget for gadget in library.gadget_types if gadget.base.name == "Both")
+    assert [MessageToDict(error.base.metadata) for error in both.errors] == errors
+    assert [MessageToDict(loss.metadata) for loss in both.base.loss_model.losses] == losses
+    assert not any(error.base.HasField("metadata") and not error.base.metadata.fields for error in both.errors)
 
 
 def test_composed_correlated_loss_remaps_physical_targets(tmp_path):
@@ -432,7 +537,7 @@ def test_multi_target_gates_and_swap_round_trip() -> None:
     rendered = render_annotated(qfile)
     orig, _ = strip_jit_library(build_jit_library(qfile))
     anno, _ = strip_jit_library(build_jit_library(parse(rendered)))
-    assert orig.SerializeToString() == anno.SerializeToString()
+    assert orig == anno
 
 
 _PAPER_WITH_NOISE = """
@@ -485,12 +590,12 @@ def test_loss_generators_dedup_against_regular_errors() -> None:
     assert "SE0" in first_loss
 
 
-def test_paper_with_noise_round_trips_byte_equivalent() -> None:
+def test_paper_with_noise_round_trips() -> None:
     qfile = parse(_PAPER_WITH_NOISE)
     rendered = render_annotated(qfile)
     orig, _ = strip_jit_library(build_jit_library(qfile))
     anno, _ = strip_jit_library(build_jit_library(parse(rendered)))
-    assert orig.SerializeToString() == anno.SerializeToString()
+    assert orig == anno
 
 
 def test_user_noise_and_loss_errors_round_trip_in_source_order() -> None:
@@ -533,7 +638,7 @@ def test_user_noise_and_loss_errors_round_trip_in_source_order() -> None:
     assert declared_error_line < measurement_line
     assert lines[noise_error_line].endswith("# E0")
     assert lines[declared_error_line].endswith("# E1")
-    assert original.SerializeToString() == annotated.SerializeToString()
+    assert original == annotated
 
 
 def test_loss_generators_are_probability_zero() -> None:

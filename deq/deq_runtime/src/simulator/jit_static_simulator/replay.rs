@@ -7,7 +7,8 @@
 //! `b8` file (or `.gz`) written by `deq sample --simulator jit`, read ahead by a
 //! [`crate::misc::sample_stream::SampleStream`]. Each gadget is registered
 //! `registration_lead_seconds` before its completion and delivered at its
-//! completion, both relative to the shot start; gadgets completing at the same
+//! completion, both relative to the shot start, with its lost measurements from a
+//! second `b8` file if there is one; gadgets completing at the same
 //! time are registered and delivered in one batch. Memory holds the registration
 //! lead window and the decode requests still in flight, not the program.
 //!
@@ -16,12 +17,14 @@
 
 use crate::controller::client::JitClient;
 use crate::controller::jit_controller::BatchOutcomes;
-use crate::jit::sampler::{JitProgramStream, assertion_rows};
+use crate::jit::sampler::{JitProgramStream, assertion_rows, lossy_gadget};
 use crate::misc::deadline::DeadlineTimer;
 use crate::misc::sample_stream::{DEFAULT_READ_AHEAD, SampleStream};
 use crate::simulator::common::CommonSimulatorConfig;
 use crate::{coordinator, jit, util};
 use prost::Message;
+use rand::{Rng, SeedableRng};
+use rand_xoshiro::Xoshiro256PlusPlus;
 use std::collections::VecDeque;
 use std::io::Read;
 use std::time::{Duration, Instant};
@@ -35,8 +38,65 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub struct StreamConfig {
     pub jit_library_filepath: String,
     pub samples_filepath: String,
+    pub loss_filepath: Option<String>,
     pub registration_lead: Duration,
     pub common: CommonSimulatorConfig,
+}
+
+/// Which of the samples' measurements were lost.
+struct LossStream {
+    mask: SampleStream,
+    rng: Xoshiro256PlusPlus,
+}
+
+impl LossStream {
+    fn open(path: &str, seed: u64) -> Result<Self, String> {
+        Ok(Self {
+            mask: SampleStream::open(std::path::Path::new(path), DEFAULT_READ_AHEAD, None)?,
+            rng: Xoshiro256PlusPlus::seed_from_u64(seed),
+        })
+    }
+
+    /// The mask of the next `outcomes`, whose lost measurements, all 0 in the samples, become random.
+    ///
+    /// Coordinators replace lost measurements, too, but equally in every shot.
+    fn take(&mut self, outcomes: &mut util::BitVector, gid: u64) -> Result<util::BitVector, BoxError> {
+        let mask = self
+            .mask
+            .take(usize::try_from(outcomes.size).map_err(|error| error.to_string())?)?;
+        check_mask(outcomes, &mask, gid)?;
+        for (outcome, lost) in outcomes.data.iter_mut().zip(&mask.data) {
+            if *lost != 0 {
+                *outcome ^= lost & self.rng.next_u64().to_le_bytes()[0];
+            }
+        }
+        Ok(mask)
+    }
+}
+
+/// The loss mask belongs to other samples.
+#[derive(Debug)]
+struct MaskMismatch(String);
+
+impl std::fmt::Display for MaskMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "the loss mask does not belong to these samples: {}", self.0)
+    }
+}
+
+impl std::error::Error for MaskMismatch {}
+
+/// Lost measurements read 0 in the samples.
+fn check_mask(outcomes: &util::BitVector, mask: &util::BitVector, gid: u64) -> Result<(), MaskMismatch> {
+    if outcomes
+        .data
+        .iter()
+        .zip(&mask.data)
+        .any(|(outcome, lost)| outcome & lost != 0)
+    {
+        return Err(MaskMismatch(format!("a lost measurement of gadget gid={gid} reads 1")));
+    }
+    Ok(())
 }
 
 /// A registered gadget waiting for its completion deadline.
@@ -177,6 +237,7 @@ async fn decode_shot<const MAX_OUTSTANDING: u64>(
     config: &StreamConfig,
     client: &mut JitClient,
     samples: &mut SampleStream,
+    mut losses: Option<&mut LossStream>,
 ) -> Result<Shot, BoxError> {
     let mut stream = JitProgramStream::new(crate::jit::sampler::open_jit_file(&config.jit_library_filepath)?)?;
     let counts: hashbrown::HashMap<u64, (usize, u64)> = stream
@@ -256,9 +317,15 @@ async fn decode_shot<const MAX_OUTSTANDING: u64>(
                 if let Some(metadata) = gadget.metadata.as_ref() {
                     assertions.extend(assertion_rows(metadata)?);
                 }
+                let mut outcomes = samples.take(measurement_count)?;
+                let loss_mask = losses
+                    .as_mut()
+                    .map(|losses| losses.take(&mut outcomes, gadget.gid))
+                    .transpose()?;
                 let outcomes = coordinator::Outcomes {
                     gid: gadget.gid,
-                    outcomes: Some(samples.take(measurement_count)?),
+                    outcomes: Some(outcomes),
+                    loss_mask,
                     ..Default::default()
                 };
                 let dependencies: Vec<watch::Receiver<bool>> = gadget
@@ -358,6 +425,9 @@ async fn decode_shot<const MAX_OUTSTANDING: u64>(
     }
     let elapsed = t0.elapsed();
     samples.end_shot();
+    if let Some(losses) = losses {
+        losses.mask.end_shot();
+    }
     let bit = |index: u64| {
         decoded_readouts
             .get((index / 64) as usize)
@@ -493,23 +563,46 @@ async fn replay(config: &StreamConfig, controller: crate::controller::Controller
         .jit_controller()
         .await
         .map_err(|error| format!("Failed to initialize client: {error}"))?;
+    if config.loss_filepath.is_none()
+        && let Some(name) = lossy_gadget(&config.jit_library_filepath).map_err(|error| error.to_string())?
+    {
+        return Err(format!(
+            "gadget {name} can lose qubits, and a lost measurement reads 0 in the samples: add the loss mask that \
+             deq sample --loss-b8 wrote (--loss-b8 of deq simulate timing, loss_filepath of the simulator)"
+        ));
+    }
     let mut samples = SampleStream::open(std::path::Path::new(&config.samples_filepath), DEFAULT_READ_AHEAD, None)
         .map_err(|error| format!("Failed to open the samples: {error}"))?;
+    let seed = config.common.seed.unwrap_or_default();
+    let mut losses = (config
+        .loss_filepath
+        .as_deref()
+        .map(|path| LossStream::open(path, seed))
+        .transpose())
+    .map_err(|error| format!("Failed to open the loss mask: {error}"))?;
     if config.common.skip_shots > 0 {
         return Err("skip_shots is not supported with samples_filepath".into());
     }
     let mut tally = Tally::new(&config.common);
     while tally.wants_more() {
-        match samples.finished() {
-            Ok(false) => {}
-            Ok(true) => break,
+        let finished = match samples.finished() {
+            Ok(finished) => finished,
             Err(error) => {
                 eprintln!("Failed to read the samples: {error}");
                 break;
             }
+        };
+        if let Some(losses) = &mut losses
+            && losses.mask.finished()? != finished
+        {
+            let (shorter, longer) = if finished { ("samples", "mask") } else { ("mask", "samples") };
+            return Err(MaskMismatch(format!("the {shorter} ended before the {longer}")).to_string());
+        }
+        if finished {
+            break;
         }
         tally.shots += 1;
-        match decode_shot::<MAX_OUTSTANDING_GADGETS>(config, &mut client, &mut samples).await {
+        match decode_shot::<MAX_OUTSTANDING_GADGETS>(config, &mut client, &mut samples, losses.as_mut()).await {
             Ok(shot) => {
                 tally.decoding += shot.elapsed;
                 tally.latency += shot.statistics.last_lateness;
@@ -535,6 +628,7 @@ async fn replay(config: &StreamConfig, controller: crate::controller::Controller
                 tally.uncorrected += usize::from(statistics.uncorrected > 0);
                 tally.logical_errors += usize::from(shot.failed_assertions > 0);
             }
+            Err(error) if error.is::<MaskMismatch>() => return Err(error.to_string()),
             Err(error) => {
                 eprintln!("Decode failed for shot {}: {error}", tally.shots - 1);
                 tally.failed += 1;

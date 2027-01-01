@@ -25,8 +25,12 @@
 //! asserted logical values. The noiseless reference comes from the assertions,
 //! not from a stabilizer simulation, so an incorrect `ASSERT_EQ` produces
 //! samples that no physical circuit could produce; verify assertions on small
-//! instances with a Stim-based simulation first. Loss models and readout-mask
-//! semantics are ignored.
+//! instances with a Stim-based simulation first. Readout-mask semantics are ignored.
+//!
+//! In a gadget with a loss model, step 1 also samples qubit losses. Losses follow the model's DAG
+//! and the output ports into later gadgets. Every Pauli generator that a loss activates is applied
+//! with probability 1/2, which samples the loss's Pauli envelope uniformly. The measurements that
+//! the loss reaches are set in the loss mask and written as 0.
 //!
 //! Gadgets are sampled in parallel as soon as their input ports, and the
 //! readouts their assertions or remote corrections read, are available. Each
@@ -53,13 +57,15 @@ use std::path::Path;
 
 mod draws;
 mod linear;
+mod loss;
 pub mod session;
 mod word_plan;
 
 use draws::{Draws, Rate};
+use loss::{Limits, Links, LossPlan, Losses, Row};
 use word_plan::{Assumed, Footprint, WordPlan};
 
-/// Metadata key linking an error row to the next mutually exclusive row.
+/// Metadata key linking an error or loss row to the next mutually exclusive alternative.
 pub const EXCLUSIVE_LINK_KEY: &str = "co";
 /// Gadget metadata key holding the reduced `ASSERT_EQ` rows completed by the gadget.
 pub const ASSERTIONS_KEY: &str = "assertions";
@@ -114,6 +120,10 @@ pub struct JitSampleOptions {
     /// Sampling and compression threads; 0 uses every available CPU. The
     /// samples do not depend on it.
     pub threads: usize,
+    /// Stim `b8` file (or `.gz`) receiving the heralded `loss_mask`
+    /// bitstream (1 where a measurement was heralded lost, 0 otherwise).
+    /// A program that can lose qubits needs it, since lost measurements read 0.
+    pub loss_output: Option<std::path::PathBuf>,
 }
 
 /// Counts reported after sampling.
@@ -123,8 +133,12 @@ pub struct JitSampleSummary {
     pub gadgets_per_shot: u64,
     pub measurements_per_shot: u64,
     pub readouts_per_shot: u64,
-    /// Total sampled error events over all shots.
+    /// Total sampled error events over all shots (including Pauli-envelope loss generators).
     pub errors: u64,
+    /// Total originated physical qubit-loss events over all shots.
+    pub losses: u64,
+    /// Total heralded lost physical measurements over all shots.
+    pub loss_measurements: u64,
     /// Uncompressed sample bytes.
     pub bytes_written: u64,
     /// Bytes in the output file (compressed size for `.gz`; 0 for a FIFO).
@@ -140,7 +154,8 @@ pub struct JitSampleSummary {
 /// # Errors
 ///
 /// Returns an error for unreadable or malformed inputs, contradictory
-/// assertions, or measurement constraints that no sample can satisfy.
+/// assertions, or measurement constraints that no sample can satisfy, and for
+/// a program that can lose qubits without `options.loss_output`.
 pub fn sample_jit_file(
     input: impl AsRef<Path>,
     output: impl AsRef<Path>,
@@ -151,14 +166,36 @@ pub fn sample_jit_file(
         .thread_name(|index| format!("deq-sample-{index}"))
         .build()
         .map_err(|error| JitSampleError::Invalid(format!("cannot start sampling threads: {error}")))?;
+    let open = || JitProgramStream::new(open_jit_file(input.as_ref())?);
+    let mut unread = None;
+    if options.loss_output.is_none() && options.shots > 0 {
+        let mut stream = open()?;
+        if let Some(name) = stream.lossy_gadget()? {
+            return invalid(format!(
+                "gadget {name} can lose qubits, and a lost measurement reads 0: add a file for the loss mask \
+                 (--loss-b8, or loss_output in Python)"
+            ));
+        }
+        unread = (!stream.has_lossy_types()).then_some(stream);
+    }
+    if let Some(loss_output) = &options.loss_output
+        && is_same_path(output.as_ref(), loss_output)
+    {
+        return invalid("the samples and the loss mask need different files");
+    }
     let mut writer = BitWriter::new(create_sample_file_with_threads(output.as_ref(), pool.current_num_threads())?);
+    let mut loss_writer = options
+        .loss_output
+        .as_deref()
+        .map(|path| create_sample_file_with_threads(path, pool.current_num_threads()).map(BitWriter::new))
+        .transpose()?;
     let mut summary = JitSampleSummary::default();
     let mut library: Option<SamplerLibrary> = None;
     let ports = PortStore::new();
     let readouts = ReadoutStore::new();
     let slots: Vec<Slot> = (0..WINDOW).map(|_| Slot::default()).collect();
     for shot in 0..options.shots {
-        let stream = JitProgramStream::new(open_jit_file(input.as_ref())?)?;
+        let stream = unread.take().map_or_else(open, Ok)?;
         if library.is_none() {
             library = Some(SamplerLibrary::new(&stream.gadget_types, &stream.port_types)?);
         }
@@ -167,21 +204,58 @@ pub fn sample_jit_file(
             library: library.as_ref().unwrap(),
             shot_seed: shot_seed(options.seed, shot),
             fixed_gauge: options.fixed_gauge,
+            emit_loss_mask: loss_writer.is_some(),
             ports: &ports,
             readouts: &readouts,
             errors: std::sync::atomic::AtomicU64::new(0),
+            losses: std::sync::atomic::AtomicU64::new(0),
+            loss_measurements: std::sync::atomic::AtomicU64::new(0),
         };
-        let counts = sample_shot(&pool, &state, &slots, stream, &mut writer)?;
+        let counts = sample_shot(&pool, &state, &slots, stream, &mut writer, loss_writer.as_mut())?;
         writer.pad_to_byte()?;
+        if let Some(lw) = loss_writer.as_mut() {
+            lw.pad_to_byte()?;
+        }
         summary.gadgets_per_shot = counts.gadgets;
         summary.measurements_per_shot = counts.measurements;
         summary.readouts_per_shot = counts.readouts;
         summary.errors += state.errors.load(std::sync::atomic::Ordering::Relaxed);
+        summary.losses += state.losses.load(std::sync::atomic::Ordering::Relaxed);
+        summary.loss_measurements += state.loss_measurements.load(std::sync::atomic::Ordering::Relaxed);
         summary.shots += 1;
     }
     summary.bytes_written = writer.finish()?;
+    if let Some(lw) = loss_writer {
+        lw.finish()?;
+    }
     summary.stored_bytes = std::fs::metadata(output.as_ref()).map_or(0, |metadata| metadata.len());
     Ok(summary)
+}
+
+/// Whether two paths, of files that may not exist, name the same file.
+fn is_same_path(a: &Path, b: &Path) -> bool {
+    let resolved = |path: &Path| {
+        path.canonicalize().or_else(|_| {
+            let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+            let parent = parent.unwrap_or(Path::new(".")).canonicalize()?;
+            Ok::<_, std::io::Error>(parent.join(path.file_name().unwrap_or_default()))
+        })
+    };
+    a == b || matches!((resolved(a), resolved(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The first gadget of the program in the `.deq.jit` file `path` in which a qubit can get lost, if any.
+///
+/// # Errors
+/// Returns an error for unreadable or malformed files.
+pub fn lossy_gadget(path: impl AsRef<Path>) -> Result<Option<String>> {
+    JitProgramStream::new(open_jit_file(path)?)?.lossy_gadget()
+}
+
+/// Whether a qubit can get lost in gadgets of this type.
+pub(crate) fn can_lose_qubits(gadget_type: &bin::GadgetType) -> bool {
+    let losses = gadget_type.loss_model.iter().flat_map(|model| &model.losses);
+    losses.into_iter().any(|loss| loss.probability > 0.0)
 }
 
 /// Gadgets of a shot in flight between dispatch and writing.
@@ -212,6 +286,8 @@ struct SlotState {
     queued: bool,
     /// Packed measurements once done, until written.
     words: Vec<u64>,
+    /// Packed heralded loss mask once done, until written (populated when `emit_loss_mask`).
+    loss_words: Vec<u64>,
     bits: usize,
     ready: bool,
 }
@@ -275,6 +351,10 @@ impl Schedule<'_> {
                     state.job = job;
                     state.words.clear();
                     state.words.extend_from_slice(&scratch.state[..bits.div_ceil(64)]);
+                    if self.state.emit_loss_mask {
+                        state.loss_words.clear();
+                        state.loss_words.extend_from_slice(&scratch.losses.measurements);
+                    }
                     state.bits = bits;
                     state.done = true;
                     self.mark_ready(&mut state, position);
@@ -686,6 +766,7 @@ fn sample_shot<W: Write + Send>(
     slots: &[Slot],
     stream: JitProgramStream<Box<dyn Read + Send>>,
     writer: &mut BitWriter<W>,
+    mut loss_writer: Option<&mut BitWriter<W>>,
 ) -> Result<ShotCounts> {
     let schedule = Schedule {
         state,
@@ -760,7 +841,13 @@ fn sample_shot<W: Write + Send>(
                 let mut slot = schedule.slot(next).state.lock().unwrap();
                 if slot.position == next && slot.ready {
                     slot.ready = false;
-                    let result = writer.write_words(&slot.words, slot.bits);
+                    let result = writer.write_words(&slot.words, slot.bits).and_then(|()| {
+                        if let Some(lw) = loss_writer.as_deref_mut() {
+                            lw.write_words(&slot.loss_words, slot.bits)
+                        } else {
+                            Ok(())
+                        }
+                    });
                     Some(result.map(|()| slot.bits))
                 } else {
                     None
@@ -1083,6 +1170,30 @@ impl<R: Read> JitProgramStream<R> {
         }
         Ok(None)
     }
+
+    fn has_lossy_types(&self) -> bool {
+        let mut types = self.gadget_types.iter().filter_map(|gadget_type| gadget_type.base.as_ref());
+        types.any(can_lose_qubits)
+    }
+
+    /// The name of the next gadget in which a qubit can get lost. Reads the program only if there is such a type.
+    fn lossy_gadget(&mut self) -> Result<Option<String>> {
+        if !self.has_lossy_types() {
+            return Ok(None);
+        }
+        let types = self.gadget_types.iter().filter_map(|gadget_type| gadget_type.base.as_ref());
+        let lossy: HashMap<u64, String> = types
+            .filter(|base| can_lose_qubits(base))
+            .map(|base| (base.gtype, base.name.clone()))
+            .collect();
+        while let Some(bytes) = self.next_instruction()? {
+            let gadget = StreamedInstruction::decode(bytes)?.gadget;
+            if let Some(name) = gadget.and_then(|gadget| lossy.get(&gadget.gtype)) {
+                return Ok(Some(name.clone()));
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn truncated() -> JitSampleError {
@@ -1292,13 +1403,6 @@ struct Rule {
     others: Vec<u32>,
 }
 
-/// One fault: a single independent row, or mutually exclusive linked rows.
-struct Event {
-    members: Vec<u32>,
-    cumulative: Vec<f64>,
-    total: f64,
-}
-
 /// Back-substitution program for local measurements.
 ///
 /// Constraint `k < finished.len()` is finished check `k`; the rest are readouts.
@@ -1418,6 +1522,8 @@ struct TypePlan {
     classes: Vec<Class>,
     /// The distinct cumulative probabilities of an event's errors.
     shapes: Vec<Vec<f64>>,
+    /// Optional compiled Pauli-envelope loss model for approximate loss sampling.
+    loss: Option<LossPlan>,
 }
 
 struct SamplerLibrary {
@@ -1429,6 +1535,7 @@ struct PortShape {
     ptype: u64,
     stabilizers: usize,
     observables: usize,
+    qubits: usize,
 }
 
 impl SamplerLibrary {
@@ -1446,14 +1553,17 @@ impl SamplerLibrary {
                         ptype: base.ptype,
                         stabilizers: port.stabilizers.len(),
                         observables: base.observables.len(),
+                        qubits: usize::try_from(base.n)
+                            .map_err(|_| JitSampleError::Invalid("port qubit count exceeds usize".into()))?,
                     },
                 ))
             })
             .collect::<Result<_>>()?;
-        let mut class_numbers = HashMap::new();
+        // Losses have classes of their own, so that they do not change the errors of other gadgets for a seed.
+        let (mut error_classes, mut loss_classes) = (HashMap::new(), HashMap::new());
         let mut types = HashMap::new();
         for gadget_type in gadget_types {
-            let plan = TypePlan::new(gadget_type, &ports, &mut class_numbers)?;
+            let plan = TypePlan::new(gadget_type, &ports, &mut error_classes, &mut loss_classes)?;
             let gtype = gadget_type.base.as_ref().unwrap().gtype;
             if types.insert(gtype, plan).is_some() {
                 return invalid(format!("duplicate gadget type {gtype}"));
@@ -1467,7 +1577,8 @@ impl TypePlan {
     fn new(
         gadget_type: &jit::JitGadgetType,
         ports: &HashMap<u64, PortShape>,
-        class_numbers: &mut HashMap<u64, usize>,
+        error_classes: &mut HashMap<u64, usize>,
+        loss_classes: &mut HashMap<u64, usize>,
     ) -> Result<Self> {
         let base = gadget_type
             .base
@@ -1482,17 +1593,21 @@ impl TypePlan {
         };
         let mut inputs = vec![];
         let mut input_virtual_offsets = vec![];
-        let (mut num_input_virtual, mut num_input_observables) = (0, 0);
+        let (mut num_input_virtual, mut num_input_observables, mut num_input_qubits) = (0, 0, 0);
         for port in &base.inputs {
             let port = shape(port)?;
             inputs.push(*port);
             input_virtual_offsets.push(num_input_virtual);
             num_input_virtual += port.stabilizers;
             num_input_observables += port.observables;
+            num_input_qubits += port.qubits;
         }
         let mut outputs = vec![];
+        let mut num_output_qubits = 0;
         for port in &base.outputs {
-            outputs.push(*shape(port)?);
+            let port = shape(port)?;
+            outputs.push(*port);
+            num_output_qubits += port.qubits;
         }
         let num_output_observables: usize = outputs.iter().map(|port| port.observables).sum();
         let num_measurements = base.measurements.len();
@@ -1577,8 +1692,8 @@ impl TypePlan {
         };
         let mut errors = vec![];
         let mut error_probabilities = vec![];
-        let mut next = vec![None; gadget_type.errors.len()];
-        let mut is_linked_target = vec![false; gadget_type.errors.len()];
+        let num_losses = base.loss_model.as_ref().map_or(0, |model| model.losses.len());
+        let mut links = Links::new(gadget_type.errors.len(), num_losses);
         for (index, error) in gadget_type.errors.iter().enumerate() {
             let error_base = error.base.as_ref();
             let effect = ErrorEffect {
@@ -1602,57 +1717,37 @@ impl TypePlan {
                 return Err(context(format!("error {index} has probability {probability} outside [0, 1]")));
             }
             error_probabilities.push(probability);
-            if let Some(link) = error_base
-                .and_then(|base| base.metadata.as_ref())
-                .and_then(|metadata| metadata.fields.get(EXCLUSIVE_LINK_KEY))
-            {
-                let Some(prost_types::value::Kind::NumberValue(target)) = link.kind else {
-                    return Err(context(format!("error {index} has a non-numeric \"co\" link")));
-                };
-                if target.fract() != 0.0 || target <= index as f64 || target >= gadget_type.errors.len() as f64 {
-                    return Err(context(format!("error {index} must link forward to an existing error")));
-                }
-                let target = target as usize;
-                if std::mem::replace(&mut is_linked_target[target], true) {
-                    return Err(context(format!("error {target} is linked from more than one error")));
-                }
-                next[index] = Some(target);
-            }
+            let metadata = error_base.and_then(|base| base.metadata.as_ref());
+            links.add(Row::Error(index), metadata).map_err(&context)?;
         }
-        let mut events = vec![];
-        for head in (0..errors.len()).filter(|&index| !is_linked_target[index]) {
-            let mut members = vec![];
-            let mut cumulative = vec![];
-            let mut total = 0.0;
-            let mut current = Some(head);
-            while let Some(index) = current {
-                total += error_probabilities[index];
-                members.push(index as u32);
-                cumulative.push(total);
-                current = next[index];
-            }
-            if total > 1.0 + 1e-9 {
-                return Err(context(format!(
-                    "exclusive errors starting at {head} have total probability {total}"
-                )));
-            }
-            if total > 0.0 {
-                events.push(Event {
-                    members,
-                    cumulative,
-                    total: total.min(1.0),
-                });
-            }
-        }
+        let limits = Limits {
+            errors: errors.len(),
+            input_qubits: num_input_qubits,
+            output_qubits: num_output_qubits,
+            measurements: num_measurements,
+        };
+        let loss_model = base.loss_model.as_ref();
+        let loss = loss_model.map(|model| LossPlan::new(model, limits, &mut links)).transpose();
+        let mut loss = loss.map_err(&context)?;
+        let nodes = loss.as_ref().map_or(&[][..], |loss| &loss.nodes);
+        let probability = |row: Row| match row {
+            Row::Error(index) => error_probabilities[index],
+            Row::Loss(index) => nodes[index].probability,
+        };
+        let events = links.events(nodes, probability).map_err(&context)?;
+        let (loss_events, events): (Vec<_>, Vec<_>) = events.into_iter().partition(loss::Event::has_loss);
         // Number the errors as they are drawn, so that those of an event are consecutive.
         let (mut order, mut ranges) = (vec![], vec![0..0; events.len()]);
         let (mut shapes, mut shape_numbers) = (vec![], HashMap::new());
-        let by_class = classify(events.iter().map(|event| event.total), class_numbers);
+        let by_class = classify(events.iter().map(|event| event.total), error_classes);
         let classes = by_class.into_iter().map(|(rate, numbers)| {
             let events = numbers.into_iter().map(|number| {
                 let event = &events[number];
                 let first = order.len() as u32;
-                order.extend_from_slice(&event.members);
+                order.extend(event.rows.iter().filter_map(|row| match row {
+                    Row::Error(error) => Some(*error as u32),
+                    Row::Loss(_) => None,
+                }));
                 ranges[number] = first..order.len() as u32;
                 let bits: Vec<u64> = event.cumulative.iter().map(|cumulative| cumulative.to_bits()).collect();
                 let shape = *shape_numbers.entry(bits).or_insert_with(|| {
@@ -1679,6 +1774,10 @@ impl TypePlan {
             .map(|&error| std::mem::take(&mut errors[error as usize]))
             .collect();
         let error_probabilities: Vec<f64> = order.iter().map(|&error| error_probabilities[error as usize]).collect();
+        if let Some(loss_plan) = loss.as_mut() {
+            loss_plan.classes = classify(loss_events.iter().map(|event| event.total), loss_classes);
+            loss_plan.events = loss_events;
+        }
         let words = WordPlan::new(
             (&inputs, &outputs),
             &finished,
@@ -1710,6 +1809,7 @@ impl TypePlan {
             events: ranges,
             classes,
             shapes,
+            loss,
         })
     }
 }
@@ -1730,6 +1830,7 @@ struct PortState {
     ptype: u64,
     /// The stabilizer values, then the observables of the Pauli frame, packed.
     bits: Vec<u64>,
+    lost_qubits: Vec<u32>,
 }
 
 /// Readouts a later remote conditional correction still reads.
@@ -1907,6 +2008,7 @@ struct GadgetJob {
 #[derive(Default)]
 struct Scratch {
     state: Vec<u64>,
+    losses: Losses,
     fired: Vec<u32>,
     footprints: Vec<Footprint>,
     outputs: Vec<PortState>,
@@ -1991,6 +2093,8 @@ struct Call<'a> {
 struct Sampled {
     attempts: u64,
     errors: u64,
+    losses: u64,
+    loss_measurements: u64,
 }
 
 /// State shared by every gadget of one shot.
@@ -1998,9 +2102,12 @@ struct ShotState<'a> {
     library: &'a SamplerLibrary,
     shot_seed: u64,
     fixed_gauge: bool,
+    emit_loss_mask: bool,
     ports: &'a PortStore,
     readouts: &'a ReadoutStore,
     errors: std::sync::atomic::AtomicU64,
+    losses: std::sync::atomic::AtomicU64,
+    loss_measurements: std::sync::atomic::AtomicU64,
 }
 
 impl ShotState<'_> {
@@ -2061,7 +2168,13 @@ impl ShotState<'_> {
         let sampled = plan
             .sample(&call, inputs.iter(), &asserted, scratch)
             .map_err(|error| fail(error.to_string()))?;
-        self.errors.fetch_add(sampled.errors, std::sync::atomic::Ordering::Relaxed);
+        for (sum, count) in [
+            (&self.errors, sampled.errors),
+            (&self.losses, sampled.losses),
+            (&self.loss_measurements, sampled.loss_measurements),
+        ] {
+            sum.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+        }
         let readouts = plan.readouts(scratch);
         for readout in (0..plan.num_readouts).filter(|&readout| linear::bit(readouts, readout) != 0) {
             self.readouts.set(first_readout + readout as u64);
@@ -2129,7 +2242,7 @@ impl TypePlan {
 
     /// Sample one instance of the gadget.
     ///
-    /// Leaves its [`Self::measurements`], [`Self::readouts`] and output ports in `scratch`.
+    /// Leaves its [`Self::measurements`], [`Self::readouts`], losses and output ports in `scratch`.
     /// `assumed` has the values of some readouts, in order. Of the others, those that the checks determine get the only
     /// value that agrees with these, and the rest are random.
     #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
@@ -2150,6 +2263,7 @@ impl TypePlan {
         };
         let Scratch {
             state,
+            losses,
             fired,
             footprints,
             outputs,
@@ -2165,18 +2279,30 @@ impl TypePlan {
         if call.max_attempts.is_some() && !self.inputs.is_empty() {
             return invalid("a gadget with input ports cannot be attempted repeatedly");
         }
+        if call.max_attempts.is_some() && self.loss.is_some() {
+            return invalid("a gadget with a loss model cannot be post-selected");
+        }
         self.words.start(state);
+        losses.clear(self.num_measurements);
+        let mut num_qubits = 0;
         for ((port, shape), words) in inputs.zip(&self.inputs).zip(&layout.inputs) {
             if shape.ptype != port.ptype {
                 return invalid("connected port types differ from the gadget's input ports");
             }
             state[words.clone()].copy_from_slice(&port.bits);
+            losses.inputs.extend(port.lost_qubits.iter().map(|qubit| num_qubits + qubit));
+            num_qubits += shape.qubits as u32;
         }
 
         let mut sampled = Sampled::default();
         loop {
             sampled.attempts += 1;
             self.sample_errors(call.probability_modifier, &mut draws, fired)?;
+            if let Some(loss_plan) = &self.loss {
+                sampled.losses = losses.sample(self, loss_plan, call.probability_modifier, call.seed, fired)?;
+                let lost = losses.measurements.iter().map(|word| u64::from(word.count_ones()));
+                sampled.loss_measurements = lost.sum();
+            }
             sampled.errors += fired.len() as u64;
             let Some(max_attempts) = call.max_attempts else {
                 break;
@@ -2248,11 +2374,20 @@ impl TypePlan {
         }
 
         outputs.clear();
+        let mut qubit_start = 0;
         for (shape, words) in self.outputs.iter().zip(&layout.outputs) {
+            let qubits = qubit_start..qubit_start + shape.qubits as u32;
+            qubit_start = qubits.end;
+            let own = losses.outputs.iter().filter(|qubit| qubits.contains(*qubit));
             outputs.push(PortState {
                 ptype: shape.ptype,
                 bits: state[words.clone()].to_vec(),
+                lost_qubits: own.map(|qubit| qubit - qubits.start).collect(),
             });
+        }
+        // Report 0 for lost measurements, like QDK's placeholder. The output ports have the true values.
+        for (word, lost) in state.iter_mut().zip(&losses.measurements) {
+            *word &= !lost;
         }
         Ok(sampled)
     }
@@ -2449,6 +2584,8 @@ impl JitSampleSummary {
             "measurements_per_shot": self.measurements_per_shot,
             "readouts_per_shot": self.readouts_per_shot,
             "errors": self.errors,
+            "losses": self.losses,
+            "loss_measurements": self.loss_measurements,
             "bytes_written": self.bytes_written,
             "stored_bytes": self.stored_bytes,
         })
@@ -2460,7 +2597,7 @@ impl JitSampleSummary {
 /// Returns a dict with the seed and the counts in [`JitSampleSummary`].
 #[cfg(feature = "python_binding")]
 #[pyo3::pyfunction]
-#[pyo3(name = "sample_jit", signature = (jit_path, output_path, *, seed = None, shots = 1, fixed_gauge = false, threads = 0))]
+#[pyo3(name = "sample_jit", signature = (jit_path, output_path, *, seed = None, shots = 1, fixed_gauge = false, threads = 0, loss_output = None))]
 #[allow(clippy::too_many_arguments)]
 pub fn py_sample_jit(
     py: pyo3::Python<'_>,
@@ -2470,6 +2607,7 @@ pub fn py_sample_jit(
     shots: u64,
     fixed_gauge: bool,
     threads: usize,
+    loss_output: Option<std::path::PathBuf>,
 ) -> pyo3::PyResult<std::collections::BTreeMap<&'static str, u64>> {
     let seed = seed.unwrap_or_else(|| rand::rng().next_u64());
     let options = JitSampleOptions {
@@ -2477,6 +2615,7 @@ pub fn py_sample_jit(
         shots,
         fixed_gauge,
         threads,
+        loss_output,
     };
     let summary = py
         .detach(|| sample_jit_file(&jit_path, &output_path, &options))
@@ -2488,6 +2627,8 @@ pub fn py_sample_jit(
         ("measurements_per_shot", summary.measurements_per_shot),
         ("readouts_per_shot", summary.readouts_per_shot),
         ("errors", summary.errors),
+        ("losses", summary.losses),
+        ("loss_measurements", summary.loss_measurements),
         ("bytes_written", summary.bytes_written),
         ("stored_bytes", summary.stored_bytes),
     ]

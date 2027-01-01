@@ -411,6 +411,7 @@ fn bench_program(criterion: &mut Criterion) {
             shots: 1,
             fixed_gauge: false,
             threads,
+            loss_output: None,
         };
         group.bench_function(BenchmarkId::new("one_round_d7/threads", threads), |bencher| {
             bencher.iter(|| sample_jit_file(&program, &samples, black_box(&options)).unwrap());

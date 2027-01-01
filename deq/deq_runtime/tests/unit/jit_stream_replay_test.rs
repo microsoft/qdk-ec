@@ -177,6 +177,7 @@ fn config(library: String, samples: &Path, strict_timing: bool) -> StreamConfig 
     StreamConfig {
         jit_library_filepath: library,
         samples_filepath: samples.to_str().unwrap().to_string(),
+        loss_filepath: None,
         registration_lead: Duration::from_millis(1),
         common,
     }
@@ -213,7 +214,7 @@ async fn shots_are_delivered_on_schedule_and_judged_by_their_assertions() {
             registration_lead: Duration::from_secs(10),
             ..config(library, &samples, strict)
         };
-        let shot = decode_shot::<MAX_OUTSTANDING_GADGETS>(&config, &mut client, &mut stream)
+        let shot = decode_shot::<MAX_OUTSTANDING_GADGETS>(&config, &mut client, &mut stream, None)
             .await
             .unwrap();
         assert_eq!(shot.gadgets, GADGETS);
@@ -260,7 +261,7 @@ async fn decreasing_completions_and_short_samples_fail_the_shot() {
         let library = write_library(directory.path(), "memories.deq.jit", &library);
         let mut stream = SampleStream::open(samples, 1 << 20, None).unwrap();
         let Err(error) =
-            decode_shot::<MAX_OUTSTANDING_GADGETS>(&config(library, samples, true), &mut client, &mut stream).await
+            decode_shot::<MAX_OUTSTANDING_GADGETS>(&config(library, samples, true), &mut client, &mut stream, None).await
         else {
             panic!("the shot must fail with {message}");
         };
@@ -306,7 +307,7 @@ async fn registration_pauses_while_too_many_gadgets_are_outstanding() {
     let (server, controller) = local_controller().await;
     let mut client = controller.jit_controller().await.unwrap();
     let mut stream = SampleStream::open(&samples, 1 << 20, None).unwrap();
-    let shot = decode_shot::<OUTSTANDING>(&config(library, &samples, false), &mut client, &mut stream)
+    let shot = decode_shot::<OUTSTANDING>(&config(library, &samples, false), &mut client, &mut stream, None)
         .await
         .unwrap();
     assert_eq!(shot.gadgets, GADGETS);
@@ -363,6 +364,80 @@ async fn runs_stop_at_their_shot_and_error_limits() {
         panic!("skipping shots of streamed samples must fail");
     };
     assert!(error.contains("skip_shots"), "{error}");
+    server.shutdown().await.unwrap();
+}
+
+#[test]
+fn lost_measurements_get_another_random_value_in_each_shot() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("loss.b8");
+    std::fs::write(&path, [0b0000_0101_u8, 0].repeat(400)).unwrap();
+    let mut losses = LossStream::open(path.to_str().unwrap(), 1).unwrap();
+    let mut counts = [0; 4];
+    for _ in 0..400 {
+        let mut outcomes = util::BitVector {
+            size: 10,
+            data: vec![0b0101_0000, 0b0100_0000],
+        };
+        let mask = losses.take(&mut outcomes, 1).unwrap();
+        losses.mask.end_shot();
+        assert_eq!((mask.size, mask.data), (10, vec![0b1010_0000, 0]));
+        assert_eq!((outcomes.data[0] & 0b0101_1111, outcomes.data[1]), (0b0101_0000, 0b0100_0000));
+        counts[usize::from(outcomes.data[0] >> 7) * 2 + usize::from(outcomes.data[0] >> 5 & 1)] += 1;
+    }
+    assert!(counts.iter().all(|count| (60..140).contains(count)), "{counts:?}");
+    assert!(losses.mask.finished().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_program_that_can_lose_qubits_is_replayed_with_its_loss_mask() {
+    let directory = tempfile::tempdir().unwrap();
+    let samples = write_samples(directory.path(), 2);
+    let bytes = std::fs::metadata(&samples).unwrap().len() as usize;
+    let mut lossy = memories(None, false);
+    for gadget_type in &mut lossy.gadget_types {
+        let base = gadget_type.base.as_mut().unwrap();
+        if base.gtype == 2 {
+            base.loss_model = Some(bin::gadget_type::LossModel {
+                losses: vec![bin::gadget_type::loss_model::Loss {
+                    probability: 1e-3,
+                    loss_measurements: vec![0],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        }
+    }
+    let library = write_library(directory.path(), "lossy.deq.jit", &lossy);
+    let mask = directory.path().join("loss.b8");
+    let with_mask = StreamConfig {
+        loss_filepath: Some(mask.to_str().unwrap().into()),
+        ..config(library.clone(), &samples, false)
+    };
+    std::fs::write(&mask, vec![0; bytes]).unwrap();
+    let (server, controller) = local_controller().await;
+    let tally = replay(&with_mask, controller).await.unwrap();
+    assert_eq!((tally.shots, tally.failed, tally.logical_errors), (2, 0, 0));
+    server.shutdown().await.unwrap();
+
+    let ones = std::fs::read(&samples).unwrap();
+    for (lost, message) in [
+        (vec![0; bytes / 2], "the mask ended before the samples"),
+        (vec![0; bytes * 2], "the samples ended before the mask"),
+        (ones, "reads 1"),
+    ] {
+        std::fs::write(&mask, lost).unwrap();
+        let (server, controller) = local_controller().await;
+        let error = replay(&with_mask, controller).await.err().unwrap();
+        assert!(
+            error.contains("does not belong to these samples") && error.contains(message),
+            "{error}"
+        );
+        server.shutdown().await.unwrap();
+    }
+    let (server, controller) = local_controller().await;
+    let error = replay(&config(library, &samples, false), controller).await.err().unwrap();
+    assert!(error.contains("can lose qubits") && error.contains("--loss-b8"), "{error}");
     server.shutdown().await.unwrap();
 }
 

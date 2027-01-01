@@ -34,7 +34,7 @@ use crate::misc::program_stream::ProgramStream;
 use crate::misc::sample_stream::{DEFAULT_READ_AHEAD, SampleStream};
 use crate::simulator::program_timing::gadget_timing;
 use crate::util::BitVector;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -413,6 +413,10 @@ fn schedule_shot(
     deliveries: &mpsc::SyncSender<Delivery>,
 ) -> Result<(), String> {
     let mut stream = ProgramStream::open(program)?;
+    let lossy: HashSet<u64> = (stream.gadget_types.iter())
+        .filter(|kind| crate::jit::sampler::can_lose_qubits(kind))
+        .map(|kind| kind.gtype)
+        .collect();
     let kinds: HashMap<u64, (usize, u32)> = stream
         .gadget_types
         .iter()
@@ -434,6 +438,11 @@ fn schedule_shot(
         let &(measurements, readouts) = kinds
             .get(&gadget.gtype)
             .ok_or_else(|| format!("unknown gadget type {}", gadget.gtype))?;
+        if lossy.contains(&gadget.gtype) {
+            return Err("the program can lose qubits, whose measurements read 0 in the samples; \
+                        use deq simulate timing --loss-b8 to decode them with their loss mask"
+                .into());
+        }
         let (start, duration) = gadget_timing(&gadget)?.ok_or("replaying samples needs PROGRAM timing on every gadget")?;
         let completion_ns = start.checked_add(duration).ok_or("gadget completion overflows")?;
         schedule.completion_ns[gid & schedule.mask].store(completion_ns, Ordering::Relaxed);

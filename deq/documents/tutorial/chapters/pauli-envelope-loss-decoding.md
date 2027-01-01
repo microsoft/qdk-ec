@@ -123,7 +123,7 @@ or Z frame component of logical qubit 0 on that port.
 
 The annotated form is not merely diagnostic text. It is explicit loss metadata
 that transpiles back to the same JIT library; the tutorial generator verifies
-that byte equivalence for every example below.
+that for every example below.
 
 > **Reading annotations:** focus first on `LOSS(...)` and `ERROR(0.0)`.
 > `CHECK`, `PROPAGATE`, and the statistics footer explain the surrounding

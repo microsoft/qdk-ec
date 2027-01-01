@@ -51,7 +51,16 @@ class Sampler:
 
 #[test]
 fn malformed_packed_bytes_are_rejected() {
-    for (length, value) in [(9, "bytes([1])"), (9, "bytes([0, 2])"), (0, "bytes([0])")] {
+    for (length, value) in [
+        (9, "bytes([1])"),
+        (9, "bytes([0, 2])"),
+        (0, "bytes([0])"),
+        (9, "(bytes(2),)"),
+        (9, "(bytes(2), bytes(1))"),
+        (9, "(bytes(2), bytes([0, 2]))"),
+        (9, "(bytes(2), '00')"),
+        (9, "('00', bytes(2))"),
+    ] {
         let body = format!(
             "class Sampler:\n    def __init__(self, circuit_text, config): pass\n    def sample(self): return {value}\n"
         );
@@ -63,6 +72,19 @@ fn malformed_packed_bytes_are_rejected() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn a_pair_of_packed_bytes_has_the_loss_mask() {
+    let body =
+        |result: &str| format!("class Sampler:\n    def __init__(self, *_): pass\n    def sample(self): return {result}\n");
+    let (_file, sampler) = make_sampler(&body(r"(b'\x05\x01', b'\x00\x02')"), 10);
+    let sample = sampler.sample(&mut DeterministicRng::seed_from_u64(0));
+    assert_eq!(
+        (sample.measurements.size, sample.measurements.data),
+        (10, vec![0b1010_0000, 0b1000_0000])
+    );
+    assert_eq!(sample.loss_mask.unwrap().data, [0, 0b0100_0000]);
 }
 
 /// Write a Python sampler module to a tempfile and return both the

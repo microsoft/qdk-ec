@@ -715,6 +715,7 @@ def simulate__timing(
     jit: str,
     samples: str,
     *,
+    loss_b8: str | None = None,
     shots: int = 0,
     decoder: str = "mwpm",
     decoder_config: str | None = None,
@@ -750,6 +751,8 @@ def simulate__timing(
         jit: .deq.jit library with an embedded, timed program.
         samples: Stim b8 file (or FIFO) from ``deq sample --simulator jit`` for
             this library; a ``.gz`` name is decompressed.
+        loss_b8: which of these measurements were lost, as written by
+            ``deq sample --loss-b8``. A program that can lose qubits needs it.
         shots: number of shots to decode; 0 decodes every shot in the file.
         decoder: decoder to use.
         decoder_config: JSON decoder configuration.
@@ -779,7 +782,7 @@ def simulate__timing(
             coordinator_config, None, directory, simulator="jit-static",
             strict_timing=not untimed,
             registration_lead_seconds=registration_lead_seconds,
-            timeout=timeout, samples_path=samples,
+            timeout=timeout, samples_path=samples, loss_path=loss_b8,
         )
         with open(log, encoding="utf-8") as file:
             for line in file:
@@ -822,6 +825,7 @@ def _run_batch(
     trace: str | None = None,
     registration_lead_seconds: float | None = None,
     samples_path: str | None = None,
+    loss_path: str | None = None,
     fast_dem_assertions: str | None = None,
     circuit_sampling: dict[str, object] | None = None,
     fixed_gauge: bool = False,
@@ -832,7 +836,8 @@ def _run_batch(
     ``circuit_sampler``, that apply only while the simulator samples
     ``stim_path``.
     With ``samples_path``, the jit-static simulator streams the program and
-    the samples written by ``deq sample --simulator jit`` instead of sampling ``stim_path``.
+    the samples written by ``deq sample --simulator jit`` instead of sampling ``stim_path``,
+    with the loss mask at ``loss_path``.
     With ``fast_dem_assertions``, the batch is first sampled from ``jit_path``
     by the parallel fast-DEM sampler, and the simulator replays those shots,
     judging them by the assertion script at that path.
@@ -856,6 +861,7 @@ def _run_batch(
     if simulator_trace_output is not None:
         simulator_config["simulator_trace_output"] = simulator_trace_output
     fast_dem_samples = None
+    fast_dem_loss = None
     if fast_dem_assertions is not None:
         import tempfile
 
@@ -863,9 +869,21 @@ def _run_batch(
 
         descriptor, fast_dem_samples = tempfile.mkstemp(suffix=".b8", dir=os.path.dirname(jit_path))
         os.close(descriptor)
-        deq_runtime.sample_jit(jit_path, fast_dem_samples, seed=seed, shots=batch_size, fixed_gauge=fixed_gauge)
+        descriptor, fast_dem_loss = tempfile.mkstemp(suffix=".loss.b8", dir=os.path.dirname(jit_path))
+        os.close(descriptor)
+        summary = deq_runtime.sample_jit(
+            jit_path,
+            fast_dem_samples,
+            seed=seed,
+            shots=batch_size,
+            fixed_gauge=fixed_gauge,
+            loss_output=fast_dem_loss,
+        )
         del simulator_config["filepath"]
-        simulator_config["python_sampler"] = {"sampler": "@b8_sampler", "py_config": {"path": fast_dem_samples}}
+        py_config: dict[str, object] = {"path": fast_dem_samples}
+        if summary["loss_measurements"]:
+            py_config["loss_path"] = fast_dem_loss
+        simulator_config["python_sampler"] = {"sampler": "@b8_sampler", "py_config": py_config}
         simulator_config["logical_assert_filepath"] = fast_dem_assertions
         if simulator == "static":
             simulator_config["program_filepath"] = bin_path
@@ -874,6 +892,8 @@ def _run_batch(
             raise ValueError("streamed samples require the jit-static simulator")
         del simulator_config["filepath"]
         simulator_config["samples_filepath"] = samples_path
+        if loss_path is not None:
+            simulator_config["loss_filepath"] = loss_path
     if circuit_sampling is not None and "filepath" in simulator_config:
         simulator_config.update(circuit_sampling)
     if simulator == "jit-static":
@@ -939,6 +959,8 @@ def _run_batch(
     finally:
         if fast_dem_samples is not None:
             os.remove(fast_dem_samples)
+        if fast_dem_loss is not None:
+            os.remove(fast_dem_loss)
     combined = proc.stdout + proc.stderr
 
     if debug_dir is not None:
@@ -952,8 +974,8 @@ def _run_batch(
             f.write("\n")
 
     if proc.returncode != 0 or _SIMULATION_COMPLETE not in combined:
-        raise RuntimeError(
-            f"deq_runtime failed (exit {proc.returncode}):\n" + combined[:1000]
-        )
+        # The reason is at the end if shots were decoded before.
+        shown = combined if len(combined) <= 2000 else f"{combined[:1000]}\n...\n{combined[-1000:]}"
+        raise RuntimeError(f"deq_runtime failed (exit {proc.returncode}):\n{shown}")
 
     return _parse_server_output(combined)

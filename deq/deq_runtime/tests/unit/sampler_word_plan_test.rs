@@ -51,6 +51,7 @@ fn measurements_satisfy_checks_over_many_rounds() {
         ptype: 1,
         stabilizers: WIDTH,
         observables: 0,
+        qubits: 0,
     };
     let empty = |rows, columns| SparseRows::new(None, rows, columns, "").unwrap();
     let plan = WordPlan::new(
