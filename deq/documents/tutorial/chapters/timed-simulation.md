@@ -166,15 +166,15 @@ that the transpiler writes:
 
 | Key | On | Written from | Read by |
 | --- | --- | --- | --- |
-| `timing` | Gadget instances | `@START` / `@DELAY` | Timed simulators and replays |
+| `timing` | Gadget instances | `@START` / `@DELAY`, [recorded live runs](live-machine.md#compare-decoders-on-the-same-run) | Timed simulators and replays |
 | `assertions` | Gadget instances | `ASSERT_EQ` | JIT sampler |
 | `co` | Error rows and losses | `PAULI_CHANNEL_1/2` targets and `E` / `ELSE_CORRELATED_ERROR` chains | JIT sampler |
 | `co_pauli`, `co_skip` | Losses | Correlated branches that combine losses and Paulis, such as `E(p) L0 X1` | JIT sampler |
 | `inverted_rotations` | Error rows | Errors that invert `@CLIFFORD_PROXY` rotations | JIT sampler |
 | `proxy_rotations`, `proxy_output` | Gadget types | `@CLIFFORD_PROXY` | JIT sampler |
 
-- `timing` holds each gadget's start and duration in nanoseconds, written only
-  from `@START` and `@DELAY`; it is reserved, see
+- `timing` holds each gadget's start and duration in nanoseconds. The transpiler
+  writes it only from `@START` and `@DELAY`; it is reserved, see
   [custom metadata](language-basics.md#custom-metadata).
 - `assertions` stores each `ASSERT_EQ` on the gadget producing its last readout,
   so a streaming sampler can fix that readout when it reaches the gadget.

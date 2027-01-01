@@ -1,12 +1,11 @@
 //! Interpret simulator-owned metadata and reconcile it with Stim timing annotations.
 
+use crate::misc::timing_metadata::TIMING_METADATA_KEY;
 use crate::simulator::common::DelayBatch;
 use crate::{bin, jit};
 use prost_types::value::Kind;
 use std::collections::HashMap;
 use std::time::Duration;
-
-const TIMING_METADATA_KEY: &str = "timing";
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProgramTiming {
@@ -197,27 +196,7 @@ pub(crate) fn validate_stim(timing: &ProgramTiming, delays: &[DelayBatch]) -> Re
 
 #[cfg(test)]
 pub(crate) fn timing_metadata(start_ns: u64, duration_ns: u64) -> Option<prost_types::Struct> {
-    Some(prost_types::Struct {
-        fields: [(
-            TIMING_METADATA_KEY.to_owned(),
-            prost_types::Value {
-                kind: Some(Kind::StructValue(prost_types::Struct {
-                    fields: [("start_ns", start_ns), ("duration_ns", duration_ns)]
-                        .into_iter()
-                        .map(|(key, value)| {
-                            (
-                                key.to_owned(),
-                                prost_types::Value {
-                                    kind: Some(Kind::StringValue(value.to_string())),
-                                },
-                            )
-                        })
-                        .collect(),
-                })),
-            },
-        )]
-        .into(),
-    })
+    Some(crate::misc::timing_metadata::timing_metadata(start_ns, duration_ns))
 }
 
 #[cfg(test)]

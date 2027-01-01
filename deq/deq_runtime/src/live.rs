@@ -7,7 +7,7 @@
 //!
 //! A [`Machine`] runs partitions on threads of its own, for programs on any other threads that `await` their outcomes. Programs
 //! that decide within microseconds run on the thread of their partition instead. A [`LiveDecoder`] passes outcomes to a decoding
-//! system in the same process.
+//! system in the same process. A [`Recording`] keeps them, so that a decoding system can have exactly the same work again.
 //!
 //! The chapter "A program that decides as it runs" of the tutorial and the example `toy_operating_system` show all of it.
 //!
@@ -37,6 +37,7 @@ mod machine;
 mod operation;
 mod outcomes;
 mod partition;
+mod recording;
 mod work;
 
 pub use crate::jit::sampler::ports::Patch;
@@ -46,6 +47,7 @@ pub use machine::{Machine, MachineOptions, Pending, Statistics, Tester};
 pub use operation::{Operation, Placed, Qubit};
 pub use outcomes::{Idling, Outcomes};
 pub use partition::{Layout, Partition};
+pub use recording::{RecordedRun, Recording};
 pub use work::{Delivery, Observer, Received};
 
 use crate::jit::sampler::JitSampleError;

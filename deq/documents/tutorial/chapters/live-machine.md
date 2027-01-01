@@ -217,6 +217,23 @@ cargo run --release --features live,mwpf --example toy_operating_system -- toy.d
 These runs are in real time, so the number of idle cycles depends on the speed of the
 decoder and of the computer, and your numbers will differ a little.
 
+## Compare decoders on the same run
+
+No two runs are alike, because the program reacts to the time at which answers come. To
+compare decoders, give each of them the same work: a `Recording` keeps the gadgets that
+were submitted, with their times and outcomes, and exports them as a
+[timed program](timed-simulation.md) with a sample. The example does this for its last
+run if it gets a name for the files:
+
+```sh
+cargo run --release --features live,mwpf --example toy_operating_system -- toy.deq.jit 1 run
+deq simulate timing run.deq.jit run.b8 --decoder mwpf --decoder-config '{"cluster_node_limit": 10}'
+deq simulate timing run.deq.jit run.b8 --decoder mwpm
+```
+
+Each command reports how late the readouts were. The program is fixed now: a slower
+decoder is late more often, but no longer causes more idle cycles.
+
 ## Faster machines
 
 A program that `await`s its outcomes needs some microseconds to wake up. With cycles of

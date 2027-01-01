@@ -20,6 +20,8 @@ pub mod relative_program;
 pub mod sample_stream;
 pub mod sync;
 mod ticker;
+#[cfg(any(feature = "live", feature = "simulator"))]
+pub(crate) mod timing_metadata;
 pub mod topology;
 pub mod union_find;
 pub mod util;
