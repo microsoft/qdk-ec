@@ -419,7 +419,7 @@ fn declaration_of<'a>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Argument, InstructionCall, Operand, SelectChoice, UndeclaredMnemonic, circuit_readouts,
+        Argument, CircuitReadout, InstructionCall, Operand, SelectChoice, UndeclaredMnemonic, circuit_readouts,
         require_declared_mnemonics,
     };
     use crate::InstructionSet;
@@ -504,6 +504,23 @@ mod tests {
             let calls = vec![call("measure", &[Operand::from(4)]), supplied];
             assert_eq!(require_declared_mnemonics(&calls, &declaring_instruction_set()), Ok(()));
         }
+    }
+
+    #[test]
+    fn unmapped_call_accepts_select_by_declared_flag_name() {
+        let mut isa = declaring_instruction_set();
+        isa.instructions[0].flags.push("reject".to_owned());
+        let supplied = InstructionCall {
+            select: vec![SelectChoice::Pattern(BTreeMap::from([("reject".to_owned(), 0)]))],
+            ..call("h", &[])
+        };
+        assert_eq!(
+            circuit_readouts(&[supplied], &isa).unwrap(),
+            [CircuitReadout::Flag {
+                instruction: 0,
+                name: "reject".to_owned(),
+            }]
+        );
     }
 
     #[test]
