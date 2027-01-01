@@ -49,7 +49,7 @@ This module provides:
 """
 
 from dataclasses import dataclass
-from typing import Iterable, Iterator, Literal, Sequence
+from typing import Collection, Iterable, Iterator, Literal, Sequence
 
 from binar import BitMatrix, EchelonForm, null_space
 from paulimer import OutcomeCompleteSimulation, SparsePauli
@@ -84,6 +84,7 @@ from deq.transpiler.circuits.lowering import (
     apply_decomposed_instructions,
     build_decomposed_body,
     flatten_body,
+    is_clifford_proxy,
     max_qubit_index,
 )
 from deq.transpiler.circuits.faults import (
@@ -441,7 +442,7 @@ def _compute_pc_logical_via_flows(
        logical rows use.
     """
     body_flat = flatten_body(list(gadget.body))
-    decomposed = build_decomposed_body(body_flat)
+    decomposed = build_decomposed_body(body_flat, clifford_proxy=is_clifford_proxy(gadget))
     num_qubits = decomposed.qubit_count
     if num_qubits == 0:
         return [], set(), set()
@@ -870,7 +871,7 @@ def iter_noise_errors_with_origin(
     body_flat = flatten_body(list(gadget.body))
     num_qubits = max(max_qubit_index(list(gadget.body)) + 1, 0)
     real_starts, _total_real = _build_real_meas_start_table(body_flat)
-    decomposed = build_decomposed_body(body_flat)
+    decomposed = build_decomposed_body(body_flat, clifford_proxy=is_clifford_proxy(gadget))
     orig_to_decomposed = decomposed.body_start_at
 
     output_stabilizer_paulis, frame_column_paulis = build_port_paulis(
@@ -1313,6 +1314,7 @@ def compute_correction_propagation(
     unfinished_checks: Sequence[tuple[frozenset[int], bool]],
     input_virtual_count: int,
     propagations: dict[int, ResolvedPropagation] | None = None,
+    noiseless_output_frame: Collection[int] | None = None,
 ) -> tuple[util_pb.BitMatrix, list[tuple[int, int]]]:
     """Compute the ``correction_propagation`` matrix.
 
@@ -1333,7 +1335,8 @@ def compute_correction_propagation(
 
     The affine ``FLIP`` column (last col) absorbs constant sign
     offsets from ``VIRTUAL`` logical statements and from the flow
-    analysis's signed closure.
+    analysis's signed closure. ``noiseless_output_frame`` replaces the
+    latter when the analysis circuit differs from the native one.
 
     Returns ``(BitMatrix, logical_physical_entries)`` where the second
     element is a list of ``(output_row, internal_meas_col)`` entries
@@ -1396,7 +1399,7 @@ def compute_correction_propagation(
     else:
         logical_physical, flow_cp_entries, flip_entries = [], set(), set()
     entries ^= flow_cp_entries
-    for row in flip_entries:
+    for row in flip_entries if noiseless_output_frame is None else noiseless_output_frame:
         entries ^= {(row, constant_col)}
 
     # Separate the combined entries (VIRTUAL + flow + unfinished) into
@@ -1528,7 +1531,7 @@ def compute_implicit_readout_propagation(
 
     body_flat = flatten_body(list(gadget.body))
     num_qubits = max(max_qubit_index(list(gadget.body)) + 1, 0)
-    decomposed = build_decomposed_body(body_flat)
+    decomposed = build_decomposed_body(body_flat, clifford_proxy=is_clifford_proxy(gadget))
 
     input_paulis = _build_input_port_paulis(input_ports, codes, num_qubits)
 

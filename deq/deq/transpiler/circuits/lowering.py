@@ -9,13 +9,16 @@ propagation. Physical simulation uses the unlowered simulation view.
 from collections.abc import Sequence
 from dataclasses import dataclass
 from math import remainder
+from typing import TypeGuard
 
 from paulimer import Circuit, OutcomeCompleteSimulation, SparsePauli, UnitaryOpcode
 
 from deqagram import (
     CheckStatement,
+    CombinerTarget,
     ConditionalStatement,
     ErrorStatement,
+    GadgetDefinition,
     GadgetStatement,
     InputPort,
     Instruction,
@@ -28,6 +31,7 @@ from deqagram import (
     QubitTarget,
     ReadoutStatement,
     RepeatBlock,
+    Target,
     VirtualLogicalStatement,
 )
 from deq.defaults import DEFAULT_U3_AXIS_TOLERANCE
@@ -72,6 +76,22 @@ def is_decode_only(stmt: GadgetStatement) -> bool:
     return isinstance(stmt, Instruction) and any(
         decorator.name == "DECODE_ONLY" for decorator in stmt.decorators
     )
+
+
+def is_quarter_pi_rotation(instruction: Instruction) -> bool:
+    """True for a Pauli rotation by ``pi/4`` or ``-pi/4``, such as ``T``."""
+    if instruction.name.upper() in {"T", "T_DAG", "TPP", "TPP_DAG"}:
+        return True
+    return instruction.name.upper().startswith("R_") and [abs(angle) for angle in instruction.arguments] == [0.25]
+
+
+def is_clifford_proxy(gadget: GadgetDefinition) -> bool:
+    """True if the gadget carries a ``@CLIFFORD_PROXY`` decorator."""
+    return any(decorator.name == "CLIFFORD_PROXY" for decorator in gadget.decorators)
+
+
+def is_non_clifford_gate(stmt: GadgetStatement) -> TypeGuard[Instruction]:
+    return isinstance(stmt, Instruction) and stmt.name.upper() in NON_CLIFFORD_INSTRUCTIONS
 
 
 def _validate_instruction_decorators(stmt: GadgetStatement) -> None:
@@ -243,12 +263,53 @@ def non_clifford_dephasing_circuit(
     return instructions
 
 
+def _rotation_axes(instruction: Instruction) -> list[SparsePauli]:
+    """Signed axes of a single-qubit, pair, or Pauli-product rotation."""
+    validate_non_clifford_instruction(instruction)
+    name = instruction.name.upper()
+    if name in NON_CLIFFORD_PRODUCT_GATES:
+        return non_clifford_pauli_products(instruction)
+    qubits = [target.index for target in instruction.targets if isinstance(target, QubitTarget)]
+    basis, size = (NON_CLIFFORD_AXES[name], 1) if name in NON_CLIFFORD_AXES else (NON_CLIFFORD_PAIR_AXES[name], 2)
+    return [
+        SparsePauli({qubit: basis for qubit in qubits[start : start + size]})
+        for start in range(0, len(qubits), size)
+    ]
+
+
+def quarter_pi_rotations(instruction: Instruction) -> list[tuple[SparsePauli, bool]]:
+    """The signed axis of each rotation, and whether its angle is ``-pi/4`` instead of ``pi/4``."""
+    is_inverse = instruction.name.upper().endswith("_DAG") or -0.25 in instruction.arguments
+    return [(axis, is_inverse) for axis in _rotation_axes(instruction)]
+
+
+def _pauli_product_targets(products: Sequence[SparsePauli]) -> list[Target]:
+    targets: list[Target] = []
+    for product in products:
+        for position, qubit in enumerate(product.support):
+            if position:
+                targets.append(CombinerTarget())
+            is_inverted = position == 0 and product.phase == -1
+            targets.append(PauliTarget(pauli=product[qubit], index=qubit, inverted=is_inverted))
+    return targets
+
+
+@dataclass(frozen=True)
+class ProxyRotation:
+    """The signed axis of one rotation of a ``@CLIFFORD_PROXY`` gadget, just before its lowered proxy gate."""
+
+    boundary: int
+    axis: SparsePauli
+    is_inverse: bool
+
+
 @dataclass(frozen=True)
 class DecomposedBody:
     """Shared Clifford analysis circuit with source and measurement boundaries.
 
     ``qubit_count`` includes decoder-visible ports, noise targets, and any
     analysis-only auxiliary qubit, even when no primitive touches a port qubit.
+    ``proxy_rotations`` lists the rotations of a ``@CLIFFORD_PROXY`` gadget in lowered order.
     """
 
     instructions: tuple[PrimitiveInstruction, ...]
@@ -256,6 +317,7 @@ class DecomposedBody:
     total_measurements: int
     body_start_at: tuple[int, ...]
     qubit_count: int
+    proxy_rotations: tuple[ProxyRotation, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -284,16 +346,18 @@ def resolve_record_outcome(outcomes: Sequence[int], offset: int) -> int:
 def apply_decomposed_instructions(
     circuit: Circuit | OutcomeCompleteSimulation,
     instructions: Sequence[PrimitiveInstruction],
+    previous_measurements: Sequence[int] = (),
 ) -> CircuitOutcomes:
     """Apply ideal primitives with signed measurements and hidden reset outcomes.
 
     The backend may already contain input preparation or virtual measurements.
     Resets measure Z and conditionally apply X; their outcomes never enter the
     source measurement record. Record offsets are local to this instruction
-    sequence. Measurement signs are applied before feedback.
+    sequence, unless it continues one with outcomes ``previous_measurements``,
+    which the result then includes. Measurement signs are applied before feedback.
     Fault injection and frame-only resets belong to the separate fault walker.
     """
-    measurements: list[int] = []
+    measurements = list(previous_measurements)
     resets: list[int] = []
     for instruction in instructions:
         targets = instruction.targets
@@ -344,6 +408,8 @@ def apply_decomposed_instructions(
 
 def build_decomposed_body(
     flat_body: Sequence[GadgetStatement],
+    *,
+    clifford_proxy: bool = False,
 ) -> DecomposedBody:
     """Lower a flattened decode body before check, flow, and fault analysis.
 
@@ -351,6 +417,8 @@ def build_decomposed_body(
     auxiliary qubit. Resets keep successive uses independent without adding
     physical measurement records. Source statements and simulation output
     remain unchanged; their boundaries map into the lowered instructions.
+    With ``clifford_proxy``, rotations instead lower to rotations by twice the angle
+    and record one :class:`ProxyRotation` per axis.
 
     Each source gate is decomposed independently so adjacent statements do
     not merge. Metadata and noise map to the next gate boundary. Call
@@ -359,6 +427,7 @@ def build_decomposed_body(
     instructions: list[PrimitiveInstruction] = []
     gate_body_indices: list[int] = []
     gate_starts: list[int] = []
+    proxy_rotations: list[ProxyRotation] = []
     auxiliary_qubit = max_qubit_index(list(flat_body)) + 1
     qubit_count = auxiliary_qubit
     for body_index, statement in enumerate(flat_body):
@@ -379,7 +448,13 @@ def build_decomposed_body(
             continue
         gate_body_indices.append(body_index)
         gate_starts.append(len(instructions))
-        if name in NON_CLIFFORD_INSTRUCTIONS:
+        if clifford_proxy and name in NON_CLIFFORD_INSTRUCTIONS:
+            rotations = quarter_pi_rotations(statement)
+            proxy_rotations.extend(ProxyRotation(len(instructions), axis, is_inverse) for axis, is_inverse in rotations)
+            is_inverse = rotations[0][1]
+            targets = _pauli_product_targets([axis for axis, _ in rotations])
+            lowered = decompose_instruction(Instruction(name="SPP_DAG" if is_inverse else "SPP", targets=targets))
+        elif name in NON_CLIFFORD_INSTRUCTIONS:
             qubit_count = auxiliary_qubit + 1
             lowered = non_clifford_dephasing_circuit(statement, auxiliary_qubit)
         else:
@@ -418,4 +493,5 @@ def build_decomposed_body(
         total_measurements=measurement_count,
         body_start_at=tuple(body_starts),
         qubit_count=qubit_count,
+        proxy_rotations=tuple(proxy_rotations),
     )

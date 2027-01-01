@@ -77,7 +77,7 @@ from deq.transpiler.jit_transpiler import (
     PortColumnLayout,
     parse_checks_manual,
 )
-from deq.circuit.metadata import MetadataValue, metadata_from
+from deq.circuit.metadata import INVERTED_ROTATIONS_KEY, MetadataValue, metadata_from
 from decimal import Decimal
 from deqagram import CheckStatement
 from deq.transpiler.check_plugins import (
@@ -85,6 +85,7 @@ from deq.transpiler.check_plugins import (
     resolve_gadget_checks,
     warn_unrecognized_decorators,
 )
+from deq.transpiler.circuits.faults import build_error_projection_context
 from deq.transpiler.jit_noise_builder import (
     _resolve_logical_target_to_columns,
     _resolve_ds_to_input_cols,
@@ -99,6 +100,7 @@ from deq.transpiler.loss.transpiler import transpile_inferred_loss_model
 from deq.transpiler.loss.api import LossModel
 from deq.transpiler.loss.model_neutral_atom import NeutralAtomLossModel
 from deq.transpiler.loss.model_none import NoLossModel
+from deq.transpiler.clifford_proxy import analyze_clifford_proxy
 from deq.transpiler.actions.validation import automatic_readouts, synthesize_action
 from deq.transpiler.loss.syntax import transpile_declared_loss_model
 
@@ -798,12 +800,15 @@ def _build_jit_gadget_type(
         pb.GadgetType.Port(ptype=ptype_of_code[p.code_name], metadata=metadata_from(p.decorators) or None) for p in output_ports
     ]
 
+    clifford_proxy = analyze_clifford_proxy(gadget, codes)
     if check_override is not None:
         finished, unfinished = check_override
     else:
-        check_result = resolve_gadget_checks(gadget, codes)
+        check_result = resolve_gadget_checks(gadget, codes, clifford_proxy)
         finished = check_result.finished
         unfinished = check_result.unfinished
+    if clifford_proxy is not None:
+        clifford_proxy.reject_biased_records(finished)
     total = (
         input_virtual_count
         + internal_count
@@ -904,6 +909,7 @@ def _build_jit_gadget_type(
             unfinished_checks=unfinished,
             input_virtual_count=input_virtual_count,
             propagations=propagations,
+            noiseless_output_frame=clifford_proxy.noiseless_output_frame if clifford_proxy is not None else None,
         )
     )
     logical_correction_pb = _build_logical_correction(
@@ -965,6 +971,7 @@ def _build_jit_gadget_type(
         num_finished=len(finished_pb),
         num_unfinished=len(unfinished_pb),
         num_readouts=len(readouts_pb),
+        num_proxy_rotations=len(clifford_proxy.axes) if clifford_proxy is not None else 0,
     )
     declared_error_positions = [
         body_index
@@ -1027,6 +1034,17 @@ def _build_jit_gadget_type(
         physical_correction=physical_correction_pb,
         metadata=metadata_from(gadget.decorators) or None,
     )
+    if clifford_proxy is not None:
+        base.metadata.update(clifford_proxy.sampling_metadata(build_error_projection_context(
+            output_ports=output_ports,
+            codes=codes,
+            input_virtual_count=input_virtual_count,
+            finished_checks=finished,
+            unfinished_checks=unfinished,
+            output_virtual_start=ov_start,
+            readouts=readouts_pb,
+            physical_correction=physical_correction_pb,
+        )))
     loss_model_pb = (
         transpile_declared_loss_model(
             gadget,
@@ -1087,6 +1105,8 @@ def _build_jit_gadget_type(
         losses=inferred_losses,
     )
     if loss_model_pb is not None:
+        if clifford_proxy is not None:
+            raise ValueError(f"GADGET {gadget.name!r}: @CLIFFORD_PROXY does not model qubit loss")
         base.loss_model.CopyFrom(loss_model_pb)
     return JitGadgetArtifacts(
         jit_type=jit_pb.JitGadgetType(
@@ -1695,6 +1715,7 @@ def _build_errors(
     num_finished: int,
     num_unfinished: int,
     num_readouts: int,
+    num_proxy_rotations: int,
 ) -> list[jit_pb.JitGadgetType.Error]:
     """Translate ``ERROR(p) ...`` statements into JIT error rows.
 
@@ -1726,6 +1747,7 @@ def _build_errors(
                 num_finished=num_finished,
                 num_unfinished=num_unfinished,
                 num_readouts=num_readouts,
+                num_proxy_rotations=num_proxy_rotations,
                 logical_qubit_columns=output_layout.logical_qubit_columns,
                 unfinished_to_column=output_layout.stab_to_column,
                 output_ports=output_ports,
@@ -1742,6 +1764,7 @@ def _parse_error(
     num_finished: int,
     num_unfinished: int,
     num_readouts: int,
+    num_proxy_rotations: int,
     logical_qubit_columns: list[tuple[int, int]],
     unfinished_to_column: list[int | None],
     output_ports: list[OutputPort],
@@ -1752,6 +1775,19 @@ def _parse_error(
         raise ValueError(
             f"in GADGET {gadget_name!r}: {_render_error(stmt)}: "
             f"probability {stmt.probability!r} must be in [0, 1]"
+        )
+    metadata = metadata_from(stmt.decorators)
+    inverted_rotations = metadata.get(INVERTED_ROTATIONS_KEY, [])
+    if not isinstance(inverted_rotations, list) or not all(
+        rotation in range(num_proxy_rotations) for rotation in inverted_rotations
+    ):
+        raise ValueError(
+            f"in GADGET {gadget_name!r}: {_render_error(stmt)}: {INVERTED_ROTATIONS_KEY}={inverted_rotations!r} "
+            f"must list some of the gadget's {num_proxy_rotations} @CLIFFORD_PROXY rotation(s), counted from 0"
+        )
+    if not stmt.targets and not inverted_rotations:
+        raise ValueError(
+            f"in GADGET {gadget_name!r}: {_render_error(stmt)} needs a target: a check, a readout, or an output logical"
         )
 
     finished_set: set[int] = set()
@@ -1858,7 +1894,7 @@ def _parse_error(
         residual=sorted(residual_set),
         readout_flips=sorted(readout_set),
         probability=stmt.probability,
-        metadata=metadata_from(stmt.decorators) or None,
+        metadata=metadata or None,
     )
     return jit_pb.JitGadgetType.Error(
         base=base,

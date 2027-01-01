@@ -5,6 +5,8 @@ import json
 import tempfile
 from pathlib import Path
 
+from google.protobuf import json_format
+
 import deq.proto.deq_bin_pb2 as pb
 import deq.proto.deq_jit_pb2 as jit_pb
 from deq.cli.merge_errors import (
@@ -25,6 +27,7 @@ def _jit_error(
     residual: list[int] | None = None,
     readout_flips: list[int] | None = None,
     tag: str = "",
+    inverted_rotations: list[int] | None = None,
 ) -> jit_pb.JitGadgetType.Error:
     return jit_pb.JitGadgetType.Error(
         base=pb.ErrorModelType.Error(
@@ -32,6 +35,7 @@ def _jit_error(
             residual=residual or [],
             readout_flips=readout_flips or [],
             probability=probability,
+            metadata={"inverted_rotations": inverted_rotations} if inverted_rotations else None,
         ),
         finished_checks=finished or [],
         unfinished_checks=unfinished or [],
@@ -109,6 +113,24 @@ def test_jit_finished_vs_unfinished_distinct() -> None:
     ]
     merged, _ = merge_jit_gadget_type_errors(errors)
     assert len(merged) == 2
+
+
+def test_jit_inverted_rotations_distinguish_errors() -> None:
+    """Errors that invert ``@CLIFFORD_PROXY`` rotations merge only with errors that invert the same ones."""
+    errors = [
+        _jit_error(0.01, finished=[0]),
+        _jit_error(0.02, finished=[0], inverted_rotations=[1]),
+        _jit_error(0.03, finished=[0], inverted_rotations=[2, 1]),
+        _jit_error(0.04, finished=[0], inverted_rotations=[1, 2]),
+        _jit_error(0.05, inverted_rotations=[1]),
+    ]
+    merged, idx_map = merge_jit_gadget_type_errors(errors)
+
+    assert idx_map == [0, 1, 2, 2, 3]
+    assert [json_format.MessageToDict(error.base.metadata) for error in merged] == [
+        {}, {"inverted_rotations": [1]}, {"inverted_rotations": [1, 2]}, {"inverted_rotations": [1]}
+    ]
+    assert [list(error.finished_checks) for error in merged] == [[0], [0], [0], []]
 
 
 def test_jit_all_undetectable() -> None:

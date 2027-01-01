@@ -170,6 +170,8 @@ that the transpiler writes:
 | `assertions` | Gadget instances | `ASSERT_EQ` | JIT sampler |
 | `co` | Error rows and losses | `PAULI_CHANNEL_1/2` targets and `E` / `ELSE_CORRELATED_ERROR` chains | JIT sampler |
 | `co_pauli`, `co_skip` | Losses | Correlated branches that combine losses and Paulis, such as `E(p) L0 X1` | JIT sampler |
+| `inverted_rotations` | Error rows | Errors that invert `@CLIFFORD_PROXY` rotations | JIT sampler |
+| `proxy_rotations`, `proxy_output` | Gadget types | `@CLIFFORD_PROXY` | JIT sampler |
 
 - `timing` holds each gadget's start and duration in nanoseconds, written only
   from `@START` and `@DELAY`; it is reserved, see
@@ -186,3 +188,5 @@ that the transpiler writes:
   dropping them affects only JIT sampling.
 - `co_pauli` names the error row that happens together with a loss, and `co_skip`
   lists the rows of the loss's `source_errors` that exist only because of it.
+- `inverted_rotations`, `proxy_rotations`, and `proxy_output` let the sampler draw
+  [native T-gate outcomes](non-clifford-gates.md#can-deq-keep-checks-that-need-the-exact-angle).

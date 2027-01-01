@@ -1,0 +1,8 @@
+@CLIFFORD_PROXY
+GADGET Sandwich {
+    RX 0
+    T 0
+    X_ERROR(0.1) 0
+    T_DAG 0
+    MX 0
+}

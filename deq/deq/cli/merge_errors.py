@@ -3,7 +3,9 @@
 """Merge and deduplicate errors in .deq.jit or .deq.bin files.
 
 Removes undetectable errors (those triggering no checks) and merges errors
-that trigger the same set of checks into a single error.  When multiple
+that trigger the same set of checks into a single error.  Errors of a .deq.jit
+file are kept apart if they invert different ``@CLIFFORD_PROXY`` rotations,
+which decide at random whether further checks are triggered.  When multiple
 effects (residual / readout-flips combinations) exist for the same check
 set, the effect group with the highest aggregated probability is kept.
 """
@@ -18,9 +20,10 @@ import arguably
 
 import deq.proto.deq_bin_pb2 as pb
 import deq.proto.deq_jit_pb2 as jit_pb
+from deq.circuit.metadata import INVERTED_ROTATIONS_KEY
 from deq.spec.program_identicalness import exclusive_probability_of
 
-JitCheckKey = frozenset[tuple[bool, int]]
+JitCheckKey = frozenset[tuple[str, int]]
 BinCheckKey = frozenset[tuple[int, int]]
 EffectKey = tuple[frozenset[int], frozenset[int]]
 
@@ -50,9 +53,13 @@ class _CheckGroup:
 
 
 def _jit_check_key(error: jit_pb.JitGadgetType.Error) -> JitCheckKey:
-    finished = {(True, int(i)) for i in error.finished_checks}
-    unfinished = {(False, int(i)) for i in error.unfinished_checks}
-    return frozenset(finished | unfinished)
+    metadata = error.base.metadata
+    inverted_rotations = metadata[INVERTED_ROTATIONS_KEY] if INVERTED_ROTATIONS_KEY in metadata else ()
+    return frozenset(
+        [("finished", int(i)) for i in error.finished_checks]
+        + [("unfinished", int(i)) for i in error.unfinished_checks]
+        + [("inverted", int(i)) for i in inverted_rotations]
+    )
 
 
 def _jit_effect_key(error: jit_pb.JitGadgetType.Error) -> EffectKey:
@@ -107,9 +114,10 @@ def merge_jit_gadget_type_errors(
     for ck, grp in groups.items():
         best_effect = max(grp.effects.values(), key=lambda eg: eg.probability)
 
-        # Recover finished/unfinished from the check key
-        finished = sorted(i for is_fin, i in ck if is_fin)
-        unfinished = sorted(i for is_fin, i in ck if not is_fin)
+        # Recover the lists from the check key
+        finished, unfinished, inverted = (
+            sorted(i for kind, i in ck if kind == wanted) for wanted in ("finished", "unfinished", "inverted")
+        )
 
         merged_error = jit_pb.JitGadgetType.Error(
             base=pb.ErrorModelType.Error(
@@ -117,6 +125,7 @@ def merge_jit_gadget_type_errors(
                 residual=best_effect.first_residual,
                 readout_flips=best_effect.first_readout_flips,
                 probability=grp.total_probability,
+                metadata={INVERTED_ROTATIONS_KEY: inverted} if inverted else None,
             ),
             finished_checks=finished,
             unfinished_checks=unfinished,

@@ -18,9 +18,15 @@ EXCLUSIVE_LINK_KEY = "co"
 EXCLUSIVE_COMPANION_PAULI_KEY = "co_pauli"
 #: Lists the ``source_errors`` of a loss that only its companion Pauli contributes.
 EXCLUSIVE_SKIP_SOURCES_KEY = "co_skip"
+#: Lists the ``@CLIFFORD_PROXY`` rotations that an error row inverts.
+INVERTED_ROTATIONS_KEY = "inverted_rotations"
+#: Gadget data from which ``sample_jit`` draws the native outcomes of inverted rotations.
+PROXY_ROTATIONS_KEY = "proxy_rotations"
+PROXY_OUTPUT_KEY = "proxy_output"
 #: Keys that regular ``@METADATA`` rejects; annotation renders them with ``@METADATA_OVERRIDE``.
 PROTECTED_METADATA_KEYS = COMPILER_METADATA_KEYS | {
     EXCLUSIVE_LINK_KEY, EXCLUSIVE_COMPANION_PAULI_KEY, EXCLUSIVE_SKIP_SOURCES_KEY,
+    INVERTED_ROTATIONS_KEY, PROXY_ROTATIONS_KEY, PROXY_OUTPUT_KEY,
 }
 _UNQUOTED_INTEGER_ERROR = "@METADATA integers beyond 2**53 must be quoted to preserve precision"
 

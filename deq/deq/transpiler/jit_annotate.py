@@ -71,7 +71,7 @@ from deq.transpiler.jit_transpiler import (
     is_simulation_only,
     select_stabilizer_generators,
 )
-from deq.transpiler.check_plugins import compute_layout, resolve_gadget_checks
+from deq.transpiler.check_plugins import compute_layout
 from deq.transpiler.code_validation import validate_code
 from deq.transpiler.compose_builder import (
     _check_basis_from_jit_gadget_type,
@@ -168,12 +168,7 @@ def annotate(qfile: DeqFile, *, loss_model: LossModel | None = None) -> str:
                 # Render through the ACTION-checked GADGET pipeline so
                 # propagation matrices and ERROR rows come from circuit
                 # flow on the inlined body, not from sub-gadget matrix
-                # composition.  The check basis, however, comes from
-                # the merge() pipeline (already grafted onto
-                # ``jit_by_name[name]`` by ``build_jit_library``); we
-                # extract it and pass it through so the emitted CHECK
-                # statements and the internally derived propagation /
-                # ERROR rows reference the same check indices.
+                # composition.
                 synthetic = compose_to_synthetic_gadget(
                     definition, gadget_defs, compose_so_far, codes
                 )
@@ -185,9 +180,6 @@ def annotate(qfile: DeqFile, *, loss_model: LossModel | None = None) -> str:
                         definition.name
                     ].base.readout_propagation,
                 )
-                check_override = _check_basis_from_jit_gadget_type(
-                    jit_by_name[definition.name], synthetic, codes
-                )
                 blocks.append(
                     _annotate_gadget(
                         synthetic,
@@ -195,7 +187,6 @@ def annotate(qfile: DeqFile, *, loss_model: LossModel | None = None) -> str:
                         artifacts=library_artifacts.gadget_artifacts_by_name[
                             definition.name
                         ],
-                        check_override=check_override,
                     )
                 )
             else:
@@ -300,23 +291,8 @@ def _annotate_gadget(
     codes: dict[str, CodeDefinition],
     *,
     artifacts: JitGadgetArtifacts,
-    check_override: (
-        tuple[
-            list[tuple[frozenset[int], bool]],
-            list[tuple[frozenset[int], bool]],
-        ]
-        | None
-    ) = None,
 ) -> str:
-    """Render *gadget* as a ``@CHECKS("manual", verify=0)`` GADGET block.
-
-    When *check_override* is provided as ``(finished, unfinished)``, it
-    replaces what :func:`resolve_gadget_checks` would derive from the
-    gadget body.  Used by action-bearing composes so the emitted
-    CHECK statements match the merge-derived check basis (the same
-    one the build pipeline grafts onto the flat-circuit propagation /
-    error derivation).
-    """
+    """Render *gadget* as a ``@CHECKS("manual", verify=0)`` GADGET block."""
     flat_body = flatten_body(list(gadget.body))
     jit_gadget = artifacts.jit_type
     jit_errors = list(jit_gadget.errors)
@@ -333,21 +309,11 @@ def _annotate_gadget(
         running = _advance_running_count(stmt, running, codes)
         running_counts.append(running)
 
-    # Use the plugin system to derive the final check basis,
-    # respecting the gadget's @CHECKS decorator.  When the caller
-    # supplies an override (used by the composite ACTION path to
-    # keep the merge-derived basis), use that instead.
-    if check_override is not None:
-        finished = check_override[0]
-        unfinished = check_override[1]
-    else:
-        check_result = resolve_gadget_checks(gadget, codes)
-        finished = check_result.finished
-        unfinished = check_result.unfinished
+    finished, unfinished = _check_basis_from_jit_gadget_type(jit_gadget, gadget, codes)
 
-    # Emit ALL plugin-derived checks (finished + unfinished).
+    # Emit ALL compiled checks (finished + unfinished).
     # User-written CHECKs are dropped from the body and replaced by
-    # the full plugin output to ensure the annotated file reproduces
+    # the full compiled set to ensure the annotated file reproduces
     # the exact same check basis under @CHECKS("manual", verify=0).
     #
     # Finished checks are emitted right before the first OUTPUT (they

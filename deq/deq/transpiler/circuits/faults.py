@@ -15,6 +15,7 @@ from deqagram import (
     InputPort,
     OutputPort,
 )
+from deq.circuit.metadata import INVERTED_ROTATIONS_KEY
 from deq.transpiler.circuits.lowering import DecomposedBody, resolve_record_outcome
 from deq.transpiler.jit_transpiler import (
     PortColumnLayout,
@@ -74,12 +75,14 @@ def build_port_paulis(
 class MechanismFlips:
     """Measurement, output-stabilizer, and frame-column propagation result.
 
-    Each field lists only the flipped positions.
+    Each field lists only the flipped positions. ``inverted_rotations`` are the
+    ``@CLIFFORD_PROXY`` rotations whose axis anticommutes with the frame reaching them.
     """
 
     flipped_real: set[int]
     flipped_output_stabilizers: Sequence[int]
     flipped_frame_columns: Sequence[int]
+    inverted_rotations: Sequence[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -256,7 +259,8 @@ def propagate_pauli_mechanisms(
         body.qubit_count,
         body.total_measurements
         + len(output_stabilizer_paulis)
-        + len(frame_column_paulis),
+        + len(frame_column_paulis)
+        + len(body.proxy_rotations),
         shot_count,
     )
     shots_by_start: dict[int, list[int]] = {}
@@ -281,8 +285,14 @@ def propagate_pauli_mechanisms(
             injected += 1
 
     real_measurement_outcomes: list[int] = []
+    rotation_outcomes: list[int] = []
     for boundary, instruction in enumerate(body.instructions):
         inject_at(boundary)
+        rotation_outcomes.extend(
+            propagator.measure(rotation.axis)
+            for rotation in body.proxy_rotations
+            if rotation.boundary == boundary
+        )
         _apply_instruction(
             propagator, instruction, real_measurement_outcomes, measurement_fault_columns,
         )
@@ -297,23 +307,24 @@ def propagate_pauli_mechanisms(
     ]
     roles_by_outcome: dict[int, list[tuple[int, int]]] = {}
     for role, outcomes in enumerate(
-        (real_measurement_outcomes, output_stabilizer_outcomes, frame_column_outcomes)
+        (real_measurement_outcomes, output_stabilizer_outcomes, frame_column_outcomes, rotation_outcomes)
     ):
         for index, outcome in enumerate(outcomes):
             roles_by_outcome.setdefault(outcome, []).append((role, index))
 
     mechanism_flips: list[MechanismFlips] = []
     for flipped_outcomes in propagator.outcome_deltas.sparse_columns():
-        flipped_by_role: tuple[list[int], list[int], list[int]] = ([], [], [])
+        flipped_by_role: tuple[list[int], list[int], list[int], list[int]] = ([], [], [], [])
         for outcome in flipped_outcomes:
             for role, index in roles_by_outcome.get(outcome, ()):
                 flipped_by_role[role].append(index)
-        flipped_real, flipped_output_stabilizers, flipped_frame_columns = flipped_by_role
+        flipped_real, flipped_output_stabilizers, flipped_frame_columns, inverted_rotations = flipped_by_role
         mechanism_flips.append(
             MechanismFlips(
                 flipped_real=set(flipped_real),
                 flipped_output_stabilizers=flipped_output_stabilizers,
                 flipped_frame_columns=flipped_frame_columns,
+                inverted_rotations=inverted_rotations,
             )
         )
     return mechanism_flips
@@ -366,7 +377,7 @@ def build_error_row_from_flips(
         )
     )
     if not (
-        finished_flipped or unfinished_flipped or residual or readout_flips
+        finished_flipped or unfinished_flipped or residual or readout_flips or flips.inverted_rotations
     ):
         return None
 
@@ -376,6 +387,7 @@ def build_error_row_from_flips(
             residual=sorted(residual),
             readout_flips=readout_flips,
             probability=probability,
+            metadata={INVERTED_ROTATIONS_KEY: list(flips.inverted_rotations)} if flips.inverted_rotations else None,
         ),
         finished_checks=finished_flipped,
         unfinished_checks=unfinished_flipped,

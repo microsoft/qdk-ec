@@ -134,6 +134,7 @@ from deq.transpiler.circuits.lowering import (
     apply_decomposed_instructions,
     build_decomposed_body as build_decomposed_body,
     flatten_body as flatten_body,
+    is_clifford_proxy,
     is_decode_only as is_decode_only,
     is_simulation_only as is_simulation_only,
     max_qubit_index as max_qubit_index,
@@ -833,7 +834,7 @@ def derive_checks_auto(
 ) -> tuple[list[Check], int]:
     """Derive the parity-check structure of a gadget via paulimer."""
     body = list(gadget.body)
-    decomposed = build_decomposed_body(flatten_body(body))
+    decomposed = build_decomposed_body(flatten_body(body), clifford_proxy=is_clifford_proxy(gadget))
     sim = OutcomeCompleteSimulation(decomposed.qubit_count)
 
     # The check structure of a gadget describes measurement correlations

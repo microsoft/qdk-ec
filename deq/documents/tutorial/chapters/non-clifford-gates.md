@@ -208,6 +208,90 @@ It does not choose Z errors independently on the two qubits. In DEQ syntax,
 `*` joins factors of one product; for example, `TPP Z0*Z1` is a joint rotation,
 whereas `TPP Z0 Z1` specifies two separate rotations.
 
+### Can DEQ Keep Checks That Need the Exact Angle?
+
+Magic-state cultivation measures checks such as $TXT^\dagger$ that hold only for
+the exact rotation angle. Mark such a gadget with `@CLIFFORD_PROXY` to keep these
+checks. The decorator applies to all of its non-Clifford gates:
+
+[T gates around an error](../examples/non-clifford/sandwich.deq)
+<!-- deq-highlight-begin: ../examples/non-clifford/sandwich.deq -->
+```deq
+@CLIFFORD_PROXY
+GADGET Sandwich {
+    RX 0
+    T 0
+    X_ERROR(0.1) 0
+    T_DAG 0
+    MX 0
+}
+```
+<!-- deq-highlight-end: ../examples/non-clifford/sandwich.deq -->
+
+DEQ then derives checks and error rows from a *Clifford proxy*, the circuit with
+each `T` replaced by `S`, and gives every check its noiseless parity under the
+native gates. Here it retains `CHECK M0`. Physical export keeps the `T` gates.
+`CHECK` statements that you write yourself also state the parity under the native
+gates: after `RX 0` and four `T 0`, which make a `Z`, it is `CHECK M0 FLIP`.
+
+A gadget without non-Clifford gates compiles to the same library with the decorator
+as without it. In an unmarked gadget, non-Clifford gates are dephased, as described
+above. The decorator can be combined with others, such as `@CHECKS` or `@PRIVATE`, in
+any order.
+
+The proxy alone mispredicts noise. Above, an X error always flips `M0` in the
+proxy, but with real T gates it turns into a coherent rotation, and `M0` flips
+only half of the time. `deq sample --simulator jit` therefore does not sample the
+proxy: an error row lists the rotations it inverts in its `inverted_rotations`
+metadata, and the sampler draws the native outcome of each combination that
+occurs. The samples follow the exact native distribution, without simulating
+non-Clifford gates. An error that only inverts rotations flips nothing by itself,
+so `deq annotate` writes it as an `ERROR(p)` without targets; for any other error,
+this is a mistake that DEQ reports. Decoders see the proxy's error rows and ignore
+the metadata, and so does `deq-runtime` up to 0.9.2: sample such a library with a
+newer version.
+
+A factory gadget is retried until every check passes. Compile the gadget with
+`deq transpile sandwich.deq`, and sample the program live with
+`deq_runtime.JitSamplerSession`.
+Each gadget is applied when its predecessors' measurements are known, so the program
+can retry a factory and choose later gadgets as it runs:
+
+```python
+import deq_runtime
+
+session = deq_runtime.JitSamplerSession("sandwich.deq.jit", seed=1)
+sandwich = session.apply("Sandwich", max_attempts=100)
+assert sandwich.measurements == b"\x00"  # M0, the only check, passed.
+```
+
+This analysis is exact, so DEQ rejects gadgets that it does not cover:
+
+- Every non-Clifford gate must be a rotation by $\pm\pi/4$ about any Pauli axis: `T`,
+  `T_DAG`, `TPP`, `TPP_DAG`, and `R_X`, `R_Y`, `R_Z`, `R_XX`, `R_YY`, `R_ZZ`, or
+  `R_PAULI` with angle `0.25` or `-0.25`. A fault inverts such a rotation, which
+  amounts to an extra rotation by $\pi/2$. For other angles, this extra rotation
+  is not Clifford. Write `CCZ` as seven `TPP` and `TPP_DAG` rotations.
+- After moving all rotations to the end of the gadget, their axes must commute.
+- Checks, and readouts that depend on the rotations, must be deterministic
+  without noise.
+- The rotations must not bias any other measurement or parity of measurements.
+  After `RX 0`, `T 0`, `MX 0`, for example, the outcome is 0 with probability
+  $\cos^2(\pi/8)\approx 0.85$. After `RX 0`, `T 0`, `T 0`, `MY 0`, it is even certain,
+  but random in the proxy, which has no check for it; write `S 0` for both
+  rotations. DEQ rejects a parity outside the checks if its product with the axes
+  of some rotations is a stabilizer of the proxy state. Without such a product, it
+  is uniform for all Pauli errors. Some harmless gadgets are rejected, too, such as
+  `RX 0`, `M 0`, `T 0`, `MX 0`, where `M 0` measures the axis of the rotation. Correct
+  the random outcome before the rotation, here with `CX rec[-1] 0`.
+- The gadget has no `INPUT` port and no qubit loss. It may have one `OUTPUT` port
+  with one logical qubit, which must hold $T|+\rangle$ up to a logical Pauli.
+  Later Clifford gadgets then receive the state with its random Pauli frame.
+- The gadget has no ACTION, and no `COMPOSE` contains it.
+
+The method follows the
+[extended detector error model](https://arxiv.org/abs/2612.09313).
+
 ## Running the Physical Experiment
 
 With DEQ and its QDK dependency installed, run these commands from the

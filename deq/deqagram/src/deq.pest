@@ -135,7 +135,8 @@ readout_auto = @{ "AUTO" ~ BOUNDARY }
 readout_zero = { "_" }
 readout_end = _{ !(readout_target_item | flip_flag | readout_auto | readout_zero) }
 check_statement = { ("CHECK" | "DETECTOR") ~ target+ ~ flip_flag? }
-error_statement = { "ERROR" ~ "(" ~ NUMBER ~ ")" ~ error_target+ }
+// An error may flip only @CLIFFORD_PROXY rotations, which its metadata lists.
+error_statement = { "ERROR" ~ "(" ~ NUMBER ~ ")" ~ error_target* }
 conditional_statement = {
     "CONDITIONAL" ~ readout_target ~ logical_pauli_target+
   | "CONDITIONAL" ~ meas_record_like ~ logical_pauli_target+

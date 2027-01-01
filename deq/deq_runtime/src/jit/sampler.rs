@@ -7,7 +7,9 @@
 //!    `metadata["co"]` are mutually exclusive alternatives of one fault, each
 //!    with its own probability; other rows are independent. Each such *event*
 //!    belongs to a probability class, sampled by geometric skips, so a gadget
-//!    costs O(classes) unless an error actually happens;
+//!    costs O(classes) unless an error actually happens. Errors that invert
+//!    `@CLIFFORD_PROXY` rotations add a random outcome drawn from the exact law of
+//!    the native rotations (`clifford_proxy`);
 //! 2. chooses each logical readout: the value fixed by `metadata["assertions"]`
 //!    (written by the transpiler from `ASSERT_EQ`) when the gadget completes an
 //!    assertion, or a uniformly random bit otherwise;
@@ -55,6 +57,7 @@ use std::io::{BufWriter, Read, Write};
 use std::ops::Range;
 use std::path::Path;
 
+mod clifford_proxy;
 mod draws;
 mod linear;
 mod loss;
@@ -1517,6 +1520,7 @@ struct TypePlan {
     error_probabilities: Vec<f64>,
     /// The place in `errors` of every error of the gadget type.
     numbers: Vec<u32>,
+    clifford_proxy: Option<clifford_proxy::CliffordProxy>,
     /// The errors of each event, in the order of the gadget type.
     events: Vec<Range<u32>>,
     classes: Vec<Class>,
@@ -1690,6 +1694,7 @@ impl TypePlan {
                 && below(&effect.readouts, num_readouts)
                 && below(&effect.residual, num_output_observables)
         };
+        let mut clifford_proxy = clifford_proxy::CliffordProxy::parse(gadget_type, is_in_range).map_err(&context)?;
         let mut errors = vec![];
         let mut error_probabilities = vec![];
         let num_losses = base.loss_model.as_ref().map_or(0, |model| model.losses.len());
@@ -1774,6 +1779,9 @@ impl TypePlan {
             .map(|&error| std::mem::take(&mut errors[error as usize]))
             .collect();
         let error_probabilities: Vec<f64> = order.iter().map(|&error| error_probabilities[error as usize]).collect();
+        if let Some(clifford_proxy) = &mut clifford_proxy {
+            clifford_proxy.reorder_errors(&order);
+        }
         if let Some(loss_plan) = loss.as_mut() {
             loss_plan.classes = classify(loss_events.iter().map(|event| event.total), loss_classes);
             loss_plan.events = loss_events;
@@ -1806,6 +1814,7 @@ impl TypePlan {
             errors,
             error_probabilities,
             numbers,
+            clifford_proxy,
             events: ranges,
             classes,
             shapes,
@@ -2295,7 +2304,7 @@ impl TypePlan {
         }
 
         let mut sampled = Sampled::default();
-        loop {
+        let rotation_effects = loop {
             sampled.attempts += 1;
             self.sample_errors(call.probability_modifier, &mut draws, fired)?;
             if let Some(loss_plan) = &self.loss {
@@ -2304,11 +2313,15 @@ impl TypePlan {
                 sampled.loss_measurements = lost.sum();
             }
             sampled.errors += fired.len() as u64;
+            let rotation_effects = self
+                .clifford_proxy
+                .as_ref()
+                .map_or_else(Vec::new, |clifford_proxy| clifford_proxy.sample(fired, || draws.word()));
             let Some(max_attempts) = call.max_attempts else {
-                break;
+                break rotation_effects;
             };
-            if !self.flips_a_check(fired) {
-                break;
+            if !self.flips_a_check(fired, &rotation_effects) {
+                break rotation_effects;
             }
             if sampled.attempts >= max_attempts {
                 return invalid(format!("a check failed in each of {} attempts", sampled.attempts));
@@ -2318,8 +2331,11 @@ impl TypePlan {
             {
                 return invalid(format!("interrupted after {} attempts", sampled.attempts));
             }
-        }
+        };
         self.words.apply_errors(fired, footprints, state);
+        for effect in rotation_effects {
+            self.words.apply_effect(effect, state);
+        }
 
         if let Some(modifier) = call.modifier {
             let change = modifier.readout_propagation_mod.as_ref();
@@ -2402,9 +2418,10 @@ impl TypePlan {
         &scratch.state[self.words.layout.readouts.clone()]
     }
 
-    /// Whether `errors` together flip a finished check.
-    fn flips_a_check(&self, errors: &[u32]) -> bool {
-        let checks = errors.iter().flat_map(|&error| &self.errors[error as usize].finished);
+    /// Whether `errors` and `effects` together flip a finished check.
+    fn flips_a_check(&self, errors: &[u32], effects: &[&ErrorEffect]) -> bool {
+        let errors = errors.iter().map(|&error| &self.errors[error as usize]);
+        let checks = errors.chain(effects.iter().copied()).flat_map(|effect| &effect.finished);
         !linear::cancel_pairs(checks.copied().collect()).is_empty()
     }
 }

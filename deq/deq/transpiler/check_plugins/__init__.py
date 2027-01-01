@@ -26,6 +26,7 @@ from deqagram import (
     KeywordArg,
 )
 from deq.circuit.metadata import METADATA_DECORATORS
+from deq.transpiler.clifford_proxy import CliffordProxyAnalysis
 
 # Re-export layout/frame helpers from jit_transpiler for backward compat.
 from deq.transpiler.jit_transpiler import (
@@ -156,7 +157,7 @@ def _load_builtin(name: str) -> None:
 # ---------------------------------------------------------------------------
 
 # Known decorator names per definition type.
-_KNOWN_GADGET_DECORATORS = frozenset({"GTYPE", "CHECKS", "PRIVATE"}) | METADATA_DECORATORS
+_KNOWN_GADGET_DECORATORS = frozenset({"GTYPE", "CHECKS", "PRIVATE", "CLIFFORD_PROXY"}) | METADATA_DECORATORS
 _KNOWN_CODE_DECORATORS = frozenset({"PTYPE"}) | METADATA_DECORATORS
 _KNOWN_COMPOSE_DECORATORS = frozenset({"GTYPE", "PRIVATE"}) | METADATA_DECORATORS
 
@@ -233,13 +234,21 @@ def get_checks_plugin_name(
 def resolve_gadget_checks(
     gadget: GadgetDefinition,
     codes: dict[str, CodeDefinition],
+    clifford_proxy: CliffordProxyAnalysis | None = None,
 ) -> CheckPluginOutput:
-    """One-stop entry point: derive auto+manual checks, dispatch to plugin."""
+    """One-stop entry point: derive auto+manual checks, dispatch to plugin.
+
+    ``CHECK`` statements and the result have their parities in the native
+    circuit. Plugins see those of the ``@CLIFFORD_PROXY`` circuit, if
+    *clifford_proxy* is given.
+    """
 
     name, extra_args, extra_kwargs = get_checks_plugin_name(gadget)
     func = get_plugin(name)
 
     manual_checks, total = parse_checks_manual(gadget, codes)
+    if clifford_proxy is not None:
+        manual_checks = clifford_proxy.proxy_checks(manual_checks)
     layout = compute_layout(gadget, codes)
 
     inp = CheckPluginInput(
@@ -251,4 +260,10 @@ def resolve_gadget_checks(
         plugin_args=extra_args,
         plugin_kwargs=extra_kwargs,
     )
-    return func(inp)
+    output = func(inp)
+    if clifford_proxy is not None:
+        output = CheckPluginOutput(
+            finished=clifford_proxy.native_checks(output.finished),
+            unfinished=clifford_proxy.native_checks(output.unfinished),
+        )
+    return output

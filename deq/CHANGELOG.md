@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   worker builds its solver when a graph is loaded, so that no later request
   waits for one. Other requests are served meanwhile. `Decoder::solvers_built`
   counts the solvers.
+- `@CLIFFORD_PROXY` on a gadget with `T` or other ±π/4 rotations keeps the checks
+  that hold only for the exact angle, such as those of magic-state cultivation.
+  The JIT sampler draws the exact outcomes of these rotations; see the
+  non-Clifford tutorial chapter.
 - `deq sample --simulator jit`, `deq simulate ler --fast-dem` and
   `deq_runtime.sample_jit` sample qubit loss. `--loss-b8` (`loss_output`) writes
   which measurements were lost, and `deq simulate timing --loss-b8` decodes them
@@ -43,8 +47,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - The JIT sampler computes a gadget on packed words, 64 measurements at a time.
   The samples of a seed and a `.deq.jit` library are those of 0.9.2, except where
-  qubits are lost. A program that connects a port to an input of another port type
-  is rejected.
+  qubits are lost and for gadgets with `@CLIFFORD_PROXY`. The latter need a
+  `deq-runtime` newer than 0.9.2, which ignores the rotations without an error. A
+  program that connects a port to an input of another port type is rejected.
 - `deq simulate ler --fast-dem` samples the losses of a program. It used to ignore
   them.
 - Compiling large syndrome-extraction gadgets is much faster: each check is

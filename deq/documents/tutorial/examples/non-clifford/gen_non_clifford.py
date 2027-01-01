@@ -23,6 +23,7 @@ from snippet_utils import extract_block, write_snippet
 
 def main() -> None:
     annotate(str(HERE / "rotations.deq"))
+    annotate(str(HERE / "sandwich.deq"))
     annotate(str(HERE / "interactive_t.deq"), mako=["p=0.001"])
     for output, source, names in (
         ("snippet_baseline.deq", "rotations.deq", ("Baseline", "OneT")),

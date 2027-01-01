@@ -132,6 +132,31 @@ def is_private(decorators: Sequence[Decorator]) -> bool:
     return bool(private)
 
 
+def _validate_clifford_proxy(definition: Definition) -> None:
+    """Accept ``@CLIFFORD_PROXY`` only before a GADGET, and without arguments."""
+    for decorator in definition.decorators:
+        if decorator.name == "CLIFFORD_PROXY":
+            if not isinstance(definition, GadgetDefinition):
+                kind = type(definition).__name__.removesuffix("Definition").upper()
+                raise SyntaxError(f"@CLIFFORD_PROXY marks a GADGET, not {kind} {definition.name!r}")
+            if decorator.arguments:
+                raise SyntaxError("@CLIFFORD_PROXY takes no arguments")
+
+    def reject(body: Sequence[Any]) -> None:
+        for item in body:
+            if any(decorator.name == "CLIFFORD_PROXY" for decorator in getattr(item, "decorators", ())):
+                hint = f"; write it once before the gadget: @CLIFFORD_PROXY GADGET {definition.name} {{ ... }}"
+                raise SyntaxError(
+                    f"@CLIFFORD_PROXY marks a whole gadget, not a statement{_at(item)}"
+                    + (hint if isinstance(definition, GadgetDefinition) else "")
+                )
+            if isinstance(item, RepeatBlock):
+                reject(item.body)
+
+    if not isinstance(definition, CodeDefinition):
+        reject(definition.body)
+
+
 def validate_preselect(
     body: list[Any], gadget_name: str, *, check_input_isolation: bool = True
 ) -> None:
@@ -347,6 +372,7 @@ def validate_definitions(definitions: Sequence[Definition]) -> None:
         metadata_from(definition.decorators)
         if any(item.name in ("START", "DELAY") for item in getattr(definition, "decorators", ())):
             raise SyntaxError("START and DELAY belong on PROGRAM calls, not definitions")
+        _validate_clifford_proxy(definition)
         if isinstance(definition, CodeDefinition):
             records: list[LogicalOperator | PauliProduct] = [*definition.logicals, *definition.stabilizers]
             for record in records:

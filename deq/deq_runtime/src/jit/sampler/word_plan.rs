@@ -312,6 +312,13 @@ impl WordPlan {
         self.footprints.apply(errors, found, state);
     }
 
+    /// Toggle the bits that `effect` flips.
+    pub(super) fn apply_effect(&self, effect: &ErrorEffect, state: &mut [u64]) {
+        for bit in self.toggled_by(effect) {
+            linear::toggle(state, bit as usize);
+        }
+    }
+
     /// Choose the readouts: `assumed` ones, which are in order, and others at random with the coins that `flip` returns.
     ///
     /// The errors, the inputs and the changes that [`Self::toggle_readout`] makes have to be in `state` already.

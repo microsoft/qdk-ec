@@ -9,7 +9,7 @@ use deq_runtime::jit::sampler::{EXCLUSIVE_LINK_KEY, JitSampleOptions, sample_jit
 use deq_runtime::jit::{JitGadgetType, JitInstruction, JitLibrary, JitPortType, jit_port_type};
 use deq_runtime::util::BitMatrix;
 use prost::Message;
-use prost_types::{Struct, Value, value::Kind};
+use prost_types::{ListValue, Struct, Value, value::Kind};
 use std::hint::black_box;
 
 const PROBABILITY: f64 = 0.001;
@@ -371,7 +371,73 @@ fn bench_live(criterion: &mut Criterion) {
             }
         });
     });
+    let mut session = JitSamplerSession::new(&rotations_library(), 1).unwrap();
+    group.bench_function("inverted_rotations", |bencher| {
+        bencher.iter(|| {
+            session.restart(1);
+            for _ in 0..black_box(GADGETS) {
+                black_box(session.apply("Rotate", &[], None).unwrap().words[0]);
+            }
+        });
+    });
     group.finish();
+}
+
+/// A gadget in which two errors per run invert several `@CLIFFORD_PROXY` rotations, whose axes share checks.
+fn rotations_library() -> JitLibrary {
+    const ROTATIONS: usize = 40;
+    const ERRORS: usize = 2000;
+    let number = |number: usize| Value {
+        kind: Some(Kind::NumberValue(number as f64)),
+    };
+    let list = |values: Vec<Value>| Value {
+        kind: Some(Kind::ListValue(ListValue { values })),
+    };
+    let object = |fields: Vec<(&str, Value)>| Struct {
+        fields: fields.into_iter().map(|(key, value)| (key.into(), value)).collect(),
+    };
+    let rotation = |index: usize| {
+        let parity = Value {
+            kind: Some(Kind::BoolValue(index.is_multiple_of(3))),
+        };
+        let fields = object(vec![
+            ("finished", list(vec![number(index), number(index + 1)])),
+            ("unfinished", list(vec![])),
+            ("readouts", list(vec![])),
+            ("residual", list(vec![])),
+            ("branches", list(vec![number(index / 2), number(ROTATIONS / 2 + index)])),
+            ("parity", parity),
+        ]);
+        Value {
+            kind: Some(Kind::StructValue(fields)),
+        }
+    };
+    let errors = (0..ERRORS).map(|index| {
+        let mut error = new_error(2.0 / ERRORS as f64);
+        let first = index % (ROTATIONS - 8);
+        error.finished_checks = vec![first as u64];
+        let inverted = (first..first + 8).step_by(1 + index % 2).map(number).collect();
+        error.base.as_mut().unwrap().metadata = Some(object(vec![("inverted_rotations", list(inverted))]));
+        error
+    });
+    JitLibrary {
+        gadget_types: vec![JitGadgetType {
+            base: Some(bin::GadgetType {
+                gtype: 1,
+                name: "Rotate".into(),
+                measurements: vec![Measurement::default(); ROTATIONS + 1],
+                metadata: Some(object(vec![(
+                    "proxy_rotations",
+                    list((0..ROTATIONS).map(rotation).collect()),
+                )])),
+                ..Default::default()
+            }),
+            finished_checks: (0..=ROTATIONS).map(|index| check([local(index)])).collect(),
+            errors: errors.collect(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
 }
 
 fn bench_program(criterion: &mut Criterion) {

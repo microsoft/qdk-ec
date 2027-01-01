@@ -33,14 +33,14 @@ from deq.transpiler.circuits.gates import (
 _GATE_DATA = gate_data()
 assert isinstance(_GATE_DATA, dict)
 
-NON_CLIFFORD_AXES: dict[str, str] = {
+NON_CLIFFORD_AXES: dict[str, Literal["X", "Y", "Z"]] = {
     "R_X": "X",
     "R_Y": "Y",
     "R_Z": "Z",
     "T": "Z",
     "T_DAG": "Z",
 }
-NON_CLIFFORD_PAIR_AXES: dict[str, str] = {
+NON_CLIFFORD_PAIR_AXES: dict[str, Literal["X", "Y", "Z"]] = {
     "R_XX": "X", "R_YY": "Y", "R_ZZ": "Z",
 }
 NON_CLIFFORD_PRODUCT_GATES = frozenset({"TPP", "TPP_DAG", "R_PAULI"})

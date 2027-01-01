@@ -253,7 +253,8 @@ def sample_jit(
 
     The program is read and the samples are written incrementally, so memory
     does not grow with the program. ``jit_path`` may be gzip-compressed. Errors are drawn from the gadgets' JIT
-    error rows (rows linked by ``metadata["co"]`` are mutually exclusive), and
+    error rows (rows linked by ``metadata["co"]`` are mutually exclusive), errors that
+    invert ``@CLIFFORD_PROXY`` rotations add outcomes from the exact native law, and
     measurement values are solved from the sampled check flips. When gadgets
     carry a ``loss_model``, physical qubit losses are propagated across ports
     and their Pauli-envelope error generators are sampled uniformly over GF(2).
@@ -322,9 +323,9 @@ class JitSamplerSession:
     :func:`sample_jit` streams a program that is already written. A session needs no program: each
     :meth:`apply` samples one gadget of ``jit_path`` immediately, so control flow such as feed-forward
     corrections and repeat-until-success loops can depend on its measurements. The gadget types are
-    compiled once and shared by all shots. Errors are those of :func:`sample_jit`; logical readouts are
-    uniformly random, as without ``ASSERT_EQ``, unless the gadget's checks determine them or
-    :meth:`apply` is given values for them.
+    compiled once and shared by all shots. Errors and native outcomes of ``@CLIFFORD_PROXY`` rotations
+    are those of :func:`sample_jit`; logical readouts are uniformly random, as without ``ASSERT_EQ``,
+    unless the gadget's checks determine them or :meth:`apply` is given values for them.
 
     Gadgets have no modifiers here. A Pauli correction that depends on the readouts of other gadgets
     (``remote_conditional_correction`` in a written program) is up to the caller. One thread at a
