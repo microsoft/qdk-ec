@@ -22,6 +22,7 @@ from deq.cli.simulate import (
     _configure_loss_imputation,
     _merge_simulator_traces,
     _parse_server_output,
+    _print_ler_report,
     _run_batch,
     simulate__ler,
 )
@@ -222,6 +223,19 @@ def test_failed_shots_are_reported_separately_from_logical_errors() -> None:
     assert result.retained_shots == 2
     assert result.error_rate == 0.5
     assert _LerResult(shots=10, failed_shots=10).error_rate == 0
+
+
+def test_shots_on_which_the_decoder_gave_up_are_reported(capsys) -> None:
+    parsed = _parse_server_output(
+        "Shots: 10/10\nFailed shots: 0\n  Uncorrected shots: 4 (the decoder gave up on a part of them)\n"
+    )
+    result = _LerResult()
+    _print_ler_report(result)
+    assert "Uncorrected" not in capsys.readouterr().out
+    for _ in range(2):
+        result.add_batch(parsed)
+    _print_ler_report(result)
+    assert "  Uncorrected:    8 (" in capsys.readouterr().out
 
 
 def test_ler_batches_accumulate_and_missing_counts_add_nothing() -> None:

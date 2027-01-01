@@ -355,13 +355,10 @@ impl Owner<'_> {
             let started = std::time::Instant::now();
             let answer = decoder.decode_loaded(decode.problem()).await;
             let solve = started.elapsed();
-            let result = match answer {
-                Ok(answer) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    tasks::finish_window(slots.as_ref(), decode, &answer)
-                }))
-                .unwrap_or_else(|_| Err(Status::internal("block window completion panicked"))),
-                Err(status) => Err(status),
-            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tasks::finish_window(slots.as_ref(), decode, answer)
+            }))
+            .unwrap_or_else(|_| Err(Status::internal("block window completion panicked")));
             (task, result, solve)
         }));
         self.decode_wake.woken.store(true, Ordering::Release);

@@ -131,13 +131,23 @@ async fn local_controller() -> (
     std::sync::Arc<crate::server::LocalServer>,
     crate::controller::ControllerClient,
 ) {
+    local_controller_with("black-box-relay-bp", r#"{"parallel": 1}"#).await
+}
+
+async fn local_controller_with(
+    decoder: &str,
+    decoder_config: &str,
+) -> (
+    std::sync::Arc<crate::server::LocalServer>,
+    crate::controller::ControllerClient,
+) {
     use clap::Parser;
     let server = crate::server::ServerConfigs::try_parse_from([
         "server",
         "--decoder",
-        "black-box-relay-bp",
+        decoder,
         "--decoder-config",
-        r#"{"parallel": 1}"#,
+        decoder_config,
         "--coordinator",
         "window",
         "--coordinator-config",
@@ -259,6 +269,22 @@ async fn decreasing_completions_and_short_samples_fail_the_shot() {
     }
 }
 
+/// Early answers that are no corrections must not pass for a fast decoder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gadgets_that_miss_the_deadline_of_the_decoder_are_counted() {
+    let directory = tempfile::tempdir().unwrap();
+    let samples = write_samples(directory.path(), 2);
+    let library = write_library(directory.path(), "memories.deq.jit", &memories(None, false));
+    for (deadline_us, expected) in [("null", 0), ("1", 2)] {
+        let decoder =
+            format!(r#"{{"decoder": "mock", "decoder_config": {{"decode_delay_ms": 20}}, "deadline_us": {deadline_us}}}"#);
+        let (server, controller) = local_controller_with("deadline", &decoder).await;
+        let tally = replay(&config(library.clone(), &samples, false), controller).await.unwrap();
+        assert_eq!((tally.shots, tally.failed, tally.uncorrected), (2, 0, expected));
+        server.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_decodes_every_shot_and_then_shuts_down() {
     let directory = tempfile::tempdir().unwrap();
@@ -350,6 +376,7 @@ fn the_summary_reports_the_shots_against_their_limits() {
         failed: 2,
         decoding: Duration::from_secs(2),
         latency: Duration::from_secs(1),
+        uncorrected: 0,
     };
     assert_eq!(
         tally.summary(),
@@ -363,6 +390,15 @@ fn the_summary_reports_the_shots_against_their_limits() {
         ..tally
     };
     assert!(limited.summary().contains("Shots: 4/5\n  Logical errors: 1/1\n"));
+    let uncorrected = Tally {
+        uncorrected: 3,
+        ..limited
+    };
+    assert!(
+        uncorrected
+            .summary()
+            .contains("Failed shots: 2\n  Uncorrected shots: 3 (the decoder gave up on a part of them)\n  Error")
+    );
 }
 
 #[test]
@@ -376,6 +412,7 @@ fn absorbed_batches_set_their_readouts_and_statistics() {
         gadgets,
         completion: Duration::from_millis(completion_ms),
         lateness: Duration::from_millis(lateness_ms),
+        uncorrected: gadgets - 1,
         readouts,
     };
     let values = crate::misc::bit_vector::from_sparse_indices(5, &[0, 2, 4]);
@@ -385,6 +422,7 @@ fn absorbed_batches_set_their_readouts_and_statistics() {
     assert_eq!(statistics.batches, 2);
     assert_eq!(statistics.readout_batches, 1);
     assert_eq!(statistics.outstanding, 0);
+    assert_eq!(statistics.uncorrected, 3);
     assert_eq!(statistics.total_lateness, Duration::from_millis(4));
     assert_eq!(statistics.max_lateness, Duration::from_millis(3));
     assert_eq!(statistics.max_readout_lateness, Duration::from_millis(1));

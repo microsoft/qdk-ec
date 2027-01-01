@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `deadline` decoder: a deadline for any other decoder. It wraps the decoder
+  that its configuration names, as in `{"decoder": "pymatching",
+  "decoder_config": {"pools": "auto"}, "deadline_us": 500}`, and returns the
+  empty correction if the wrapped decoder takes longer than `deadline_us`,
+  counted from the call and including the wait for a free solver. The search
+  goes on in the background on its own worker. `forced_gap` cannot be used with
+  this decoder.
+- `ParityFactor.gave_up`: a decoder may say that it stopped without a
+  correction. Every coordinator then goes on as if the window had no errors and
+  reports its gadgets in the new field `Readouts.uncorrected`. A later window
+  that cannot explain the checks left behind is uncorrected, too, and does not
+  fail the shot. `deq simulate ler` and `deq simulate timing` count the shots
+  with uncorrected gadgets. In Rust, literals of `ParityFactor` and `Readouts`
+  now need `..Default::default()`, or `ParityFactor::from(hyperedges)`, and
+  `MockDecoderState::custom_responses` holds results.
 - `prebuild` for decoder `pools`, for each or next to `"pools": "auto"`: every
   worker builds its solver when a graph is loaded, so that no later request
   waits for one. Other requests are served meanwhile. `Decoder::solvers_built`

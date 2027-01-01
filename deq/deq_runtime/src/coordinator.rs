@@ -77,7 +77,7 @@ pub use reweight_handler::{DecodeProjection, DecoderReweighting, LoadedDecoder};
 pub mod loss_handler;
 pub use loss_handler::{EnvelopeReweightPolicy, LossHandler, LossStrategy, ReweightScale};
 
-mod forced_gap_handler;
+pub(crate) mod forced_gap_handler;
 
 mod custom_coordinator;
 #[cfg(feature = "cli")]
@@ -472,6 +472,7 @@ impl Readouts {
             result.syndrome_count += gadget.syndrome_count;
             result.correction_count += gadget.correction_count;
             result.correction_weight += gadget.correction_weight;
+            result.uncorrected |= gadget.uncorrected;
             result.latest_input_gid = result.latest_input_gid.max(gadget.latest_input_gid);
         }
 

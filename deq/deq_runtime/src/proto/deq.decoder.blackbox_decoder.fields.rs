@@ -35,6 +35,7 @@ impl EdgeReweight {
 #[allow(dead_code)]
 impl ParityFactor {
     pub const SUBGRAPH_FIELD: u32 = 1;
+    pub const GAVE_UP_FIELD: u32 = 2;
 }
 #[allow(dead_code)]
 impl DecodingHypergraph {

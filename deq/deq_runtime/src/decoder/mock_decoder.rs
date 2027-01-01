@@ -76,7 +76,7 @@ pub struct MockDecoderState {
     pub decode_error: Option<Status>,
     /// Custom response provider: if set, returns this subgraph for decode/decode_loaded
     /// Key is the syndrome data, value is the subgraph to return
-    pub custom_responses: HashMap<Vec<u8>, Vec<u64>>,
+    pub custom_responses: HashMap<Vec<u8>, Result<ParityFactor, Status>>,
 }
 
 /// Captured decode problem
@@ -148,8 +148,13 @@ impl MockDecoder {
 
     /// Set a custom response for a specific syndrome
     pub async fn set_response(&self, syndrome_data: Vec<u8>, subgraph: Vec<u64>) {
+        self.set_result(syndrome_data, Ok(subgraph.into())).await;
+    }
+
+    /// Answer this syndrome with a correction that may say that the decoder gave up, or with an error.
+    pub async fn set_result(&self, syndrome_data: Vec<u8>, result: Result<ParityFactor, Status>) {
         let mut state = self.state.write().await;
-        state.custom_responses.insert(syndrome_data, subgraph);
+        state.custom_responses.insert(syndrome_data, result);
     }
 
     /// Set the decode delay for simulating decoder latency.
@@ -168,8 +173,9 @@ impl MockDecoder {
     }
 
     /// Get the subgraph response for a syndrome, or empty if not set
-    fn get_response(state: &MockDecoderState, syndrome: &BitVector) -> Vec<u64> {
-        state.custom_responses.get(&syndrome.data).cloned().unwrap_or_default()
+    fn get_response(state: &MockDecoderState, syndrome: &BitVector) -> Result<ParityFactor, Status> {
+        let response = state.custom_responses.get(&syndrome.data).cloned();
+        response.unwrap_or_else(|| Ok(ParityFactor::default()))
     }
 
     /// Apply decode delay if configured.
@@ -228,14 +234,14 @@ impl black_box_decoder_server::BlackBoxDecoder for MockDecoder {
             decoder_seed: problem.decoder_seed,
         });
 
-        let subgraph = Self::get_response(&state, &syndrome);
+        let response = Self::get_response(&state, &syndrome);
         let error = state.decode_error.clone();
         drop(state);
         self.apply_delay().await;
         if let Some(error) = error {
             return Err(error);
         }
-        Ok(Response::new(blackbox_decoder::ParityFactor::from(subgraph)))
+        response.map(Response::new)
     }
 
     async fn load_hypergraph(
@@ -282,14 +288,14 @@ impl black_box_decoder_server::BlackBoxDecoder for MockDecoder {
             decoder_seed: problem.decoder_seed,
         });
 
-        let subgraph = Self::get_response(&state, &syndrome);
+        let response = Self::get_response(&state, &syndrome);
         let error = state.decode_error.clone();
         drop(state);
         self.apply_delay().await;
         if let Some(error) = error {
             return Err(error);
         }
-        Ok(Response::new(blackbox_decoder::ParityFactor::from(subgraph)))
+        response.map(Response::new)
     }
 
     async fn reset(&self, request: Request<blackbox_decoder::ResetRequest>) -> Result<Response<()>, Status> {

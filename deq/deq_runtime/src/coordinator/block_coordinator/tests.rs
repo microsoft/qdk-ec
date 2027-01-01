@@ -1,5 +1,8 @@
 use super::*;
-use crate::decoder::DecoderType;
+use crate::decoder::backend::{DecodeError, DecodeRequest};
+use crate::decoder::blackbox_decoder::{DecodingHypergraph, ParityFactor};
+use crate::decoder::mock_decoder::MockDecoder;
+use crate::decoder::{Decoder, DecoderInstance, DecoderType, DynDecoder};
 use crate::misc::bit_matrix::{append_bit, zeros};
 use crate::misc::bit_vector::{from_sparse_indices, get_bit};
 use crate::util::BitVector;
@@ -194,7 +197,7 @@ pub(crate) fn gadget_outcomes(library: &bin::Library, outcomes: &BitVector) -> V
 }
 
 /// Execute `library`'s whole program in a new shot.
-async fn execute_all(coordinator: &BlockCoordinator, library: &bin::Library) -> Result<(), Status> {
+async fn execute_all(coordinator: &impl Coordinator, library: &bin::Library) -> Result<(), Status> {
     coordinator.reset(Request::new(coordinator::ResetRequest::default())).await?;
     coordinator
         .execute_batch(Request::new(coordinator::InstructionBatch {
@@ -218,7 +221,7 @@ async fn collect(stream: coordinator::ReadoutStream) -> Result<Vec<coordinator::
 /// Start a shot of `library`, execute its program, decode every gadget in one
 /// batch, and return their readouts in gadget order.
 pub(crate) async fn run_shot(
-    coordinator: &BlockCoordinator,
+    coordinator: &impl Coordinator<DecodeBatchStream = coordinator::ReadoutStream>,
     library: &bin::Library,
     outcomes: &BitVector,
 ) -> Result<Vec<coordinator::Readouts>, String> {
@@ -479,7 +482,7 @@ async fn reset_cancels_a_running_shot_and_isolates_its_queued_work() {
     let coordinator = Arc::new(coordinator());
     let input = library();
     coordinator.load_library(Request::new(types(&input))).await.unwrap();
-    execute_all(&coordinator, &input).await.unwrap();
+    execute_all(&*coordinator, &input).await.unwrap();
     let mut releases = Vec::new();
     for _ in 0..2 {
         let (started, ready) = tokio::sync::oneshot::channel();
@@ -508,7 +511,7 @@ async fn reset_cancels_a_running_shot_and_isolates_its_queued_work() {
     }
     reset.await.unwrap().unwrap();
     assert!(collect(old).await.is_err());
-    let result = run_shot(&coordinator, &input, &from_sparse_indices(3, &[])).await.unwrap();
+    let result = run_shot(&*coordinator, &input, &from_sparse_indices(3, &[])).await.unwrap();
     assert!(
         result
             .iter()
@@ -621,20 +624,20 @@ async fn a_blocked_decode_leaves_cpu_workers_free_for_other_windows() {
             })),
         },
     ]);
-    let mock = Arc::new(crate::decoder::mock_decoder::MockDecoder::new());
+    let mock = Arc::new(MockDecoder::new());
     mock.set_response(from_sparse_indices(1, &[0]).data, vec![0]).await;
     let coordinator = Arc::new(BlockCoordinator::new(
         serde_json::json!({
             "worker_threads": 1, "cpus": "inherit", "idle_spin_us": 0,
             "slots": 256,
         }),
-        crate::decoder::DynDecoder::Mock(Arc::clone(&mock)),
+        DynDecoder::Mock(Arc::clone(&mock)),
     ));
     coordinator.load_library(Request::new(types(&input))).await.unwrap();
     let blocker = mock.block_next_decode();
     let shot = tokio::spawn({
         let coordinator = Arc::clone(&coordinator);
-        async move { run_shot(&coordinator, &input, &from_sparse_indices(2, &[0, 1])).await }
+        async move { run_shot(&*coordinator, &input, &from_sparse_indices(2, &[0, 1])).await }
     });
     tokio::time::timeout(std::time::Duration::from_secs(5), blocker.wait_until_started())
         .await
@@ -655,8 +658,8 @@ async fn a_blocked_decode_leaves_cpu_workers_free_for_other_windows() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn decodes_carry_the_shot_decoder_seed() {
     let input = library();
-    let mock = Arc::new(crate::decoder::mock_decoder::MockDecoder::new());
-    let coordinator = BlockCoordinator::new(small_config(0), crate::decoder::DynDecoder::Mock(Arc::clone(&mock)));
+    let mock = Arc::new(MockDecoder::new());
+    let coordinator = BlockCoordinator::new(small_config(0), DynDecoder::Mock(Arc::clone(&mock)));
     coordinator.load_library(Request::new(types(&input))).await.unwrap();
     execute_all(&coordinator, &input).await.unwrap();
     let outcomes = gadget_outcomes(&input, &from_sparse_indices(3, &[1, 2]))
@@ -684,6 +687,382 @@ async fn decodes_carry_the_shot_decoder_seed() {
     assert!(!seeds.is_empty());
     assert!(seeds.iter().all(|&seed| seed == Some(7)), "{seeds:?}");
     coordinator.cancel_pending().await;
+}
+
+/// A chain in which an error flips the checks of its gadget and of the next one. The last gadget has no errors.
+fn open_chain(count: u64) -> bin::Library {
+    let mut input = forward_chain(count);
+    input.error_model_types[1].errors.clear();
+    input
+}
+
+/// The same program, whose last gadget has no output. The window coordinator waits for the gadgets at all outputs.
+fn closed(mut input: bin::Library) -> bin::Library {
+    let mut last = input.gadget_types[0].clone();
+    last.gtype = 3;
+    last.outputs.clear();
+    last.correction_propagation = Some(zeros(0, 2));
+    last.logical_correction = Some(zeros(0, 1));
+    last.physical_correction = Some(zeros(0, 1));
+    input.gadget_types.push(last);
+    let at = input.program.len() - 3;
+    if let Some(bin::instruction::Create::Gadget(gadget)) = &mut input.program[at].create {
+        gadget.gtype = 3;
+    }
+    input
+}
+
+/// Gives up if the first two checks fire, and otherwise solves the window with MWPM.
+struct GivesUp(crate::decoder::mwpm_decoder::MwpmDecoderInstance);
+
+impl DecoderInstance for GivesUp {
+    fn new(graph: &DecodingHypergraph, config: &serde_json::Value) -> Self {
+        Self(DecoderInstance::new(graph, config))
+    }
+
+    fn decode(&mut self, request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
+        if request.syndrome.data[0] >= 0xC0 {
+            return Ok(ParityFactor {
+                gave_up: true,
+                ..Default::default()
+            });
+        }
+        self.0.decode(request)
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+}
+
+/// Corrections and uncorrected gadgets of a shot with these violated checks.
+async fn what_is_corrected(
+    coordinator: &impl Coordinator<DecodeBatchStream = coordinator::ReadoutStream>,
+    input: &bin::Library,
+    violated: &[u64],
+) -> (Vec<u64>, Vec<bool>) {
+    let count = u64::try_from(input.program.len() / 3).unwrap();
+    let readouts = run_shot(coordinator, input, &from_sparse_indices(count, violated))
+        .await
+        .unwrap();
+    readouts
+        .iter()
+        .map(|readouts| (readouts.correction_count, readouts.uncorrected))
+        .unzip()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_on_which_the_decoder_gives_up_leaves_its_errors_to_later_windows() {
+    let input = forward_chain(4);
+    let decoder = Decoder::with_instance::<GivesUp>(serde_json::json!({"parallel": 2}));
+    let coordinator = BlockCoordinator::new(small_config(0), DynDecoder::Native(Arc::new(decoder)));
+    coordinator.load_library(Request::new(types(&input))).await.unwrap();
+    for _ in 0..2 {
+        // Later windows explain the second check by errors up to the end of the chain.
+        let (corrections, uncorrected) = what_is_corrected(&coordinator, &input, &[0, 1]).await;
+        assert_eq!(corrections, [0, 1, 1, 1]);
+        assert_eq!(uncorrected, [true, false, false, false]);
+        let (corrections, uncorrected) = what_is_corrected(&coordinator, &input, &[1, 2]).await;
+        assert_eq!(corrections, [0, 0, 1, 1]);
+        assert_eq!(uncorrected, [false, true, false, false]);
+        let (corrections, uncorrected) = what_is_corrected(&coordinator, &input, &[]).await;
+        assert_eq!((corrections, uncorrected), (vec![0; 4], vec![false; 4]));
+    }
+}
+
+/// The last gadget's check has no error of its own, and the window before it none that flips one check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checks_that_nothing_explains_after_the_decoder_gave_up_do_not_fail_the_shot() {
+    let decoder = || Decoder::with_instance::<GivesUp>(serde_json::json!({"parallel": 2}));
+    for (count, violated, expected) in [
+        // The second gadget has no window, since it has no errors.
+        (2, vec![0, 1], vec![true, false]),
+        // The second window has an error for both of its checks or none. Nothing is left for the last one.
+        (3, vec![0, 1], vec![true, true, false]),
+        // The second window explains its check by errors beyond it, which hands the problem on to the third one.
+        (4, vec![0, 1], vec![true, false, true, false]),
+    ] {
+        let input = open_chain(count);
+        let coordinator = BlockCoordinator::new(small_config(0), DynDecoder::Native(Arc::new(decoder())));
+        coordinator.load_library(Request::new(types(&input))).await.unwrap();
+        for _ in 0..2 {
+            let (corrections, uncorrected) = what_is_corrected(&coordinator, &input, &violated).await;
+            assert_eq!(uncorrected, expected, "{count} gadgets");
+            assert_eq!(
+                corrections,
+                if count == 4 {
+                    vec![0, 1, 0, 0]
+                } else {
+                    vec![0; expected.len()]
+                }
+            );
+        }
+    }
+}
+
+/// The same with the window coordinator, for each way in which it calls the decoder. Its windows reach one gadget further,
+/// and the last one commits two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_window_coordinator_goes_on_after_the_decoder_gave_up() {
+    use crate::coordinator::WindowCoordinator;
+    for (persistent, loss_strategy, assert) in [
+        (false, "reweight", true),
+        (true, "reweight", false),
+        (false, "handoff", false),
+        (true, "handoff", true),
+    ] {
+        let config = serde_json::json!({
+            "buffer_radius": 1,
+            "lookahead_radius": 0,
+            "persistent_decoder": persistent,
+            "loss_strategy": loss_strategy,
+            "assert_parity_factor": assert,
+        });
+        for (input, violated, corrections, uncorrected) in [
+            (
+                forward_chain(4),
+                vec![0, 1],
+                vec![0, 1, 1, 1],
+                vec![true, false, false, false],
+            ),
+            (open_chain(3), vec![0, 1], vec![0; 3], vec![true; 3]),
+            (open_chain(4), vec![0, 1], vec![0; 4], vec![true, true, false, false]),
+            // The second window hands the problem on to the third one.
+            (
+                open_chain(5),
+                vec![0, 1],
+                vec![0, 1, 0, 0, 0],
+                vec![true, false, true, false, false],
+            ),
+        ] {
+            let input = closed(input);
+            let decoder = Decoder::with_instance::<GivesUp>(serde_json::json!({"parallel": 2}));
+            let coordinator = WindowCoordinator::new(config.clone(), DynDecoder::Native(Arc::new(decoder))).into_shared();
+            coordinator.load_library(Request::new(types(&input))).await.unwrap();
+            for _ in 0..2 {
+                let found = what_is_corrected(&*coordinator, &input, &violated).await;
+                assert_eq!(found, (corrections.clone(), uncorrected.clone()), "{config} {violated:?}");
+                // The next shot knows nothing about it.
+                let count = corrections.len();
+                assert_eq!(
+                    what_is_corrected(&*coordinator, &input, &[]).await,
+                    (vec![0; count], vec![false; count])
+                );
+                // If the decoder gives up on no window, a check without an explanation is an error.
+                let readouts = run_shot(&*coordinator, &input, &from_sparse_indices(count as u64, &[0])).await;
+                let is_open = input.error_model_types[1].errors.is_empty();
+                assert_eq!(readouts.is_err(), is_open, "{config}");
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_window_coordinator_accepts_other_answers_only_after_the_decoder_gave_up() {
+    use crate::coordinator::WindowCoordinator;
+    let input = closed(open_chain(3));
+    let run = async |first, second| {
+        let mock = Arc::new(MockDecoder::new());
+        mock.set_result(vec![0xC0], first).await;
+        mock.set_result(vec![0x40], second).await;
+        let config = serde_json::json!({"buffer_radius": 1, "lookahead_radius": 0});
+        let coordinator = WindowCoordinator::new(config, DynDecoder::Mock(mock)).into_shared();
+        coordinator.load_library(Request::new(types(&input))).await.unwrap();
+        let readouts = run_shot(&*coordinator, &input, &from_sparse_indices(3, &[0, 1])).await?;
+        Ok::<_, String>(readouts.iter().map(|readouts| readouts.uncorrected).collect::<Vec<_>>())
+    };
+    let gave_up = || {
+        Ok(ParityFactor {
+            gave_up: true,
+            ..Default::default()
+        })
+    };
+    // Edge 0 explains both checks of the second window, but only one of them fires.
+    for second in [
+        Ok(ParityFactor::default()),
+        Ok(vec![0].into()),
+        Err(Status::internal("no matching")),
+    ] {
+        assert_eq!(run(gave_up(), second).await.unwrap(), [true; 3]);
+    }
+    let error = run(gave_up(), Err(Status::unavailable("no decoder"))).await.unwrap_err();
+    assert!(error.contains("no decoder"), "{error}");
+    let error = run(Err(Status::internal("no matching")), gave_up()).await.unwrap_err();
+    assert!(error.contains("no matching"), "{error}");
+}
+
+/// Gives up on about a third of the nonzero syndromes, and otherwise solves the window with MWPM.
+struct OftenGivesUp(crate::decoder::mwpm_decoder::MwpmDecoderInstance);
+
+static GAVE_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl DecoderInstance for OftenGivesUp {
+    fn new(graph: &DecodingHypergraph, config: &serde_json::Value) -> Self {
+        Self(DecoderInstance::new(graph, config))
+    }
+
+    fn decode(&mut self, request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
+        let bytes = request.syndrome.data.iter().map(|&byte| u64::from(byte));
+        let hash = bytes.fold(request.syndrome.size, |hash, byte| hash * 31 + byte);
+        let gave_up = request.syndrome.data.iter().any(|&byte| byte != 0) && hash % 3 == 0;
+        if gave_up {
+            GAVE_UP.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(ParityFactor {
+                gave_up,
+                ..Default::default()
+            });
+        }
+        self.0.decode(request)
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+}
+
+/// All checks are those of errors that happened, so only a missing correction can leave one without an explanation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn random_shots_end_and_say_whether_the_decoder_gave_up() {
+    async fn run(
+        coordinator: &impl Coordinator<DecodeBatchStream = coordinator::ReadoutStream>,
+        is_open: bool,
+        rng: &mut impl rand::Rng,
+        name: &str,
+    ) -> usize {
+        const COUNT: u64 = 7;
+        let input = closed(if is_open { open_chain(COUNT) } else { forward_chain(COUNT) });
+        coordinator.load_library(Request::new(types(&input))).await.unwrap();
+        let mut given_up = 0;
+        for _ in 0..10 {
+            let mut violated = from_sparse_indices(COUNT, &[]);
+            for error in (0..COUNT - u64::from(is_open)).filter(|_| rng.next_u32() % 10 < 3) {
+                for check in error..(error + 2).min(COUNT) {
+                    crate::misc::bit_vector::flip_bit(&mut violated, check);
+                }
+            }
+            GAVE_UP.store(false, std::sync::atomic::Ordering::Relaxed);
+            let shot = run_shot(coordinator, &input, &violated);
+            let readouts = tokio::time::timeout(std::time::Duration::from_secs(60), shot).await;
+            let readouts = readouts.unwrap_or_else(|_| panic!("{name} does not end: {violated:?}"));
+            let readouts = readouts.unwrap_or_else(|error| panic!("{name}: {violated:?}: {error}"));
+            let gave_up = GAVE_UP.load(std::sync::atomic::Ordering::Relaxed);
+            let is_marked = readouts.iter().any(|readouts| readouts.uncorrected);
+            assert_eq!(is_marked, gave_up, "{name}: {violated:?}");
+            given_up += usize::from(gave_up);
+        }
+        given_up
+    }
+    let decoder = || {
+        let decoder = Decoder::with_instance::<OftenGivesUp>(serde_json::json!({"parallel": 2}));
+        DynDecoder::Native(Arc::new(decoder))
+    };
+    let mut rng = <rand_xoshiro::Xoshiro256StarStar as rand::SeedableRng>::seed_from_u64(1);
+    let mut given_up = 0;
+    for is_open in [false, true] {
+        let block = BlockCoordinator::new(small_config(0), decoder());
+        given_up += run(&block, is_open, &mut rng, &format!("block, open: {is_open}")).await;
+        block.cancel_pending().await;
+        // The lookahead counts only with a buffer.
+        for setting in (0..36).filter(|setting| setting % 3 > 0 || setting / 3 % 3 == 0) {
+            let config = serde_json::json!({
+                "buffer_radius": setting % 3,
+                "lookahead_radius": setting / 3 % 3,
+                "persistent_decoder": setting / 9 % 2 == 0,
+                "loss_strategy": if setting / 18 == 0 { "reweight" } else { "handoff" },
+                "assert_parity_factor": true,
+            });
+            let window = crate::coordinator::WindowCoordinator::new(config.clone(), decoder()).into_shared();
+            given_up += run(&*window, is_open, &mut rng, &format!("{config}, open: {is_open}")).await;
+        }
+    }
+    assert!(given_up > 100, "{given_up}");
+}
+
+/// The tests of the block and the window coordinator with a broken decoder, in a process of their own.
+#[test]
+fn a_decoder_that_fails_after_it_gave_up_is_not_hidden() {
+    for test in [
+        "only_a_decoder_that_says_so_may_leave_checks_violated",
+        "the_window_coordinator_accepts_other_answers_only_after_the_decoder_gave_up",
+    ] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--nocapture", "--exact"])
+            .arg(format!("coordinator::block_coordinator::tests::{test}"))
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{printed}");
+        assert!(
+            printed
+                .contains("warning: the decoder failed after it had given up on an earlier window (1x so far): no matching"),
+            "{printed}"
+        );
+    }
+}
+
+/// Nothing in the last window flips one of its checks. Its other check is still corrected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_without_an_error_does_not_stop_its_window_after_the_decoder_gave_up() {
+    use bin::instruction::Create;
+    let mut input = forward_chain(3);
+    let mut doubled = input.check_model_types[0].clone();
+    doubled.ctype = 3;
+    doubled.checks.push(doubled.checks[0].clone());
+    input.check_model_types.push(doubled);
+    if let Some(Create::CheckModel(model)) = &mut input.program[7].create {
+        model.ctype = 3;
+    }
+    // Only an error of the second gadget flips the new check.
+    let mut reaching = input.error_model_types[0].clone();
+    reaching.etype = 3;
+    reaching.errors.push(reaching.errors[0].clone());
+    reaching.errors[1].checks[1].check_index = 1;
+    input.error_model_types.push(reaching);
+    if let Some(Create::ErrorModel(model)) = &mut input.program[5].create {
+        model.etype = 3;
+    }
+    let decoder = Decoder::with_instance::<GivesUp>(serde_json::json!({"parallel": 2}));
+    let coordinator = BlockCoordinator::new(small_config(0), DynDecoder::Native(Arc::new(decoder)));
+    coordinator.load_library(Request::new(types(&input))).await.unwrap();
+    for _ in 0..2 {
+        let (corrections, uncorrected) = what_is_corrected(&coordinator, &input, &[1, 2]).await;
+        assert_eq!((corrections, uncorrected), (vec![0, 0, 1], vec![false, true, true]));
+    }
+    coordinator.cancel_pending().await;
+}
+
+/// An empty or wrong correction is accepted only after another window without one, and only if it does not say so itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_decoder_that_says_so_may_leave_checks_violated() {
+    let gave_up = || {
+        Ok(ParityFactor {
+            gave_up: true,
+            ..Default::default()
+        })
+    };
+    let input = open_chain(3);
+    let run = async |first, second| {
+        let mock = Arc::new(MockDecoder::new());
+        mock.set_result(vec![0xC0], first).await;
+        mock.set_result(vec![0x80], second).await;
+        let coordinator = BlockCoordinator::new(small_config(0), DynDecoder::Mock(mock));
+        coordinator.load_library(Request::new(types(&input))).await.unwrap();
+        let readouts = run_shot(&coordinator, &input, &from_sparse_indices(3, &[0, 1])).await;
+        coordinator.cancel_pending().await;
+        readouts.map(|readouts| readouts.iter().map(|readouts| readouts.uncorrected).collect::<Vec<_>>())
+    };
+    let none = || Ok(ParityFactor::default());
+    let error = run(none(), none()).await.unwrap_err();
+    assert!(error.contains("does not match the compiled syndrome"), "{error}");
+    let broken = || Err(Status::internal("no matching"));
+    let error = run(broken(), none()).await.unwrap_err();
+    assert!(error.contains("no matching"), "{error}");
+    // Edge 0 explains both checks of the second window, but only one of them fires.
+    for second in [none(), broken(), gave_up(), Ok(vec![0].into())] {
+        assert_eq!(run(gave_up(), second).await.unwrap(), [true, true, false]);
+    }
+    let error = run(gave_up(), Err(Status::unavailable("no decoder"))).await.unwrap_err();
+    assert!(error.contains("no decoder"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

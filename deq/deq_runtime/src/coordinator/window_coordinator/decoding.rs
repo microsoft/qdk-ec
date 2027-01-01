@@ -13,7 +13,7 @@ use crate::coordinator::reweight_handler::{
 };
 use crate::decoder::SharedDecodingHypergraph;
 use crate::decoder::blackbox_decoder::{self, DecodingHypergraph, Hyperedge, ParityFactor};
-use crate::decoder::blackbox_util::assert_parity_factor;
+use crate::decoder::blackbox_util::{assert_parity_factor, is_parity_factor, warn_of_failure_after_missing};
 use crate::jit::loss_compiler::{GadgetLoss, build_cross_gadget_loss_sites, build_cross_gadget_output_links};
 use crate::misc::bit_vector::{self, flip_bit, get_bit, set_bit};
 use crate::misc::fastrace::{Event, Span, SpanContext};
@@ -197,14 +197,19 @@ impl WindowCoordinator {
             Err(waiting) => waiting.await,
         }
         .ok_or_else(|| Status::cancelled("decode cancelled"))?;
-        let (syndrome_count, correction_count, correction_weight) = {
+        let (syndrome_count, correction_count, correction_weight, uncorrected) = {
             let gadgets = self.gadgets.read().await;
             let gadget = gadgets
                 .get(&gid)
                 .ok_or_else(|| Status::cancelled("decode cancelled by reset"))?;
             let check_models = self.check_models.read().await;
             let syndrome_count = gadget.binding_cid.map_or(0, |cid| check_models[&cid].syndrome_count);
-            (syndrome_count, gadget.correction_count, gadget.correction_weight)
+            (
+                syndrome_count,
+                gadget.correction_count,
+                gadget.correction_weight,
+                gadget.uncorrected,
+            )
         };
         let probabilities = if self.config.forced_gap {
             self.wait_for_forced_gap_scores(gid, token.clone()).await?
@@ -228,6 +233,7 @@ impl WindowCoordinator {
             correction_weight,
             frame_probabilities,
             latest_input_gid: 0,
+            uncorrected,
         })
         .into())
     }
@@ -650,6 +656,7 @@ impl WindowCoordinator {
         let mut gadget_readout_flips: HashMap<u64, BitVec> = HashMap::new();
         let mut readout_count = 0;
         for &commit_gid in commit_region {
+            gadgets.get_mut(&commit_gid).unwrap().uncorrected = parity_factor.gave_up;
             let pauli_frame_gadget = tracker.gadgets.get(&commit_gid).unwrap();
             readout_count += pauli_frame_gadget.num_readouts();
             gadget_residuals.insert(commit_gid, BitVec::zeros(pauli_frame_gadget.num_output_observables()));
@@ -747,9 +754,14 @@ impl WindowCoordinator {
             });
         }
 
+        let follows_missing = parity_factor.gave_up
+            || window
+                .iter()
+                .any(|gid| gadgets.get(gid).is_some_and(|gadget| gadget.follows_missing));
         // Release buffer reservations without undoing committed history.
         for &wgid in window {
             let Some(g) = gadgets.get_mut(&wgid) else { continue };
+            g.follows_missing = follows_missing;
             let released = g.state.borrow().release_buffer(center_gid);
             if let Some(state) = released {
                 g.state.send_replace(state);
@@ -1043,6 +1055,43 @@ impl WindowCoordinator {
         decoding.await
     }
 
+    /// The correction of a window from the decoder's answer.
+    ///
+    /// If the decoder gave up on a window, later ones see the checks that its errors flipped, and may have no error that
+    /// explains them. So a decoder that then fails or returns another correction has found none, as if it had given up,
+    /// too. Without its graph, a correction is taken as it is.
+    ///
+    /// # Panics
+    /// Panics if a correction does not explain the syndrome for no such reason, with `assert_parity_factor`.
+    fn accept(
+        &self,
+        answer: Result<ParityFactor, Status>,
+        follows_missing: bool,
+        graph: Option<&blackbox_decoder::DecodingHypergraph>,
+        syndrome: &BitVector,
+    ) -> Result<ParityFactor, Status> {
+        if !follows_missing {
+            let answer = answer?;
+            if self.config.assert_parity_factor {
+                assert_parity_factor(graph.unwrap(), &answer, syndrome);
+            }
+            return Ok(answer);
+        }
+        let found = match answer {
+            Err(status) if status.code() == tonic::Code::Internal => {
+                warn_of_failure_after_missing(&status);
+                None
+            }
+            answer => Some(answer?),
+        };
+        Ok(found
+            .filter(|found| graph.is_none_or(|graph| is_parity_factor(graph, found, syndrome)))
+            .unwrap_or(ParityFactor {
+                gave_up: true,
+                ..Default::default()
+            }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn decode_parity_factor(
         &self,
@@ -1062,15 +1111,16 @@ impl WindowCoordinator {
         ),
         Status,
     > {
-        let decoder_seed = {
+        let (decoder_seed, follows_missing) = {
             let gadgets = self.gadgets.read().await;
-            crate::coordinator::common_decoder_seed(
+            let decoder_seed = crate::coordinator::common_decoder_seed(
                 window_gids
                     .iter()
                     .map(|gid| &gadgets[gid])
                     .filter(|gadget| gadget.outcomes.borrow().is_some())
                     .map(|gadget| gadget.decoder_seed),
-            )?
+            )?;
+            (decoder_seed, window_gids.iter().any(|gid| gadgets[gid].follows_missing))
         };
         let target_count = logical_targets.len();
         // calculate syndrome
@@ -1170,7 +1220,7 @@ impl WindowCoordinator {
             for &vertex in &prepared.ignored_vertices {
                 set_bit(&mut syndrome, vertex, false);
             }
-            let parity_factor = self
+            let answer = self
                 .decode_temporary(
                     Arc::clone(&prepared.hypergraph),
                     syndrome.clone(),
@@ -1179,10 +1229,8 @@ impl WindowCoordinator {
                     span,
                     reuse_loaded_decoder.then_some(prepared.as_ref()),
                 )
-                .await?;
-            if self.config.assert_parity_factor {
-                assert_parity_factor(&prepared.hypergraph, &parity_factor, &syndrome);
-            }
+                .await;
+            let parity_factor = self.accept(answer, follows_missing, Some(&prepared.hypergraph), &syndrome)?;
             let weights = correction_weights(&prepared.hypergraph, &parity_factor);
             return Ok((
                 parity_factor,
@@ -1241,7 +1289,7 @@ impl WindowCoordinator {
                 span.record_timing("decoding");
                 span.add_event(Event::new("decoding").with_property(|| ("type", "loaded")));
                 let decode_syndrome = loaded.project_syndrome(syndrome.clone());
-                let parity_factor = decode_projected(
+                let answer = decode_projected(
                     &self.decoder,
                     &loaded,
                     decode_syndrome.clone(),
@@ -1250,10 +1298,9 @@ impl WindowCoordinator {
                     projected.loss,
                     self.use_loaded_reweights,
                 )
-                .await?;
-                if self.config.assert_parity_factor {
-                    assert_parity_factor(loaded.decoding_hypergraph.as_ref().unwrap(), &parity_factor, &decode_syndrome);
-                }
+                .await;
+                let graph = loaded.decoding_hypergraph.as_deref();
+                let parity_factor = self.accept(answer, follows_missing, graph, &decode_syndrome)?;
                 let weights = loaded.correction_weights(&parity_factor, &projected.reweights);
                 let forced_gap_problem = if self.config.forced_gap {
                     let mut graph = loaded.projection.base_hypergraph.clone();
@@ -1337,7 +1384,7 @@ impl WindowCoordinator {
             let mut syndrome = syndrome;
             ignore_edge_isolated_history_vertices(&decoding_hypergraph, &mut syndrome);
             let hard_hypergraph = hard_decoding_hypergraph(decoding_hypergraph.clone(), &logical_flips);
-            let parity_factor = self
+            let answer = self
                 .decode_temporary(
                     Arc::new(SharedDecodingHypergraph::new(hard_hypergraph)),
                     syndrome.clone(),
@@ -1346,10 +1393,8 @@ impl WindowCoordinator {
                     span,
                     None,
                 )
-                .await?;
-            if self.config.assert_parity_factor {
-                assert_parity_factor(&decoding_hypergraph, &parity_factor, &syndrome);
-            }
+                .await;
+            let parity_factor = self.accept(answer, follows_missing, Some(&decoding_hypergraph), &syndrome)?;
             let weights = correction_weights(&decoding_hypergraph, &parity_factor);
             let errors: ProjectedErrors = errors.into();
             let forced_gap_problem = if let Some((graph, original_errors)) = scoring_input {
@@ -1396,7 +1441,7 @@ impl WindowCoordinator {
         loaded_decoders.insert(cache_key, loaded.clone());
         drop(loaded_decoders);
         drop(preparation);
-        let parity_factor = decode_projected(
+        let answer = decode_projected(
             &self.decoder,
             &loaded,
             decode_syndrome.clone(),
@@ -1405,10 +1450,9 @@ impl WindowCoordinator {
             projected.loss,
             self.use_loaded_reweights,
         )
-        .await?;
-        if self.config.assert_parity_factor {
-            assert_parity_factor(loaded.decoding_hypergraph.as_ref().unwrap(), &parity_factor, &decode_syndrome);
-        }
+        .await;
+        let graph = loaded.decoding_hypergraph.as_deref();
+        let parity_factor = self.accept(answer, follows_missing, graph, &decode_syndrome)?;
         let weights = loaded.correction_weights(&parity_factor, &projected.reweights);
         let forced_gap_problem = if self.config.forced_gap {
             let mut graph = loaded.projection.base_hypergraph.clone();

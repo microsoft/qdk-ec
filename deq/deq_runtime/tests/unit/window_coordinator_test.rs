@@ -1657,6 +1657,8 @@ async fn history_commitment_wait_is_cancelled_without_reserving_gadgets() {
                     pauli_frame: watch::channel(None).0,
                     correction_count: 0,
                     correction_weight: 0.0,
+                    uncorrected: false,
+                    follows_missing: false,
                     is_free_hop: false,
                     state: watch::channel(GadgetState::default()).0,
                 },
@@ -2024,6 +2026,8 @@ fn history_gadget(gid: u64, state: GadgetState, next_gid: Option<u64>) -> Gadget
         pauli_frame: watch::channel(None).0,
         correction_count: 0,
         correction_weight: 0.0,
+        uncorrected: false,
+        follows_missing: false,
         is_free_hop: false,
         state: watch::channel(state).0,
     }

@@ -283,6 +283,9 @@ impl MonolithicCoordinator {
     #[must_use]
     pub fn with_gap_decoder(config: serde_json::Value, decoder: DynDecoder, gap_decoder: Option<DynDecoder>) -> Self {
         let config: MonolithicCoordinatorConfig = serde_json::from_value(config).unwrap();
+        if config.forced_gap {
+            coordinator::forced_gap_handler::assert_every_correction(&decoder, gap_decoder.as_ref());
+        }
         let use_loaded_reweights = config
             .decoder_reweighting
             .use_loaded(config.persistent_decoder, decoder.features())
@@ -669,6 +672,7 @@ impl MonolithicCoordinator {
                 correction_weight,
                 frame_probabilities: vec![],
                 latest_input_gid: 0,
+                uncorrected: parity_factor.gave_up,
             }));
         }
     }

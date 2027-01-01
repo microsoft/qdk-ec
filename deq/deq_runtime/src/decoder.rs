@@ -61,6 +61,8 @@ pub enum DecoderType {
     #[cfg(feature = "dylib")]
     #[cfg_attr(feature = "cli", value(name = "dyn-lib", alias = "black-box-dyn-lib"))]
     BlackBoxDynLib,
+    /// another decoder with a deadline, at which it returns the empty correction
+    Deadline,
     /// a mock decoder that returns no errors, with configurable latency
     Mock,
 }
@@ -89,6 +91,7 @@ impl crate::controller::ParseByName for DecoderType {
             "tesseract" | "black-box-tesseract" => Some(Self::BlackBoxTesseract),
             #[cfg(feature = "dylib")]
             "dyn-lib" | "black-box-dyn-lib" => Some(Self::BlackBoxDynLib),
+            "deadline" => Some(Self::Deadline),
             "mock" => Some(Self::Mock),
             _ => None,
         }
@@ -111,7 +114,7 @@ impl crate::controller::ParseByName for DecoderType {
         names.extend(["tesseract", "black-box-tesseract"]);
         #[cfg(feature = "dylib")]
         names.extend(["dyn-lib", "black-box-dyn-lib"]);
-        names.push("mock");
+        names.extend(["deadline", "mock"]);
         names
     }
 }
@@ -123,7 +126,10 @@ pub mod blackbox_decoder {
     /// The correction that consists of these hyperedges.
     impl From<Vec<u64>> for ParityFactor {
         fn from(subgraph: Vec<u64>) -> Self {
-            Self { subgraph }
+            Self {
+                subgraph,
+                ..Default::default()
+            }
         }
     }
 }
@@ -131,6 +137,8 @@ pub mod blackbox_decoder {
 pub mod blackbox_util;
 pub mod decoder_features;
 pub use decoder_features::DecoderFeatures;
+pub mod deadline_decoder;
+pub use deadline_decoder::DeadlineDecoder;
 pub mod mock_decoder;
 pub mod test_harness;
 pub mod test_problems;
@@ -178,8 +186,12 @@ impl DecoderType {
     ///
     /// # Panics
     /// Panics on an invalid configuration, including executor settings alongside
-    /// a shared executor.
+    /// a shared executor, and for a decoder with a deadline on a shared executor.
     pub fn create_with_executor(self, mut config: serde_json::Value, executor: Option<Arc<DecoderExecutor>>) -> DynDecoder {
+        if self == Self::Deadline {
+            assert!(executor.is_none(), "a decoder with a deadline cannot share an executor");
+            return DynDecoder::Deadline(Arc::new(DeadlineDecoder::new(config)));
+        }
         if config.get("pools").and_then(serde_json::Value::as_str) == Some("auto") {
             let plan = crate::misc::topology::default_plan()
                 .unwrap_or_else(|error| panic!("cannot derive automatic decoder pools: {error}"));
@@ -204,6 +216,9 @@ impl DecoderType {
     }
 
     /// The decoding algorithm of this type, configured from `config`.
+    ///
+    /// # Panics
+    /// Panics for `Deadline`, which has none of its own.
     #[must_use]
     pub fn backend(self, config: serde_json::Value) -> Arc<dyn DecoderBackend> {
         match self {
@@ -232,6 +247,7 @@ impl DecoderType {
             Self::BlackBoxTesseract => Arc::new(InstanceBackend::<tesseract_decoder::TesseractDecoderInstance>::new(config)),
             #[cfg(feature = "dylib")]
             Self::BlackBoxDynLib => Arc::new(InstanceBackend::<dyn_lib_decoder::DynLibInstance>::new(config)),
+            Self::Deadline => panic!("a decoder with a deadline has no algorithm of its own"),
             Self::Mock => Arc::new(InstanceBackend::<mock_decoder::MockDecoderInstance>::new(config)),
         }
     }
@@ -311,6 +327,7 @@ impl DecoderType {
                     String::new()
                 }
             }
+            + &*help_message::<deadline_decoder::DeadlineDecoderConfig>("DeadlineDecoderConfig:")
             + &*help_message::<mock_decoder::MockDecoderConfig>("MockDecoderConfig:")
     }
 
@@ -325,6 +342,8 @@ impl DecoderType {
 pub enum DynDecoder {
     /// A backend whose solvers run on an executor.
     Native(Arc<Decoder>),
+    /// A decoder with a deadline.
+    Deadline(Arc<DeadlineDecoder>),
     /// A test double that records every protocol request instead of decoding.
     Mock(Arc<MockDecoder>),
 }
@@ -333,6 +352,7 @@ impl DynDecoder {
     pub(crate) async fn unload_hypergraphs(&self, hids: &[u64]) -> Result<(), Status> {
         match self {
             Self::Native(decoder) => decoder.unload_hypergraphs(hids).await,
+            Self::Deadline(decoder) => Box::pin(decoder.decoder().unload_hypergraphs(hids)).await,
             Self::Mock(decoder) => {
                 decoder.unload_hypergraphs(hids).await;
                 Ok(())
@@ -345,6 +365,7 @@ impl DynDecoder {
     pub fn executor(&self) -> Option<&Arc<DecoderExecutor>> {
         match self {
             Self::Native(decoder) => Some(decoder.executor()),
+            Self::Deadline(decoder) => decoder.decoder().executor(),
             Self::Mock(_) => None,
         }
     }
@@ -361,6 +382,7 @@ impl DynDecoder {
     pub fn add_service(&self, router: Router) -> Router {
         match self {
             Self::Native(decoder) => decoder.add_service(router),
+            Self::Deadline(decoder) => decoder.add_service(router),
             Self::Mock(decoder) => decoder.add_service(router),
         }
     }
@@ -368,6 +390,7 @@ impl DynDecoder {
     fn inner(&self) -> &dyn blackbox_decoder::black_box_decoder_server::BlackBoxDecoder {
         match self {
             Self::Native(decoder) => decoder.as_ref(),
+            Self::Deadline(decoder) => decoder.as_ref(),
             Self::Mock(decoder) => decoder.as_ref(),
         }
     }
@@ -376,6 +399,7 @@ impl DynDecoder {
     pub fn features(&self) -> DecoderFeatures {
         match self {
             Self::Native(decoder) => decoder.features(),
+            Self::Deadline(decoder) => decoder.decoder().features(),
             Self::Mock(decoder) => decoder.supported_features(),
         }
     }
@@ -408,6 +432,7 @@ impl DynDecoder {
         self.require_features(DecoderFeatures::required(decoder_seed.is_some(), false, loss.is_some()))?;
         match self {
             Self::Native(decoder) => decoder.decode_shared(hypergraph, syndrome, loss, decoder_seed).await,
+            Self::Deadline(decoder) => decoder.decode_shared(hypergraph, syndrome, loss, decoder_seed).await,
             Self::Mock(_) => {
                 self.decode(blackbox_decoder::DecodingProblem {
                     hypergraph: Some(hypergraph.graph().clone()),
@@ -496,6 +521,7 @@ mod tests {
             ("PythonDecoderConfig:", cfg!(feature = "python")),
             ("TesseractDecoderConfig:", cfg!(feature = "tesseract")),
             ("DynLibDecoderConfig:", cfg!(feature = "dylib")),
+            ("DeadlineDecoderConfig:", true),
             ("MockDecoderConfig:", true),
         ] {
             assert_eq!(help.lines().any(|line| line.starts_with(section)), available, "{section}");

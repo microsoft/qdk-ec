@@ -156,6 +156,22 @@ pub struct Readouts {
     /// must not be used to infer latency. Aggregated readouts also take the maximum.
     #[prost(uint64, tag = "8")]
     pub latest_input_gid: u64,
+    /// The decoder gave up on the window that commits this gadget
+    /// (`ParityFactor.gave_up`), or found no explanation for the checks that an
+    /// earlier window left violated after that. The window's errors then count as
+    /// not having happened. In aggregated readouts, this holds for any gadget.
+    ///
+    /// Exception: the window coordinator ignores a violated check that no error in
+    /// its window can flip, and does not set this for such a check. The window on
+    /// which the decoder gave up has it set.
+    ///
+    /// Later gadgets can be unset although their frame depends on the missing
+    /// correction, so a program that starts over has to look at all earlier
+    /// gadgets. After the decoder gave up on a window, an internal error of the
+    /// decoder on a later window that is connected to it also sets this, instead of
+    /// failing the shot.
+    #[prost(bool, tag = "9")]
+    pub uncorrected: bool,
 }
 /// Generated client implementations.
 #[cfg(feature = "cli")]

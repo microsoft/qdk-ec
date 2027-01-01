@@ -53,6 +53,8 @@ struct Delivered {
     gadgets: u64,
     completion: Duration,
     lateness: Duration,
+    /// Gadgets on whose window the decoder gave up.
+    uncorrected: u64,
     readouts: Vec<(u64, u64, Option<util::BitVector>)>,
 }
 
@@ -66,6 +68,7 @@ struct Statistics {
     last_completion: Duration,
     last_lateness: Duration,
     outstanding: u64,
+    uncorrected: u64,
 }
 
 /// Outcome of one streamed shot.
@@ -141,6 +144,7 @@ fn fetch(
 fn absorb(delivered: Delivered, statistics: &mut Statistics, decoded: &mut Vec<u64>) -> Result<(), BoxError> {
     statistics.batches += 1;
     statistics.outstanding -= delivered.gadgets;
+    statistics.uncorrected += delivered.uncorrected;
     statistics.total_lateness += delivered.lateness;
     statistics.max_lateness = statistics.max_lateness.max(delivered.lateness);
     statistics.last_completion = statistics.last_completion.max(delivered.completion);
@@ -395,6 +399,7 @@ fn spawn_delivery(
         if response.readouts.len() != readout_spans.len() {
             return Err("batch decode returned the wrong number of results".into());
         }
+        let uncorrected = response.readouts.iter().map(|readouts| u64::from(readouts.uncorrected)).sum();
         let readouts = readout_spans
             .into_iter()
             .zip(response.readouts)
@@ -405,6 +410,7 @@ fn spawn_delivery(
             gadgets,
             completion,
             lateness,
+            uncorrected,
             readouts,
         })
     });
@@ -418,6 +424,8 @@ struct Tally {
     shots: usize,
     logical_errors: usize,
     failed: usize,
+    /// Shots with gadgets on whose window the decoder gave up.
+    uncorrected: usize,
     decoding: Duration,
     latency: Duration,
 }
@@ -443,8 +451,12 @@ impl Tally {
         let retained = shots - self.failed;
         let rate = self.logical_errors as f64 / retained.max(1) as f64;
         let limit = |value: usize, max: usize| if max == usize::MAX { value } else { max };
+        let uncorrected = match self.uncorrected {
+            0 => String::new(),
+            shots => format!("\n  Uncorrected shots: {shots} (the decoder gave up on a part of them)"),
+        };
         format!(
-            "=== Simulation Complete ===\n  Shots: {shots}/{}\n  Logical errors: {}/{}\n  Failed shots: {}\n  \
+            "=== Simulation Complete ===\n  Shots: {shots}/{}\n  Logical errors: {}/{}\n  Failed shots: {}{uncorrected}\n  \
              Error rate: {rate:.6e} ± {:.2e}\n  Decoding time: {:.3}s ({:.3e}s per shot)\n  \
              Last-batch latency: {:.3}s ({:.3e}s per shot)",
             limit(shots, self.max_shots),
@@ -505,7 +517,7 @@ async fn replay(config: &StreamConfig, controller: crate::controller::Controller
                 println!(
                     "[stream] shot {} gadgets {} measurements {} elapsed {:.3}s scheduled {:.3}s batches {} \
                      mean lateness {:.6}s max lateness {:.6}s max readout lateness {:.6}s final lateness {:.6}s \
-                     failed assertions {}/{}",
+                     failed assertions {}/{} uncorrected gadgets {}",
                     tally.shots - 1,
                     shot.gadgets,
                     shot.measurements,
@@ -518,7 +530,9 @@ async fn replay(config: &StreamConfig, controller: crate::controller::Controller
                     statistics.last_lateness.as_secs_f64(),
                     shot.failed_assertions,
                     shot.assertions,
+                    statistics.uncorrected,
                 );
+                tally.uncorrected += usize::from(statistics.uncorrected > 0);
                 tally.logical_errors += usize::from(shot.failed_assertions > 0);
             }
             Err(error) => {

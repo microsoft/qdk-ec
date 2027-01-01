@@ -10,6 +10,7 @@ use super::frame::FrameType;
 use super::slots::{ResolvedWindow, Slots};
 use super::types::CompiledCheckType;
 use crate::decoder::blackbox_decoder;
+use crate::decoder::blackbox_util::warn_of_failure_after_missing;
 use crate::misc::bit_vector;
 use crate::util::BitVector;
 use binar::{BitVec, Bitwise, BitwiseMut, BitwisePairMut};
@@ -28,6 +29,11 @@ pub(super) struct Correction {
     pub count: u64,
     pub weight: f64,
     pub required_input: usize,
+    /// Whether checks of the window stay violated, since the decoder gave up on it or on one before it.
+    pub missing: bool,
+    /// Whether this window or one before it is missing a correction. Its violated checks may then be handed on from
+    /// window to window, until one cannot explain them.
+    pub follows_missing: bool,
 }
 
 impl Correction {
@@ -40,6 +46,8 @@ impl Correction {
             count: 0,
             weight: 0.0,
             required_input,
+            missing: false,
+            follows_missing: false,
         }
     }
 }
@@ -106,6 +114,8 @@ impl PendingDecode {
                 count: 0,
                 weight: 0.0,
                 required_input: 0,
+                missing: false,
+                follows_missing: false,
             },
         }
     }
@@ -379,6 +389,7 @@ pub(super) fn window(slots: &Slots, slot: usize, seed: Option<u64>) -> Result<Op
         let previous_gadget = slots.gadget(predecessor)?;
         if let Some(previous) = previous_gadget.correction.get() {
             correction.required_input = correction.required_input.max(previous.required_input);
+            correction.follows_missing |= previous.follows_missing;
             for &(cid, bit) in &previous.flips {
                 if let Ok(local) = plan.checks.binary_search(&cid) {
                     bit_vector::flip_bit(&mut syndrome, u64::try_from(template.starts[local] + bit).unwrap());
@@ -390,9 +401,12 @@ pub(super) fn window(slots: &Slots, slot: usize, seed: Option<u64>) -> Result<Op
     }
     for &vertex in &template.isolated {
         if bit_vector::get_bit(&syndrome, u64::try_from(vertex).unwrap()) {
-            return Err(Status::failed_precondition(
-                "active syndrome has no modelled error in its block window",
-            ));
+            if !correction.follows_missing {
+                return Err(Status::failed_precondition(
+                    "active syndrome has no modelled error in its block window",
+                ));
+            }
+            correction.missing = true;
         }
         bit_vector::set_bit(&mut syndrome, u64::try_from(vertex).unwrap(), false);
     }
@@ -417,12 +431,17 @@ pub(super) fn window(slots: &Slots, slot: usize, seed: Option<u64>) -> Result<Op
 
 /// Complete a window from the decoder's answer to its [`PendingDecode`].
 ///
+/// If the decoder gave up, the window counts as free of errors, and later
+/// windows see the checks that its errors flipped. They may have no error that
+/// explains these checks. So after such a window, a decoder that fails or
+/// returns another correction has found none, as if it had given up, too.
+///
 /// # Errors
-/// Fails when the decoder's correction is invalid for the window.
+/// Fails when the decoder fails or its correction is invalid for the window.
 pub(super) fn finish_window(
     slots: &Slots,
     pending: PendingDecode,
-    result: &blackbox_decoder::ParityFactor,
+    answer: Result<blackbox_decoder::ParityFactor, Status>,
 ) -> Result<(), Status> {
     let PendingDecode {
         slot,
@@ -440,8 +459,14 @@ pub(super) fn finish_window(
         size: syndrome.size,
         data: vec![0; syndrome.data.len()],
     };
-    let source = this.error_plan()?;
-    for &edge in &result.subgraph {
+    let result = match answer {
+        Err(status) if correction.follows_missing && status.code() == tonic::Code::Internal => {
+            warn_of_failure_after_missing(&status);
+            None
+        }
+        answer => Some(answer?).filter(|result| !result.gave_up),
+    };
+    for &edge in result.iter().flat_map(|result| &result.subgraph) {
         let edge = usize::try_from(edge).map_err(|_| Status::internal("decoder edge overflow"))?;
         let hyperedge = template
             .graph
@@ -451,6 +476,17 @@ pub(super) fn finish_window(
         for &vertex in &hyperedge.vertices {
             bit_vector::flip_bit(&mut verified, vertex);
         }
+    }
+    let result = result.filter(|_| verified == syndrome || !correction.follows_missing);
+    if result.is_some() && verified != syndrome {
+        return Err(Status::internal("decoder correction does not match the compiled syndrome"));
+    }
+    correction.missing |= result.is_none();
+    correction.follows_missing |= correction.missing;
+    let source = this.error_plan()?;
+    for &edge in result.iter().flat_map(|result| &result.subgraph) {
+        let edge = usize::try_from(edge).unwrap();
+        let hyperedge = &template.graph.hyperedges[edge];
         if let Some(error) = template.edge_errors[edge] {
             let error = &source.kind.errors[error];
             correction.count += 1;
@@ -475,9 +511,6 @@ pub(super) fn finish_window(
                     .push((cid, bias + usize::try_from(check.check_index).unwrap()));
             }
         }
-    }
-    if verified != syndrome {
-        return Err(Status::internal("decoder correction does not match the compiled syndrome"));
     }
     this.correction
         .set(correction)

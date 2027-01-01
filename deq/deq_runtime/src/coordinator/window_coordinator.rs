@@ -375,6 +375,11 @@ pub struct Gadget {
     pub pauli_frame: watch::Sender<Option<BitVector>>,
     pub correction_count: u64,
     pub correction_weight: f64,
+    /// whether the window that commits this gadget has no correction, since the decoder gave up on it or on one before it
+    pub uncorrected: bool,
+    /// Whether a window with this gadget, or one before it, is missing a correction. Violated checks may then have no
+    /// explanation, also after windows that explain theirs, since those can hand the problem on.
+    pub follows_missing: bool,
     /// whether this gadget has no physical measurements (free-hop gate);
     /// free-hop gadgets contribute 0 to hop distance in window exploration.
     /// They may still have check models and error models with physical
@@ -473,6 +478,9 @@ impl WindowCoordinator {
             !config.frame_probabilities || config.forced_gap,
             "frame_probabilities requires forced_gap"
         );
+        if config.forced_gap {
+            coordinator::forced_gap_handler::assert_every_correction(&decoder, gap_decoder.as_ref());
+        }
         let use_loaded_reweights = config
             .decoder_reweighting
             .use_loaded(config.persistent_decoder, decoder.features())

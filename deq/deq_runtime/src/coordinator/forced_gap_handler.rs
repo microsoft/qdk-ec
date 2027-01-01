@@ -16,6 +16,19 @@ use std::sync::{Arc, OnceLock};
 use tokio::sync::OnceCell;
 use tonic::Status;
 
+pub(crate) const NEEDS_EVERY_CORRECTION: &str =
+    "forced_gap needs decoders without a deadline, since a missing correction has no confidence";
+
+/// # Panics
+/// Panics if one of the decoders can give up.
+pub(crate) fn assert_every_correction(decoder: &DynDecoder, gap_decoder: Option<&DynDecoder>) {
+    let can_give_up = |decoder: &DynDecoder| matches!(decoder, DynDecoder::Deadline(_));
+    assert!(
+        !can_give_up(decoder) && !gap_decoder.is_some_and(can_give_up),
+        "{NEEDS_EVERY_CORRECTION}"
+    );
+}
+
 #[derive(Debug)]
 pub struct ForcedGapGraph {
     /// Stable scoring hypergraph before adding a forced-target parity constraint.
@@ -377,6 +390,39 @@ mod tests {
     use crate::decoder::blackbox_decoder::Hyperedge;
     use crate::decoder::{DynDecoder, MockDecoder};
     use std::sync::Arc;
+
+    #[test]
+    fn a_decoder_that_can_give_up_cannot_be_used() {
+        use crate::coordinator::{MonolithicCoordinator, WindowCoordinator};
+        use crate::decoder::deadline_decoder::DeadlineDecoder;
+        let mock = || DynDecoder::Mock(Arc::new(MockDecoder::new()));
+        let deadline = || DynDecoder::Deadline(Arc::new(DeadlineDecoder::around(mock(), None)));
+        for (forced_gap, decoder, gap_decoder, is_valid) in [
+            (false, deadline(), None, true),
+            (true, mock(), None, true),
+            (true, mock(), Some(mock()), true),
+            (true, deadline(), None, false),
+            (true, mock(), Some(deadline()), false),
+        ] {
+            let config = serde_json::json!({"forced_gap": forced_gap});
+            let new = |create: &dyn Fn()| std::panic::catch_unwind(std::panic::AssertUnwindSafe(create)).is_ok();
+            assert_eq!(
+                [
+                    new(&|| drop(WindowCoordinator::with_gap_decoder(
+                        config.clone(),
+                        decoder.clone(),
+                        gap_decoder.clone()
+                    ))),
+                    new(&|| drop(MonolithicCoordinator::with_gap_decoder(
+                        config.clone(),
+                        decoder.clone(),
+                        gap_decoder.clone()
+                    ))),
+                ],
+                [is_valid; 2]
+            );
+        }
+    }
 
     fn test_hypergraph() -> DecodingHypergraph {
         DecodingHypergraph {

@@ -227,6 +227,8 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
                         pauli_frame: watch::channel(None).0,
                         correction_count: 0,
                         correction_weight: 0.0,
+                        uncorrected: false,
+                        follows_missing: false,
                         is_free_hop,
                         state: watch::channel(GadgetState::default()).0,
                         loss_mask: None,

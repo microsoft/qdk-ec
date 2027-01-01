@@ -70,6 +70,9 @@ def _parse_server_output(text: str) -> dict[str, int | float]:
     m = re.search(r"Failed shots:\s+(\d+)", text)
     if m:
         result["failed_shots"] = int(m.group(1))
+    m = re.search(r"Uncorrected shots:\s+(\d+)", text)
+    if m:
+        result["uncorrected_shots"] = int(m.group(1))
     m = re.search(r"\(([\d.eE+\-]+)s per shot\)", text)
     if m:
         result["decode_time_per_shot"] = float(m.group(1))
@@ -179,6 +182,8 @@ class _LerResult:
     shots: int = 0
     logical_errors: int = 0
     failed_shots: int = 0
+    #: shots with windows on which the decoder gave up, such as at a deadline
+    uncorrected_shots: int = 0
     decode_time_total: float = 0.0
     retries: int = 0
 
@@ -199,6 +204,7 @@ class _LerResult:
         self.shots += batch_shots
         self.logical_errors += int(batch_result.get("logical_errors", 0))
         self.failed_shots += int(batch_result.get("failed_shots", 0))
+        self.uncorrected_shots += int(batch_result.get("uncorrected_shots", 0))
         self.retries += int(batch_result.get("retries", 0))
         self.decode_time_total += float(batch_result.get("decode_time_per_shot", 0.0)) * batch_shots
 
@@ -208,6 +214,8 @@ def _print_ler_report(result: _LerResult, trace_path: str | None = None) -> None
     print(f"  Shots:          {result.shots}")
     print(f"  Logical errors: {result.logical_errors}")
     print(f"  Failed shots:   {result.failed_shots}")
+    if result.uncorrected_shots > 0:
+        print(f"  Uncorrected:    {result.uncorrected_shots} (the decoder gave up on a part of these shots)")
     if result.retries > 0:
         total = result.retries + result.shots
         pct = 100.0 * result.retries / max(total, 1)
@@ -728,7 +736,8 @@ def simulate__timing(
     gadgets ``--registration-lead-seconds`` early and delivering each at its
     PROGRAM completion time, so neither has to fit in memory. Each shot
     reports how late its decoded batches were relative to their scheduled
-    completion. A shot is a logical error when a decoded readout parity
+    completion, and on how many gadgets the decoder gave up, as the decoder
+    ``deadline`` does. A shot is a logical error when a decoded readout parity
     differs from its ``ASSERT_EQ`` value stored in the library.
 
     Example::

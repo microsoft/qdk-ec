@@ -39,6 +39,8 @@ async fn radius_zero_does_not_include_adjacent_free_hops() {
                 .0,
                 correction_count: 0,
                 correction_weight: 0.0,
+                uncorrected: false,
+                follows_missing: false,
             },
         );
     }
@@ -87,6 +89,8 @@ async fn missing_window_state_is_internal_not_cancelled() {
                 .0,
                 correction_count: 0,
                 correction_weight: 0.0,
+                uncorrected: false,
+                follows_missing: false,
             },
         );
         coordinator.check_models.write().await.insert(

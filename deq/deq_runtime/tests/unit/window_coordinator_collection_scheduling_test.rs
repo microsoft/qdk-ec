@@ -979,6 +979,8 @@ async fn readout_collection_scales_batches_with_a_minimum_and_drains_quiescent_s
                     pauli_frame: watch::channel(None).0,
                     correction_count: 0,
                     correction_weight: 0.0,
+                    uncorrected: false,
+                    follows_missing: false,
                     is_free_hop: false,
                     state: watch::channel(GadgetState::default()).0,
                     loss_mask: None,

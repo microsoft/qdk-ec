@@ -89,7 +89,13 @@ message EdgeReweight {
   double probability = 2;
 }
 
-message ParityFactor { repeated uint64 subgraph = 1; }
+message ParityFactor {
+  repeated uint64 subgraph = 1;
+  // The decoder stopped before it found a correction, for example at a
+  // deadline. `subgraph` is then empty and explains nothing. A decoder that
+  // has searched to the end leaves this unset, also if its correction is empty.
+  bool gave_up = 2;
+}
 
 message DecodingHypergraph {
   uint64 vertex_num = 1;

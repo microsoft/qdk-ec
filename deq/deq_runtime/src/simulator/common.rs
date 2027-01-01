@@ -201,6 +201,7 @@ pub async fn run_simulation_loop<C: DecoderClient>(
     let mut actual_shots = 0;
     let mut logical_errors = 0;
     let mut failed_shots = 0;
+    let mut uncorrected_shots = 0;
     let mut interrupted = false;
     let mut reset_error = None;
     let simulator_name = client.simulator_name();
@@ -281,6 +282,7 @@ pub async fn run_simulation_loop<C: DecoderClient>(
         }
         let is_decode_failure = decoded.is_err();
         failed_shots += usize::from(is_decode_failure);
+        uncorrected_shots += usize::from(decoded.as_ref().is_ok_and(|decoded| decoded.uncorrected));
         let is_logical_error = decoded
             .as_ref()
             .is_ok_and(|decoded| rhai_engine.is_logical_error(shot, decoded.readouts.as_ref(), &sample.measurements));
@@ -417,6 +419,9 @@ pub async fn run_simulation_loop<C: DecoderClient>(
         println!("  Logical errors: {}/{}", logical_errors, max_errors);
     }
     println!("  Failed shots: {failed_shots}");
+    if uncorrected_shots > 0 {
+        println!("  Uncorrected shots: {uncorrected_shots} (the decoder gave up on a part of them)");
+    }
     let retries = sampler.filtered_count();
     if retries > 0 {
         let total = retries + actual_shots as u64;
@@ -1259,6 +1264,75 @@ mod tests {
         );
     }
 
+    /// The summary goes to the standard output, so a child process runs the simulation.
+    #[tokio::test]
+    async fn shots_on_which_the_decoder_gave_up_are_counted() {
+        struct Client {
+            shots: usize,
+            uncorrected: usize,
+        }
+
+        impl DecoderClient for Client {
+            async fn initialize(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                Ok(())
+            }
+            async fn decode(
+                &mut self,
+                _sample: &ErrorSet,
+            ) -> Result<Vec<crate::coordinator::Readouts>, Box<dyn std::error::Error + Send + Sync>> {
+                self.shots += 1;
+                let gadget = |uncorrected| crate::coordinator::Readouts {
+                    readouts: Some(BitVector::default()),
+                    uncorrected,
+                    ..Default::default()
+                };
+                Ok(vec![gadget(false), gadget(self.shots <= self.uncorrected)])
+            }
+            async fn reset(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                Ok(())
+            }
+            fn simulator_name(&self) -> &'static str {
+                "uncorrected-test"
+            }
+        }
+
+        const UNCORRECTED: &str = "DEQ_TEST_UNCORRECTED_SHOTS";
+        if let Ok(uncorrected) = std::env::var(UNCORRECTED) {
+            let config: CommonSimulatorConfig =
+                serde_json::from_value(serde_json::json!({"shots": 5, "errors": 0})).unwrap();
+            let engine = crate::simulator::rhai_assert::RhaiAssertEngine::from_source(
+                "test",
+                "fn is_logical_error(shot, readouts, measurements) { false }",
+            );
+            let mut client = Client {
+                shots: 0,
+                uncorrected: uncorrected.parse().unwrap(),
+            };
+            let (shutdown, _receiver) = tokio::sync::oneshot::channel();
+            let sampler = CoinSampler { lossy: false };
+            let mut rng = DeterministicRng::seed_from_u64(3);
+            run_simulation_loop(&config, &sampler, &mut rng, &mut client, shutdown, &engine)
+                .await
+                .unwrap();
+            return;
+        }
+        for (uncorrected, line) in [(0, None), (3, Some("Uncorrected shots: 3 "))] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "--nocapture",
+                    "simulator::common::tests::shots_on_which_the_decoder_gave_up_are_counted",
+                ])
+                .env(UNCORRECTED, uncorrected.to_string())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("Failed shots: 0"), "{stdout}");
+            assert_eq!(stdout.contains("Uncorrected shots"), line.is_some(), "{stdout}");
+            assert!(stdout.contains(line.unwrap_or_default()), "{stdout}");
+        }
+    }
+
     #[cfg(feature = "cli")]
     #[tokio::test]
     async fn full_traces_keep_shot_samples_and_readouts() {
@@ -1394,6 +1468,7 @@ mod tests {
                 correction_weight: 4.0,
                 frame_probabilities: vec![],
                 latest_input_gid: 0,
+                uncorrected: false,
             },
         ];
         let aggregate = crate::coordinator::Readouts::gather(&gadget_readouts).unwrap();

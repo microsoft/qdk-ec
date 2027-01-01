@@ -104,7 +104,22 @@ impl ServerConfigs {
     /// Returns a description of the first incompatible combination, including
     /// decoder `pools` off Linux.
     pub fn validate(&mut self) -> Result<(), String> {
-        if !cfg!(target_os = "linux") && self.decoder_config.get("pools").is_some() {
+        if self.gap_decoder == Some(decoder::DecoderType::Deadline) {
+            return Err("a gap decoder cannot have a deadline".into());
+        }
+        // The solvers of a decoder with a deadline are those of the decoder in it.
+        let config = if self.decoder == decoder::DecoderType::Deadline {
+            if self.coordinator_config["forced_gap"] == true {
+                return Err(coordinator::forced_gap_handler::NEEDS_EVERY_CORRECTION.into());
+            }
+            let Some(config) = self.decoder_config.as_object_mut() else {
+                return Err("the configuration of the decoder 'deadline' must be a JSON object".into());
+            };
+            config.entry("decoder_config").or_insert_with(|| json!({}))
+        } else {
+            &mut self.decoder_config
+        };
+        if !cfg!(target_os = "linux") && config.get("pools").is_some() {
             return Err("decoder 'pools' require Linux; use 'parallel' in the decoder configuration instead".into());
         }
         if self.coordinator == coordinator::CoordinatorType::Block {
@@ -115,8 +130,11 @@ impl ServerConfigs {
                         .into(),
                 );
             }
+            if config.is_null() {
+                *config = json!({});
+            }
             if cfg!(target_os = "linux")
-                && let Some(object) = self.decoder_config.as_object_mut()
+                && let Some(object) = config.as_object_mut()
                 && !object.contains_key("pools")
                 && !object.contains_key("parallel")
             {
@@ -851,6 +869,15 @@ mod tests {
             json!({"parallel": 2})
         );
         assert_eq!(validated(&with(&["--decoder", "mock"])), default_config);
+        assert_eq!(
+            validated(&with(&[
+                "--decoder",
+                "deadline",
+                "--decoder-config",
+                "{\"decoder\":\"mock\"}"
+            ])),
+            json!({"decoder": "mock", "decoder_config": default_config})
+        );
         assert_eq!(validated(&["server", "--decoder", "black-box-relay-bp"]), json!({}));
     }
 
@@ -869,14 +896,51 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_decoder_cannot_have_a_deadline() {
+        let validated = |gap| {
+            ServerConfigs::try_parse_from(["server", "--decoder", "mock", "--gap-decoder", gap])
+                .unwrap()
+                .validate()
+        };
+        assert!(validated("mock").is_ok());
+        assert!(validated("deadline").unwrap_err().contains("deadline"));
+    }
+
+    #[test]
+    fn a_decoder_with_a_deadline_needs_an_object_and_no_forced_gap() {
+        let validated = |coordinator, decoder| {
+            let options = ["--coordinator-config", coordinator, "--decoder-config", decoder];
+            ServerConfigs::try_parse_from(["server", "--decoder", "deadline"].into_iter().chain(options))
+                .unwrap()
+                .validate()
+        };
+        let mock = r#"{"decoder": "mock", "deadline_us": 5}"#;
+        for coordinator in ["{}", r#"{"forced_gap": false}"#] {
+            assert!(validated(coordinator, mock).is_ok());
+        }
+        assert!(validated(r#"{"forced_gap": true}"#, mock).unwrap_err().contains("confidence"));
+        for decoder in ["[]", "3"] {
+            assert!(validated("{}", decoder).unwrap_err().contains("JSON object"));
+        }
+    }
+
+    #[test]
     fn decoder_pools_require_linux() {
-        for coordinator in ["block", "naive"] {
+        let pools = "{\"pools\":\"auto\"}";
+        let nested = format!("{{\"decoder\":\"mock\",\"decoder_config\":{pools}}}");
+        for (coordinator, decoder, config) in [
+            ("block", "mock", pools),
+            ("naive", "mock", pools),
+            ("naive", "deadline", &nested),
+        ] {
             let mut config = ServerConfigs::try_parse_from([
                 "server",
                 "--coordinator",
                 coordinator,
+                "--decoder",
+                decoder,
                 "--decoder-config",
-                "{\"pools\":\"auto\"}",
+                config,
             ])
             .unwrap();
             let result = config.validate();

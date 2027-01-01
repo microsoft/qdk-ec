@@ -106,7 +106,8 @@ deq ships several built-in decoders, including native graph MWPM
 not on Windows ARM64), native hypergraph MWPF (`--decoder mwpf`), graph union-find
 (`--decoder uf`), hypergraph union-find (`--decoder huf`), Relay-BP
 (`--decoder relay-bp`), and Tesseract (`--decoder tesseract`). The legacy
-`black-box-*` names remain accepted. deq can also load a decoder from a
+`black-box-*` names remain accepted. `--decoder deadline` gives any of them a
+deadline, at which it returns the empty correction. deq can also load a decoder from a
 binary-only shared library at runtime — no recompilation of deq — as long as
 the library implements deq's stable C ABI. This lets you plug in a decoder
 written in any language (Rust, C, C++) and distributed as a

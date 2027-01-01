@@ -1213,6 +1213,38 @@ async fn decoder_failures_cancel_window_waiters_and_allow_reset() {
     }
 }
 
+#[tokio::test]
+async fn windows_on_which_the_decoder_gives_up_are_reported_as_uncorrected() {
+    for persistent in [false, true] {
+        let mock = make_mock_decoder();
+        let coord = WindowCoordinator::new(
+            serde_json::json!({
+                "persistent_decoder": persistent,
+                "merge_hyperedges": false,
+                "assert_parity_factor": true,
+                "buffer_radius": 1,
+                "lookahead_radius": 0,
+            }),
+            DynDecoder::Mock(mock.clone()),
+        );
+        Coordinator::load_library(&coord, Request::new(make_test_library()))
+            .await
+            .unwrap();
+        for gave_up in [true, false, true] {
+            let correction = deq_runtime::decoder::blackbox_decoder::ParityFactor {
+                gave_up,
+                ..Default::default()
+            };
+            mock.set_result(vec![0], Ok(correction)).await;
+            let [source, _, terminal] = tokio::time::timeout(DEADLOCK_WATCHDOG, run_failure_test_chain(&coord))
+                .await
+                .unwrap();
+            assert_eq!([source, terminal].map(|readouts| readouts.unwrap().uncorrected), [gave_up; 2]);
+            reset_shot(&coord).await;
+        }
+    }
+}
+
 async fn run_failure_test_chain(
     coord: &WindowCoordinator,
 ) -> [Result<deq_runtime::coordinator::Readouts, tonic::Status>; 3] {

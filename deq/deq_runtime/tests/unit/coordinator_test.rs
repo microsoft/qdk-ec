@@ -305,3 +305,17 @@ fn configuration_help_describes_every_coordinator() {
     }
     assert!(help.contains("slots"));
 }
+
+#[cfg(any(feature = "cli", feature = "simulator"))]
+#[test]
+fn gathered_readouts_are_uncorrected_if_any_gadget_is() {
+    let gadget = |uncorrected| Readouts {
+        readouts: Some(crate::util::BitVector::default()),
+        uncorrected,
+        ..Default::default()
+    };
+    for (gadgets, expected) in [(vec![false, false], false), (vec![false, true, false], true)] {
+        let gadgets: Vec<_> = gadgets.into_iter().map(gadget).collect();
+        assert_eq!(Readouts::gather(&gadgets).unwrap().uncorrected, expected);
+    }
+}

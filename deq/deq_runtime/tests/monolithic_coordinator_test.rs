@@ -3,6 +3,7 @@
 use deq_runtime::bin::{self, instruction};
 use deq_runtime::coordinator::coordinator_server::Coordinator;
 use deq_runtime::coordinator::monolithic_coordinator::MonolithicCoordinator;
+use deq_runtime::decoder::blackbox_decoder::ParityFactor;
 use deq_runtime::decoder::{DecoderFeatures, DynDecoder, MockDecoder};
 use deq_runtime::util::{BitMatrix, BitVector};
 use std::sync::Arc;
@@ -2680,6 +2681,57 @@ fn make_persistent_coordinator(mock: Arc<MockDecoder>) -> MonolithicCoordinator 
         "merge_hyperedges": false
     });
     MonolithicCoordinator::new(config, DynDecoder::Mock(mock))
+}
+
+#[tokio::test]
+async fn a_shot_on_which_the_decoder_gives_up_is_reported_as_uncorrected() {
+    for persistent_decoder in [false, true] {
+        let mock = make_mock_decoder();
+        let coordinator = MonolithicCoordinator::new(
+            serde_json::json!({
+                "persistent_decoder": persistent_decoder,
+                "merge_hyperedges": false,
+                "assert_parity_factor": true,
+            }),
+            DynDecoder::Mock(Arc::clone(&mock)),
+        );
+        let mut library = make_canonical_library();
+        library.gadget_types[0].outputs.clear();
+        Coordinator::load_library(&coordinator, Request::new(library)).await.unwrap();
+        for gives_up in [true, false, true] {
+            let correction = ParityFactor {
+                subgraph: if gives_up { vec![] } else { vec![0] },
+                gave_up: gives_up,
+            };
+            mock.set_result(vec![0x80], Ok(correction)).await;
+            for create in [
+                instruction::Create::Gadget(make_gadget(1, 1, vec![])),
+                instruction::Create::CheckModel(make_check_model(1, 1, 1)),
+                instruction::Create::ErrorModel(make_error_model(1, 1, 1)),
+            ] {
+                Coordinator::execute(&coordinator, Request::new(bin::Instruction { create: Some(create) }))
+                    .await
+                    .unwrap();
+            }
+            let outcomes = deq_runtime::coordinator::Outcomes {
+                gid: 1,
+                outcomes: Some(BitVector {
+                    size: 1,
+                    data: vec![0x80],
+                }),
+                ..Default::default()
+            };
+            let readouts = Coordinator::decode(&coordinator, Request::new(outcomes))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(
+                (readouts.uncorrected, readouts.correction_count),
+                (gives_up, u64::from(!gives_up))
+            );
+            reset_keeping_library_and_decoder(&coordinator).await;
+        }
+    }
 }
 
 #[tokio::test]

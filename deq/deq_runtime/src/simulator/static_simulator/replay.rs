@@ -252,6 +252,8 @@ pub struct ShotSummary {
     pub readouts: u64,
     pub assertions: usize,
     pub failed_assertions: usize,
+    /// Gadgets on whose window the decoder gave up. Their readouts may be early, but are not decoded.
+    pub uncorrected_gadgets: u64,
     pub intermediate: LogHistogram,
     pub final_readouts: LogHistogram,
     /// Every readout, timed from the scheduled completion of the latest gadget
@@ -271,6 +273,7 @@ impl ShotSummary {
             "assertions": self.assertions,
             "failed_assertions": self.failed_assertions,
             "logical_error": self.failed_assertions > 0,
+            "uncorrected_gadgets": self.uncorrected_gadgets,
             "intermediate": self.intermediate.to_json(),
             "final": self.final_readouts.to_json(),
             "from_latest_input": self.from_latest_input.to_json(),
@@ -645,6 +648,7 @@ fn consume_shot(
             .unwrap()
             .remove(&gid)
             .ok_or_else(|| format!("readouts of gadget {} arrived twice or before it was scheduled", gid + 1))?;
+        summary.uncorrected_gadgets += u64::from(message.uncorrected);
         let bits = message.readouts.ok_or("readouts without bits")?;
         if bits.size != u64::from(count) {
             return Err(format!(
@@ -900,6 +904,7 @@ fn replay(
         "shots": summaries.len(),
         "warmup_shots": config.warmup_shots,
         "logical_error_shots": measured.iter().filter(|summary| summary.failed_assertions > 0).count(),
+        "uncorrected_gadgets": measured.iter().map(|summary| summary.uncorrected_gadgets).sum::<u64>(),
         "intermediate": intermediate.to_json(),
         "final": last.to_json(),
         "from_latest_input": from_latest_input.to_json(),

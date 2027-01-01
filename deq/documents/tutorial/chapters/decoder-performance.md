@@ -235,6 +235,37 @@ and both decoders overload at W=512. With JIT compilation, which builds a new
 solver for every window, setting up PyMatching's graph costs more than its
 search saves: 10.5 against 3.4 ms at W=2, and both overload at W=8.
 
+### What if an answer is late?
+
+The search for a minimum-weight correction takes much longer for some syndromes
+than for most. `--decoder deadline` wraps another decoder and gives up after
+`deadline_us`, for example with
+`{"decoder": "pymatching", "decoder_config": {"pools": "auto", "prebuild": true}, "deadline_us": 500}`.
+The window then counts as free of errors, and the coordinator reports its
+gadgets as `uncorrected`, so that a program can start over instead of going on
+with a frame that is probably wrong. `deq simulate ler` and `deq simulate timing`
+count the shots in which this happens, since an early answer without a correction
+does not make a decoder fast. With `"prebuild": true`, here or in each pool, every
+worker has its solvers from the beginning, and no window misses its deadline
+because a solver had to be built.
+
+The deadline has some limits:
+
+- The coordinator goes on soon after the deadline, not exactly at it: usually
+  within microseconds on Linux, but up to 16 ms later on Windows. A correction
+  that arrives in this time is still used.
+- The search itself cannot be interrupted. It keeps its worker busy until it is
+  done, and a reset between shots waits for it.
+- Only the gadgets whose own correction is missing are `uncorrected`. The frames of
+  later gadgets can depend on it, so a program that starts over has to look at all
+  earlier gadgets.
+- After the decoder gave up on a window, an internal error of the decoder on a
+  later window that is connected to it also counts as `uncorrected`, since checks
+  are left that may have no explanation. The runtime prints a warning with the
+  error.
+- `forced_gap` cannot be combined with a deadline, since a missing correction has
+  no confidence.
+
 ## Logical error rate
 
 Speed is only useful if the answers are right. `deq simulate ler` runs the same

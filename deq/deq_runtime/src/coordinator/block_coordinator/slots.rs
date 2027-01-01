@@ -234,6 +234,7 @@ impl Slots {
             correction_count: correction.map_or(0, |value| value.count),
             correction_weight: correction.map_or(0.0, |value| value.weight),
             latest_input_gid: u64::try_from(frame.required_input + 1).unwrap(),
+            uncorrected: correction.is_some_and(|value| value.missing),
             ..Default::default()
         };
         Ok((readouts, live.plan.frame.readouts.len(), frame.required_input))

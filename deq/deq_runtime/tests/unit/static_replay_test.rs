@@ -3,6 +3,9 @@ use crate::coordinator::block_coordinator::BlockCoordinator;
 use crate::coordinator::block_coordinator::tests::{chain, coordinator, run_shot, small_config, types};
 use crate::coordinator::coordinator_server::Coordinator;
 use crate::coordinator::{CoordinatorClient, DynCoordinator};
+use crate::decoder::backend::{DecodeError, DecodeRequest, DecoderInstance};
+use crate::decoder::blackbox_decoder::{DecodingHypergraph, ParityFactor};
+use crate::decoder::{Decoder, DynDecoder};
 use prost::Message;
 use prost_types::value::Kind;
 use std::path::Path;
@@ -71,12 +74,13 @@ async fn timed_chain(directory: &Path, outcomes: &BitVector, wrong: bool) -> Pat
     path
 }
 
+fn mwpm() -> DynDecoder {
+    crate::decoder::DecoderType::BlackBoxMwpm.create(serde_json::json!({"parallel": 2}))
+}
+
 /// The block coordinator decoding `program` behind a streaming static controller.
-async fn controller(program: &Path) -> Arc<StaticController> {
-    let block = Arc::new(BlockCoordinator::new(
-        small_config(0),
-        crate::decoder::DecoderType::BlackBoxMwpm.create(serde_json::json!({"parallel": 2})),
-    ));
+async fn controller(program: &Path, decoder: DynDecoder) -> Arc<StaticController> {
+    let block = Arc::new(BlockCoordinator::new(small_config(0), decoder));
     let controller = Arc::new(StaticController::new(
         serde_json::json!({"filepath": program, "stream_program": true}),
     ));
@@ -85,7 +89,7 @@ async fn controller(program: &Path) -> Arc<StaticController> {
 }
 
 async fn simulate(program: &Path, samples: &Path, output: &Path, series: &Path, lead_seconds: f64) -> serde_json::Value {
-    let controller = controller(program).await;
+    let controller = controller(program, mwpm()).await;
     let simulator = crate::simulator::StaticSimulator::new(serde_json::json!({
         "samples_filepath": samples,
         "shots": 0,
@@ -123,7 +127,15 @@ fn replay_config(samples: &Path) -> ReplayConfig {
 
 /// Replay `program` with `config`, returning the aggregate and each shot's line.
 async fn replay_lines(program: &Path, config: ReplayConfig) -> (Result<serde_json::Value, String>, Vec<serde_json::Value>) {
-    let controller = controller(program).await;
+    replay_lines_with(program, config, mwpm()).await
+}
+
+async fn replay_lines_with(
+    program: &Path,
+    config: ReplayConfig,
+    decoder: DynDecoder,
+) -> (Result<serde_json::Value, String>, Vec<serde_json::Value>) {
+    let controller = controller(program, decoder).await;
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let mut lines = Vec::new();
@@ -201,6 +213,7 @@ async fn each_shot_is_reported_and_the_shots_after_the_warmup_are_aggregated() {
             assert_eq!(line[count], COUNT, "{count}");
         }
         assert_eq!(line["failed_assertions"], 0);
+        assert_eq!(line["uncorrected_gadgets"], 0);
         assert_eq!(line["logical_error"], false);
         assert_eq!(line["intermediate"]["samples"], COUNT - 1);
         assert_eq!(line["final"]["samples"], 1);
@@ -220,6 +233,46 @@ async fn each_shot_is_reported_and_the_shots_after_the_warmup_are_aggregated() {
     assert_eq!(aggregate["logical_error_shots"], 0);
     assert_eq!(aggregate["intermediate"]["samples"], 2 * (COUNT - 1));
     assert_eq!(aggregate["final"]["samples"], 2);
+}
+
+/// Early answers that are no corrections must not pass for a fast decoder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gadgets_on_which_the_decoder_gives_up_are_counted() {
+    struct GivesUp;
+    impl DecoderInstance for GivesUp {
+        fn new(_: &DecodingHypergraph, _: &serde_json::Value) -> Self {
+            Self
+        }
+        fn decode(&mut self, _: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
+            Ok(ParityFactor {
+                gave_up: true,
+                ..Default::default()
+            })
+        }
+        fn reset(&mut self) {}
+    }
+    let decoder = || {
+        DynDecoder::Native(Arc::new(Decoder::with_instance::<GivesUp>(
+            serde_json::json!({"parallel": 2}),
+        )))
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let (outcomes, samples) = chain_samples(directory.path(), 3);
+    let program = timed_chain(directory.path(), &outcomes, false).await;
+    let block = BlockCoordinator::new(small_config(0), decoder());
+    block.load_library(tonic::Request::new(types(&chain(COUNT)))).await.unwrap();
+    let readouts = run_shot(&block, &chain(COUNT), &outcomes).await.unwrap();
+    let expected = readouts.iter().filter(|readouts| readouts.uncorrected).count();
+    assert!(expected > 0);
+    let config = ReplayConfig {
+        program: Some(program.clone()),
+        warmup_shots: 1,
+        ..replay_config(&samples)
+    };
+    let (aggregate, lines) = replay_lines_with(&program, config, decoder()).await;
+    assert_eq!(lines.len(), 3);
+    assert!(lines.iter().all(|line| line["uncorrected_gadgets"] == expected));
+    assert_eq!(aggregate.unwrap()["uncorrected_gadgets"], 2 * expected);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

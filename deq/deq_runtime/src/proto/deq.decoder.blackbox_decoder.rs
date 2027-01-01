@@ -66,6 +66,11 @@ pub struct EdgeReweight {
 pub struct ParityFactor {
     #[prost(uint64, repeated, tag = "1")]
     pub subgraph: ::prost::alloc::vec::Vec<u64>,
+    /// The decoder stopped before it found a correction, for example at a
+    /// deadline. `subgraph` is then empty and explains nothing. A decoder that
+    /// has searched to the end leaves this unset, also if its correction is empty.
+    #[prost(bool, tag = "2")]
+    pub gave_up: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DecodingHypergraph {
