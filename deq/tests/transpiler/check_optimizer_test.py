@@ -2,6 +2,7 @@
 
 import pytest
 
+from deq.transpiler import check_optimizer
 from deq.transpiler.check_optimizer import (
     RowSpaceTester,
     checks_to_bitmatrix,
@@ -345,3 +346,34 @@ def test_row_space_tester_handles_dependencies_parity_and_combinations() -> None
     assert tester.test(C(0, 1, 2, parity=True))
     assert not tester.test(C(2))
     assert not tester.test(C(0, 1, parity=True))
+
+
+def test_rref_removes_every_member_of_an_odd_check() -> None:
+    targets = [({0, 1, 2}, False)]
+    rref_reduce_check_targets(
+        targets, donors=[({0}, True), ({1}, False)], input_virtual_count=1, ov_start=2
+    )
+    assert targets == [({2}, True)]
+
+
+def test_rref_eliminates_only_donors_connected_to_the_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Columns 0-3 are connected through three donors, and columns 4 and 5 through another. Column 6 does not count.
+    donors = [({0, 1, 6}, False), ({1, 2}, True), ({4, 5, 6}, True), ({2, 3}, False)]
+    targets = [({0, 3, 6}, False), ({5, 7}, True), ({0, 3, 4, 8}, False)]
+    donor_counts = []
+
+    def reduce(donor_masks: list[int], *args: int, **kwargs: int) -> int | None:
+        donor_counts.append(len(donor_masks))
+        return rref_reduce_with_priority(donor_masks, *args, **kwargs)
+
+    monkeypatch.setattr(check_optimizer, "rref_reduce_with_priority", reduce)
+    rref_reduce_check_targets(targets, donors=donors, input_virtual_count=0, ov_start=6)
+    assert donor_counts == [3, 1, 4]
+    # 0 + 3 is odd; neither 5 nor 4 has a lighter form.
+    assert targets == [({6}, True), ({5, 7}, True), ({4, 8}, True)]
+
+
+def test_rref_replaces_an_input_member_by_a_physical_one() -> None:
+    targets = [({0, 2, 3}, False)]
+    rref_reduce_check_targets(targets, donors=[({0, 1}, False)], input_virtual_count=1, ov_start=3)
+    assert targets == [({1, 2, 3}, False)]
