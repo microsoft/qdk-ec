@@ -77,6 +77,14 @@ impl DecoderExecutor {
         }
     }
 
+    /// Build a solver for the job's graph on every worker of the pools configured with `prebuild`.
+    pub(super) async fn prebuild(&self, job: impl Fn() -> SolveJob) -> Result<(), Status> {
+        match self {
+            Self::Rayon(_) => Ok(()),
+            Self::PinnedPools(pools) => pools.prebuild(job).await,
+        }
+    }
+
     /// Drop a decoder's solvers for `graphs`, or for every graph.
     pub(super) async fn evict(&self, decoder: u64, graphs: Option<Arc<HashSet<u64>>>) -> Result<(), Status> {
         match self {
@@ -153,4 +161,15 @@ pub(crate) struct SolveJob {
     /// Reset the solver after a successful operation so it can be reused.
     pub reset: bool,
     pub in_flight: InFlight,
+    /// Counts the solvers built.
+    pub built: Arc<AtomicU64>,
+}
+
+impl SolveJob {
+    pub fn key(&self) -> CacheKey {
+        CacheKey {
+            decoder: self.decoder,
+            graph: self.graph.source.identity(),
+        }
+    }
 }

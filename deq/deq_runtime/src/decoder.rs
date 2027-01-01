@@ -166,7 +166,8 @@ impl DecoderType {
         self.create_with_executor(config, None)
     }
 
-    /// Create a decoder on `executor`, or on the executor its configuration selects.
+    /// Create a decoder on `executor`, or on the executor its configuration selects. `"pools": "auto"` fits the pools to the
+    /// processor, and `"prebuild": true` next to it applies to each of them.
     ///
     /// # Panics
     /// Panics on an invalid configuration, including executor settings alongside
@@ -175,7 +176,13 @@ impl DecoderType {
         if config.get("pools").and_then(serde_json::Value::as_str) == Some("auto") {
             let plan = crate::misc::topology::default_plan()
                 .unwrap_or_else(|error| panic!("cannot derive automatic decoder pools: {error}"));
-            config["pools"] = serde_json::to_value(plan.decoder_pools).unwrap();
+            let prebuild = config.as_object_mut().and_then(|config| config.remove("prebuild"));
+            let prebuild = prebuild.is_some_and(|value| value.as_bool().expect("prebuild must be true or false"));
+            let pools = plan
+                .decoder_pools
+                .into_iter()
+                .map(|pool| executor::DecoderPoolConfig { prebuild, ..pool });
+            config["pools"] = serde_json::to_value(pools.collect::<Vec<_>>()).unwrap();
         }
         let executor = if let Some(executor) = executor {
             assert!(
@@ -441,6 +448,28 @@ impl DynDecoder {
 mod tests {
     use super::*;
     use crate::controller::ParseByName;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn automatic_pools_may_prebuild_their_solvers() {
+        let graph = || blackbox_decoder::DecodingHypergraph {
+            vertex_num: 1,
+            hyperedges: vec![],
+        };
+        for (config, all) in [
+            (serde_json::json!({"pools": "auto"}), false),
+            (serde_json::json!({"pools": "auto", "prebuild": false}), false),
+            (serde_json::json!({"pools": "auto", "prebuild": true}), true),
+        ] {
+            let decoder = DecoderType::Mock.create(config);
+            decoder.load_hypergraph(graph()).await.unwrap();
+            let DynDecoder::Native(decoder) = decoder else {
+                panic!("expected a native decoder")
+            };
+            let workers = decoder.executor().capacity() as u64;
+            assert_eq!(decoder.solvers_built(), if all { workers } else { 1 });
+        }
+    }
 
     #[cfg(feature = "cli")]
     #[test]

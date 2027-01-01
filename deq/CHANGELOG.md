@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `prebuild` for decoder `pools`, for each or next to `"pools": "auto"`: every
+  worker builds its solver when a graph is loaded, so that no later request
+  waits for one. Other requests are served meanwhile. `Decoder::solvers_built`
+  counts the solvers.
+
 ### Changed
 - Compiling large syndrome-extraction gadgets is much faster: each check is
   reduced only against the checks that it is connected to through shared

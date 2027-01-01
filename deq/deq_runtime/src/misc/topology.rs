@@ -239,6 +239,7 @@ impl Topology {
                     cpus: format_cpus(&cores.iter().map(|core| core.cpu).collect::<Vec<_>>()),
                     max_initializations: cores.len().min(2),
                     idle_spin_us: if dedicated { DEDICATED_IDLE_SPIN_US } else { 0 },
+                    prebuild: false,
                 }
             })
             .collect();
