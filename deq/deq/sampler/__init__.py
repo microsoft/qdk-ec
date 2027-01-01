@@ -41,6 +41,7 @@ class CompiledSampler(Protocol):
 
     A set loss flag marks an unreliable outcome, not a measured zero. Loss-aware
     backends use zero placeholders; the decoder coordinator handles imputation.
+    They also number their shots, so that it uses other random bits in each.
     """
 
     def sample(self, shots: int) -> Sequence[ShotSample]: ...

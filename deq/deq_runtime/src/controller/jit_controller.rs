@@ -1,5 +1,6 @@
 use crate::bin::{self, check_model, check_model_type, error_model, error_model_type};
 use crate::coordinator::CoordinatorClient;
+use crate::jit::type_digest;
 use crate::jit::{
     self,
     jit_compiler::{DEFAULT_CACHE_LIMIT_RATIO, JitCompiler, cache_capacity},
@@ -206,7 +207,15 @@ impl JitController {
         let token = self.cancellation.read().await;
         self.run_with_cancellation(&token, async {
             let port_types: Vec<_> = library.port_types.iter().filter_map(|pt| pt.base.clone()).collect();
-            let gadget_types: Vec<_> = library.gadget_types.iter().filter_map(|gt| gt.base.clone()).collect();
+            let port_digests = {
+                let loaded = self.compiler.jit_port_types.read().await;
+                type_digest::port_digests(loaded.values().map(AsRef::as_ref).chain(&library.port_types))
+            };
+            let gadget_types: Vec<_> = library
+                .gadget_types
+                .iter()
+                .filter_map(|gadget_type| type_digest::with_digest(gadget_type, &port_digests))
+                .collect();
 
             self.compiler.load_library(library).await;
 

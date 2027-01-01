@@ -224,6 +224,12 @@ message GadgetType {
   }
   LossModel loss_model = 16;
   google.protobuf.Struct metadata = 17;
+
+  // Digest of the JIT gadget type that this one comes from, with its checks and
+  // noise, but without annotations. It tells programs apart when lost
+  // measurements are replaced with random bits. If it is absent, coordinators
+  // compute it from this message, which has no noise.
+  optional fixed64 digest = 18;
 }
 
 message PortType {

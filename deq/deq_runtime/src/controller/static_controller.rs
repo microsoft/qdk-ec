@@ -117,6 +117,8 @@ struct Shot {
     /// Seed selected by the first request in a shot. The outer option records whether
     /// that request arrived; the inner option preserves an absent seed.
     decoder_seed: Option<Option<u64>>,
+    /// `Outcomes::shot` of the shot's first request.
+    number: Option<u64>,
     /// Background readout collection, by gadget group.
     pending_decodes: JoinSet<Result<Vec<coordinator::Readouts>, Status>>,
     /// Readouts collected for the shot's last batch, by gadget.
@@ -135,6 +137,7 @@ impl Shot {
             loss_mask: None,
             decoded_measurements: 0,
             decoder_seed: None,
+            number: None,
             pending_decodes: JoinSet::new(),
             readouts: Vec::new(),
             #[cfg(feature = "cli")]
@@ -572,13 +575,14 @@ impl Shot {
         };
         let outcomes = split(&mut self.outcomes);
         let loss_mask = self.loss_mask.as_mut().map(split);
-        let seed = self.decoder_seed.flatten();
+        let (seed, shot) = (self.decoder_seed.flatten(), self.number);
         ready.into_iter().map(move |(index, start, length)| coordinator::Outcomes {
             gid: u64::try_from(index + 1).unwrap(),
             outcomes: Some(window(&outcomes, start, length)),
             modifiers: vec![],
             loss_mask: loss_mask.as_ref().map(|mask| window(mask, start, length)),
             decoder_seed: seed,
+            shot,
         })
     }
 }
@@ -750,6 +754,9 @@ impl StaticController {
         let first_call = shot.decoder_seed.is_none();
         let mut seed = shot.decoder_seed;
         coordinator::accept_decoder_seed(&mut seed, request.decoder_seed)?;
+        if !first_call && request.shot != shot.number {
+            return Err(Status::invalid_argument("the shot number cannot change within a shot"));
+        }
         // The Some/None choice for `loss_mask` is locked in by the first
         // decode call of each shot.  Later calls must match that choice.
         match (first_call, shot.loss_mask.is_some(), loss_bits.is_some()) {
@@ -768,6 +775,7 @@ impl StaticController {
             }
         }
         shot.decoder_seed = seed;
+        shot.number = request.shot;
         let carried = shot.outcomes.size != 0;
         if carried {
             bit_vector::append(&mut shot.outcomes, &outcomes);

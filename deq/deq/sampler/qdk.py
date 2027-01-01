@@ -54,6 +54,7 @@ class QdkCompiledSampler:
         self._measurement_count = circuit_num_measurements(circuit_text)
         self._base_seed = seed & _QDK_SEED_MASK if seed is not None else None
         self._batch_index = 0
+        self._next_shot = 0
 
     def sample(self, shots: int) -> list[ShotSample]:
         batch_seed = (
@@ -69,7 +70,11 @@ class QdkCompiledSampler:
             seed=batch_seed,
             type="clifford",
         )
-        return [self._convert_shot(shot) for shot in raw_shots]
+        samples = [self._convert_shot(shot) for shot in raw_shots]
+        for sample in samples:
+            sample.shot = self._next_shot
+            self._next_shot += 1
+        return samples
 
     def _convert_shot(self, shot: Sequence[object]) -> ShotSample:
         if len(shot) != self._measurement_count:

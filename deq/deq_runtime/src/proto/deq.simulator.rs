@@ -23,6 +23,10 @@ pub struct ShotSample {
     /// Mirrors the `loss_mask` field on :message:`deq.coordinator.Outcomes`.
     #[prost(message, optional, tag = "2")]
     pub loss_mask: ::core::option::Option<super::util::BitVector>,
+    /// Position among the sampler's shots, including skipped ones. See the field
+    /// of this name in :message:`deq.coordinator.Outcomes`.
+    #[prost(uint64, optional, tag = "3")]
+    pub shot: ::core::option::Option<u64>,
 }
 /// Per-shot decoding results collected from one simulation run.
 #[derive(Clone, PartialEq, ::prost::Message)]

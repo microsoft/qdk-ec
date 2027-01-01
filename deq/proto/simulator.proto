@@ -28,6 +28,9 @@ message ShotSample {
   // driving ``qdk.stim`` populate this field.
   // Mirrors the ``loss_mask`` field on :message:`deq.coordinator.Outcomes`.
   deq.util.BitVector loss_mask = 2;
+  // Position among the sampler's shots, including skipped ones. See the field
+  // of this name in :message:`deq.coordinator.Outcomes`.
+  optional uint64 shot = 3;
 }
 
 // Per-shot decoding results collected from one simulation run.

@@ -252,10 +252,11 @@ def test_jit_sampler_batches_match_the_runtime_samples_of_successive_seeds(tmp_p
     jit_path, circuit = compile_program(tmp_path, 0.05)
     count = circuit.num_measurements
     sampler = JitCompiledSampler(jit_path, 5)
-    for seed in (5, 6):
+    for batch, seed in enumerate((5, 6)):
         expected = runtime_shots(tmp_path / f"{seed}.b8", jit_path, count, seed=seed, shots=20)
         shots = sampler.sample(20)
         assert [shot.outcomes for shot in shots] == expected
+        assert [shot.shot for shot in shots] == list(range(20 * batch, 20 * batch + 20))
         assert not any(shot.HasField("loss_mask") for shot in shots)
     assert sampler.sample(0) == []
 
@@ -830,6 +831,67 @@ def test_simulate_timing_decodes_lost_measurements_as_lost(tmp_path: Path, capsy
             )
     with pytest.raises(RuntimeError, match="gadget Measure can lose qubits.*--loss-b8"):
         simulate__timing(str(jit_path), str(samples), coordinator="monolithic", untimed=True)
+
+
+@pytest.mark.parametrize("coordinator", ["monolithic", "window"])
+def test_lost_measurements_get_independent_reproducible_bits_in_every_shot(
+    tmp_path: Path, capsys, coordinator: str
+) -> None:
+    import deq.proto.simulator_pb2 as simulator_pb
+
+    # All qubits are lost, and nothing corrects the readouts: they are the bits that replace the measurements.
+    source = """GADGET G { R 0 1  LOSS_ERROR(1) 0 1  M 0 1  READOUT rec[-1]  READOUT rec[-2] }
+    PROGRAM Main {
+        @START(at=0.0, duration=0.001) G
+        @START(at=0.001, duration=0.001) G
+        ASSERT_EQ rec[-1] 0
+    }"""
+    jit_path = _compile_inline_loss_program(tmp_path, "lost", source)
+    config = {"loss_strategy": "ignore"}
+    trace_path = tmp_path / "trace.pb"
+
+    def simulate(seed: int | None, batch_size: int, jobs: int, *, shots: int = 400, **options: object) -> np.ndarray:
+        simulate__ler(
+            str(tmp_path / "lost.deq"), program="Main", fast_dem=True, decoder="naive", coordinator=coordinator,
+            coordinator_config=json.dumps(config), shots=shots, errors=10**6, batch_size=batch_size, jobs=jobs,
+            seed=seed, simulator_trace_output=str(trace_path), **options,
+        )
+        trace = simulator_pb.SimulatorTrace.FromString(trace_path.read_bytes())
+        readouts = [shot.decode_result.readouts for shot in trace.shots]
+        assert all(bits.size == 4 for bits in readouts)
+        return np.array([[bits.data[0] >> (7 - index) & 1 for index in range(4)] for bits in readouts])
+
+    bits = simulate(5, 400, 1)
+    for batch_size, jobs, simulator in [(150, 3, "static"), (200, 2, "jit-static")]:
+        np.testing.assert_array_equal(simulate(5, batch_size, jobs, simulator=simulator), bits)
+    np.testing.assert_array_equal(simulate(5, 100, 1, shots=100), bits[:100])
+    # Each pair of columns is independent, and so are consecutive shots, batches of 150, and another seed.
+    columns = np.hstack([bits[150:], bits[149:-1], bits[:-150], simulate(6, 250, 1, shots=250)]) * 2.0 - 1
+    correlation = columns.T @ columns / len(columns) - np.eye(columns.shape[1])
+    assert np.abs(columns.mean(axis=0)).max() < 0.25 and np.abs(correlation).max() < 0.27
+
+    # Without a seed, each run draws one for everything, and prints it.
+    capsys.readouterr()
+    unseeded = simulate(None, 150, 2)
+    seed = int(re.search(r"seed (\d+)\)", capsys.readouterr().out).group(1))
+    assert not np.array_equal(simulate(None, 150, 2), unseeded)
+    np.testing.assert_array_equal(simulate(seed, 150, 2), unseeded)
+
+    # A seed in the configuration holds for every batch.
+    config["loss_random_imputation_seed"] = 5
+    np.testing.assert_array_equal(simulate(6, 150, 2), bits)
+    del config["loss_random_imputation_seed"]
+
+    samples, mask = tmp_path / "samples.b8", tmp_path / "loss.b8"
+    deq_runtime.sample_jit(jit_path, samples, seed=1, shots=100, loss_output=mask)
+    capsys.readouterr()
+    simulate__timing(
+        str(jit_path), str(samples), loss_b8=str(mask), seed=5, decoder="naive", coordinator=coordinator,
+        coordinator_config=json.dumps(config), untimed=True,
+    )
+    failed = re.findall(r"failed assertions (\d)/1", capsys.readouterr().out)
+    # The assertion reads the last readout.
+    assert [int(count) for count in failed] == bits[:100, 3].tolist()
 
 
 def test_fast_dem_simulate_ler_loss_reweight_beats_ignore(tmp_path: Path) -> None:

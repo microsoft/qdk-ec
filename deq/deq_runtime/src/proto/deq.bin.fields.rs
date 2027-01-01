@@ -34,6 +34,7 @@ impl GadgetType {
     pub const IS_FREE_HOP_FIELD: u32 = 14;
     pub const LOSS_MODEL_FIELD: u32 = 16;
     pub const METADATA_FIELD: u32 = 17;
+    pub const DIGEST_FIELD: u32 = 18;
 }
 #[allow(dead_code)]
 impl PortType {

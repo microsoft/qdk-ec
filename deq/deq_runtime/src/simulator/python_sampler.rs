@@ -12,7 +12,7 @@
 //!         placeholder `false` bit at that position and sets the
 //!         corresponding bit of `ErrorSet.loss_mask` to 1.  The coordinator
 //!         then decides what to do with those flagged bits (random
-//!         imputation by default; see `apply_loss_random_imputation`).
+//!         imputation by default; see `LossImputation`).
 //!         ('-' is used rather than 'L' because 'L' and '1' look nearly
 //!         identical in a fixed-width string.)
 //!         """
@@ -36,7 +36,7 @@
 //! ``ErrorSet.measurements`` and sets the corresponding bit of
 //! ``ErrorSet.loss_mask`` to 1.  The actual decision of what to do with
 //! lost bits — random imputation, erasure handling, etc. — lives in the
-//! coordinator (see ``coordinator::loss_handler::apply_loss_random_imputation``).  That
+//! coordinator (see ``coordinator::loss_handler::LossImputation``).  That
 //! way any future loss-aware sampler "just works": it only needs to emit
 //! correct ``loss_mask`` bits and a sensible placeholder; the coordinator
 //! handles the rest.
@@ -279,6 +279,7 @@ impl Sampler for PythonSampler {
                         data,
                     },
                     loss_mask: None,
+                    shot: None,
                 };
             }
             PythonShot::PackedWithLoss(data, loss_data) => {
@@ -287,6 +288,7 @@ impl Sampler for PythonSampler {
                     errors: vec![],
                     measurements: BitVector { size, data },
                     loss_mask: Some(BitVector { size, data: loss_data }),
+                    shot: None,
                 };
             }
         };
@@ -336,6 +338,7 @@ impl Sampler for PythonSampler {
                 size: loss_flags.len() as u64,
                 data: bit_vector::pack_bits(&loss_flags),
             }),
+            shot: None,
         }
     }
 

@@ -480,6 +480,8 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[pyclass(name = "Sampler")]
 pub struct PySampler {
     inner: Arc<dyn crate::simulator::common::Sampler>,
+    /// Number of the next shot.
+    next_shot: std::sync::atomic::AtomicU64,
 }
 
 #[cfg(feature = "simulator")]
@@ -533,7 +535,10 @@ impl PySampler {
         let inner = sampler_type
             .create(circuit, seed, skip_shots, config)
             .map_err(PyValueError::new_err)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            next_shot: std::sync::atomic::AtomicU64::new(skip_shots as u64),
+        })
     }
 
     /// Sample `num_shots` shots from the circuit. Returns a list of
@@ -548,12 +553,16 @@ impl PySampler {
         use pyo3::types::PyBytes;
         use rand::SeedableRng;
         let inner = self.inner.clone();
+        let first = self
+            .next_shot
+            .fetch_add(num_shots as u64, std::sync::atomic::Ordering::Relaxed);
         let shots: Vec<Vec<u8>> = py.detach(|| {
             // Every backend draws from its own seeded source, but the trait wants an rng.
             let mut rng = DeterministicRng::seed_from_u64(0);
-            (0..num_shots)
-                .map(|_| {
-                    let error_set = inner.sample(&mut rng);
+            (first..first + num_shots as u64)
+                .map(|shot| {
+                    let mut error_set = inner.sample(&mut rng);
+                    error_set.shot = Some(shot);
                     let shot = crate::simulator::common::error_set_to_shot_sample(&error_set);
                     let mut buf = Vec::with_capacity(shot.encoded_len());
                     shot.encode(&mut buf).expect("encoding ShotSample cannot fail");

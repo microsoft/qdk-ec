@@ -812,14 +812,14 @@ async fn test_basic_jit_compile() {
 
     let library = static_jit_compile(jit_library.clone()).await;
 
-    assert_eq!(
-        library.gadget_types[0],
-        jit_library.gadget_types[0].base.as_ref().unwrap().clone()
-    );
-    assert_eq!(
-        library.gadget_types[1],
-        jit_library.gadget_types[1].base.as_ref().unwrap().clone()
-    );
+    for (compiled, source) in library.gadget_types.iter().zip(&jit_library.gadget_types) {
+        assert!(compiled.digest.is_some());
+        let expected = bin::GadgetType {
+            digest: compiled.digest,
+            ..source.base.clone().unwrap()
+        };
+        assert_eq!(compiled, &expected);
+    }
 
     assert_eq!(
         library.check_model_types[0],

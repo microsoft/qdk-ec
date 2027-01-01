@@ -438,6 +438,7 @@ impl StaticDecoderClient {
                 .loss_mask
                 .as_ref()
                 .map(|mask| crate::misc::bit_vector::slice(mask, start, end - start)),
+            shot: sample.shot,
             ..Default::default()
         };
         match self.client.local() {

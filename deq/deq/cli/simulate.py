@@ -17,6 +17,7 @@ Usage example::
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -337,7 +338,7 @@ def simulate__ler(
         coordinator: Coordinator type: "monolithic" or "window".
         coordinator_config: JSON string with coordinator configuration
             (e.g. '{"buffer_radius": 2, "lookahead_radius": 0}').
-        seed: Random seed for the simulator.
+        seed: Random seed of the simulation, by default a new one for each run.
         jobs: Number of parallel worker processes.
         jit: path to a pre-compiled ``.deq.jit`` file to skip transpilation.
         debug_dir: Directory to dump intermediate files for inspection.
@@ -554,13 +555,19 @@ def simulate__ler(
             print(f"  Static binary: {bin_path}")
 
         # --- Stage 3: Run deq_runtime ---
+        if seed is None:
+            # One seed for the errors and for the bits that replace lost measurements.
+            seed = secrets.randbits(63)
         print(
             f"\nRunning LER simulation ({shots} max shots, "
-            f"target {errors} errors, {jobs} worker(s))..."
+            f"target {errors} errors, {jobs} worker(s), seed {seed})..."
         )
 
         result = _LerResult()
         next_seed = seed
+        next_shot = 0
+        # All batches share the seed for lost measurements and differ by their shots.
+        coordinator_config = _configure_loss_imputation(coordinator, coordinator_config, seed)
         collect_trace = simulator_trace_output is not None
         loss_config = simulation_loss_config.to_json_object()
 
@@ -578,7 +585,7 @@ def simulate__ler(
 
             def _submit_batch() -> bool:
                 """Submit one batch if budget remains. Returns True if submitted."""
-                nonlocal next_batch_id, next_seed
+                nonlocal next_batch_id, next_seed, next_shot
                 remaining_shots = (
                     shots - result.shots - sum(f_args[0] for f_args in futures.values())
                 )
@@ -624,10 +631,11 @@ def simulate__ler(
                     timeout=timeout,
                     fast_dem_assertions=assert_path,
                     fixed_gauge=fixed_gauge,
+                    first_shot=next_shot,
                 )
+                next_shot += this_batch
                 futures[fut] = (this_batch, batch_trace_output, batch_id)
-                if next_seed is not None:
-                    next_seed += 1
+                next_seed += 1
                 return True
 
             # Prime the pool with initial batches.
@@ -717,6 +725,7 @@ def simulate__timing(
     *,
     loss_b8: str | None = None,
     shots: int = 0,
+    seed: int = 0,
     decoder: str = "mwpm",
     decoder_config: str | None = None,
     coordinator: str = "window",
@@ -754,6 +763,7 @@ def simulate__timing(
         loss_b8: which of these measurements were lost, as written by
             ``deq sample --loss-b8``. A program that can lose qubits needs it.
         shots: number of shots to decode; 0 decodes every shot in the file.
+        seed: seed of the random bits that replace lost measurements.
         decoder: decoder to use.
         decoder_config: JSON decoder configuration.
         coordinator: coordinator type.
@@ -779,7 +789,7 @@ def simulate__timing(
             os.remove(log)
         batch_result = _run_batch(
             "", "", jit, shots, 0, decoder, decoder_config, coordinator,
-            coordinator_config, None, directory, simulator="jit-static",
+            coordinator_config, seed, directory, simulator="jit-static",
             strict_timing=not untimed,
             registration_lead_seconds=registration_lead_seconds,
             timeout=timeout, samples_path=samples, loss_path=loss_b8,
@@ -829,6 +839,7 @@ def _run_batch(
     fast_dem_assertions: str | None = None,
     circuit_sampling: dict[str, object] | None = None,
     fixed_gauge: bool = False,
+    first_shot: int = 0,
 ) -> dict[str, int | float]:
     """Spawn one deq_runtime server process for a batch of shots.
 
@@ -841,6 +852,9 @@ def _run_batch(
     With ``fast_dem_assertions``, the batch is first sampled from ``jit_path``
     by the parallel fast-DEM sampler, and the simulator replays those shots,
     judging them by the assertion script at that path.
+    The random bits that replace lost measurements depend on
+    ``loss_random_imputation_seed``, by default ``seed``, and on the number of the
+    shot. Batches that share this seed need their own ``first_shot``.
     """
     coordinator_config = _configure_loss_imputation(
         coordinator,
@@ -851,6 +865,7 @@ def _run_batch(
         "filepath": stim_path,
         "shots": batch_size,
         "errors": max_errors,
+        "first_shot": first_shot,
     }
     if strict_timing:
         simulator_config["strict_timing"] = True

@@ -25,7 +25,7 @@ use crate::bin;
 use crate::coordinator;
 use crate::coordinator::decoder_cache_key::{etype_digest, fingerprints_with_digests};
 use crate::coordinator::forced_gap_handler::{ForcedGapGraph, ForcedGapProblem};
-use crate::coordinator::loss_handler::{RawLossSite, apply_loss_random_imputation, has_loss_model};
+use crate::coordinator::loss_handler::{LossImputation, RawLossSite, complete_digests, gadget_key, has_loss_model};
 use crate::coordinator::reweight_handler::{
     ProjectedErrors, apply_reweights, correction_weights, decode_projected, deduplicate_decoder_input,
     hard_decoding_hypergraph, load_projected_decoder, prepare_decoder, probability_reweights,
@@ -132,8 +132,9 @@ pub struct MonolithicCoordinatorConfig {
     /// a uniformly random bit before the coordinator computes the syndrome.
     #[serde(default = "default_true")]
     pub loss_random_imputation: bool,
-    /// optional seed for the loss-random-imputation RNG.  When ``None``, the
-    /// RNG is seeded from the OS entropy pool at coordinator construction.
+    /// seed of these random bits, by default 0. They depend only on it, on
+    /// ``Outcomes.shot``, the gadget and the measurement. Clients that run in
+    /// parallel with the same seed should number their shots.
     #[serde(default)]
     pub loss_random_imputation_seed: Option<u64>,
     /// what to do with the atom losses heralded by ``Outcomes.loss_mask``:
@@ -209,8 +210,8 @@ pub struct MonolithicCoordinator {
     /// Tracks active spawned tasks; reset() waits for all to finish before clearing state.
     pub task_counter: Arc<TaskCounter>,
     pub(crate) decoding_slots: Arc<Semaphore>,
-    /// Deterministic loss imputation keyed by seed, gadget, and measurement.
-    loss_imputation_seed: Option<u64>,
+    /// Random bits for lost measurements, if enabled.
+    loss_imputation: Option<LossImputation>,
     /// Validated loss strategy, built from ``config.loss_strategy`` and
     /// ``config.loss_config`` at construction.
     pub loss_handler: LossHandler,
@@ -239,6 +240,8 @@ pub struct Gadget {
     pub loss_mask: Option<BitVector>,
     /// Seed from this gadget's loaded `Outcomes`; meaningful only while outcomes are present.
     pub decoder_seed: Option<u64>,
+    /// See [`gadget_key`].
+    pub(crate) key: u64,
     /// the check model's cid that is binding to this gadget
     pub binding_cid: watch::Sender<Option<u64>>,
     /// the peer gadgets' gid connected to each output port
@@ -294,12 +297,9 @@ impl MonolithicCoordinator {
             .decoder_reweighting
             .use_loaded(config.persistent_decoder, gap_decoder.as_ref().unwrap_or(&decoder).features())
             .unwrap_or_else(|error| panic!("invalid gap decoder reweighting configuration: {error}"));
-        let loss_imputation_seed = if config.loss_random_imputation {
-            use rand::Rng;
-            Some(config.loss_random_imputation_seed.unwrap_or_else(|| rand::rng().next_u64()))
-        } else {
-            None
-        };
+        let loss_imputation = config
+            .loss_random_imputation
+            .then(|| LossImputation::new(config.loss_random_imputation_seed));
         let loss_handler = LossHandler::new(config.loss_strategy, config.loss_config.clone())
             .unwrap_or_else(|error| panic!("invalid loss configuration: {error}"));
         let symbolic_propagator = (config.forced_gap || decoder.features().contains(DecoderFeatures::OBSERVABLES))
@@ -336,7 +336,7 @@ impl MonolithicCoordinator {
             cancellation: RwLock::default(),
             task_counter: TaskCounter::new(),
             decoding_slots,
-            loss_imputation_seed,
+            loss_imputation,
             loss_handler,
             use_loaded_reweights,
             this: std::sync::Weak::new(),
@@ -1521,7 +1521,7 @@ impl coordinator::coordinator_server::Coordinator for MonolithicCoordinator {
             .task_counter
             .try_guard()
             .ok_or_else(|| Status::unavailable("coordinator reset in progress"))?;
-        let library = request.into_inner();
+        let mut library = request.into_inner();
         self.loss_handler
             .validate_capability(&library.gadget_types, self.decoder.features())?;
         let mut port_types = self.port_types.write().await;
@@ -1531,6 +1531,7 @@ impl coordinator::coordinator_server::Coordinator for MonolithicCoordinator {
             }
             port_types.insert(port_type.ptype, Arc::new(port_type));
         }
+        complete_digests(&mut library.gadget_types, &port_types);
         drop(port_types);
         let mut gadget_types = self.gadget_types.write().await;
         for gadget_type in library.gadget_types.into_iter() {
@@ -1625,6 +1626,7 @@ impl coordinator::coordinator_server::Coordinator for MonolithicCoordinator {
                 let (tx, rx) = oneshot::channel();
                 let mut gadget = gadget;
                 gadget.gid = gid;
+                let key = gadget_key(gadget_type, &gadget, |gid| gadgets[&gid].key);
                 gadgets.insert(
                     gid,
                     Gadget {
@@ -1633,6 +1635,7 @@ impl coordinator::coordinator_server::Coordinator for MonolithicCoordinator {
                         probability_modifiers: vec![],
                         loss_mask: None,
                         decoder_seed: None,
+                        key,
                         binding_cid: watch::channel(None).0,
                         // important: we should not use vec![;len] syntax because it will create clones
                         outputs: gadget_type.outputs.iter().map(|_| watch::channel(None).0).collect(),
@@ -1825,8 +1828,8 @@ impl coordinator::coordinator_server::Coordinator for MonolithicCoordinator {
         // downstream consumer (syndrome calculation, pauli-frame tracker,
         // ...) reads `gadget.outcomes` and benefits from a single
         // consistent imputed value per measurement bit.
-        if let Some(seed) = self.loss_imputation_seed {
-            apply_loss_random_imputation(&mut outcome_data, outcomes.loss_mask.as_ref(), seed, gid);
+        if let Some(imputation) = &self.loss_imputation {
+            imputation.apply(&mut outcome_data, outcomes.loss_mask.as_ref(), outcomes.shot, gadget.key);
         }
         // Record the observed atom losses for the loss pipeline: the set of local
         // measurement indices flagged as losses. Only kept when the strategy uses
@@ -1896,6 +1899,9 @@ impl coordinator::coordinator_server::Coordinator for MonolithicCoordinator {
             self.check_model_types.write().await.clear();
             self.error_model_types.write().await.clear();
             self.etype_digests.clear();
+        }
+        if let Some(imputation) = &self.loss_imputation {
+            imputation.finish_shot();
         }
         self.gadgets.write().await.clear();
         self.check_models.write().await.clear();

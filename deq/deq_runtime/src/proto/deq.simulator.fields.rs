@@ -3,6 +3,7 @@
 impl ShotSample {
     pub const OUTCOMES_FIELD: u32 = 1;
     pub const LOSS_MASK_FIELD: u32 = 2;
+    pub const SHOT_FIELD: u32 = 3;
 }
 #[allow(dead_code)]
 impl SimulatorTrace {

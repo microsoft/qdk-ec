@@ -716,7 +716,10 @@ syndrome at each lost measurement. Imputation is enabled by default; set
 `"loss_random_imputation": false` in the coordinator config to retain the
 sampler's placeholder zero bits. That step applies under `ignore`, `reweight`,
 and `handoff`; the strategy independently decides what happens to the structured
-loss observation afterward.
+loss observation afterward. The random bits depend only on
+`loss_random_imputation_seed` (0 by default), the number of the shot, the gadget
+and the measurement: they differ from shot to shot and between programs, and a shot
+decoded again gets the same ones, whatever was decoded before.
 
 ## Backend option 1: ordinary decoder with edge reweights
 
@@ -942,12 +945,8 @@ Both commands use the same compiled platform model and deterministic loss
 condition. They do not set the simulator's `--seed`, so treat them as request-
 shape examples rather than paired statistical runs. For reproducible QDK
 sampling, pass `--seed`: deq hashes the seed with each sampler refill's index
-into a 32-bit QDK seed. Pin
-`loss_random_imputation_seed` separately to fix the coordinator's replacement-
-bit stream. The coordinator advances one shared imputation RNG as loss-bearing
-outcomes arrive, so exact replay also requires the same outcome-processing
-order; concurrent scheduling can assign the same random bits to different
-gadgets.
+into a 32-bit QDK seed. The coordinator's replacement bits are reproducible in any
+case, and do not depend on the order in which outcomes arrive.
 
 ## Regenerate every example
 

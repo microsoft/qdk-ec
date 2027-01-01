@@ -3,7 +3,7 @@
 use super::collection::StatePins;
 use super::error_metadata::{CachedErrorRemotes, terminal_check_shape, terminal_shape_fits};
 use super::{CheckModel, ErrorModel, ExplorePhase, Gadget, GadgetState, PendingPortReferral, WindowCoordinator, trace};
-use crate::coordinator::loss_handler::{apply_loss_random_imputation, has_loss_model};
+use crate::coordinator::loss_handler::{complete_digests, gadget_key, has_loss_model};
 use crate::decoder::blackbox_decoder;
 use crate::misc::bit_vector;
 use crate::misc::bit_vector::{get_bit, set_bit};
@@ -78,7 +78,7 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
             .task_counter
             .try_guard()
             .ok_or_else(|| Status::unavailable("coordinator reset in progress"))?;
-        let library = request.into_inner();
+        let mut library = request.into_inner();
         self.loss_handler
             .validate_capability(&library.gadget_types, self.decoder.features())?;
         let mut port_types = self.port_types.write().await;
@@ -88,6 +88,7 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
             }
             port_types.insert(port_type.ptype, Arc::new(port_type));
         }
+        complete_digests(&mut library.gadget_types, &port_types);
         drop(port_types);
         let mut gadget_types = self.gadget_types.write().await;
         for gadget_type in library.gadget_types.into_iter() {
@@ -215,6 +216,7 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
                 let is_free_hop = gadget_type.is_free_hop.unwrap_or(gadget_type.measurements.is_empty());
                 let mut gadget = gadget;
                 gadget.gid = gid;
+                let key = gadget_key(gadget_type, &gadget, |gid| gadgets[&gid].key);
                 gadgets.insert(
                     gid,
                     Gadget {
@@ -233,6 +235,7 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
                         state: watch::channel(GadgetState::default()).0,
                         loss_mask: None,
                         decoder_seed: None,
+                        key,
                     },
                 );
                 // Drain pending referrals for newly connected output ports.
@@ -717,8 +720,8 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
             // every downstream consumer (syndrome calc, pauli-frame tracker,
             // window decoder) reads a single consistent imputed value per
             // measurement bit.
-            if let Some(seed) = self.loss_imputation_seed {
-                apply_loss_random_imputation(&mut outcome_data, outcomes.loss_mask.as_ref(), seed, gid);
+            if let Some(imputation) = &self.loss_imputation {
+                imputation.apply(&mut outcome_data, outcomes.loss_mask.as_ref(), outcomes.shot, gadget.key);
             }
             // Record the observed atom losses for envelope-matching reweighting:
             // the local measurement indices flagged as losses. Only kept when the
@@ -988,6 +991,9 @@ impl coordinator::coordinator_server::Coordinator for WindowCoordinator {
             self.check_model_types.write().await.clear();
             self.error_model_types.write().await.clear();
             self.referenced_error_remotes.write().await.clear();
+        }
+        if let Some(imputation) = &self.loss_imputation {
+            imputation.finish_shot();
         }
         self.gadgets.write().await.clear();
         self.check_models.write().await.clear();

@@ -59,6 +59,8 @@ def test_native_static_export_layout_is_opt_in(count: int, timed: bool) -> None:
         compiled = pb.Library.FromString(encoded)
         assert len(compiled.check_model_types) == expected_type_count
         assert len(compiled.error_model_types) == expected_type_count
+        assert compiled.gadget_types[0].HasField("digest")
+        compiled.gadget_types[0].ClearField("digest")
         assert compiled.metadata == source.metadata
         assert compiled.port_types[0] == source.port_types[0].base
         assert compiled.gadget_types[0] == source.gadget_types[0].base

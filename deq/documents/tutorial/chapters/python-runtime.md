@@ -673,6 +673,8 @@ messages, one per shot. Each carries:
   flag marks an unreliable outcome placeholder. The default QDK backend sets
   it on every shot; the Stim backends (`simulator="stim"` or `"preselect"`,
   in builds with Stim) omit it.
+- `shot: int` — the number of the shot, which `split_sample` passes on to the
+  coordinator, so that lost measurements get other random bits in every shot.
 
 Pass `raw=True` to skip the proto parse and get a `list[bytes]` instead —
 useful for storage or transport. These are serialized `ShotSample` messages,

@@ -82,6 +82,8 @@ def split_sample(
         message = Outcomes(gid=gid, outcomes=chunk)
         if losses is not None:
             message.loss_mask.CopyFrom(losses[index])
+        if shot.HasField("shot"):
+            message.shot = shot.shot
         messages.append(message)
     return messages
 

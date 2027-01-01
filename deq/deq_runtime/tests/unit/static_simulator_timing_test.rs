@@ -131,6 +131,7 @@ fn sample(measured: bool) -> ErrorSet {
         },
         loss_mask: None,
         errors: vec![],
+        shot: None,
     }
 }
 
@@ -523,6 +524,7 @@ async fn timed_delivery_slices_measurements_and_loss_flags_per_batch() {
         measurements: measurements.clone(),
         loss_mask: Some(loss_mask.clone()),
         errors: vec![],
+        shot: None,
     };
     client.decode(&lossy).await.unwrap();
     let slice = crate::misc::bit_vector::slice;

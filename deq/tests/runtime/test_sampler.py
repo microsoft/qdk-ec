@@ -103,6 +103,16 @@ def test_split_sample_carries_loss_flags_to_gadget_requests(sampler: Sampler):
     assert [request.loss_mask.size for request in requests] == [0, 3]
     assert requests[1].loss_mask.data == b"\x80"
     assert requests[1].outcomes == shot.outcomes
+    assert [request.shot for request in requests] == [0, 0]
+    shot.ClearField("shot")
+    assert not any(request.HasField("shot") for request in sampler.split_sample(shot))
+
+
+def test_shots_are_numbered_from_the_start_of_the_run():
+    for skip_shots in (0, 3):
+        sampler = Sampler.from_source(_DEQ_SOURCE, program="Simulation", seed=42, skip_shots=skip_shots)
+        shots = sampler.sample(2) + sampler.sample(1)
+        assert [shot.shot for shot in shots] == [skip_shots, skip_shots + 1, skip_shots + 2]
 
 
 def test_from_file_reads_a_real_deq(tmp_path: Path):

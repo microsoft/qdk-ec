@@ -277,13 +277,16 @@ impl DecoderClient for JitDecoderClient {
         self.measurement_ranges.clear();
         let mut expected_gid_to_index = HashMap::new();
         let mut measurement_offset = 0;
-        for (index, instruction) in self.jit_library.program.iter().enumerate() {
-            let gadget = instruction.gadget.as_ref().unwrap();
+        for (index, instruction) in self.jit_library.program.iter_mut().enumerate() {
+            let gadget = instruction.gadget.as_mut().unwrap();
             let gtype = gadget.gtype;
             let measurement_count = gtype_to_measurement_count.get(&gtype).copied().unwrap();
             self.measurement_ranges.push((measurement_offset, measurement_count));
             measurement_offset += measurement_count;
-            let gid = if gadget.gid > 0 { gadget.gid } else { (index + 1) as u64 };
+            if gadget.gid == 0 {
+                gadget.gid = (index + 1) as u64;
+            }
+            let gid = gadget.gid;
             assert!(!expected_gid_to_index.contains_key(&gid), "Duplicate gid {}", gid);
             expected_gid_to_index.insert(gid, index);
         }
@@ -335,6 +338,7 @@ impl DecoderClient for JitDecoderClient {
             .map(super::program_timing::duration)
             .transpose()?;
 
+        let shot = sample.shot;
         let gid_signals: Arc<Vec<watch::Sender<Option<u64>>>> =
             Arc::new((0..self.jit_library.program.len()).map(|_| watch::channel(None).0).collect());
 
@@ -400,6 +404,7 @@ impl DecoderClient for JitDecoderClient {
                             modifiers: vec![],
                             loss_mask,
                             decoder_seed: None,
+                            shot,
                         };
                         let response = decoding.decode(outcomes).await?;
                         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((index, response))
@@ -610,6 +615,7 @@ mod tests {
                 },
                 loss_mask: None,
                 errors: vec![],
+                shot: None,
             };
             for _ in 0..2 {
                 let origin = Instant::now();
@@ -852,6 +858,7 @@ mod tests {
             measurements: bit_vector::from_sparse_indices(GADGETS, &[GADGETS - 1]),
             loss_mask: None,
             errors: vec![],
+            shot: None,
         };
         let decoding = tokio::spawn(async move {
             let result = client.decode(&sample).await;

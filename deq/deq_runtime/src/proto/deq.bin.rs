@@ -104,6 +104,12 @@ pub struct GadgetType {
     pub loss_model: ::core::option::Option<gadget_type::LossModel>,
     #[prost(message, optional, tag = "17")]
     pub metadata: ::core::option::Option<::prost_types::Struct>,
+    /// Digest of the JIT gadget type that this one comes from, with its checks and
+    /// noise, but without annotations. It tells programs apart when lost
+    /// measurements are replaced with random bits. If it is absent, coordinators
+    /// compute it from this message, which has no noise.
+    #[prost(fixed64, optional, tag = "18")]
+    pub digest: ::core::option::Option<u64>,
 }
 /// Nested message and enum types in `GadgetType`.
 pub mod gadget_type {

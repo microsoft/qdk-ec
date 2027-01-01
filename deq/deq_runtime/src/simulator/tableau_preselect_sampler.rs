@@ -279,6 +279,7 @@ impl Sampler for TableauPreselectSampler {
                 data: bit_vector::pack_bits(&measurements_bool),
             },
             loss_mask: None,
+            shot: None,
         }
     }
 

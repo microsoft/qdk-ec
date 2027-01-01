@@ -427,7 +427,7 @@ deq's `--simulator python` plug-point.  Four short hops:
 4. **The coordinator** receives `Outcomes { outcomes, loss_mask }`
    and, by default (`loss_random_imputation=true`), XORs every
    `outcomes` bit whose `loss_mask` bit is set with a uniformly random
-   bit drawn from a seeded RNG, then computes
+   bit, which differs from shot to shot but is reproducible, then computes
    the syndrome the decoder consumes.
 
 That's the whole pipeline — there's nothing QDK-specific about it
@@ -494,9 +494,31 @@ always materializes. Because `enabled` explicitly selects the loaded interface,
 it also requires `persistent_decoder: true`. The policy never changes the
 configured loss strategy.
 
-`deq simulate ler --seed <int>` also uses each worker batch's simulator seed as
-that batch's default `loss_random_imputation_seed`, making both QDK sampling and
-imputation reproducible without repeating one imputation stream across parallel
-batches. An explicit `loss_random_imputation_seed` in `--coordinator-config`
-takes precedence. Direct `deq server` callers must set that field themselves;
-when omitted there, the coordinator seeds the imputation RNG from OS entropy.
+These bits depend only on `loss_random_imputation_seed`, the number of the shot,
+the gadget and the measurement. Every shot gets independent bits, and decoding a
+shot again gives the same ones, for any number of jobs and in any order of arrival.
+
+Different programs get independent bits, too, even with the same seed. For this, a
+gadget counts as the same only if its type, with its checks and noise, its gid and
+its modifier are the same, and if this also holds for all gadgets that its inputs come
+from, directly or through others. A program that runs live does not know what follows,
+so two programs share bits until they differ, and also in parts that are not connected
+to the difference. Changes that the coordinator does not see with a gadget do not
+count: modifiers of error probabilities, assertions and timing.
+
+- `deq simulate ler` numbers its shots over all batches, so no two batches repeat
+  each other's bits. `--seed` is the default of `loss_random_imputation_seed`; the
+  bits of a shot then do not depend on `--batch-size` or `--jobs`, although its
+  other outcomes depend on the batch size, because each batch samples with its own
+  seed. Without `--seed`, each run draws one seed for errors and bits, so that
+  separate runs are independent.
+- `deq simulate timing` numbers the shots of its files. Its `--seed` is 0 by default.
+- A client that talks to a coordinator or controller itself can set `Outcomes.shot`,
+  as `split_sample` does. Otherwise, the coordinator counts the shots with losses
+  since it started, where a reset ends a shot. This is reproducible for one client
+  that decodes one shot after another. Clients that run in parallel with the same
+  seed should number their shots, or use different seeds.
+- Everywhere else, `loss_random_imputation_seed` is 0 by default. Give another one
+  to runs that should be independent of each other.
+
+The `block` coordinator does not support losses.

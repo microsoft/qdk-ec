@@ -134,9 +134,25 @@ async fn malformed_batches_leave_input_and_seed_state_unchanged() {
         assert!(state.decoder_seed.is_none());
         assert_eq!(state.next_index, 0);
     }
-    controller.decode_gadgets(batch()).await.unwrap();
+    let numbered = |shot| {
+        let mut request = batch().into_inner();
+        request.shot = Some(shot);
+        Request::new(request)
+    };
+    controller.decode_gadgets(numbered(3)).await.unwrap();
+    for other in [batch(), numbered(4)] {
+        let error = controller.decode_gadgets(other).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(error.message().contains("shot number cannot change"), "{error}");
+    }
     assert_eq!(
-        controller.decode_gadgets(batch()).await.unwrap().into_inner().readouts.len(),
+        controller
+            .decode_gadgets(numbered(3))
+            .await
+            .unwrap()
+            .into_inner()
+            .readouts
+            .len(),
         2
     );
 }

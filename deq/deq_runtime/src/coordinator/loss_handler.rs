@@ -9,8 +9,11 @@
 //! `loss_mle_decoding` triple invited.
 
 use super::reweight_handler::{DecodeProjection, ProjectedErrors, apply_reweights};
+use crate::bin::{self, GadgetType, PortType};
 use crate::decoder::blackbox_decoder;
 use crate::jit::loss_compiler::CrossGadgetLossSite;
+use crate::jit::type_digest::{digest, extend, extend_with_message, port_digests};
+use crate::jit::{JitGadgetType, JitPortType};
 use crate::misc::index::ErrorIndex;
 use crate::misc::util::{exclusive_probability_of, probability_of_weight, union_probability_of, weight_of};
 use chacha20::ChaCha8Rng;
@@ -18,6 +21,8 @@ use hashbrown::{HashMap, HashSet};
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(feature = "cli")]
 use structdoc::StructDoc;
 
@@ -96,8 +101,69 @@ pub(crate) fn build_loss_info(loss_sites: &[RawLossSite], error_reference: &[Err
     blackbox_decoder::LossInfo { sites }
 }
 
-fn loss_imputation_rng(seed: u64, gid: u64) -> ChaCha8Rng {
-    let components = [seed.to_le_bytes(), gid.to_le_bytes(), *b"deq-loss"];
+/// Replaces lost measurements with random bits.
+///
+/// The bits depend only on the seed, the number of the shot, the [`gadget_key`] and the measurement, so the order in
+/// which outcomes arrive does not matter. A shot without a number gets one: how many such shots with losses this
+/// coordinator has decoded before.
+pub(crate) struct LossImputation {
+    seed: u64,
+    unnumbered_shots: AtomicU64,
+    /// Whether the current shot has losses, but no number.
+    is_unnumbered: AtomicBool,
+}
+
+impl LossImputation {
+    pub(crate) fn new(seed: Option<u64>) -> Self {
+        Self {
+            seed: seed.unwrap_or_default(),
+            unnumbered_shots: AtomicU64::new(0),
+            is_unnumbered: AtomicBool::new(false),
+        }
+    }
+
+    /// Tell that the next outcomes belong to another shot.
+    pub(crate) fn finish_shot(&self) {
+        if self.is_unnumbered.swap(false, Ordering::Relaxed) {
+            self.unnumbered_shots.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Replace the `outcomes` that `loss_mask` marks, of the gadget with this `key`.
+    pub(crate) fn apply(
+        &self,
+        outcomes: &mut crate::util::BitVector,
+        loss_mask: Option<&crate::util::BitVector>,
+        shot: Option<u64>,
+        key: u64,
+    ) {
+        let Some(loss_mask) = loss_mask.filter(|mask| !crate::misc::bit_vector::is_zero(mask)) else {
+            return;
+        };
+        let shot = shot.map_or_else(
+            || {
+                self.is_unnumbered.store(true, Ordering::Relaxed);
+                Shot::Unnumbered(self.unnumbered_shots.load(Ordering::Relaxed))
+            },
+            Shot::Numbered,
+        );
+        apply_loss_random_imputation(outcomes, loss_mask, self.seed, shot, key);
+    }
+}
+
+/// The number of a shot, from the client or from counting. Equal ones of both kinds are different shots.
+#[derive(Clone, Copy)]
+enum Shot {
+    Numbered(u64),
+    Unnumbered(u64),
+}
+
+fn loss_imputation_rng(seed: u64, shot: Shot, key: u64) -> ChaCha8Rng {
+    let (domain, number) = match shot {
+        Shot::Numbered(number) => (*b"deq-shot", number),
+        Shot::Unnumbered(number) => (*b"deq-loss", number),
+    };
+    let components = [seed.to_le_bytes(), key.to_le_bytes(), domain, number.to_le_bytes()];
     let mut rng_seed = [0; 32];
     for (destination, component) in rng_seed.as_chunks_mut::<8>().0.iter_mut().zip(components) {
         destination.copy_from_slice(&component);
@@ -105,30 +171,60 @@ fn loss_imputation_rng(seed: u64, gid: u64) -> ChaCha8Rng {
     ChaCha8Rng::from_seed(rng_seed)
 }
 
-pub(crate) fn apply_loss_random_imputation(
+fn apply_loss_random_imputation(
     outcomes: &mut crate::util::BitVector,
-    loss_mask: Option<&crate::util::BitVector>,
+    loss_mask: &crate::util::BitVector,
     seed: u64,
-    gid: u64,
+    shot: Shot,
+    key: u64,
 ) {
-    use crate::misc::bit_vector;
-    let Some(loss_mask) = loss_mask else {
-        return;
-    };
     assert_eq!(
         outcomes.size, loss_mask.size,
         "loss_mask size {} does not match outcomes size {}",
         loss_mask.size, outcomes.size,
     );
     assert_eq!(outcomes.data.len(), loss_mask.data.len());
-    if bit_vector::is_zero(loss_mask) {
-        return;
-    }
-    let mut rng = loss_imputation_rng(seed, gid);
+    let mut rng = loss_imputation_rng(seed, shot, key);
     let mut random = vec![0; outcomes.data.len()];
     rng.fill_bytes(&mut random);
     for ((outcome, mask), random) in outcomes.data.iter_mut().zip(&loss_mask.data).zip(random) {
         *outcome ^= random & mask;
+    }
+}
+
+/// Tells a gadget of a program apart from those of other programs.
+///
+/// The key depends on the type of the gadget, its gid and modifier, and on the keys of the gadgets that its inputs
+/// come from. Gadgets of two programs thus have equal keys only if everything that led to them is equal.
+pub(crate) fn gadget_key(gadget_type: &GadgetType, gadget: &bin::Gadget, key_of: impl Fn(u64) -> u64) -> u64 {
+    let mut key = extend(gadget_type.digest.unwrap_or_default(), gadget.gid);
+    if let Some(modifier) = &gadget.modifier {
+        key = extend_with_message(key, modifier);
+    }
+    gadget.connectors.iter().fold(key, |key, connector| {
+        extend(extend(key, key_of(connector.gid)), connector.port)
+    })
+}
+
+/// Add the digests that the sender of the types has not.
+pub(crate) fn complete_digests(gadget_types: &mut [GadgetType], port_types: &HashMap<u64, Arc<PortType>>) {
+    if gadget_types.iter().all(|gadget_type| gadget_type.digest.is_some()) {
+        return;
+    }
+    let port_types: Vec<JitPortType> = port_types
+        .values()
+        .map(|port_type| JitPortType {
+            base: Some(PortType::clone(port_type)),
+            ..Default::default()
+        })
+        .collect();
+    let port_digests = port_digests(&port_types);
+    for gadget_type in gadget_types.iter_mut().filter(|gadget_type| gadget_type.digest.is_none()) {
+        let whole = JitGadgetType {
+            base: Some(gadget_type.clone()),
+            ..Default::default()
+        };
+        gadget_type.digest = Some(digest(&whole, &port_digests));
     }
 }
 

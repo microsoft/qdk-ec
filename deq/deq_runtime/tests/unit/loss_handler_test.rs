@@ -233,30 +233,20 @@ fn ignore_discards_loss_but_preserves_user_reweights() {
 }
 
 #[test]
-fn apply_loss_random_imputation_leaves_non_loss_bits_untouched() {
-    let mut outcomes = BitVector {
+fn loss_imputation_changes_nothing_without_losses() {
+    let imputation = LossImputation::new(Some(42));
+    let before = BitVector {
         size: 4,
         data: vec![0b1010_0000],
     };
-    let loss_mask = BitVector { size: 4, data: vec![0] };
-    let before = outcomes.clone();
-
-    apply_loss_random_imputation(&mut outcomes, Some(&loss_mask), 42, 1);
-
-    assert_eq!(outcomes, before);
-}
-
-#[test]
-fn apply_loss_random_imputation_accepts_missing_mask() {
-    let mut outcomes = BitVector {
-        size: 4,
-        data: vec![0b1010_0000],
-    };
-    let before = outcomes.clone();
-
-    apply_loss_random_imputation(&mut outcomes, None, 42, 1);
-
-    assert_eq!(outcomes, before);
+    for loss_mask in [None, Some(BitVector { size: 4, data: vec![0] })] {
+        for _ in 0..3 {
+            let mut outcomes = before.clone();
+            imputation.apply(&mut outcomes, loss_mask.as_ref(), None, 1);
+            assert_eq!(outcomes, before);
+            imputation.finish_shot();
+        }
+    }
 }
 
 #[test]
@@ -270,7 +260,7 @@ fn apply_loss_random_imputation_only_changes_marked_bits() {
         data: vec![0b0101_0000],
     };
 
-    apply_loss_random_imputation(&mut outcomes, Some(&loss_mask), 1, 3);
+    apply_loss_random_imputation(&mut outcomes, &loss_mask, 1, Shot::Numbered(5), 3);
 
     assert!(bit_vector::get_bit(&outcomes, 0));
     assert!(bit_vector::get_bit(&outcomes, 2));
@@ -285,8 +275,8 @@ fn loss_imputation_xors_existing_masked_bits() {
     let mut zero_inputs = BitVector { size: 4, data: vec![0] };
     let mut one_inputs = loss_mask.clone();
 
-    apply_loss_random_imputation(&mut zero_inputs, Some(&loss_mask), 123, 7);
-    apply_loss_random_imputation(&mut one_inputs, Some(&loss_mask), 123, 7);
+    apply_loss_random_imputation(&mut zero_inputs, &loss_mask, 123, Shot::Numbered(5), 7);
+    apply_loss_random_imputation(&mut one_inputs, &loss_mask, 123, Shot::Numbered(5), 7);
 
     assert_eq!(zero_inputs.data[0] ^ one_inputs.data[0], loss_mask.data[0]);
 }
@@ -303,7 +293,7 @@ fn loss_imputation_is_balanced_across_measurements() {
         data: vec![0; 128],
     };
 
-    apply_loss_random_imputation(&mut outcomes, Some(&loss_mask), 123, 7);
+    apply_loss_random_imputation(&mut outcomes, &loss_mask, 123, Shot::Numbered(5), 7);
 
     let ones = (0..measurement_count)
         .filter(|&index| bit_vector::get_bit(&outcomes, index))
@@ -324,10 +314,10 @@ fn loss_imputation_is_independent_of_gadget_arrival_order() {
     let mut first_gid_9 = first_gid_7.clone();
     let mut second_gid_7 = first_gid_7.clone();
     let mut second_gid_9 = first_gid_7.clone();
-    apply_loss_random_imputation(&mut first_gid_7, Some(&loss_mask), 123, 7);
-    apply_loss_random_imputation(&mut first_gid_9, Some(&loss_mask), 123, 9);
-    apply_loss_random_imputation(&mut second_gid_9, Some(&loss_mask), 123, 9);
-    apply_loss_random_imputation(&mut second_gid_7, Some(&loss_mask), 123, 7);
+    apply_loss_random_imputation(&mut first_gid_7, &loss_mask, 123, Shot::Numbered(5), 7);
+    apply_loss_random_imputation(&mut first_gid_9, &loss_mask, 123, Shot::Numbered(5), 9);
+    apply_loss_random_imputation(&mut second_gid_9, &loss_mask, 123, Shot::Numbered(5), 9);
+    apply_loss_random_imputation(&mut second_gid_7, &loss_mask, 123, Shot::Numbered(5), 7);
 
     assert_eq!(first_gid_7, second_gid_7);
     assert_eq!(first_gid_9, second_gid_9);
@@ -352,8 +342,8 @@ fn loss_imputation_is_independent_of_other_lost_measurements() {
     };
     let mut one_result = multiple_results.clone();
 
-    apply_loss_random_imputation(&mut multiple_results, Some(&multiple_losses), 123, 7);
-    apply_loss_random_imputation(&mut one_result, Some(&one_loss), 123, 7);
+    apply_loss_random_imputation(&mut multiple_results, &multiple_losses, 123, Shot::Numbered(5), 7);
+    apply_loss_random_imputation(&mut one_result, &one_loss, 123, Shot::Numbered(5), 7);
 
     assert_eq!(
         bit_vector::get_bit(&multiple_results, 37),
@@ -366,33 +356,141 @@ fn loss_imputation_is_independent_of_other_lost_measurements() {
 fn apply_loss_random_imputation_panics_on_size_mismatch() {
     apply_loss_random_imputation(
         &mut BitVector { size: 4, data: vec![0] },
-        Some(&BitVector {
+        &BitVector {
             size: 5,
             data: vec![0b0000_1000],
-        }),
+        },
         0,
+        Shot::Unnumbered(0),
         0,
     );
 }
 
-#[test]
-fn loss_imputation_depends_on_seed_not_call_history() {
+/// The bits that replace 64 lost measurements, all 0 before.
+fn imputed(imputation: &LossImputation, shot: Option<u64>, gid: u64) -> u64 {
     let loss_mask = BitVector {
         size: 64,
         data: vec![0xff; 8],
     };
-    let mut first_shot = BitVector {
+    let mut outcomes = BitVector {
         size: 64,
         data: vec![0; 8],
     };
-    let mut second_shot = first_shot.clone();
-    let mut different_seed = first_shot.clone();
-    apply_loss_random_imputation(&mut first_shot, Some(&loss_mask), 123, 7);
-    apply_loss_random_imputation(&mut different_seed, Some(&loss_mask), 124, 7);
-    apply_loss_random_imputation(&mut second_shot, Some(&loss_mask), 123, 7);
+    imputation.apply(&mut outcomes, Some(&loss_mask), shot, gid);
+    u64::from_le_bytes(outcomes.data.try_into().unwrap())
+}
 
-    assert_eq!(first_shot, second_shot);
-    assert_ne!(first_shot, different_seed);
+#[test]
+fn loss_imputation_depends_on_seed_and_shot_not_call_history() {
+    let bits = |seed, shots: &[u64]| -> Vec<u64> {
+        let imputation = LossImputation::new(Some(seed));
+        let bits = shots.iter().map(|&shot| {
+            let bits = imputed(&imputation, Some(shot), 7);
+            assert_eq!(imputed(&imputation, Some(shot), 7), bits);
+            imputation.finish_shot();
+            bits
+        });
+        bits.collect()
+    };
+    let shots: Vec<u64> = (0..1000).collect();
+    let forward = bits(123, &shots);
+    let mut backward = bits(123, &shots.iter().rev().copied().collect::<Vec<_>>());
+    backward.reverse();
+    assert_eq!(forward, backward);
+
+    // Bits of different shots, and those of the same shot with another seed, agree in half of the cases.
+    let agreeing = |a: &[u64], b: &[u64]| a.iter().zip(b).map(|(a, b)| (!(a ^ b)).count_ones()).sum::<u32>();
+    let other = bits(124, &shots);
+    for count in [
+        agreeing(&forward, &vec![0; 1000]),
+        agreeing(&forward[1..], &forward),
+        agreeing(&forward[256..], &forward),
+        agreeing(&forward, &other),
+        agreeing(&forward[1..], &other),
+    ] {
+        let expected = if count < 30_000 { 744 * 32 } else { 1000 * 32 };
+        assert!(count.abs_diff(expected) < 700, "{count}");
+    }
+}
+
+#[test]
+fn shots_without_a_number_are_counted_if_they_have_losses() {
+    let run = || {
+        let imputation = LossImputation::new(None);
+        // Clients may reset before the first shot.
+        imputation.finish_shot();
+        let mut bits = vec![];
+        for _ in 0..100 {
+            let shot = imputed(&imputation, None, 7);
+            assert_eq!(imputed(&imputation, None, 7), shot);
+            assert_ne!(imputed(&imputation, None, 8), shot);
+            bits.push(shot);
+            imputation.finish_shot();
+            // Neither shots without losses nor numbered ones count.
+            imputation.finish_shot();
+            imputed(&imputation, Some(0), 7);
+            imputation.finish_shot();
+        }
+        bits
+    };
+    let bits = run();
+    assert_eq!(run(), bits);
+    let numbered = (0..100).map(|shot| imputed(&LossImputation::new(Some(0)), Some(shot), 7));
+    let distinct: HashSet<u64> = bits.iter().copied().chain(numbered).collect();
+    assert_eq!(distinct.len(), 200);
+}
+
+#[test]
+fn gadget_keys_tell_programs_apart_from_their_first_difference() {
+    let gadget_types: HashMap<u64, GadgetType> = (1..=3)
+        .map(|gtype| {
+            let mut gadget_type = GadgetType {
+                gtype,
+                name: format!("G{gtype}"),
+                ..Default::default()
+            };
+            complete_digests(std::slice::from_mut(&mut gadget_type), &HashMap::new());
+            (gtype, gadget_type)
+        })
+        .collect();
+    // Gadgets are given as (type, inputs).
+    let keys = |program: &[(u64, &[(u64, u64)])]| {
+        let mut keys = vec![];
+        for (gid, &(gtype, inputs)) in (1..).zip(program) {
+            let connectors = inputs.iter().map(|&(gid, port)| bin::gadget::Connector { gid, port });
+            let gadget = bin::Gadget {
+                gtype,
+                gid,
+                connectors: connectors.collect(),
+                ..Default::default()
+            };
+            keys.push(gadget_key(&gadget_types[&gtype], &gadget, |gid| {
+                keys[usize::try_from(gid).unwrap() - 1]
+            }));
+        }
+        keys
+    };
+    let program = keys(&[(1, &[]), (2, &[(1, 0)]), (3, &[(2, 0)])]);
+    let other_start = keys(&[(3, &[]), (2, &[(1, 0)]), (3, &[(2, 0)])]);
+    assert!(program.iter().all(|key| !other_start.contains(key)));
+    let other_end = keys(&[(1, &[]), (2, &[(1, 0)]), (2, &[(2, 0)])]);
+    assert_eq!(other_end[..2], program[..2]);
+    assert_ne!(other_end[2], program[2]);
+    let other_port = keys(&[(1, &[]), (2, &[(1, 1)])]);
+    assert_ne!(other_port[1], program[1]);
+    let repeated = keys(&[(1, &[]), (1, &[])]);
+    assert_ne!(repeated[0], repeated[1]);
+
+    let mut gadget = bin::Gadget {
+        gid: 1,
+        ..Default::default()
+    };
+    assert_eq!(gadget_key(&gadget_types[&1], &gadget, |_| 0), program[0]);
+    gadget.modifier = Some(bin::GadgetModifier {
+        remote_conditional_correction: Some(bin::RemoteConditionalCorrection::default()),
+        ..Default::default()
+    });
+    assert_ne!(gadget_key(&gadget_types[&1], &gadget, |_| 0), program[0]);
 }
 
 fn reweight_hypergraph(probabilities: &[f64]) -> DecodingHypergraph {

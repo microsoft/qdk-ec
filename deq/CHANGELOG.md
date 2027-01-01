@@ -58,6 +58,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unrelated ones, or rejected the library.
 - The JIT sampler gives a logical readout that the checks determine its only
   possible value. Without an `ASSERT_EQ` for it, sampling failed at random.
+- The `monolithic` and `window` coordinators replace lost measurements with other
+  random bits in every shot. Shots that one process decoded with the same seed all
+  had the same bits, and so did the batches of `deq simulate ler` if
+  `loss_random_imputation_seed` was configured. The bits now depend only on this seed,
+  whose default is 0 instead of a random one, and on the number of the shot, the
+  gadget and the measurement. Gadgets of different programs have different bits, once
+  the programs differ. The new field `Outcomes.shot` has the number, which the
+  simulators and `split_sample` set; coordinators count shots without one. Clients
+  that run in parallel with one seed should number their shots or use different seeds.
+  `deq simulate ler` without `--seed` draws one seed for errors and these bits.
 
 ## [0.9.2] - 2026-12-27
 

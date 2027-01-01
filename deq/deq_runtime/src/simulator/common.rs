@@ -34,6 +34,10 @@ pub struct CommonSimulatorConfig {
     /// skipping the first N shots (without actually decoding them)
     #[serde(default)]
     pub skip_shots: usize,
+    /// the number of the first shot, counting skipped ones, by which coordinators choose the random bits of lost
+    /// measurements; runs that share a seed for these, such as the batches of a simulation, need disjoint ranges
+    #[serde(default)]
+    pub first_shot: u64,
     /// the number of shots to simulate, by default 4000; setting it to 0 means
     /// infinite shots until reaching the error limit
     #[serde(default = "default_shots")]
@@ -242,11 +246,12 @@ pub async fn run_simulation_loop<C: DecoderClient>(
         shot_bar.inc(1);
 
         // Sample errors
-        let sample = if config.iterate_single_error {
+        let mut sample = if config.iterate_single_error {
             sampler.sample_single_error(shot)
         } else {
             sampler.sample(rng)
         };
+        sample.shot = Some(config.first_shot + shot as u64);
         if !crate::misc::fastrace::latency_only() {
             span.add_property(|| ("sample", format!("{sample:?}")));
         }
@@ -485,6 +490,8 @@ pub struct ErrorSet {
     /// sampler cannot distinguish loss from a regular outcome (which is the
     /// case for every loss-unaware sampler today).
     pub loss_mask: Option<BitVector>,
+    /// Number of the shot, see [`CommonSimulatorConfig::first_shot`]; set by the simulation loop.
+    pub shot: Option<u64>,
 }
 
 /// Trait for measurement samplers used by the simulation loop.
@@ -1058,6 +1065,7 @@ impl StimSampler {
                 data: bit_vector::pack_bits(&measurements_bool),
             },
             loss_mask: None,
+            shot: None,
         }
     }
 }
@@ -1094,6 +1102,7 @@ pub fn error_set_to_shot_sample(sample: &ErrorSet) -> crate::simulator::ShotSamp
     crate::simulator::ShotSample {
         outcomes: Some(sample.measurements.clone()),
         loss_mask: sample.loss_mask.clone(),
+        shot: sample.shot,
     }
 }
 
@@ -1144,6 +1153,7 @@ mod tests {
                 errors: vec![],
                 measurements: one_bit(if self.lossy { &[false] } else { &heads }),
                 loss_mask: self.lossy.then(|| one_bit(&heads)),
+                shot: None,
             }
         }
         fn sample_single_error(&self, _index: usize) -> ErrorSet {
@@ -1540,6 +1550,7 @@ mod tests {
             errors: vec![],
             measurements: measurements.clone(),
             loss_mask: Some(loss_mask.clone()),
+            shot: None,
         };
         let shot = error_set_to_shot_sample(&with_loss);
         assert_eq!(shot.outcomes.as_ref(), Some(&measurements));
@@ -1549,6 +1560,7 @@ mod tests {
             errors: vec![],
             measurements: measurements.clone(),
             loss_mask: None,
+            shot: None,
         };
         let shot = error_set_to_shot_sample(&without_loss);
         assert_eq!(shot.outcomes.as_ref(), Some(&measurements));

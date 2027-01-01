@@ -53,8 +53,10 @@ class JitCompiledSampler:
         self._fixed_gauge = fixed_gauge
         self._threads = threads
         self._batch_index = 0
+        self._next_shot = 0
 
     def sample(self, shots: int) -> list[ShotSample]:
+        first_shot = self._next_shot
         with tempfile.TemporaryDirectory() as directory:
             samples_path = os.path.join(directory, "samples.b8")
             loss_path = os.path.join(directory, "loss.b8")
@@ -78,7 +80,7 @@ class JitCompiledSampler:
 
         samples = []
         for index in range(summary["shots"]):
-            sample = ShotSample(outcomes=bits(data, index))
+            sample = ShotSample(outcomes=bits(data, index), shot=first_shot + index)
             loss_mask = bits(loss_data, index)
             if any(loss_mask.data):
                 sample.loss_mask.CopyFrom(loss_mask)
@@ -108,6 +110,7 @@ class JitCompiledSampler:
             else None
         )
         self._batch_index += 1
+        self._next_shot += shots
         return self._sample_jit(
             self._jit_path,
             path,

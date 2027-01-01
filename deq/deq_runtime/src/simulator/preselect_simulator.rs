@@ -144,6 +144,7 @@ impl DecoderClient for PreselectDecoderClient {
                     modifiers: vec![],
                     loss_mask: sample.loss_mask.clone(),
                     decoder_seed: None,
+                    shot: sample.shot,
                 })
                 .await;
             self.last_latency_secs = t0.elapsed().as_secs_f64();
@@ -185,6 +186,7 @@ impl DecoderClient for PreselectDecoderClient {
                     modifiers: vec![],
                     loss_mask: partial_loss,
                     decoder_seed: None,
+                    shot: sample.shot,
                 })
                 .await?;
             if i == n_batches - 1 {

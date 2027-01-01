@@ -287,10 +287,9 @@ async fn full_reset_allows_reloading_jit_type_ids() {
             controller.compiler.jit_gadget_types.read().await[&1].as_ref(),
             &library.gadget_types[0]
         );
-        assert_eq!(
-            &mock.state.read().await.gadget_types[&1],
-            library.gadget_types[0].base.as_ref().unwrap()
-        );
+        let mut forwarded = mock.state.read().await.gadget_types[&1].clone();
+        assert!(forwarded.digest.take().is_some());
+        assert_eq!(&forwarded, library.gadget_types[0].base.as_ref().unwrap());
 
         library.port_types[0].base.as_mut().unwrap().name = "replacement".to_string();
         library.gadget_types[0].errors[0].base.as_mut().unwrap().probability = 0.3;

@@ -7,6 +7,7 @@ pub mod benchmark;
 pub mod jit_compiler;
 pub mod loss_compiler;
 pub mod sampler;
+pub(crate) mod type_digest;
 
 use crate::bin;
 use crate::controller::jit_controller::TypeCache;
@@ -39,8 +40,11 @@ async fn static_jit_compile_impl(mut jit_library: JitLibrary, compact: bool) -> 
     for port_type in jit_library.port_types.iter() {
         library.port_types.push(port_type.base.as_ref().unwrap().clone());
     }
+    let port_digests = type_digest::port_digests(&jit_library.port_types);
     for gadget_type in jit_library.gadget_types.iter() {
-        library.gadget_types.push(gadget_type.base.as_ref().unwrap().clone());
+        library
+            .gadget_types
+            .push(type_digest::with_digest(gadget_type, &port_digests).unwrap());
     }
     compiler.load_library(jit_library).await;
 

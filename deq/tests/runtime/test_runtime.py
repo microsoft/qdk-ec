@@ -585,6 +585,112 @@ def test_runtime_rejects_decoder_pools_off_linux(runtime_class):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("coordinator", ["monolithic", "window"])
+async def test_a_live_program_gets_reproducible_bits_for_lost_measurements(coordinator):
+    """A live program applies one gadget after another, and its client numbers no shots."""
+    from deq.circuit.parser import parse
+    from deq.transpiler.jit_library_builder import build_jit_library
+
+    library = build_jit_library(parse("GADGET G { R 0  M 0  READOUT rec[-1] }"), jobs=1)
+    [gtype] = [gadget_type.base.gtype for gadget_type in library.gadget_types]
+
+    async def decode(controller, gid, **fields):
+        await controller.execute(jit_pb.JitInstruction(gadget=bin_pb.Gadget(gtype=gtype, gid=gid)))
+        result = await controller.decode(coord_pb.Outcomes(
+            gid=gid, outcomes=util_pb.BitVector(size=1, data=b"\0"),
+            loss_mask=util_pb.BitVector(size=1, data=b"\x80"), **fields,
+        ))
+        return result.readouts.data[0] >> 7
+
+    async def run(seed):
+        async with Runtime(
+            decoder="naive", coordinator=coordinator, controller="jit",
+            coordinator_config={"loss_strategy": "ignore", "loss_random_imputation_seed": seed},
+        ) as runtime:
+            controller = runtime.jit_controller
+            await controller.load_library(library)
+            shots = []
+            for _ in range(3):
+                shots.append([await decode(controller, gid) for gid in range(1, 65)])
+                await controller.reset()
+            shots.append([await decode(controller, gid, shot=0) for gid in range(1, 65)])
+            return shots
+
+    shots = await run(1)
+    assert all(16 < sum(bits) < 48 for bits in shots)
+    assert len({tuple(bits) for bits in shots}) == 4
+    assert await run(1) == shots
+    assert not any(bits in shots for bits in await run(2))
+    assert await run(None) == await run(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("coordinator", ["monolithic", "window"])
+async def test_programs_share_bits_for_lost_measurements_only_while_they_are_identical(coordinator, tmp_path):
+    from deq.circuit.parser import parse_file
+    from deq.transpiler.jit_library_builder import build_jit_library
+
+    source = """CODE Bare [[1,1]] { LOGICAL X0 Z0 }
+    GADGET Zero { R 0  M 1  READOUT rec[-1]  OUTPUT Bare 0 }
+    GADGET One { R 0  X 0  M 1  READOUT rec[-1]  OUTPUT Bare 0 }
+    GADGET Idle { INPUT Bare 0  X_ERROR(0.01) 0  M 1  READOUT rec[-1]  OUTPUT Bare 0 }
+    GADGET Read { INPUT Bare 0  M 0  READOUT rec[-1] }
+    GADGET ReadX { INPUT Bare 0  MX 0  READOUT rec[-1] }"""
+
+    def compile_library(text, folder):
+        folder.mkdir()
+        path = folder / "gadgets.deq"
+        path.write_text(text, encoding="utf-8")
+        return build_jit_library(parse_file(str(path)), jobs=1)
+
+    async def run(library, gadgets, order=None):
+        """The bits of 64 shots, by gadget. Each of ``gadgets`` is a name and the gids of its inputs."""
+        gtypes = {gadget_type.base.name: gadget_type.base.gtype for gadget_type in library.gadget_types}
+        async with Runtime(
+            decoder="naive", coordinator=coordinator, controller="jit", coordinator_config={"loss_strategy": "ignore"},
+        ) as runtime:
+            controller = runtime.jit_controller
+            await controller.load_library(library)
+            bits = {gid: [] for gid in range(1, len(gadgets) + 1)}
+            for shot in range(64):
+                for gid in order or bits:
+                    name, inputs = gadgets[gid - 1]
+                    await controller.execute(jit_pb.JitInstruction(gadget=bin_pb.Gadget(
+                        gtype=gtypes[name], gid=gid, connectors=[bin_pb.Gadget.Connector(gid=i, port=0) for i in inputs],
+                    )))
+                results = await controller.batch_decode([coord_pb.Outcomes(
+                    gid=gid, outcomes=util_pb.BitVector(size=1, data=b"\0"),
+                    loss_mask=util_pb.BitVector(size=1, data=b"\x80"), shot=shot,
+                ) for gid in order or bits])
+                for gid, result in zip(order or bits, results, strict=True):
+                    bits[gid].append(result.readouts.data[0] >> 7)
+                await controller.reset()
+            return bits
+
+    library = compile_library(source, tmp_path / "library")
+    program = [("Zero", []), ("Idle", [1]), ("Read", [2]), ("Zero", []), ("Read", [4])]
+    expected = await run(library, program)
+    assert all(16 < sum(bits) < 48 for bits in expected.values())
+    assert len({tuple(bits) for bits in expected.values()}) == len(program)
+
+    # Neither the order of arrival, nor the place of the source file, nor unused types matter.
+    assert await run(library, program, order=[4, 1, 5, 2, 3]) == expected
+    unused = "CODE Unused [[1,1]] { LOGICAL Z0 X0 }\n    GADGET Other { R 0  OUTPUT Unused 0 }\n"
+    for name, text in (("copy", source), ("larger", unused + source)):
+        assert await run(compile_library(text, tmp_path / name), program) == expected
+
+    # Everything after an earlier difference has other bits, and everything before or beside it the same ones.
+    other = await run(library, [("One", []), *program[1:]])
+    assert [other[gid] == expected[gid] for gid in expected] == [False, False, False, True, True]
+    other_end = await run(library, [*program[:2], ("ReadX", [2]), *program[3:]])
+    assert [other_end[gid] == expected[gid] for gid in expected] == [True, True, False, True, True]
+
+    # The same program with other noise in one gadget.
+    noisier = await run(compile_library(source.replace("0.01", "0.02"), tmp_path / "noisier"), program)
+    assert [noisier[gid] == expected[gid] for gid in expected] == [True, False, False, True, True]
+
+
+@pytest.mark.asyncio
 async def test_jit_controller_unavailable_when_not_configured():
     async with Runtime(decoder="black-box-naive", coordinator="naive") as runtime:
         assert runtime.has_jit_controller() is False

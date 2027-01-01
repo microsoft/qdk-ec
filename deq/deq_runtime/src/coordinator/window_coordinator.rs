@@ -100,6 +100,7 @@
 
 use crate::bin;
 use crate::coordinator;
+use crate::coordinator::loss_handler::LossImputation;
 use crate::coordinator::{DecoderCacheKey, DecoderReweighting, FingerprintSource, LoadedDecoder, LossHandler, LossStrategy};
 use crate::decoder::DynDecoder;
 use crate::misc::index::CollectedIds;
@@ -203,8 +204,9 @@ pub struct WindowCoordinatorConfig {
     /// a uniformly random bit before the coordinator computes the syndrome.
     #[serde(default = "default_true")]
     pub loss_random_imputation: bool,
-    /// optional seed for the loss-random-imputation RNG.  When ``None``, the
-    /// RNG is seeded from the OS entropy pool at coordinator construction.
+    /// seed of these random bits, by default 0. They depend only on it, on
+    /// ``Outcomes.shot``, the gadget and the measurement. Clients that run in
+    /// parallel with the same seed should number their shots.
     #[serde(default)]
     pub loss_random_imputation_seed: Option<u64>,
     /// What to do with atom losses heralded by ``Outcomes.loss_mask``:
@@ -324,8 +326,8 @@ pub struct WindowCoordinator {
     pub cancellation: RwLock<CancellationToken>,
     /// Tracks active spawned tasks; reset() waits for all to finish before clearing state.
     pub task_counter: Arc<TaskCounter>,
-    /// Deterministic loss imputation keyed by seed, gadget, and measurement.
-    loss_imputation_seed: Option<u64>,
+    /// Random bits for lost measurements, if enabled.
+    loss_imputation: Option<LossImputation>,
     /// Validated loss strategy, built from ``config.loss_strategy`` and
     /// ``config.loss_config`` at construction.
     pub loss_handler: LossHandler,
@@ -367,6 +369,8 @@ pub struct Gadget {
     pub loss_mask: Option<BitVector>,
     /// Seed from this gadget's loaded `Outcomes`; meaningful only while outcomes are present.
     pub decoder_seed: Option<u64>,
+    /// See [`gadget_key`](coordinator::loss_handler::gadget_key).
+    pub(crate) key: u64,
     /// the check model's cid that is binding to this gadget
     pub binding_cid: Option<u64>,
     /// the peer gadgets' gid connected to each output port
@@ -489,12 +493,9 @@ impl WindowCoordinator {
             .decoder_reweighting
             .use_loaded(config.persistent_decoder, gap_decoder.as_ref().unwrap_or(&decoder).features())
             .unwrap_or_else(|error| panic!("invalid gap decoder reweighting configuration: {error}"));
-        let loss_imputation_seed = if config.loss_random_imputation {
-            use rand::Rng;
-            Some(config.loss_random_imputation_seed.unwrap_or_else(|| rand::rng().next_u64()))
-        } else {
-            None
-        };
+        let loss_imputation = config
+            .loss_random_imputation
+            .then(|| LossImputation::new(config.loss_random_imputation_seed));
         let loss_handler = LossHandler::new(config.loss_strategy, config.loss_config.clone())
             .unwrap_or_else(|error| panic!("invalid loss configuration: {error}"));
         let forced_gap_state = config.forced_gap.then(|| RwLock::new(ForcedGapState::new()));
@@ -541,7 +542,7 @@ impl WindowCoordinator {
             forced_gap_state,
             cancellation: RwLock::default(),
             task_counter: TaskCounter::new(),
-            loss_imputation_seed,
+            loss_imputation,
             loss_handler,
             use_loaded_reweights,
             trace_shot: Arc::new(Mutex::new(trace::Shot::default())),

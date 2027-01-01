@@ -111,6 +111,15 @@ pub struct Outcomes {
     /// same value; disagreement returns INVALID_ARGUMENT. Zero is valid.
     #[prost(uint64, optional, tag = "5")]
     pub decoder_seed: ::core::option::Option<u64>,
+    /// Optional number of the shot, the same for all of its gadgets. Coordinators
+    /// replace lost measurements with random bits that depend only on
+    /// `loss_random_imputation_seed`, this number, the measurement, and the
+    /// gadget with the gadgets that its inputs come from.
+    /// Without a number, the shot gets one: how many unnumbered shots with losses
+    /// the coordinator has decoded before, where a Reset ends a shot. Clients that
+    /// run in parallel with the same seed should therefore number their shots.
+    #[prost(uint64, optional, tag = "6")]
+    pub shot: ::core::option::Option<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Readouts {

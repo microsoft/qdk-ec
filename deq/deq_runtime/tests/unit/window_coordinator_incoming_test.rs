@@ -24,6 +24,7 @@ async fn radius_zero_does_not_include_adjacent_free_hops() {
                 probability_modifiers: vec![],
                 loss_mask: None,
                 decoder_seed: None,
+                key: 0,
                 binding_cid: None,
                 outputs: if gid == 1 {
                     vec![watch::channel(Some(bin::gadget::Connector { gid: 2, port: 0 })).0]
@@ -78,6 +79,7 @@ async fn missing_window_state_is_internal_not_cancelled() {
                 probability_modifiers: vec![],
                 loss_mask: None,
                 decoder_seed: None,
+                key: 0,
                 binding_cid: Some(22),
                 outputs: vec![],
                 pauli_frame: watch::channel(None).0,

@@ -985,6 +985,7 @@ async fn readout_collection_scales_batches_with_a_minimum_and_drains_quiescent_s
                     state: watch::channel(GadgetState::default()).0,
                     loss_mask: None,
                     decoder_seed: None,
+                    key: 0,
                 },
             );
         }

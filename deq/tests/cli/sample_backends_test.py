@@ -89,9 +89,9 @@ def test_qdk_compiles_once_and_advances_seed(monkeypatch) -> None:
     monkeypatch.setattr(qdk.simulation, "run_qir", fake_run_qir)
 
     sampler = QdkCompiledSampler("M 0", seed=(1 << 32) - 1)
-    zero = ShotSample(outcomes=BitVector(size=1, data=b"\x00"))
-    assert sampler.sample(2) == [zero, zero]
-    assert sampler.sample(1) == [zero]
+    zero = BitVector(size=1, data=b"\x00")
+    assert sampler.sample(2) == [ShotSample(outcomes=zero, shot=shot) for shot in (0, 1)]
+    assert sampler.sample(1) == [ShotSample(outcomes=zero, shot=2)]
     assert compile_calls == 1
     assert seeds == [(1 << 32) - 1, 0]
 
@@ -312,11 +312,11 @@ def test_qdk_unknown_gate_suggests_stim_backend() -> None:
     ],
 )
 def test_qdk_targetless_instructions_are_noops(instruction: str) -> None:
-    empty = ShotSample(outcomes=BitVector(size=0, data=b""))
-    assert QdkCompiledSampler(instruction, seed=3).sample(2) == [empty, empty]
+    empty = BitVector(size=0, data=b"")
+    assert [shot.outcomes for shot in QdkCompiledSampler(instruction, seed=3).sample(2)] == [empty, empty]
     circuit = f"R 0 1\nX 0\nM 0\n{instruction}\nCX rec[-1] 1\nM 1"
-    expected = ShotSample(outcomes=BitVector(size=2, data=b"\xc0"))
-    assert QdkCompiledSampler(circuit, seed=3).sample(2) == [expected, expected]
+    expected = BitVector(size=2, data=b"\xc0")
+    assert [shot.outcomes for shot in QdkCompiledSampler(circuit, seed=3).sample(2)] == [expected, expected]
 
 
 @pytest.mark.parametrize(

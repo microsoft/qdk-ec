@@ -180,8 +180,10 @@ def test_basic_jit_compile() -> None:
     )
     library = static_jit_compiler(jit_library)
 
-    assert library.gadget_types[0] == jit_library.gadget_types[0].base
-    assert library.gadget_types[1] == jit_library.gadget_types[1].base
+    assert library.gadget_types[0].digest != library.gadget_types[1].digest
+    for compiled, source in zip(library.gadget_types, jit_library.gadget_types, strict=True):
+        compiled.ClearField("digest")
+        assert compiled == source.base
     assert library.check_model_types[0] == pb.CheckModelType(
         ctype=1,
         gtype=1,

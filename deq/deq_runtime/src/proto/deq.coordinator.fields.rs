@@ -51,6 +51,7 @@ impl Outcomes {
     pub const MODIFIERS_FIELD: u32 = 3;
     pub const LOSS_MASK_FIELD: u32 = 4;
     pub const DECODER_SEED_FIELD: u32 = 5;
+    pub const SHOT_FIELD: u32 = 6;
 }
 #[allow(dead_code)]
 impl Readouts {
