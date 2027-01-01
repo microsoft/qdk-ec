@@ -29,6 +29,7 @@
 use super::latency_series::LatencySeries;
 use crate::controller::static_controller::{StaticController, static_controller_server};
 use crate::misc::bit_vector;
+use crate::misc::clock::Clock;
 use crate::misc::log_histogram::LogHistogram;
 use crate::misc::program_stream::ProgramStream;
 use crate::misc::sample_stream::{DEFAULT_READ_AHEAD, SampleStream};
@@ -505,13 +506,12 @@ fn deliver_shot(
     mut decode_through: impl FnMut(BitVector, usize) -> Result<(), String>,
 ) -> Result<(usize, usize, u64), String> {
     let Pace { origin, lead, spin } = pace;
-    let wait = |deadline: Instant| {
+    let clock = Clock::paced(origin, Duration::from_nanos(1));
+    let wait = |nanoseconds| {
         if spin {
-            while Instant::now().cmp(&deadline).is_lt() {
-                std::hint::spin_loop();
-            }
+            clock.spin(nanoseconds);
         } else {
-            crate::misc::deadline::DeadlineTimer::wait_until_blocking(deadline);
+            clock.wait(nanoseconds);
         }
     };
     // Scheduled gadgets not yet delivered, from gadget `through` on; the first
@@ -545,7 +545,7 @@ fn deliver_shot(
             .map(|delivery| delivery.completion_ns.saturating_sub(lead_ns))
             .filter(|&deadline| deadline < completion);
         if let Some(deadline) = execute {
-            wait(origin + Duration::from_nanos(deadline));
+            wait(deadline);
             while pending
                 .get(executed - through)
                 .is_some_and(|delivery| delivery.completion_ns.saturating_sub(lead_ns) <= deadline)
@@ -578,9 +578,8 @@ fn deliver_shot(
             // Readouts of the last batch are final readouts.
             schedule.final_completion_ns.store(completion, Ordering::Release);
         }
-        let deadline = origin + Duration::from_nanos(completion);
-        wait(deadline);
-        let late = u64::try_from(Instant::now().saturating_duration_since(deadline).as_nanos()).unwrap_or(u64::MAX);
+        wait(completion);
+        let late = u64::try_from(clock.late(completion).as_nanos()).unwrap_or(u64::MAX);
         max_late_ns = max_late_ns.max(late);
         decode_through(batch, through)?;
     }
