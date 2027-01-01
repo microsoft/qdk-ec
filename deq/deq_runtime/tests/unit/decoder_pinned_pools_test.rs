@@ -106,7 +106,7 @@ mod linux {
                 assert!(!self.dirty, "instance state must be reset between requests");
                 self.dirty = true;
                 std::thread::sleep(std::time::Duration::from_millis(2));
-                Ok(ParityFactor { subgraph: vec![0] })
+                Ok(ParityFactor::from(vec![0]))
             }
             fn reset(&mut self) {
                 assert_eq!(self.owner, std::thread::current().id());
@@ -162,7 +162,7 @@ mod linux {
             }
 
             fn decode(&mut self, _request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
-                Ok(ParityFactor { subgraph: vec![0] })
+                Ok(ParityFactor::from(vec![0]))
             }
             fn reset(&mut self) {}
         }
@@ -235,7 +235,7 @@ mod linux {
                 Self
             }
             fn decode(&mut self, _: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
-                Ok(ParityFactor { subgraph: vec![0] })
+                Ok(ParityFactor::from(vec![0]))
             }
             fn reset(&mut self) {
                 panic!("reset failed");
@@ -349,7 +349,7 @@ mod linux {
                     .unwrap()
                     .recv_timeout(std::time::Duration::from_secs(5))
                     .unwrap();
-                Ok(ParityFactor { subgraph: vec![0] })
+                Ok(ParityFactor::from(vec![0]))
             }
             fn reset(&mut self) {}
         }
@@ -395,7 +395,7 @@ mod linux {
                 Self
             }
             fn decode(&mut self, _request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
-                Ok(ParityFactor { subgraph: vec![0] })
+                Ok(ParityFactor::from(vec![0]))
             }
             fn reset(&mut self) {}
         }

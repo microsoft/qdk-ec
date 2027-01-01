@@ -115,7 +115,7 @@ impl DecoderInstance for TesseractDecoderInstance {
             self.decoder.update_error_costs(&self.base_probabilities);
         }
         error_indices
-            .map(|subgraph| ParityFactor { subgraph })
+            .map(ParityFactor::from)
             .map_err(|error| DecodeError::Backend(error.to_string()))
     }
 

@@ -86,7 +86,7 @@ impl CommitRegionDecoder {
                     None
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
         let reweights = reweights
             .into_iter()
             .filter_map(|reweight| {
@@ -103,7 +103,7 @@ impl CommitRegionDecoder {
                 }
             })
             .collect::<Result<_, _>>()?;
-        Ok((syndrome, ParityFactor { subgraph }, reweights))
+        Ok((syndrome, ParityFactor::from(subgraph), reweights))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -179,16 +179,16 @@ pub(super) fn original_scoring_baseline(
         .enumerate()
         .map(|(index, error)| ((error.eid, error.error_index), u64::try_from(index).unwrap()))
         .collect();
-    ParityFactor {
-        subgraph: baseline
+    ParityFactor::from(
+        baseline
             .subgraph
             .iter()
             .map(|&index| {
                 let error = &projected[usize::try_from(index).unwrap()];
                 indices[&(error.eid, error.error_index)]
             })
-            .collect(),
-    }
+            .collect::<Vec<_>>(),
+    )
 }
 
 impl CausalGapProblem {
