@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   program which is decided as it runs, at the pace of a clock. `Partition`
   simulates some qubits in one thread, ahead of the clock where the program is
   certain. `Machine` runs partitions on threads of its own, for programs that
-  `await` their outcomes.
+  `await` their outcomes. `LiveDecoder` decodes these with the window coordinator.
+  The example `toy_operating_system` and a chapter of the tutorial use them.
 - `deadline` decoder: a deadline for any other decoder. It wraps the decoder
   that its configuration names, as in `{"decoder": "pymatching",
   "decoder_config": {"pools": "auto"}, "deadline_us": 500}`, and returns the

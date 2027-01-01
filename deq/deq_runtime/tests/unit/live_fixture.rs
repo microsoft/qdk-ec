@@ -137,6 +137,26 @@ pub(crate) fn jit_library() -> JitLibrary {
     }
 }
 
+/// [`jit_library`] with all that a controller needs, whose gadgets have errors with this probability.
+pub(crate) fn decodable_library(probability: f64) -> JitLibrary {
+    let mut jit = jit_library();
+    for error in jit.gadget_types.iter_mut().flat_map(|gadget_type| &mut gadget_type.errors) {
+        error.base.as_mut().unwrap().probability = probability;
+    }
+    // The controller wants every matrix.
+    for gadget_type in &mut jit.gadget_types {
+        let base = gadget_type.base.as_mut().unwrap();
+        let zeros = |cols: usize| BitMatrix {
+            rows: base.outputs.len() as u64,
+            cols: cols as u64,
+            ..Default::default()
+        };
+        let corrections = (zeros(base.readouts.len()), zeros(base.measurements.len()));
+        (base.logical_correction, base.physical_correction) = (Some(corrections.0), Some(corrections.1));
+    }
+    jit
+}
+
 /// [`jit_library`] with gadgets of different lengths, of which two can idle if `idles`.
 pub(crate) fn live_library(idles: bool) -> GadgetLibrary {
     let mut library = GadgetLibrary::new(&jit_library(), 7).unwrap();

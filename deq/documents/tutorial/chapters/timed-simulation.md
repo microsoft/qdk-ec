@@ -124,7 +124,7 @@ gadget, it:
 > can produce, and the decoder then reports logical errors that do not exist.
 > Check the assertions of a small instance with `deq simulate ler` first.
 
-A program that is decided as it runs has no `ASSERT_EQ`. There, the caller of
+A [program that decides as it runs](live-machine.md) has no `ASSERT_EQ`. There, the caller of
 `deq_runtime.JitSamplerSession` passes the values it knows with each gadget, as
 `apply(..., readouts=[...])`, with `None` for a random bit. The `readouts` of the
 result are the noiseless values: assumed, determined by the gadget's checks, or

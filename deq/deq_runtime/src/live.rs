@@ -6,7 +6,10 @@
 //! simulates [`Operation`]s on its qubits in one thread, and holds their outcomes back until hardware would have delivered them.
 //!
 //! A [`Machine`] runs partitions on threads of its own, for programs on any other threads that `await` their outcomes. Programs
-//! that decide within microseconds run on the thread of their partition instead.
+//! that decide within microseconds run on the thread of their partition instead. A [`LiveDecoder`] passes outcomes to a decoding
+//! system in the same process.
+//!
+//! The chapter "A program that decides as it runs" of the tutorial and the example `toy_operating_system` show all of it.
 //!
 //! # What is certain
 //!
@@ -25,6 +28,7 @@
 //! On the seed of the library, the number of qubits of the machine, the operations on every qubit in their order, and the values
 //! stated for logical readouts. They do not depend on threads, partitions or time.
 
+mod decoder;
 #[cfg(test)]
 #[path = "../tests/unit/live_fixture.rs"]
 mod fixture;
@@ -36,6 +40,7 @@ mod partition;
 mod work;
 
 pub use crate::jit::sampler::ports::Patch;
+pub use decoder::LiveDecoder;
 pub use library::{GadgetId, GadgetLibrary};
 pub use machine::{Machine, MachineOptions, Pending, Statistics, Tester};
 pub use operation::{Operation, Placed, Qubit};

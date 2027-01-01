@@ -169,6 +169,10 @@ tempfile = "3"
 criterion = { version = "0.8", features = ["html_reports"] }
 flate2 = "1"
 
+[[example]]
+name = "toy_operating_system"
+required-features = ["live", "mwpf"]
+
 [[bench]]
 name = "jit_compiler"
 harness = false

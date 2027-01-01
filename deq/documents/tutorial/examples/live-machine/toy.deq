@@ -1,0 +1,115 @@
+# A small machine for the toy operating system: one logical qubit, and a second patch for magic states.
+<%
+p = float(context.get("p", 0.001))
+
+def block(first):
+    return " ".join(str(first + k) for k in range(7))
+
+def product(pauli, first):
+    return "*".join(f"{pauli}{first + k}" for k in range(7))
+
+def stabilizers(first):
+    faces = [(3, 4, 5, 6), (1, 2, 5, 6), (0, 2, 4, 6)]
+    return " ".join("*".join(f"{pauli}{first + k}" for k in face) for pauli in "ZX" for face in faces)
+%>
+CODE Steane [[7,1,3]] {
+    LOGICAL X0*X1*X2 Z0*Z1*Z2
+    STABILIZER Z3*Z4*Z5*Z6 Z1*Z2*Z5*Z6 Z0*Z2*Z4*Z6
+    STABILIZER X3*X4*X5*X6 X1*X2*X5*X6 X0*X2*X4*X6
+}
+
+# Every gadget ends with one or more rounds of stabilizer measurements.
+<%def name="round(*firsts)">
+%for first in firsts:
+    DEPOLARIZE1(${p}) ${block(first)}
+    MPP(${p}) ${stabilizers(first)}
+%endfor
+</%def>
+GADGET PrepareZ {
+    RZ ${block(0)}
+    ${round(0)}
+    OUTPUT Steane ${block(0)}
+} ACTION {
+    RZ 0
+    OUTPUT Steane 0
+}
+
+GADGET Idle {
+    INPUT Steane ${block(0)}
+    ${round(0)}
+    OUTPUT Steane ${block(0)}
+} ACTION {
+    INPUT Steane 0
+    OUTPUT Steane 0
+}
+
+GADGET H {
+    INPUT Steane ${block(0)}
+    H ${block(0)}
+    ${round(0)}
+    OUTPUT Steane ${block(0)}
+} ACTION {
+    INPUT Steane 0
+    H 0
+    OUTPUT Steane 0
+}
+
+# In this code, S_DAG on every qubit is a logical S.
+GADGET S {
+    INPUT Steane ${block(0)}
+    S_DAG ${block(0)}
+    ${round(0)}
+    OUTPUT Steane ${block(0)}
+} ACTION {
+    INPUT Steane 0
+    S 0
+    OUTPUT Steane 0
+}
+
+# Stands for a real factory: a T state that is thrown away unless all of its checks pass.
+@CLIFFORD_PROXY
+GADGET Cultivate {
+    RX ${block(0)}
+    MPP ${stabilizers(0)}
+    CX rec[-6] 3
+    CX rec[-5] 3 rec[-5] 5
+    CX rec[-4] 3 rec[-4] 4
+    TPP Z0*Z1*Z2
+    ${round(0)}
+    ${round(0)}
+    OUTPUT Steane ${block(0)}
+} ACTION {
+    RX 0
+    T 0
+    OUTPUT Steane 0
+}
+
+# Teleports a T gate from the second patch to the first one, which then still needs an S if the first readout is 1.
+GADGET Merge {
+    INPUT Steane ${block(0)}
+    INPUT Steane ${block(7)}
+%for _ in range(3):
+    MPP(${p}) ${product("Z", 0)}*${product("Z", 7)}
+    ${round(0, 7)}
+%endfor
+    MX(${p}) ${block(7)}
+    READOUT rec[-46]
+    READOUT rec[-7] rec[-6] rec[-5]
+    OUTPUT Steane ${block(0)}
+} ACTION {
+    INPUT Steane 0
+    INPUT Steane 1
+    MZZ 0 1
+    MX 1
+    CZ rec[-1] 0
+    OUTPUT Steane 0
+}
+
+GADGET MeasureZ {
+    INPUT Steane ${block(0)}
+    MZ(${p}) ${block(0)}
+    READOUT rec[-7] rec[-6] rec[-5]
+} ACTION {
+    INPUT Steane 0
+    MZ 0
+}
