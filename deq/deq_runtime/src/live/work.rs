@@ -3,7 +3,7 @@
 
 use super::library::{Gadget, GadgetLibrary, Round};
 use super::operation::{Operation, Place, Placed, Qubit};
-use super::{LiveError, Result};
+use super::{LiveError, Result, invalid};
 use crate::jit::sampler::ports::{Buffers, Patch};
 use crate::jit::sampler::session::Applied;
 use crate::misc::clock::{Clock, Cycle};
@@ -50,6 +50,12 @@ impl Patches {
         reason.map_or(Ok(()), |reason| Err(LiveError::Stopped(reason.clone())))
     }
 
+    /// Why the machine has stopped, for someone who waits in vain.
+    pub(super) fn reason(&self) -> LiveError {
+        let reason = self.failure.get().map_or("it was told to", String::as_str);
+        LiveError::Stopped(reason.into())
+    }
+
     /// Stop the machine. Only the first reason counts.
     pub(super) fn fail(&self, reason: impl Into<String>) {
         let _ = self.failure.set(reason.into());
@@ -94,6 +100,10 @@ pub struct Delivery<'a> {
     pub late: Duration,
     /// Whether the last cycle of the operation is over.
     pub is_complete: bool,
+    /// For how long the first outcomes of the operation had been due, which were late for the longest time.
+    pub(super) latest: Duration,
+    /// For an idle gadget that was inserted, the operation that it was for.
+    pub(super) before: u64,
 }
 
 /// What [`super::Partition::receive`] did.
@@ -109,6 +119,8 @@ pub(super) struct Record {
     pub(super) placed: Placed,
     /// How many more times the same idle gadget follows. Each of them gets a record when the one before it is sampled.
     repeats: u64,
+    /// The operation that an idle gadget is for.
+    pub(super) before: u64,
     /// The operation before it on every qubit, or 0.
     pub(super) after: Vec<u64>,
     pub(super) readouts: Vec<Option<bool>>,
@@ -127,6 +139,7 @@ impl Record {
         Self {
             placed: Placed::new(),
             repeats: 0,
+            before: 0,
             after: vec![],
             readouts: vec![],
             words: [vec![], vec![]],
@@ -173,16 +186,30 @@ impl Record {
             ..last.placed
         };
         self.placed.advance(1, total as u64);
-        self.repeats = last.repeats - 1;
+        (self.repeats, self.before) = (last.repeats - 1, last.before);
         self.after.clear();
         self.after.push(last.placed.id);
         self.readouts.clear();
     }
 
     /// How many gadgets this is.
-    #[cfg(test)]
-    fn gadgets(&self) -> u64 {
+    pub(super) fn gadgets(&self) -> u64 {
         1 + self.repeats
+    }
+
+    /// State the logical readouts, unless they are already.
+    pub(super) fn state(&mut self, library: &GadgetLibrary, readouts: Vec<Option<bool>>) -> Result<()> {
+        let gadget = library.get(self.placed.gadget).expect("a gadget that has a place");
+        if readouts.len() != gadget.readouts {
+            let (has, given, name) = (gadget.readouts, readouts.len(), &gadget.name);
+            return invalid(format!(
+                "the tester states {given} values for the {has} logical readouts of {name}"
+            ));
+        }
+        if self.readouts.is_empty() {
+            self.readouts = readouts;
+        }
+        Ok(())
     }
 }
 
@@ -262,6 +289,13 @@ impl Work {
     ) {
         let (index, total) = (self.vacancy(), self.patches.total());
         self.records[index].fill(operation, start, library, places, total, idles);
+        self.enqueue(index);
+    }
+
+    /// Add an operation with a record that was filled somewhere else.
+    pub(super) fn insert(&mut self, record: Record) {
+        let index = self.vacancy();
+        self.records[index] = record;
         self.enqueue(index);
     }
 
@@ -391,6 +425,11 @@ impl Work {
         !(self.queue.is_empty() && self.waiting.is_empty() && self.runs.is_empty())
     }
 
+    /// How many cycles have to be over before the next outcomes that are sampled can be delivered.
+    pub(super) fn next_due(&self) -> Option<Cycle> {
+        self.due.peek().map(|&Reverse((due, ..))| due)
+    }
+
     pub(super) fn unsampled(&self) -> Option<Cycle> {
         let entries = self.waiting.iter().chain(self.queue.peek());
         let starts = entries.map(|&Reverse((start, ..))| start);
@@ -494,6 +533,8 @@ impl Work {
                 new: round.outcomes.clone(),
                 late: late(round),
                 is_complete: next.is_none(),
+                latest: late(&gadget.rounds[0]),
+                before: record.before,
             });
             if let Some(next) = next {
                 front.0.0 = record.placed.cycles.start + next.end;

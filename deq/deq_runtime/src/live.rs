@@ -5,6 +5,9 @@
 //! A [`GadgetLibrary`] holds compiled gadgets, how long each of them takes, and when its outcomes are there. A [`Partition`]
 //! simulates [`Operation`]s on its qubits in one thread, and holds their outcomes back until hardware would have delivered them.
 //!
+//! A [`Machine`] runs partitions on threads of its own, for programs on any other threads that `await` their outcomes. Programs
+//! that decide within microseconds run on the thread of their partition instead.
+//!
 //! # What is certain
 //!
 //! An operation cannot be withdrawn. A partition therefore samples it as soon as it can, maybe long before its first cycle, and
@@ -26,13 +29,17 @@
 #[path = "../tests/unit/live_fixture.rs"]
 mod fixture;
 mod library;
+mod machine;
 mod operation;
+mod outcomes;
 mod partition;
 mod work;
 
 pub use crate::jit::sampler::ports::Patch;
 pub use library::{GadgetId, GadgetLibrary};
+pub use machine::{Machine, MachineOptions, Pending, Statistics, Tester};
 pub use operation::{Operation, Placed, Qubit};
+pub use outcomes::{Idling, Outcomes};
 pub use partition::{Layout, Partition};
 pub use work::{Delivery, Observer, Received};
 
@@ -59,6 +66,10 @@ pub enum LiveError {
     /// The machine has stopped for this reason. Of several errors, it is the first one,
     /// which the partition where it happened has returned.
     Stopped(String),
+    /// Somebody has taken these outcomes before.
+    Taken,
+    /// The system refuses a thread, or its CPU.
+    Thread(std::io::Error),
 }
 
 impl fmt::Display for LiveError {
@@ -69,7 +80,9 @@ impl fmt::Display for LiveError {
             Self::NoPatch { qubit, gadget } => write!(formatter, "qubit {} has no patch for {gadget}", qubit.0),
             Self::Busy { qubit, until } => write!(formatter, "qubit {} is busy until cycle {until}", qubit.0),
             Self::Elsewhere(qubit) => write!(formatter, "qubit {} belongs to another partition", qubit.0),
+            Self::Taken => formatter.write_str("somebody has taken these outcomes before"),
             Self::Full => formatter.write_str("too many operations are on their way"),
+            Self::Thread(error) => write!(formatter, "a thread of the machine cannot start: {error}"),
             Self::Stopped(reason) => write!(formatter, "the machine has stopped: {reason}"),
         }
     }
