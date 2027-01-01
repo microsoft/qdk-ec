@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts the solvers.
 
 ### Changed
+- The JIT sampler computes a gadget on packed words, 64 measurements at a time.
+  The samples of a seed and a `.deq.jit` library are those of 0.9.2. A program that
+  connects a port to an input of another port type is rejected.
 - Compiling large syndrome-extraction gadgets is much faster: each check is
   reduced only against the checks that it is connected to through shared
   measurements. Some checks get lighter.

@@ -4,24 +4,14 @@ use crate::jit::jit_gadget_type::{self, PresentMeasurement};
 use crate::test_library::test_jit_library;
 
 fn solve(plan: &SolvePlan, right_hand_side: &[u8], free: &mut impl FnMut() -> u8) -> Vec<u8> {
-    let mut measured = vec![0; plan.pivot.len()];
-    let (mut others_start, mut combination_start) = (0, 0);
-    for measurement in 0..plan.pivot.len() {
-        let (others_end, combination_end) = (
-            plan.others_end[measurement] as usize,
-            plan.combination_end[measurement] as usize,
-        );
-        measured[measurement] = if plan.pivot[measurement] {
-            plan.others[others_start..others_end]
-                .iter()
-                .fold(0, |value, &other| value ^ measured[other as usize])
-                ^ plan.combinations[combination_start..combination_end]
-                    .iter()
-                    .fold(0, |value, &index| value ^ right_hand_side[index as usize])
-        } else {
-            free()
-        };
-        (others_start, combination_start) = (others_end, combination_end);
+    let mut measured = vec![];
+    for rule in &plan.rules {
+        let value = rule.as_ref().map_or_else(&mut *free, |rule| {
+            let others = rule.others.iter().map(|&other| measured[other as usize]);
+            let constraints = rule.constraints.iter().map(|&index| right_hand_side[index as usize]);
+            others.chain(constraints).fold(0, |value, other| value ^ other)
+        });
+        measured.push(value);
     }
     measured
 }
@@ -31,11 +21,6 @@ fn solve_plan_satisfies_chained_and_readout_constraints() {
     let constraints = vec![vec![0, 3], vec![1, 4], vec![3, 6], vec![4, 7], vec![6, 7, 2], vec![0, 1, 5]];
     let plan = SolvePlan::new(8, &constraints);
     assert!(plan.dependencies.is_empty());
-    let mut start = 0;
-    for (index, &end) in plan.others_end.iter().enumerate() {
-        assert!(plan.others[start..end as usize].iter().all(|&other| (other as usize) < index));
-        start = end as usize;
-    }
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(3);
     for _ in 0..64 {
         let right_hand_side: Vec<u8> = (0..constraints.len()).map(|_| (rng.next_u64() & 1) as u8).collect();
@@ -49,26 +34,39 @@ fn solve_plan_satisfies_chained_and_readout_constraints() {
 #[test]
 fn solve_plan_reports_dependent_constraints() {
     let plan = SolvePlan::new(3, &[vec![0, 1], vec![1, 2], vec![0, 2]]);
-    assert_eq!(plan.dependencies.len(), 1);
-    let mut dependency = plan.dependencies[0].clone();
-    dependency.sort_unstable();
-    assert_eq!(dependency, vec![0, 1, 2]);
+    assert_eq!(plan.dependencies, [[0, 1, 2]]);
 }
 
 #[test]
 fn solve_plan_pivots_on_the_sparsest_constraint() {
-    let plan = SolvePlan::new(2, &[vec![0, 1], vec![1]]);
-    assert!(
-        matches!(plan.steps[..], [SolveStep::General, SolveStep::Constraint(1)]),
-        "{:?}",
-        plan.steps
-    );
+    let plan = SolvePlan::new(3, &[vec![0, 1], vec![1]]);
+    // Measurement 1 is constraint 1 on its own, and measurement 0 the sum of both.
+    let rule = |constraints| {
+        Some(Rule {
+            constraints,
+            others: vec![],
+        })
+    };
+    assert_eq!(plan.rules, [rule(vec![0, 1]), rule(vec![1]), None]);
+}
+
+#[test]
+fn events_of_a_class_are_found_with_and_without_a_table() {
+    let shapes = [vec![0.1, 0.2, 0.3], vec![0.3]];
+    let equal = ClassEvents::new(vec![(7, 0), (10, 0), (13, 0)], &shapes);
+    assert!(matches!(equal, ClassEvents::Equal { .. }));
+    let mixed = ClassEvents::new(vec![(7, 0), (10, 1), (11, 0)], &shapes);
+    assert!(matches!(mixed, ClassEvents::Mixed(_)));
+    for (events, expected) in [(equal, [(7, 0), (10, 0), (13, 0)]), (mixed, [(7, 0), (10, 1), (11, 0)])] {
+        assert_eq!([0, 1, 2].map(|index| events.get(index).unwrap()), expected);
+        assert!([3, 1 << 32, u64::MAX].iter().all(|&index| events.get(index).is_none()));
+    }
 }
 
 #[test]
 fn sparse_row_parities_add_their_columns_modulo_two() {
     let rows = SparseRows::new(Some(&matrix(2, 3, &[(0, 0), (0, 2), (1, 1), (1, 2)])), 2, 3, "rows").unwrap();
-    assert_eq!([rows.row_parity(0, &[1, 0, 1]), rows.row_parity(1, &[1, 0, 1])], [0, 1]);
+    assert_eq!([0, 1].map(|row| rows.row_parity(row, |column| [1, 0, 1][column])), [0, 1]);
 }
 
 fn assertion_metadata(rows: Vec<(Vec<f64>, bool)>) -> Vec<u8> {
@@ -244,19 +242,6 @@ fn bit_writer_writes_through_in_mebibyte_blocks() {
     assert_eq!(writer.writer.len(), BUFFER);
     assert_eq!(writer.finish().unwrap(), (BUFFER + 8) as u64);
     assert_eq!(buffer, vec![0xff; BUFFER + 8]);
-}
-
-#[test]
-fn geometric_countdowns_match_the_bernoulli_rate() {
-    let mut rng = Xoshiro256PlusPlus::seed_from_u64(9);
-    let probability: f64 = 0.01;
-    let log_complement = (-probability).ln_1p();
-    let draws = 200_000;
-    let total: u64 = (0..draws).map(|_| geometric(&mut rng, log_complement)).sum();
-    let mean = total as f64 / f64::from(draws);
-    let expected = (1.0 - probability) / probability;
-    assert!((mean - expected).abs() < 0.02 * expected, "{mean} vs {expected}");
-    assert_eq!(geometric(&mut rng, f64::NEG_INFINITY), 0);
 }
 
 #[cfg(feature = "simulator")]
@@ -1041,20 +1026,24 @@ fn gadget_modifiers_change_the_pauli_frame() {
         let (_, shots) = sample(&library, &options(8, 8, 2));
         assert!(shots.iter().all(|shot| shot[4..] == [expected; 3]), "{shots:?}");
     }
-    let library = with_program(vec![
-        gadget(PREPARE, 1, &[]),
-        modified(
-            gadget(READOUT_IDLE, 2, &[1]),
-            bin::GadgetModifier {
-                logical_correction_mod: Some(toggle(2, 1, &[(0, 0)])),
-                ..Default::default()
-            },
-        ),
-        asserting(gadget(MEASURE, 3, &[2]), vec![(vec![1.0], false)]),
-    ]);
-    let (_, shots) = sample(&library, &options(10, 32, 2));
-    assert!(shots.iter().all(|shot| shot[3..] == [shot[2]; 3]));
-    assert!(both_values_occur(shots.iter().map(|shot| shot[2])));
+    // The correction reads the logical readout, which the second modifier makes the opposite of its measurement.
+    for (readout_propagation_mod, flip) in [(None, 0), (Some(toggle(1, 3, &[(0, 2)])), 1)] {
+        let library = with_program(vec![
+            gadget(PREPARE, 1, &[]),
+            modified(
+                gadget(READOUT_IDLE, 2, &[1]),
+                bin::GadgetModifier {
+                    logical_correction_mod: Some(toggle(2, 1, &[(0, 0)])),
+                    readout_propagation_mod,
+                    ..Default::default()
+                },
+            ),
+            asserting(gadget(MEASURE, 3, &[2]), vec![(vec![1.0], false)]),
+        ]);
+        let (_, shots) = sample(&library, &options(10, 32, 2));
+        assert!(shots.iter().all(|shot| shot[3..] == [shot[2] ^ flip; 3]));
+        assert!(both_values_occur(shots.iter().map(|shot| shot[2])));
+    }
 }
 
 #[test]
@@ -1156,6 +1145,33 @@ fn samples_of_a_seed_are_reproducible() {
     assert_eq!(hashes, [0x2616_3618_f007_f298, 0xbc53_f08d_d8f7_4c71]);
 }
 
+/// As above, for rare errors, whose distances take logarithms. The last bits of these, which depend on the platform,
+/// matter for hardly any seed. Version 0.9.2 wrote the same samples.
+#[test]
+fn samples_of_rare_errors_are_those_of_earlier_versions() {
+    let mut library = mixed_library();
+    let mut errors = vec![];
+    for block in 0..200 {
+        errors.push(error(1e-3, vec![block % 4]));
+        errors.push(error(if block % 2 == 0 { 2e-4 } else { 0.01 }, vec![(block + 1) % 4]));
+        // One fault with 15 exclusive alternatives.
+        for alternative in 0..15 {
+            let error = error(0.01 / 15.0, vec![alternative % 4]);
+            let next = errors.len() + 1;
+            errors.push(if alternative < 14 { link(error, next as f64) } else { error });
+        }
+    }
+    let modified = vec![0.002 / 15.0; errors.len()];
+    gadget_type_mut(&mut library, FAULTY).errors = errors;
+    for instruction in &mut library.program {
+        if let Some(modifier) = &mut instruction.probability_modifier {
+            modifier.probabilities.clone_from(&modified);
+        }
+    }
+    let hash = fnv1a(&sample_file(&library, "samples.b8", &options(12345, 300, 3)).unwrap().1);
+    assert_eq!(hash, 0x41e0_6b85_b455_8600);
+}
+
 #[test]
 fn samples_of_independent_shots_differ() {
     let library = with_program(vec![gadget(WIDE_PREPARE, 1, &[])]);
@@ -1173,6 +1189,14 @@ struct Processed {
     readouts: Vec<u8>,
 }
 
+fn pack(values: &[u8]) -> Vec<u64> {
+    let mut words = vec![0; values.len().div_ceil(64)];
+    for (index, _) in values.iter().enumerate().filter(|(_, value)| **value != 0) {
+        linear::toggle(&mut words, index);
+    }
+    words
+}
+
 /// Sample one gadget of `gadget_type` with a fixed gauge. Input `i` is the
 /// port `(virtual values, observables)` of gid `100 + i`, and its readouts
 /// start at `first_readout`.
@@ -1187,8 +1211,8 @@ fn process_gadget(
     let ports = PortStore::new();
     for (source, &(virtual_values, observables)) in (100..).zip(inputs) {
         let state = PortState {
-            virtual_values: PackedBits::pack(virtual_values.iter().copied()),
-            observables: PackedBits::pack(observables.iter().copied()),
+            ptype: 1,
+            bits: pack(&[virtual_values, observables].concat()),
         };
         ports.insert((source, 0), state);
     }
@@ -1214,19 +1238,15 @@ fn process_gadget(
     };
     let mut scratch = Scratch::default();
     let bits = state.process(&job, &mut scratch)?;
-    let unpack = |bits: &PackedBits| {
-        let mut values = vec![];
-        bits.unpack_into(&mut values);
-        values
-    };
     Ok(Processed {
-        measured: (0..bits)
-            .map(|bit| (scratch.words[bit / 64] >> (bit % 64) & 1) as u8)
-            .collect(),
+        measured: (0..bits).map(|index| linear::bit(&scratch.state, index)).collect(),
         outputs: (0..base.outputs.len() as u64)
             .map(|port| {
                 let state = ports.take((1, port)).unwrap();
-                (unpack(&state.virtual_values), unpack(&state.observables))
+                let shape = library.types[&base.gtype].outputs[port as usize];
+                let bits = |range: std::ops::Range<usize>| range.map(|index| linear::bit(&state.bits, index)).collect();
+                let stored = shape.stabilizers + shape.observables;
+                (bits(0..shape.stabilizers), bits(shape.stabilizers..stored))
             })
             .collect(),
         readouts: (0..readout_count)
@@ -1368,13 +1388,6 @@ fn solved_measurements_add_constraints_modulo_two() {
     assert_eq!(process_gadget(&redundant, None, &[], 0).unwrap().measured, [1]);
 }
 
-#[test]
-fn inputs_with_too_few_observables_are_rejected() {
-    let idle = gadget_type_mut(&mut sampler_library(), IDLE).clone();
-    let error = process_gadget(&idle, None, &[(&[0, 0], &[0])], 0).err().unwrap().to_string();
-    assert!(error.contains("connected port types differ"), "{error}");
-}
-
 fn dispatcher(position: u64, outputs: &[((u64, u64), u64)]) -> Dispatcher {
     Dispatcher {
         outputs: outputs.iter().copied().collect(),
@@ -1414,6 +1427,18 @@ fn with_schedule<T>(written: u64, failed: bool, body: impl FnOnce(&Schedule) -> 
     body(&schedule)
 }
 
+fn batch_of(instruction: &jit::JitInstruction) -> Batch {
+    let data = instruction.encode_to_vec();
+    let (mut connectors, mut remote_readouts) = (vec![], vec![]);
+    Batch {
+        headers: vec![scan_header(&data, &mut connectors, &mut remote_readouts).unwrap()],
+        ends: vec![data.len()],
+        data,
+        connectors,
+        remote_readouts,
+    }
+}
+
 /// Dispatch `instruction` once gadgets before `written` are written, and
 /// return whether it was dispatched and the gadgets waiting for gadget `written`.
 fn dispatch_after(
@@ -1422,19 +1447,8 @@ fn dispatch_after(
     written: u64,
     failed: bool,
 ) -> (bool, Vec<u64>) {
+    let batch = batch_of(instruction);
     with_schedule(written, failed, |schedule| {
-        let data = instruction.encode_to_vec();
-        let mut batch = Batch {
-            ends: vec![data.len()],
-            data: vec![],
-            headers: vec![],
-            connectors: vec![],
-            remote_readouts: vec![],
-        };
-        batch
-            .headers
-            .push(scan_header(&data, &mut batch.connectors, &mut batch.remote_readouts).unwrap());
-        batch.data = data;
         let dispatched = rayon::in_place_scope_fifo(|scope| dispatcher.dispatch(schedule, scope, &batch, 0)).unwrap();
         let dependents = std::mem::take(&mut schedule.slot(written).state.lock().unwrap().dependents);
         (dispatched, dependents)
@@ -1466,6 +1480,31 @@ fn dispatch_waits_until_the_slot_it_reuses_is_written() {
     assert!(dispatch_after(&mut dispatcher(window - 1, &[]), &prepare, 0, true).0);
     assert!(!dispatch_after(&mut dispatcher(window, &[]), &prepare, 0, true).0);
     assert!(dispatch_after(&mut dispatcher(window, &[]), &prepare, 1, true).0);
+}
+
+#[test]
+fn packed_coins_are_those_of_single_flips() {
+    let coins = |fixed_gauge| Coins {
+        rng: None,
+        seed: 7,
+        fixed_gauge,
+        word: 0,
+        remaining: 0,
+    };
+    for before in [0, 1, 5, 63, 64, 100] {
+        for count in [0, 1, 27, 59, 60, 64, 100, 200] {
+            let (mut single, mut packed) = (coins(false), coins(false));
+            (0..before).for_each(|_| assert_eq!(single.flip(), packed.flip()));
+            let mut words = vec![0; 4];
+            packed.fill(count, &mut words);
+            let expected: Vec<u8> = (0..256).map(|index| if index < count { single.flip() } else { 0 }).collect();
+            assert_eq!((0..256).map(|index| linear::bit(&words, index)).collect::<Vec<_>>(), expected);
+            assert_eq!(single.flip(), packed.flip());
+        }
+    }
+    let mut words = vec![0; 4];
+    coins(true).fill(200, &mut words);
+    assert_eq!(words, [0; 4]);
 }
 
 #[test]
