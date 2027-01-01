@@ -707,6 +707,9 @@ COMPOSE Idle3 {
 The `REPEAT` form is preferred for clarity and to avoid repetitive code, especially when
 the number of rounds is large.
 
+Prefer it also to a `REPEAT` inside one GADGET of many rounds: COMPOSE keeps checks local
+in time, so an error flips few of them.
+
 ---
 
 ## Nested COMPOSE
