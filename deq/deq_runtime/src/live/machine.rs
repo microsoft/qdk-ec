@@ -633,7 +633,7 @@ impl<'a> Server<'a> {
         loop {
             patches.check()?;
             self.look();
-            let has_sampled = self.work.sample(library, clock, &mut ())?;
+            let has_sampled = self.work.sample(library, clock, Cycle::MAX, &mut ())?;
             self.deliver();
             if has_sampled {
                 continue;

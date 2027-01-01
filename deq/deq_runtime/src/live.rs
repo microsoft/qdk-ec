@@ -23,12 +23,41 @@
 //! delay. If a program begins an operation later than the patches in its input ports are free, they have to wait: they idle in the
 //! gadgets of [`GadgetLibrary::idle_with`], or else [`Placed::gap`] counts the cycles.
 //!
+//! # Several partitions
+//!
+//! Partitions run at the same time on threads of their own, without a common one that would limit their number. A program that
+//! needs qubits of two partitions in an operation first hands one of them over. The order in which partitions have a qubit is
+//! known to all of them, but not when. So the partition that needs a qubit keeps its others alive cycle by cycle, and asks before
+//! each cycle whether the qubit has arrived: see [`Partition::reach`], [`Partition::hand_over`] and [`Partition::arrival`], and the
+//! example `live_partitions`.
+//!
+//! What is decided in a cycle counts from the next one on at the earliest, in all partitions alike, and each partition says up to
+//! which cycle it has decided. This has two consequences:
+//!
+//! - The program does the same, whichever thread is faster. A partition that asks about cycle `c` gets its answer once the other one
+//!   has decided up to `c`, and nothing that this one does later can change it.
+//! - Partitions cannot block each other. Who asks about cycle `c` has to decide up to `c` first, and waits only for a partition that
+//!   has not. So there is no circle, and the partition that has decided least never waits. Nobody waits for room either, as a qubit
+//!   is on its way once at most. While a partition waits, others may need a patch from it. So it has to go on with both
+//!   [`Partition::turn`] and [`Partition::receive`]: idle gadgets are not sampled any more if nobody receives those before them.
+//!
+//! # What it costs
+//!
+//! A general engine does more work for each operation than one that is written for a single program. In a comparison with such an
+//! engine, both ran the same program in real time: 50 partitions, each with a logical qubit and a patch for its magic states at
+//! distance 15, cycles of a microsecond, and an isolated CPU for the thread of every partition.
+//!
+//! - The threads that simulate were busy for 39.9% of the time instead of 36.0%, which is 10.8% more. Most of it is spent on
+//!   delivering outcomes and around the sampler.
+//! - 0.11% of the operations were sampled late instead of 0.09%.
+//!
 //! # What outcomes depend on
 //!
 //! On the seed of the library, the number of qubits of the machine, the operations on every qubit in their order, and the values
 //! stated for logical readouts. They do not depend on threads, partitions or time.
 
 mod decoder;
+mod exchange;
 #[cfg(test)]
 #[path = "../tests/unit/live_fixture.rs"]
 mod fixture;
@@ -72,7 +101,7 @@ pub enum LiveError {
     Elsewhere(Qubit),
     /// Too many operations are on their way. There is room again once the outcomes of some of them are delivered.
     Full,
-    /// The machine has stopped for this reason. Of several errors, it is the first one,
+    /// The machine, or the partition that should hand over a qubit, has stopped for this reason. Of several errors, it is the first one,
     /// which the partition where it happened has returned.
     Stopped(String),
     /// Somebody has taken these outcomes before.

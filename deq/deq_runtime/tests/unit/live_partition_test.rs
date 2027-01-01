@@ -594,6 +594,23 @@ fn only_the_next_operation_of_every_qubit_is_a_candidate() {
 }
 
 #[test]
+fn a_thread_can_sample_only_what_begins_by_a_cycle() {
+    let clock = Clock::manual(CYCLE);
+    let mut partition = one(2, &clock, live_library(true), Order::default());
+    apply(&mut partition, "Prepare", &[0], Some(3)).unwrap();
+    // After idle gadgets that begin with the cycles 4 and 8.
+    apply(&mut partition, "Measure", &[0], Some(12)).unwrap();
+    apply(&mut partition, "Prepare", &[1], Some(8)).unwrap();
+    let mut by_cycle = vec![];
+    for cycle in [2, 3, 4, 7, 8, 11, 12] {
+        while partition.turn_until(cycle).unwrap() {}
+        by_cycle.push((cycle, std::mem::take(&mut partition.observer_mut().0).len()));
+    }
+    assert_eq!(by_cycle, [(2, 0), (3, 1), (4, 1), (7, 0), (8, 2), (11, 0), (12, 1)]);
+    assert!(!partition.turn().unwrap());
+}
+
+#[test]
 fn outcomes_of_one_cycle_arrive_in_the_order_of_the_program() {
     let mut partition = one(3, &Clock::unpaced(), live_library(false), ());
     for qubits in [[0, 1, 2], [2, 0, 1], [1, 0, 2]] {

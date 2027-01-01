@@ -381,11 +381,13 @@ impl Work {
         qubits.all(|(&qubit, &after)| self.patches.slot(qubit).last.load(Ordering::Acquire) == after)
     }
 
-    /// The operation that begins first among those whose patches are there.
-    fn next(&mut self, clock: &Clock) -> Option<Entry> {
-        let run = self.next_run(clock);
+    /// The operation that begins first among those whose patches are there, if it begins by the cycle `last`.
+    fn next(&mut self, clock: &Clock, last: Cycle) -> Option<Entry> {
+        let run = self.next_run(clock, last);
         // To catch up with a patch that was forgotten for long should not delay what begins now.
-        let limit = run.map_or(Cycle::MAX, |(position, over)| over.max(self.start_of(self.runs[position].1)));
+        let limit = run.map_or(last, |(position, over)| {
+            over.max(self.start_of(self.runs[position].1)).min(last)
+        });
         let is_in_time = |&Reverse((start, ..)): &Entry| start <= limit;
         let mut waiting = self.waiting.iter();
         if let Some(position) = waiting.position(|entry| is_in_time(entry) && self.is_ready(entry.0.2)) {
@@ -406,15 +408,16 @@ impl Work {
         self.records[index].placed.cycles.start
     }
 
-    /// The run with the gadget that begins first, if it is time for it and its patch is there. Returns how many cycles are over, too.
-    fn next_run(&self, clock: &Clock) -> Option<(usize, Cycle)> {
+    /// The run with the gadget that begins first, by the cycle `last`, if it is time for it and its patch is there. Returns how many
+    /// cycles are over, too.
+    fn next_run(&self, clock: &Clock, last: Cycle) -> Option<(usize, Cycle)> {
         // So many can have to wait for their cycle. If there are more, nobody has taken their outcomes.
         if self.runs.is_empty() || self.sampled_idles as u64 >= Self::AHEAD * (self.patches.total() as u64 + 1) {
             return None;
         }
         let over = clock.now();
         let can_go = |&(start, position): &(Cycle, usize)| {
-            start <= over.saturating_add(Self::AHEAD) && self.is_ready(self.runs[position].1)
+            start <= over.saturating_add(Self::AHEAD).min(last) && self.is_ready(self.runs[position].1)
         };
         let runs = self.runs.iter().enumerate();
         let starts = runs.map(|(position, run)| (self.start_of(run.1), position));
@@ -436,9 +439,15 @@ impl Work {
         starts.chain(self.runs.iter().map(|run| self.start_of(run.1))).min()
     }
 
-    /// Sample the next operation, if there is one.
-    pub(super) fn sample(&mut self, library: &GadgetLibrary, clock: &Clock, observer: &mut impl Observer) -> Result<bool> {
-        let Some(Reverse((start, count, index))) = self.next(clock) else {
+    /// Sample the next operation, if there is one that begins by the cycle `last`.
+    pub(super) fn sample(
+        &mut self,
+        library: &GadgetLibrary,
+        clock: &Clock,
+        last: Cycle,
+        observer: &mut impl Observer,
+    ) -> Result<bool> {
+        let Some(Reverse((start, count, index))) = self.next(clock, last) else {
             return Ok(false);
         };
         let Record {

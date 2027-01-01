@@ -18,11 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rust, unstable: the feature `live` has the module `live` for machines that run a
   program which is decided as it runs, at the pace of a clock. `Partition`
   simulates some qubits in one thread, ahead of the clock where the program is
-  certain. `Machine` runs partitions on threads of its own, for programs that
-  `await` their outcomes. `LiveDecoder` decodes these with the window coordinator.
-  The example `toy_operating_system` and a chapter of the tutorial use them.
-  `Recording` exports a run for `deq simulate timing`, to compare decoders on the
-  same work.
+  certain, and hands over qubits to other partitions. `Machine` runs partitions
+  on threads of its own, for programs that `await` their outcomes, and
+  `LiveDecoder` decodes these with the window coordinator. `Recording` exports a
+  run for `deq simulate timing`, to compare decoders on the same work. The example
+  `toy_operating_system` and a chapter of the tutorial use them, and in the
+  example `live_partitions`, a partition hands a patch over to another one.
   In Python, `deq_runtime.LiveMachine` and `deq_runtime.LiveDecoder` offer the
   same with `await`, unstable as well.
   With this feature, `Clock` reads the processor's time stamp counter on Linux

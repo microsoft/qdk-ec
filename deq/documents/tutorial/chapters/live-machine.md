@@ -257,3 +257,9 @@ A program that `await`s its outcomes needs some microseconds to wake up. With cy
 a few microseconds or less, the program has to run on the same thread as the simulator.
 `deq_runtime::live::Partition` is made for that: its thread calls `apply`, `turn` and
 `receive` in a loop.
+
+Several partitions run on a thread each and hand qubits over to each other. In the example
+[`live_partitions.rs`](../../../deq_runtime/examples/live_partitions.rs), the factory has
+a partition of its own, and hands the second patch over whenever a magic state has passed
+its checks. The documentation of the module describes how such a program stays
+deterministic, whichever thread is faster.
