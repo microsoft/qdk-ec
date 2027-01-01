@@ -77,12 +77,8 @@ mod tests {
         let hypergraph = single_edge_graph();
         let syndrome = crate::misc::bit_vector::from_sparse_indices(1, &[0]);
 
-        assert!(is_parity_factor(&hypergraph, &ParityFactor { subgraph: vec![0] }, &syndrome));
-        assert!(!is_parity_factor(&hypergraph, &ParityFactor { subgraph: vec![1] }, &syndrome));
-        assert!(!is_parity_factor(
-            &hypergraph,
-            &ParityFactor { subgraph: vec![0, 0] },
-            &syndrome
-        ));
+        assert!(is_parity_factor(&hypergraph, &ParityFactor::from(vec![0]), &syndrome));
+        assert!(!is_parity_factor(&hypergraph, &ParityFactor::from(vec![1]), &syndrome));
+        assert!(!is_parity_factor(&hypergraph, &ParityFactor::from(vec![0, 0]), &syndrome));
     }
 }

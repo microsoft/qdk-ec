@@ -440,8 +440,8 @@ mod tests {
     #[test]
     fn candidate_probability_is_max_log_odds() {
         let hypergraph = test_hypergraph();
-        let baseline = ParityFactor { subgraph: vec![] };
-        let alternative = ParityFactor { subgraph: vec![0] };
+        let baseline = ParityFactor::default();
+        let alternative = ParityFactor::from(vec![0]);
 
         let probability = candidate_probability(&hypergraph, &baseline, &alternative, &[]).unwrap();
 
@@ -465,8 +465,8 @@ mod tests {
                 },
             ],
         };
-        let baseline = ParityFactor { subgraph: vec![0] };
-        let alternative = ParityFactor { subgraph: vec![1] };
+        let baseline = ParityFactor::from(vec![0]);
+        let alternative = ParityFactor::from(vec![1]);
 
         let probability = candidate_probability(&hypergraph, &baseline, &alternative, &[]).unwrap();
 
@@ -482,9 +482,9 @@ mod tests {
             vertices: vec![0],
             probability: 0.2,
         });
-        let baseline = ParityFactor { subgraph: vec![] };
-        let first = candidate_probability(&hypergraph, &baseline, &ParityFactor { subgraph: vec![0] }, &[]).unwrap();
-        let second = candidate_probability(&hypergraph, &baseline, &ParityFactor { subgraph: vec![2] }, &[]).unwrap();
+        let baseline = ParityFactor::default();
+        let first = candidate_probability(&hypergraph, &baseline, &ParityFactor::from(vec![0]), &[]).unwrap();
+        let second = candidate_probability(&hypergraph, &baseline, &ParityFactor::from(vec![2]), &[]).unwrap();
 
         assert!((first - 0.1).abs() < 1e-12);
         assert!((second - 0.2).abs() < 1e-12);
@@ -494,18 +494,13 @@ mod tests {
     fn shared_edges_do_not_change_the_likelihood_gap() {
         for common_probability in [1e-200, 1.0] {
             let mut hypergraph = test_hypergraph();
-            let without_common = candidate_probability(
-                &hypergraph,
-                &ParityFactor::default(),
-                &ParityFactor { subgraph: vec![1] },
-                &[],
-            )
-            .unwrap();
+            let without_common =
+                candidate_probability(&hypergraph, &ParityFactor::default(), &ParityFactor::from(vec![1]), &[]).unwrap();
             hypergraph.hyperedges[0].probability = common_probability;
             let with_common = candidate_probability(
                 &hypergraph,
-                &ParityFactor { subgraph: vec![0] },
-                &ParityFactor { subgraph: vec![1, 0] },
+                &ParityFactor::from(vec![0]),
+                &ParityFactor::from(vec![1, 0]),
                 &[],
             )
             .unwrap();
@@ -524,20 +519,11 @@ mod tests {
             vertex_num: 0,
             hyperedges: vec![hyperedge; 17],
         };
-        let expected = candidate_probability(
-            &hypergraph,
-            &ParityFactor::default(),
-            &ParityFactor { subgraph: vec![0] },
-            &[],
-        )
-        .unwrap();
+        let expected =
+            candidate_probability(&hypergraph, &ParityFactor::default(), &ParityFactor::from(vec![0]), &[]).unwrap();
         for baseline_count in 0..8 {
-            let baseline = ParityFactor {
-                subgraph: (0..baseline_count).collect(),
-            };
-            let candidate = ParityFactor {
-                subgraph: (baseline_count..=2 * baseline_count).rev().collect(),
-            };
+            let baseline = ParityFactor::from((0..baseline_count).collect::<Vec<_>>());
+            let candidate = ParityFactor::from((baseline_count..=2 * baseline_count).rev().collect::<Vec<_>>());
             let actual = candidate_probability(&hypergraph, &baseline, &candidate, &[]).unwrap();
             assert_eq!(actual.to_bits(), expected.to_bits());
         }
@@ -549,13 +535,8 @@ mod tests {
         for edge in &mut hypergraph.hyperedges {
             edge.probability = 0.0;
         }
-        let error = candidate_probability(
-            &hypergraph,
-            &ParityFactor { subgraph: vec![0] },
-            &ParityFactor { subgraph: vec![1] },
-            &[],
-        )
-        .unwrap_err();
+        let error =
+            candidate_probability(&hypergraph, &ParityFactor::from(vec![0]), &ParityFactor::from(vec![1]), &[]).unwrap_err();
         assert_eq!(error.code(), tonic::Code::Internal);
     }
 
@@ -565,8 +546,8 @@ mod tests {
         hypergraph.hyperedges[0].probability = 0.0;
         let error = candidate_probability(
             &hypergraph,
-            &ParityFactor { subgraph: vec![0] },
-            &ParityFactor { subgraph: vec![0, 1] },
+            &ParityFactor::from(vec![0]),
+            &ParityFactor::from(vec![0, 1]),
             &[],
         )
         .unwrap_err();
@@ -576,7 +557,7 @@ mod tests {
     #[test]
     fn deterministic_priors_select_the_only_possible_candidate() {
         let mut hypergraph = test_hypergraph();
-        let selected = ParityFactor { subgraph: vec![0] };
+        let selected = ParityFactor::from(vec![0]);
         for prior in [0.0, 1.0] {
             hypergraph.hyperedges[0].probability = prior;
             let probability = candidate_probability(&hypergraph, &ParityFactor::default(), &selected, &[]).unwrap();

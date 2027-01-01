@@ -119,6 +119,13 @@ impl crate::controller::ParseByName for DecoderType {
 pub mod blackbox_decoder {
     include!("proto/deq.decoder.blackbox_decoder.rs");
     include!("proto/deq.decoder.blackbox_decoder.fields.rs");
+
+    /// The correction that consists of these hyperedges.
+    impl From<Vec<u64>> for ParityFactor {
+        fn from(subgraph: Vec<u64>) -> Self {
+            Self { subgraph }
+        }
+    }
 }
 
 pub mod blackbox_util;

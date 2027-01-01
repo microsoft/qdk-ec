@@ -408,9 +408,7 @@ impl DecoderInstance for HufDecoderInstance {
             .into_iter()
             .map(|vertex| usize::try_from(vertex).map_err(|_| DecodeError::InvalidInput("syndrome vertex overflow".into())))
             .collect();
-        Ok(ParityFactor {
-            subgraph: self.inner.decode(&defects?)?,
-        })
+        Ok(ParityFactor::from(self.inner.decode(&defects?)?))
     }
 
     fn reset(&mut self) {}

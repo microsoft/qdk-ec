@@ -235,7 +235,7 @@ impl black_box_decoder_server::BlackBoxDecoder for MockDecoder {
         if let Some(error) = error {
             return Err(error);
         }
-        Ok(Response::new(blackbox_decoder::ParityFactor { subgraph }))
+        Ok(Response::new(blackbox_decoder::ParityFactor::from(subgraph)))
     }
 
     async fn load_hypergraph(
@@ -289,7 +289,7 @@ impl black_box_decoder_server::BlackBoxDecoder for MockDecoder {
         if let Some(error) = error {
             return Err(error);
         }
-        Ok(Response::new(blackbox_decoder::ParityFactor { subgraph }))
+        Ok(Response::new(blackbox_decoder::ParityFactor::from(subgraph)))
     }
 
     async fn reset(&self, request: Request<blackbox_decoder::ResetRequest>) -> Result<Response<()>, Status> {
@@ -337,7 +337,7 @@ impl DecoderInstance for MockDecoderInstance {
 
     fn decode(&mut self, _request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
         std::thread::sleep(self.delay);
-        Ok(ParityFactor { subgraph: vec![] })
+        Ok(ParityFactor::default())
     }
 
     fn reset(&mut self) {}

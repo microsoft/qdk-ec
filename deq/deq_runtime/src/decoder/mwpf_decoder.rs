@@ -108,7 +108,7 @@ impl DecoderInstance for MwpfDecoderInstance {
             })
             .collect::<Result<_, _>>()?;
         if defect_vertices.is_empty() {
-            return Ok(ParityFactor { subgraph: vec![] });
+            return Ok(ParityFactor::default());
         }
         let solver = self.solver.as_mut().ok_or_else(|| {
             DecodeError::Backend("MWPF found no positive-probability edges for the nonzero syndrome".to_string())
@@ -125,7 +125,7 @@ impl DecoderInstance for MwpfDecoderInstance {
             subgraph.push(*hyperedge);
         }
         subgraph.sort_unstable();
-        Ok(ParityFactor { subgraph })
+        Ok(ParityFactor::from(subgraph))
     }
 
     fn reset(&mut self) {

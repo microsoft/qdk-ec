@@ -237,7 +237,7 @@ impl Decoder {
         if self.validate_request(&graph, &request)? {
             #[cfg(feature = "cli")]
             let _span = crate::misc::fastrace::Span::enter_with_local_parent("decoder_zero_syndrome");
-            return Ok(ParityFactor { subgraph: vec![] });
+            return Ok(ParityFactor::default());
         }
         let edges = graph.source.hyperedges.len();
         let job = self.job(graph, "decoder_job", true);

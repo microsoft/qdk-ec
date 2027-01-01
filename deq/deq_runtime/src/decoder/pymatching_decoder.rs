@@ -172,7 +172,7 @@ impl DecoderInstance for PyMatchingDecoderInstance {
     fn decode(&mut self, request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
         let defects = to_sparse_indices(request.syndrome);
         if defects.is_empty() {
-            return Ok(ParityFactor { subgraph: Vec::new() });
+            return Ok(ParityFactor::default());
         }
         let defects = defects
             .into_iter()
@@ -207,7 +207,7 @@ impl DecoderInstance for PyMatchingDecoderInstance {
             })?);
         }
         subgraph.sort_unstable();
-        Ok(ParityFactor { subgraph })
+        Ok(ParityFactor::from(subgraph))
     }
 
     fn reset(&mut self) {}

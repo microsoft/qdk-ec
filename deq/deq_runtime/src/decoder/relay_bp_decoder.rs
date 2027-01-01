@@ -272,13 +272,13 @@ impl<N: RelayBPDecoderDataType + 'static> DecoderInstance for RelayBPDecoderInst
                 self.active_edges.len()
             )));
         }
-        Ok(ParityFactor {
-            subgraph: decoding
+        Ok(ParityFactor::from(
+            decoding
                 .iter()
                 .zip(self.active_edges.iter())
                 .filter_map(|(&bit, &edge)| (bit == 1).then_some(edge))
-                .collect(),
-        })
+                .collect::<Vec<_>>(),
+        ))
     }
 
     fn reset(&mut self) {}
