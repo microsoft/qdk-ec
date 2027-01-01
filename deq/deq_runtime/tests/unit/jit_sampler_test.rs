@@ -1977,3 +1977,13 @@ fn python_binding_returns_the_summary_and_its_seed() {
         .unwrap_err();
     assert!(error.to_string().contains("I/O error"), "{error}");
 }
+
+#[test]
+fn an_assertion_about_one_of_two_equal_readouts_fixes_both() {
+    let mut library = sampler_library();
+    library.gadget_types.push(process_type("twice", 1, &[0, 0], 0, 0));
+    library.program = vec![asserting(gadget(20, 1, &[]), vec![(vec![1.0], true)]), gadget(20, 2, &[])];
+    let (_, shots) = sample(&library, &options(3, 64, 1));
+    assert!(shots.iter().all(|shot| shot[0] == 1));
+    assert!(both_values_occur(shots.iter().map(|shot| shot[1])));
+}

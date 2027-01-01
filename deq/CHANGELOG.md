@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   worker builds its solver when a graph is loaded, so that no later request
   waits for one. Other requests are served meanwhile. `Decoder::solvers_built`
   counts the solvers.
+- `JitSamplerSession`, in Python and Rust, samples a program one gadget at a time,
+  so that later gadgets can depend on earlier measurements. `apply` returns an
+  `AppliedGadget` with the measurements and the logical readouts without errors,
+  to score a decoder that runs live. `apply(readouts=...)` assumes values for them.
 
 ### Changed
 - The JIT sampler computes a gadget on packed words, 64 measurements at a time.
@@ -35,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Compiling large syndrome-extraction gadgets is much faster: each check is
   reduced only against the checks that it is connected to through shared
   measurements. Some checks get lighter.
+
+### Fixed
+- The JIT sampler gives a logical readout that the checks determine its only
+  possible value. Without an `ASSERT_EQ` for it, sampling failed at random.
 
 ## [0.9.2] - 2026-12-27
 

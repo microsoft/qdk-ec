@@ -4,6 +4,7 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 use deq_runtime::bin::gadget_type::{Measurement, Port, Readout};
 use deq_runtime::bin::{self, error_model_type, port_type};
 use deq_runtime::jit::jit_gadget_type::{Check, Error, PresentMeasurement};
+use deq_runtime::jit::sampler::session::JitSamplerSession;
 use deq_runtime::jit::sampler::{EXCLUSIVE_LINK_KEY, JitSampleOptions, sample_jit_file};
 use deq_runtime::jit::{JitGadgetType, JitInstruction, JitLibrary, JitPortType, jit_port_type};
 use deq_runtime::util::BitMatrix;
@@ -328,64 +329,112 @@ fn toggle(indices: &mut Vec<u64>, index: u64) {
     }
 }
 
-/// Prepare, keep and measure `patches` patches in parallel, in `layers` layers.
-fn memory_program(patches: u64, layers: u64) -> Vec<JitInstruction> {
-    let gadget = |position: u64| bin::Gadget {
-        gtype: match position / patches {
-            0 => PREPARE,
-            layer if layer + 1 < layers => IDLE,
-            _ => MEASURE,
-        },
-        gid: position + 1,
-        connectors: (position + 1)
-            .checked_sub(patches)
-            .filter(|&gid| gid > 0)
-            .map(|gid| bin::gadget::Connector { gid, port: 0 })
-            .into_iter()
-            .collect(),
-        ..Default::default()
-    };
-    (0..patches * layers)
-        .map(|position| JitInstruction {
-            gadget: Some(gadget(position)),
-            ..Default::default()
-        })
-        .collect()
+/// Prepare a patch, apply `gadgets` idle gadgets one after the other, and measure it.
+fn sample_memory(session: &mut JitSamplerSession, gadgets: usize) -> u64 {
+    session.restart(1);
+    let mut patch = session.apply("Prepare", &[], None).unwrap().gid;
+    for _ in 0..gadgets {
+        patch = session.apply("Idle", &[(patch, 0)], None).unwrap().gid;
+    }
+    session.apply("Measure", &[(patch, 0)], None).unwrap().readouts[0]
+}
+
+fn bench_live(criterion: &mut Criterion) {
+    const GADGETS: usize = 200;
+    let mut group = criterion.benchmark_group("jit_sampler/live");
+    group.throughput(Throughput::Elements(GADGETS as u64));
+    let (independent, exclusive) = (Depolarizing::Independent, Depolarizing::Exclusive);
+    let (previous, input) = (Reference::PreviousRound, Reference::Input);
+    for (name, distance, rounds, depolarizing, reference) in [
+        ("independent_errors", 7, 1, independent, previous),
+        ("independent_errors", 15, 1, independent, previous),
+        ("independent_errors", 15, 8, independent, previous),
+        ("independent_errors", 15, 15, independent, previous),
+        // More measurements than lattice surgery with three patches of distance 15.
+        ("independent_errors", 25, 41, independent, previous),
+        ("exclusive_errors", 15, 15, exclusive, previous),
+        ("checks_with_input", 15, 15, independent, input),
+    ] {
+        let library = SurfaceCode::new(distance, depolarizing).library(1, rounds, reference);
+        let mut session = JitSamplerSession::new(&library, 1).unwrap();
+        group.bench_function(BenchmarkId::new(name, format!("d{distance}_rounds{rounds}")), |bencher| {
+            bencher.iter(|| sample_memory(&mut session, black_box(GADGETS)));
+        });
+    }
+    let library = SurfaceCode::new(15, independent).library(15, 1, previous);
+    let mut session = JitSamplerSession::new(&library, 1).unwrap();
+    group.bench_function("long_readout/d15_rounds15", |bencher| {
+        bencher.iter(|| {
+            session.restart(1);
+            for _ in 0..black_box(GADGETS) {
+                black_box(session.apply("Prepare", &[], None).unwrap().words[0]);
+            }
+        });
+    });
+    group.finish();
 }
 
 fn bench_program(criterion: &mut Criterion) {
+    const PATCHES: u64 = 20;
+    const LAYERS: u64 = 500;
+    let mut library = SurfaceCode::new(7, Depolarizing::Independent).library(1, 1, Reference::PreviousRound);
+    library.program = (0..PATCHES * LAYERS)
+        .map(|position| {
+            let (gid, previous) = (position + 1, (position + 1).checked_sub(PATCHES));
+            let connectors = previous.filter(|&gid| gid > 0);
+            JitInstruction {
+                gadget: Some(bin::Gadget {
+                    gtype: match position / PATCHES {
+                        0 => PREPARE,
+                        layer if layer + 1 < LAYERS => IDLE,
+                        _ => MEASURE,
+                    },
+                    gid,
+                    connectors: connectors
+                        .map(|gid| bin::gadget::Connector { gid, port: 0 })
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        })
+        .collect();
     let folder = tempfile::tempdir().unwrap();
     let (program, samples) = (folder.path().join("memory.deq.jit"), folder.path().join("memory.b8"));
+    std::fs::write(&program, library.encode_to_vec()).unwrap();
     let mut group = criterion.benchmark_group("jit_sampler/program");
-    let (independent, exclusive) = (Depolarizing::Independent, Depolarizing::Exclusive);
-    let (previous, input) = (Reference::PreviousRound, Reference::Input);
-    for (name, distance, rounds, depolarizing, reference, layers) in [
-        ("independent_errors", 7, 1, independent, previous, 500),
-        ("independent_errors", 15, 1, independent, previous, 500),
-        ("independent_errors", 15, 15, independent, previous, 50),
-        ("exclusive_errors", 15, 15, exclusive, previous, 50),
-        ("checks_with_input", 15, 15, independent, input, 50),
-    ] {
-        const PATCHES: u64 = 20;
-        let mut library = SurfaceCode::new(distance, depolarizing).library(1, rounds, reference);
-        library.program = memory_program(PATCHES, layers);
-        std::fs::write(&program, library.encode_to_vec()).unwrap();
-        group.throughput(Throughput::Elements(PATCHES * layers)).sample_size(20);
-        for threads in [1, 4] {
-            let options = JitSampleOptions {
-                seed: 1,
-                shots: 1,
-                fixed_gauge: false,
-                threads,
-            };
-            let parameters = format!("d{distance}_rounds{rounds}/threads{threads}");
-            group.bench_function(BenchmarkId::new(name, parameters), |bencher| {
-                bencher.iter(|| sample_jit_file(&program, &samples, black_box(&options)).unwrap());
-            });
-        }
+    group.throughput(Throughput::Elements(PATCHES * LAYERS)).sample_size(20);
+    for threads in [1, 4] {
+        let options = JitSampleOptions {
+            seed: 1,
+            shots: 1,
+            fixed_gauge: false,
+            threads,
+        };
+        group.bench_function(BenchmarkId::new("one_round_d7/threads", threads), |bencher| {
+            bencher.iter(|| sample_jit_file(&program, &samples, black_box(&options)).unwrap());
+        });
     }
     group.finish();
 }
 
-criterion_group!(benches, bench_program);
+fn bench_compile(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("jit_sampler/compile");
+    group.sample_size(10);
+    for (name, distance, rounds, reference) in [
+        ("checks_between_rounds", 7, 7, Reference::PreviousRound),
+        ("checks_between_rounds", 15, 15, Reference::PreviousRound),
+        ("checks_with_input", 7, 7, Reference::Input),
+        ("checks_with_input", 15, 15, Reference::Input),
+    ] {
+        let library = SurfaceCode::new(distance, Depolarizing::Independent).library(1, rounds, reference);
+        group.bench_function(BenchmarkId::new(name, format!("d{distance}_rounds{rounds}")), |bencher| {
+            bencher.iter(|| JitSamplerSession::new(&library, 1).unwrap());
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, bench_live, bench_program, bench_compile);
 criterion_main!(benches);

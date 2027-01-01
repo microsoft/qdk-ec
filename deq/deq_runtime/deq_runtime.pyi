@@ -10,7 +10,7 @@ top.
 
 import os
 import types
-from typing import Optional
+from typing import Optional, final
 
 
 HAS_STIM: bool
@@ -273,6 +273,77 @@ def sample_jit(
     ``stored_bytes`` (the output file's size).
     """
     ...
+
+
+@final
+class AppliedGadget:
+    """One gadget that a :class:`JitSamplerSession` has sampled."""
+
+    @property
+    def gid(self) -> int:
+        """The id by which later gadgets refer to this gadget's output ports."""
+
+    @property
+    def measurements(self) -> bytes:
+        """The measurements, packed as in :func:`sample_jit`."""
+
+    @property
+    def measurement_count(self) -> int: ...
+
+    @property
+    def readouts(self) -> list[bool]:
+        """The logical readouts without any error: what a decoder should answer."""
+
+    @property
+    def attempts(self) -> int:
+        """How often the gadget was attempted; 1 without ``max_attempts``."""
+
+
+class JitSamplerSession:
+    """Sample a program one gadget at a time, deciding each gadget after seeing earlier measurements.
+
+    :func:`sample_jit` streams a program that is already written. A session needs no program: each
+    :meth:`apply` samples one gadget of ``jit_path`` immediately, so control flow such as feed-forward
+    corrections and repeat-until-success loops can depend on its measurements. The gadget types are
+    compiled once and shared by all shots. Errors are those of :func:`sample_jit`; logical readouts are
+    uniformly random, as without ``ASSERT_EQ``, unless the gadget's checks determine them or
+    :meth:`apply` is given values for them.
+
+    Gadgets have no modifiers here. A Pauli correction that depends on the readouts of other gadgets
+    (``remote_conditional_correction`` in a written program) is up to the caller. One thread at a
+    time may use a session.
+    """
+
+    def __init__(self, jit_path: str | os.PathLike[str], *, seed: Optional[int] = None) -> None: ...
+
+    def restart(self, *, seed: Optional[int] = None) -> None:
+        """Discard the current shot and start another. Gadget ids start from 1 again."""
+        ...
+
+    def apply(
+        self,
+        gadget: str,
+        inputs: list[tuple[int, int]] = ...,
+        *,
+        max_attempts: Optional[int] = None,
+        readouts: Optional[list[Optional[bool]]] = None,
+    ) -> AppliedGadget:
+        """Sample ``gadget`` on the output ports ``inputs``, given as ``(gadget_id, port)``.
+
+        With ``max_attempts``, a gadget without input ports is attempted until its finished checks all
+        pass, and ``ValueError`` is raised if none of the attempts succeeds.
+
+        Other Python threads can run meanwhile.
+
+        If this raises, ``inputs`` stay available for another gadget.
+
+        ``readouts`` assumes a noiseless value for each logical readout of the gadget, or None for a
+        random one, as ``ASSERT_EQ`` does in a written program. The session does not track the logical
+        state: pass the values that earlier readouts determine. A wrong value yields samples that no
+        physical circuit could produce.
+        """
+        ...
+
 
 
 class Sampler:

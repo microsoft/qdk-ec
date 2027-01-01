@@ -53,10 +53,11 @@ use std::path::Path;
 
 mod draws;
 mod linear;
+pub mod session;
 mod word_plan;
 
 use draws::{Draws, Rate};
-use word_plan::{Footprint, WordPlan};
+use word_plan::{Assumed, Footprint, WordPlan};
 
 /// Metadata key linking an error row to the next mutually exclusive row.
 pub const EXCLUSIVE_LINK_KEY: &str = "co";
@@ -1407,7 +1408,8 @@ struct TypePlan {
     readout_propagation: SparseRows,
     logical_correction: SparseRows,
     physical_correction: SparseRows,
-    /// The probabilities of the errors, in the order in which [`Self::classes`] have them.
+    /// The errors, in the order in which [`Self::classes`] have them.
+    errors: Vec<ErrorEffect>,
     error_probabilities: Vec<f64>,
     /// The place in `errors` of every error of the gadget type.
     numbers: Vec<u32>,
@@ -1702,6 +1704,7 @@ impl TypePlan {
             readout_propagation,
             logical_correction,
             physical_correction,
+            errors,
             error_probabilities,
             numbers,
             events: ranges,
@@ -1964,6 +1967,9 @@ impl Coins {
     }
 }
 
+/// Attempts of a gadget between two calls of [`Call::is_interrupted`].
+const INTERRUPT_INTERVAL: u64 = 1 << 8;
+
 /// What one instance of a gadget adds to its type, apart from its input ports.
 #[derive(Default)]
 struct Call<'a> {
@@ -1974,6 +1980,17 @@ struct Call<'a> {
     probability_modifier: Option<&'a bin::ProbabilityModifier>,
     /// The values that the remote conditional correction of `modifier` reads.
     remote_readouts: &'a [u8],
+    /// Attempt the gadget, which must have no inputs, until its errors flip no finished check.
+    max_attempts: Option<u64>,
+    /// Asked now and then between attempts whether to give up.
+    is_interrupted: Option<&'a dyn Fn() -> bool>,
+}
+
+/// What [`TypePlan::sample`] did.
+#[derive(Default)]
+struct Sampled {
+    attempts: u64,
+    errors: u64,
 }
 
 /// State shared by every gadget of one shot.
@@ -2017,17 +2034,20 @@ impl ShotState<'_> {
             .collect::<Result<_>>()?;
         let first_readout = job.first_readout;
         let assertions = parse_assertions(&gadget.metadata, first_readout, plan.num_readouts as u64).map_err(fail)?;
-        let asserted = |readout: usize, chosen: &[u64]| {
-            let global = first_readout + readout as u64;
-            let (_, others, expected) = assertions.iter().find(|(pivot, ..)| *pivot == global)?;
-            Some(others.iter().fold(u8::from(*expected), |parity, &other| {
-                parity
-                    ^ match other.checked_sub(first_readout) {
-                        Some(local) => linear::bit(chosen, local as usize),
-                        None => self.readouts.get(other),
-                    }
-            }))
-        };
+        let mut asserted: Vec<Assumed> = assertions
+            .iter()
+            .map(|(pivot, others, expected)| {
+                let (local, earlier): (Vec<u64>, Vec<u64>) = others.iter().partition(|&&other| other >= first_readout);
+                Assumed {
+                    readout: (pivot - first_readout) as usize,
+                    others: local.iter().map(|other| (other - first_readout) as usize).collect(),
+                    value: earlier
+                        .iter()
+                        .fold(*expected, |sum, &other| sum ^ (self.readouts.get(other) != 0)),
+                }
+            })
+            .collect();
+        asserted.sort_by_key(|assumed| assumed.readout);
         let remote_readouts: Vec<u8> = job.remote_readouts.iter().map(|&index| self.readouts.get(index)).collect();
         let call = Call {
             seed: gadget_seed(self.shot_seed, job.position),
@@ -2035,11 +2055,13 @@ impl ShotState<'_> {
             modifier: gadget.modifier.as_ref(),
             probability_modifier: instruction.probability_modifier.as_ref(),
             remote_readouts: &remote_readouts,
+            max_attempts: None,
+            is_interrupted: None,
         };
-        let errors = plan
-            .sample(&call, inputs.iter(), asserted, scratch)
+        let sampled = plan
+            .sample(&call, inputs.iter(), &asserted, scratch)
             .map_err(|error| fail(error.to_string()))?;
-        self.errors.fetch_add(errors, std::sync::atomic::Ordering::Relaxed);
+        self.errors.fetch_add(sampled.errors, std::sync::atomic::Ordering::Relaxed);
         let readouts = plan.readouts(scratch);
         for readout in (0..plan.num_readouts).filter(|&readout| linear::bit(readouts, readout) != 0) {
             self.readouts.set(first_readout + readout as u64);
@@ -2107,17 +2129,17 @@ impl TypePlan {
 
     /// Sample one instance of the gadget.
     ///
-    /// Returns the number of errors. Leaves the measurements in the first bits of `scratch.state`, the
-    /// [`Self::readouts`], and the output ports in `scratch.outputs`.
-    /// `fixed_readout` may fix the value of a logical readout, given the values of the earlier ones.
+    /// Leaves its [`Self::measurements`], [`Self::readouts`] and output ports in `scratch`.
+    /// `assumed` has the values of some readouts, in order. Of the others, those that the checks determine get the only
+    /// value that agrees with these, and the rest are random.
     #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
     fn sample<'a>(
         &self,
         call: &Call,
         inputs: impl ExactSizeIterator<Item = &'a PortState>,
-        fixed_readout: impl Fn(usize, &[u64]) -> Option<u8>,
+        assumed: &[Assumed],
         scratch: &mut Scratch,
-    ) -> Result<u64> {
+    ) -> Result<Sampled> {
         let mut draws = Draws::new(Xoshiro256PlusPlus::seed_from_u64(call.seed));
         let mut coins = Coins {
             rng: None,
@@ -2137,6 +2159,12 @@ impl TypePlan {
         if inputs.len() != self.inputs.len() {
             return invalid("connected port types differ from the gadget's input ports");
         }
+        if call.max_attempts == Some(0) {
+            return invalid("max_attempts must be positive");
+        }
+        if call.max_attempts.is_some() && !self.inputs.is_empty() {
+            return invalid("a gadget with input ports cannot be attempted repeatedly");
+        }
         self.words.start(state);
         for ((port, shape), words) in inputs.zip(&self.inputs).zip(&layout.inputs) {
             if shape.ptype != port.ptype {
@@ -2145,16 +2173,28 @@ impl TypePlan {
             state[words.clone()].copy_from_slice(&port.bits);
         }
 
-        self.sample_errors(call.probability_modifier, &mut draws, fired)?;
-        self.words.apply_errors(fired, footprints, state);
-
-        for readout in 0..self.num_readouts {
-            let chosen = &mut state[layout.readouts.clone()];
-            if fixed_readout(readout, chosen).unwrap_or_else(|| coins.flip()) != 0 {
-                linear::toggle(chosen, readout);
+        let mut sampled = Sampled::default();
+        loop {
+            sampled.attempts += 1;
+            self.sample_errors(call.probability_modifier, &mut draws, fired)?;
+            sampled.errors += fired.len() as u64;
+            let Some(max_attempts) = call.max_attempts else {
+                break;
+            };
+            if !self.flips_a_check(fired) {
+                break;
+            }
+            if sampled.attempts >= max_attempts {
+                return invalid(format!("a check failed in each of {} attempts", sampled.attempts));
+            }
+            if sampled.attempts % INTERRUPT_INTERVAL == 0
+                && call.is_interrupted.is_some_and(|is_interrupted| is_interrupted())
+            {
+                return invalid(format!("interrupted after {} attempts", sampled.attempts));
             }
         }
-        coins.fill(layout.free_bits, &mut state[layout.free.clone()]);
+        self.words.apply_errors(fired, footprints, state);
+
         if let Some(modifier) = call.modifier {
             let change = modifier.readout_propagation_mod.as_ref();
             for readout in self
@@ -2164,9 +2204,21 @@ impl TypePlan {
                 self.words.toggle_readout(readout, state);
             }
         }
+        self.words
+            .choose_readouts(self.num_readouts, assumed, || coins.flip() != 0, state);
+        coins.fill(layout.free_bits, &mut state[layout.free.clone()]);
         self.words.finish(state);
         if state[layout.dependencies.clone()].iter().any(|&word| word != 0) {
-            return invalid("redundant checks or readouts cannot satisfy the sampled errors and assertions");
+            let given: Vec<String> = assumed.iter().map(|assumed| assumed.readout.to_string()).collect();
+            return invalid(if given.is_empty() {
+                "redundant checks or readouts cannot satisfy the sampled errors".into()
+            } else {
+                format!(
+                    "redundant checks or readouts cannot satisfy the sampled errors and the given values of logical \
+                     readouts {}",
+                    given.join(", ")
+                )
+            });
         }
 
         if let Some(modifier) = call.modifier {
@@ -2202,12 +2254,23 @@ impl TypePlan {
                 bits: state[words.clone()].to_vec(),
             });
         }
-        Ok(fired.len() as u64)
+        Ok(sampled)
+    }
+
+    /// The packed measurements of the gadget that [`Self::sample`] sampled last with `scratch`.
+    fn measurements<'a>(&self, scratch: &'a Scratch) -> &'a [u64] {
+        &scratch.state[..self.num_measurements.div_ceil(64)]
     }
 
     /// The packed logical readouts, without any error, of the gadget that [`Self::sample`] sampled last with `scratch`.
     fn readouts<'a>(&self, scratch: &'a Scratch) -> &'a [u64] {
         &scratch.state[self.words.layout.readouts.clone()]
+    }
+
+    /// Whether `errors` together flip a finished check.
+    fn flips_a_check(&self, errors: &[u32]) -> bool {
+        let checks = errors.iter().flat_map(|&error| &self.errors[error as usize].finished);
+        !linear::cancel_pairs(checks.copied().collect()).is_empty()
     }
 }
 

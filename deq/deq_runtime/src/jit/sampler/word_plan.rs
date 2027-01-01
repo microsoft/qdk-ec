@@ -4,8 +4,8 @@
 //! bits. A plan keeps all of these in one buffer, its state. An error toggles few bits of the state, and a [`BitMap`]
 //! from the state to itself adds everything else.
 
-use super::linear::{self, BitMap, cancel_pairs_in_place};
-use super::{CheckTerms, ErrorEffect, PortShape, SolvePlan, SparseRows};
+use super::linear::{self, BitMap, cancel_pairs, cancel_pairs_in_place};
+use super::{BitRow, CheckTerms, ErrorEffect, PortShape, SolvePlan, SparseRows};
 use std::ops::Range;
 
 /// Where the state has its bits. Every part, and every port, starts at a new word.
@@ -85,7 +85,28 @@ pub(super) struct WordPlan {
     /// The bits of the state that each constraint of [`SolvePlan`] toggles: finished checks, then readouts.
     constraints: Vec<Vec<u32>>,
     finished: usize,
+    /// What the redundant constraints say about readouts.
+    determined: Vec<Determined>,
     footprints: Footprints,
+}
+
+/// A parity of readouts that the checks determine, which is that of some bits of the state.
+struct Determined {
+    readouts: BitRow,
+    sources: Vec<usize>,
+}
+
+/// A readout whose value is given: `value`, plus that of the earlier readouts `others`.
+pub(super) struct Assumed {
+    pub(super) readout: usize,
+    pub(super) others: Vec<usize>,
+    pub(super) value: bool,
+}
+
+/// A parity of readouts and its value.
+struct Equation {
+    readouts: BitRow,
+    value: bool,
 }
 
 /// The bits that an error toggles, seldom more than four in a circuit. Toggling always as many leaves nothing for the
@@ -203,6 +224,28 @@ impl WordPlan {
                     .flat_map(|&bit| sources.iter().map(move |&source| (bit as usize, source))),
             );
         }
+        let determined = solve.dependencies.iter().zip(layout.dependencies.start * 64..);
+        let determined = determined.map(|(dependency, bit)| {
+            let mut readouts_of = BitRow::new(readouts);
+            // The bit of the dependency itself has the errors, and the checks that are naturally flipped.
+            let mut sources = vec![bit];
+            for &constraint in dependency {
+                let constraint = constraint as usize;
+                if let Some(readout) = constraint.checked_sub(finished.len()) {
+                    readouts_of.set(readout);
+                    let observables = readout_propagation.rows[readout].iter();
+                    sources.extend(observables.map(|&column| layout.input_observables[column as usize]));
+                } else {
+                    let inputs = finished[constraint].inputs.iter();
+                    sources.extend(inputs.map(|&input| layout.input_stabilizers[input as usize]));
+                }
+            }
+            Determined {
+                readouts: readouts_of,
+                sources: cancel_pairs(sources),
+            }
+        });
+        let determined = determined.filter(|determined| determined.readouts.count() > 0).collect();
         let free_measurements = solve.rules.iter().enumerate().filter(|(_, rule)| rule.is_none());
         let free_bits = free_measurements.zip(layout.free.start * 64..);
         terms.extend(free_bits.map(|((measurement, _), free)| (measurement, free)));
@@ -234,6 +277,7 @@ impl WordPlan {
             map,
             constraints,
             finished: finished.len(),
+            determined,
             footprints: Footprints::default(),
         };
         plan.footprints = Footprints::new(
@@ -266,6 +310,81 @@ impl WordPlan {
     /// Toggle the bits that errors flip. `found` is a buffer.
     pub(super) fn apply_errors(&self, errors: &[u32], found: &mut Vec<Footprint>, state: &mut [u64]) {
         self.footprints.apply(errors, found, state);
+    }
+
+    /// Choose the readouts: `assumed` ones, which are in order, and others at random with the coins that `flip` returns.
+    ///
+    /// The errors, the inputs and the changes that [`Self::toggle_readout`] makes have to be in `state` already.
+    pub(super) fn choose_readouts(
+        &self,
+        count: usize,
+        assumed: &[Assumed],
+        mut flip: impl FnMut() -> bool,
+        state: &mut [u64],
+    ) {
+        let first = self.layout.readouts.start * 64;
+        let is_set = |state: &[u64], readout: usize| linear::bit(state, first + readout) != 0;
+        let mut rest = assumed.iter().peekable();
+        for readout in 0..count {
+            let value = match rest.next_if(|assumed| assumed.readout == readout) {
+                Some(assumed) => assumed
+                    .others
+                    .iter()
+                    .fold(assumed.value, |sum, &other| sum ^ is_set(state, other)),
+                None => flip(),
+            };
+            if value {
+                linear::toggle(state, first + readout);
+            }
+        }
+        if !self.determined.is_empty() {
+            self.correct_determined_readouts(count, assumed, state);
+        }
+    }
+
+    /// Change the readouts that follow from earlier ones, from the checks and from `assumed`.
+    fn correct_determined_readouts(&self, count: usize, assumed: &[Assumed], state: &mut [u64]) {
+        let first = self.layout.readouts.start * 64;
+        let is_set = |state: &[u64], readout: usize| linear::bit(state, first + readout) != 0;
+        // The last readout of every independent equation follows from the earlier ones.
+        let mut equations: Vec<Option<Equation>> = (0..count).map(|_| None).collect();
+        let determined = self.determined.iter().map(|determined| Equation {
+            readouts: BitRow(determined.readouts.0.clone()),
+            value: determined
+                .sources
+                .iter()
+                .fold(false, |sum, &bit| sum ^ (linear::bit(state, bit) != 0)),
+        });
+        let assumed = assumed.iter().map(|assumed| {
+            let mut readouts = BitRow::new(count);
+            assumed.others.iter().for_each(|&other| readouts.set(other));
+            readouts.set(assumed.readout);
+            Equation {
+                readouts,
+                value: assumed.value,
+            }
+        });
+        for mut equation in assumed.chain(determined) {
+            while let Some(last) = equation.readouts.last() {
+                let Some(other) = &equations[last] else {
+                    equations[last] = Some(equation);
+                    break;
+                };
+                equation.readouts.xor(&other.readouts);
+                equation.value ^= other.value;
+            }
+        }
+        for (readout, equation) in equations.iter().enumerate() {
+            if let Some(equation) = equation {
+                let wrong = equation
+                    .readouts
+                    .ones()
+                    .fold(equation.value, |sum, other| sum ^ is_set(state, other));
+                if wrong {
+                    linear::toggle(state, first + readout);
+                }
+            }
+        }
     }
 
     /// Flip the value that the measurements of `readout` have to add up to.

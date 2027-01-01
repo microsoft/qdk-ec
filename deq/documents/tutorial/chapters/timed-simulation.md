@@ -122,6 +122,14 @@ gadget, it:
 > Check the assertions of a small instance with `deq simulate ler` first.
 > Loss models are ignored.
 
+A program that is decided as it runs has no `ASSERT_EQ`. There, the caller of
+`deq_runtime.JitSamplerSession` passes the values it knows with each gadget, as
+`apply(..., readouts=[...])`, with `None` for a random bit. The `readouts` of the
+result are the noiseless values: assumed, determined by the gadget's checks, or
+random. To count logical errors, compare
+parities that the program determines, as an `ASSERT_EQ` would: a decoder may
+answer differently about a single random readout without any harm.
+
 The output is Stim's `b8` format, gzip-compressed if its name ends in `.gz`.
 Random free bits make samples incompressible; `--fixed-gauge` sets them to 0
 without changing the detection events or logical outcomes, and shrinks a

@@ -4,8 +4,12 @@
 import gzip
 import json
 import re
+import signal
 import subprocess
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -516,3 +520,105 @@ def test_fast_dem_ler_evaluates_readout_only_assertions(tmp_path: Path, capsys, 
 def test_simulate_timing_rejects_inapplicable_options(options: dict, message: str) -> None:
     with pytest.raises(ValueError, match=message):
         simulate__timing("circuit.deq.jit", **{"samples": "s.b8", **options})
+
+
+def test_a_session_measures_what_the_assumed_readouts_say(tmp_path: Path) -> None:
+    source = """CODE Bare [[1,1]] { LOGICAL X0 Z0 }
+    GADGET Prepare { R 0  OUTPUT Bare 0 }
+    GADGET Read { INPUT Bare 0  M 0  READOUT rec[-1] }
+    PROGRAM Main { Prepare 0  Read 0 }"""
+    jit_path, _ = compile_source(tmp_path, source, "Main")
+    session = deq_runtime.JitSamplerSession(jit_path, seed=3)
+    seen = set()
+    for assumed in (None, False, True):
+        for _ in range(64):
+            prepared = session.apply("Prepare")
+            assert prepared.readouts == []
+            read = session.apply("Read", [(prepared.gid, 0)], readouts=[assumed])
+            assert (read.measurement_count, read.readouts) == (1, [read.measurements == b"\x01"])
+            seen.add((assumed, read.measurements))
+    assert seen == {(None, b"\x00"), (None, b"\x01"), (False, b"\x00"), (True, b"\x01")}
+    prepared = session.apply("Prepare")
+    with pytest.raises(ValueError, match="2 assumed values for a gadget with 1 logical readouts"):
+        session.apply("Read", [(prepared.gid, 0)], readouts=[None, None])
+
+
+def test_a_readout_that_the_checks_determine_has_its_noiseless_value(tmp_path: Path) -> None:
+    source = "GADGET G { R 0  X_ERROR(0.5) 0  M 0  READOUT rec[-1] } PROGRAM Main { G }"
+    session = deq_runtime.JitSamplerSession(compile_source(tmp_path, source, "Main")[0])
+    seen = set()
+    for seed in range(100):
+        session.restart(seed=seed)
+        gadget = session.apply("G")
+        assert gadget.readouts == [False]
+        seen.add(gadget.measurements)
+    assert seen == {b"\x00", b"\x01"}
+
+
+def test_a_session_may_be_used_from_another_thread(tmp_path: Path) -> None:
+    source = "GADGET G { R 0  X 0  M 0 } PROGRAM Main { G }"
+    session = deq_runtime.JitSamplerSession(compile_source(tmp_path, source, "Main")[0], seed=1)
+    with ThreadPoolExecutor(1) as pool:
+        gadget = pool.submit(session.apply, "G").result()
+    assert repr(gadget) == "AppliedGadget(gid=1, measurements=b'\\x01', readouts=\"\", attempts=1)"
+    assert session.apply("G").gid == 2
+
+
+def test_other_threads_run_during_repeated_attempts(tmp_path: Path) -> None:
+    source = "GADGET G { R 0  X_ERROR(1) 0  M 0 } PROGRAM Main { G }"
+    session = deq_runtime.JitSamplerSession(compile_source(tmp_path, source, "Main")[0], seed=1)
+    with ThreadPoolExecutor(1) as pool:
+        attempts = pool.submit(session.apply, "G", max_attempts=10**7)
+        longest, last = 0.0, time.perf_counter()
+        while not attempts.done():
+            time.sleep(0.001)
+            longest, last = max(longest, time.perf_counter() - last), time.perf_counter()
+        with pytest.raises(ValueError, match="failed in each"):
+            attempts.result()
+    assert longest < 0.2
+
+
+def test_a_busy_thread_hardly_slows_down_repeated_attempts(tmp_path: Path) -> None:
+    source = "GADGET G { R 0  X_ERROR(1) 0  M 0 } PROGRAM Main { G }"
+    session = deq_runtime.JitSamplerSession(compile_source(tmp_path, source, "Main")[0], seed=1)
+
+    def attempt() -> float:
+        start = time.perf_counter()
+        with pytest.raises(ValueError, match="failed in each"):
+            session.apply("G", max_attempts=2 * 10**6)
+        return time.perf_counter() - start
+
+    alone = min(attempt() for _ in range(3))
+    stop = threading.Event()
+
+    def keep_busy() -> None:
+        while not stop.is_set():
+            pass
+
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(keep_busy)
+        try:
+            beside = min(attempt() for _ in range(3))
+        finally:
+            stop.set()
+    assert beside < 4 * alone + 0.05
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs setitimer")
+def test_hopeless_attempts_can_be_interrupted(tmp_path: Path) -> None:
+    source = "GADGET G { R 0  X_ERROR(1) 0  M 0 } PROGRAM Main { G }"
+    session = deq_runtime.JitSamplerSession(compile_source(tmp_path, source, "Main")[0], seed=1)
+
+    def interrupt(*_: object) -> None:
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGALRM, interrupt)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.2)
+        with pytest.raises(KeyboardInterrupt):
+            session.apply("G", max_attempts=2**62)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    with pytest.raises(ValueError, match="failed in each of 3 attempts"):
+        session.apply("G", max_attempts=3)
