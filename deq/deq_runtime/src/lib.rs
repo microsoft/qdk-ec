@@ -10,6 +10,8 @@ pub mod controller;
 pub mod coordinator;
 pub mod decoder;
 pub mod jit;
+#[cfg(feature = "live")]
+pub mod live;
 pub mod misc;
 #[cfg(all(feature = "python_binding", feature = "cli"))]
 pub mod python;

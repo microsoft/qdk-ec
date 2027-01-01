@@ -103,6 +103,21 @@ pub(super) struct Assumed {
     pub(super) value: bool,
 }
 
+impl Assumed {
+    /// The values that are not `None`, by readout.
+    pub(super) fn given(readouts: &[Option<bool>]) -> Vec<Self> {
+        let readouts = readouts.iter().enumerate();
+        let given = readouts.filter_map(|(readout, value)| {
+            value.map(|value| Self {
+                readout,
+                others: vec![],
+                value,
+            })
+        });
+        given.collect()
+    }
+}
+
 /// A parity of readouts and its value.
 struct Equation {
     readouts: BitRow,

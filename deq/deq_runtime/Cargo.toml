@@ -89,6 +89,8 @@ python_wheel = [
 # stable C ABI (deq-decoder-abi). Default-off; the .so path comes from trusted
 # local config only.
 dylib = ["dep:deq-decoder-abi"]
+# Unstable: machines that run programs which are decided as they run. The API may change in any release.
+live = []
 # Unstable harness for benchmarking crate-private JIT compilation without a coordinator.
 bench-internals = []
 

@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rust: `jit::sampler::checks::CheckPlans` finds the checks of a gadget that fire
   from its measurements, and follows the stabilizers of a patch from gadget to
   gadget, for programs that act on checks without a decoder.
+- Rust, unstable: the feature `live` has the module `live` for machines that run a
+  program which is decided as it runs, at the pace of a clock. `Partition`
+  simulates some qubits in one thread, ahead of the clock where the program is
+  certain.
 - `deadline` decoder: a deadline for any other decoder. It wraps the decoder
   that its configuration names, as in `{"decoder": "pymatching",
   "decoder_config": {"pools": "auto"}, "deadline_us": 500}`, and returns the

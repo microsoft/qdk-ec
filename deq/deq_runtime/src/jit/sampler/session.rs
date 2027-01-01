@@ -7,7 +7,7 @@
 //! other gadgets, which a written program has as `remote_conditional_correction`.
 
 use super::word_plan::Assumed;
-use super::{Call, PortState, Result, SamplerLibrary, Scratch, TypePlan, gadget_seed, invalid};
+use super::{Call, PortState, Result, Sampled, SamplerLibrary, Scratch, TypePlan, gadget_seed, invalid};
 use crate::jit;
 use hashbrown::HashMap;
 
@@ -136,15 +136,7 @@ impl JitSamplerSession {
             ..Call::default()
         };
         let states = inputs.iter().map(|input| &self.ports[input]);
-        let assumed = assumed.into_iter().flatten().enumerate();
-        let assumed = assumed.filter_map(|(readout, value)| {
-            value.map(|value| Assumed {
-                readout,
-                others: vec![],
-                value,
-            })
-        });
-        let assumed: Vec<Assumed> = assumed.collect();
+        let assumed = Assumed::given(assumed.unwrap_or_default());
         let sampled = plan
             .sample(&call, states, &assumed, &mut self.scratch)
             .or_else(|error| invalid(format!("gid {gid} ({gadget}): {error}")))?;
@@ -154,15 +146,22 @@ impl JitSamplerSession {
         for (port, state) in (0..).zip(self.scratch.outputs.drain(..)) {
             self.ports.insert((gid, port), state);
         }
-        Ok(Applied {
+        Ok(plan.applied(gid, &sampled, &self.scratch))
+    }
+}
+
+impl TypePlan {
+    /// What [`Self::sample`] sampled last with `scratch`.
+    pub(super) fn applied<'a>(&self, gid: u64, sampled: &Sampled, scratch: &'a Scratch) -> Applied<'a> {
+        Applied {
             gid,
             attempts: sampled.attempts,
-            measurement_count: plan.num_measurements,
-            words: plan.measurements(&self.scratch),
-            loss_words: &self.scratch.losses.measurements,
-            readout_count: plan.num_readouts,
-            readouts: plan.readouts(&self.scratch),
-        })
+            measurement_count: self.num_measurements,
+            words: self.measurements(scratch),
+            loss_words: &scratch.losses.measurements,
+            readout_count: self.num_readouts,
+            readouts: self.readouts(scratch),
+        }
     }
 }
 

@@ -62,6 +62,8 @@ mod clifford_proxy;
 mod draws;
 mod linear;
 mod loss;
+#[cfg(feature = "live")]
+pub(crate) mod ports;
 pub mod session;
 pub mod survivors;
 mod word_plan;
@@ -1841,6 +1843,7 @@ fn toggle_term(terms: &mut Vec<u32>, index: u32) {
 // Sampling
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
 struct PortState {
     ptype: u64,
     /// The stabilizer values, then the observables of the Pauli frame, packed.
