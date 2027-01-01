@@ -71,6 +71,7 @@ python_all = [
     "pymatching",
     "tesseract",
     "relay-bp",
+    "live",
 ]
 # features of the published Python wheels (pyproject.toml [tool.maturin]).
 # maturin's `--features` replaces that list, so builds with Stim pass
@@ -84,6 +85,7 @@ python_wheel = [
     "tesseract",
     "dylib",
     "relay-bp",
+    "live",
 ]
 # load decoder plugins from binary-only shared libraries at runtime via the
 # stable C ABI (deq-decoder-abi). Default-off; the .so path comes from trusted

@@ -37,6 +37,8 @@ mod machine;
 mod operation;
 mod outcomes;
 mod partition;
+#[cfg(all(feature = "python_binding", feature = "cli"))]
+pub(crate) mod python;
 mod recording;
 mod work;
 

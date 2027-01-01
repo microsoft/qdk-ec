@@ -66,6 +66,8 @@ fn deq_runtime(m: &Bound<'_, PyModule>) -> PyResult<()> {
     {
         m.add_function(wrap_pyfunction!(cli_run, m)?)?;
         python::register(m)?;
+        #[cfg(feature = "live")]
+        live::python::register(m)?;
     }
     m.add_function(wrap_pyfunction!(jit::py_static_jit_compile, m)?)?;
     m.add_function(wrap_pyfunction!(jit::py_static_jit_compile_compact, m)?)?;

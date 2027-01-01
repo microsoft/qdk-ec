@@ -17,7 +17,8 @@ earlier. The program does not have to know that it talks to a simulator.
 
 This chapter tests a toy operating system for one logical qubit. The complete
 program is
-[`toy_operating_system.rs`](../../../deq_runtime/examples/toy_operating_system.rs).
+[`toy_operating_system.rs`](../../../deq_runtime/examples/toy_operating_system.rs), and there is
+a [version in Python](#in-python).
 
 ## The gadgets
 
@@ -233,6 +234,22 @@ deq simulate timing run.deq.jit run.b8 --decoder mwpm
 
 Each command reports how late the readouts were. The program is fixed now: a slower
 decoder is late more often, but no longer causes more idle cycles.
+
+## In Python
+
+`deq_runtime.LiveMachine` and `LiveDecoder` offer the same to a Python program, and
+[`toy_operating_system.py`](../examples/live-machine/toy_operating_system.py) is the same
+operating system with `asyncio`:
+
+```python
+machine = LiveMachine("toy.deq.jit", qubits=2, cycle_seconds=0.002, idle=["Idle"],
+                      cycles={"Cultivate": [12, 6], "Merge": [13, 13, 20]}, tester=tester)
+outcomes = await machine.apply("Cultivate", [1])
+if not outcomes.fired_checks():
+    readouts = await decoder.submit(outcomes)
+```
+
+Python is slower to react, so this version has cycles of 2 ms.
 
 ## Faster machines
 

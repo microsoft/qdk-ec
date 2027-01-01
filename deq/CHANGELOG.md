@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The example `toy_operating_system` and a chapter of the tutorial use them.
   `Recording` exports a run for `deq simulate timing`, to compare decoders on the
   same work.
+  In Python, `deq_runtime.LiveMachine` and `deq_runtime.LiveDecoder` offer the
+  same with `await`, unstable as well.
 - `deadline` decoder: a deadline for any other decoder. It wraps the decoder
   that its configuration names, as in `{"decoder": "pymatching",
   "decoder_config": {"pools": "auto"}, "deadline_us": 500}`, and returns the

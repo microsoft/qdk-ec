@@ -288,7 +288,7 @@ impl PyCoordinator {
 /// online-decoding callers want.
 #[pyclass(name = "JitController")]
 pub struct PyJitController {
-    controller: Arc<JitController>,
+    pub(crate) controller: Arc<JitController>,
 }
 
 #[pymethods]
@@ -412,7 +412,7 @@ impl PyJitController {
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
-fn encode_message<M: Message>(msg: &M) -> Vec<u8> {
+pub(crate) fn encode_message<M: Message>(msg: &M) -> Vec<u8> {
     let mut buf = Vec::with_capacity(msg.encoded_len());
     msg.encode(&mut buf).expect("encode protobuf message");
     buf
@@ -422,7 +422,7 @@ fn encode_message<M: Message>(msg: &M) -> Vec<u8> {
 /// because tonic statuses cover many failure modes (invalid input, internal
 /// error, cancelled, ...) — callers can pattern-match on the message if
 /// needed.
-fn status_to_pyerr(status: Status) -> PyErr {
+pub(crate) fn status_to_pyerr(status: Status) -> PyErr {
     PyRuntimeError::new_err(format!("{}: {}", status.code(), status.message()))
 }
 

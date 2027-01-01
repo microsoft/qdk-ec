@@ -1,9 +1,10 @@
-"""What the toy operating system assumes about toy.deq."""
+"""The toy operating system in Python, and what both versions of it assume about toy.deq."""
 
 from pathlib import Path
 
 import deq_runtime
 import pytest
+from toy_operating_system import count_wrong_results
 
 from deq.circuit.parser import render_and_parse_file
 from deq.transpiler.jit_library_builder import build_jit_library
@@ -39,3 +40,12 @@ def test_noise_makes_the_factory_fail(tmp_path, p, least, most) -> None:
     survivors = deq_runtime.sample_survivors(str(path), "Cultivate", attempts=10_000)
     accepted = sum(count for *_, count in survivors) / 10_000
     assert least <= accepted <= most
+
+
+def test_the_operating_system_is_right_without_noise() -> None:
+    assert count_wrong_results(0, runs=10) == 0
+
+
+def test_the_operating_system_corrects_most_errors() -> None:
+    # Without decoding, more than half of the runs have an error.
+    assert count_wrong_results(0.002, runs=20) <= 3

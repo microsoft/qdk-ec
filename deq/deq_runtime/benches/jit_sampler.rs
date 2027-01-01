@@ -1,4 +1,5 @@
-//! Benchmark the JIT sampler on rounds of a rotated surface code with depolarizing noise.
+//! Benchmark the JIT sampler on rounds of a rotated surface code with depolarizing noise, and with the feature `live` also live
+//! machines.
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use deq_runtime::bin::gadget_type::{Measurement, Port, Readout};
@@ -503,5 +504,52 @@ fn bench_compile(criterion: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_live, bench_program, bench_compile);
+/// The same patch as in [`bench_live`] on a live machine without a clock: what the machine adds to the sampler.
+#[cfg(feature = "live")]
+fn bench_machine(criterion: &mut Criterion) {
+    use deq_runtime::live::{GadgetLibrary, Layout, Machine, MachineOptions, Operation, Partition, Qubit};
+    use deq_runtime::misc::clock::Clock;
+    use std::sync::Arc;
+
+    const GADGETS: usize = 200;
+    const PATCH: [Qubit; 1] = [Qubit(0)];
+    let library = SurfaceCode::new(15, Depolarizing::Independent).library(1, 1, Reference::PreviousRound);
+    let library = Arc::new(GadgetLibrary::new(&library, 1).unwrap());
+    let mut group = criterion.benchmark_group("live");
+    group.throughput(Throughput::Elements(GADGETS as u64));
+    let [prepare, idle] = ["Prepare", "Idle"].map(|name| Operation::new(library.gadget(name).unwrap(), &PATCH));
+
+    let layout = Layout::new(vec![PATCH.to_vec()]);
+    let partitions = Partition::divide(&layout, &Clock::unpaced(), |_| (Arc::clone(&library), ()));
+    let mut partition = partitions.unwrap().remove(0);
+    partition.apply(&prepare).unwrap();
+    group.bench_function("partition/d15_rounds1", |bencher| {
+        bencher.iter(|| {
+            for _ in 0..black_box(GADGETS) {
+                partition.apply(&idle).unwrap();
+                while partition.is_busy() {
+                    partition.turn().unwrap();
+                    partition.receive(|delivery| _ = black_box(delivery.words[0]));
+                }
+            }
+        });
+    });
+
+    // Each gadget waits for the outcomes of the one before it, so a thread has to wake up twice.
+    let machine = Machine::start(library.clone(), Clock::unpaced(), &MachineOptions::new(1)).unwrap();
+    drop(machine.submit(&prepare).unwrap());
+    group.bench_function("machine_one_by_one/d15_rounds1", |bencher| {
+        bencher.iter(|| {
+            for _ in 0..black_box(GADGETS) {
+                black_box(machine.submit(&idle).unwrap().wait().unwrap());
+            }
+        });
+    });
+    group.finish();
+}
+
+#[cfg(not(feature = "live"))]
+fn bench_machine(_: &mut Criterion) {}
+
+criterion_group!(benches, bench_live, bench_program, bench_compile, bench_machine);
 criterion_main!(benches);

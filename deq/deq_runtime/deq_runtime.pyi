@@ -8,8 +8,10 @@ bytes; the higher-level wrapper in `deq.runtime` adds typed conversions on
 top.
 """
 
+import asyncio
 import os
 import types
+from collections.abc import Callable, Mapping, Sequence
 from typing import Optional, final
 
 
@@ -360,6 +362,135 @@ class JitSamplerSession:
         random one, as ``ASSERT_EQ`` does in a written program. The session does not track the logical
         state: pass the values that earlier readouts determine. A wrong value yields samples that no
         physical circuit could produce.
+        """
+        ...
+
+
+class LiveMachine:
+    """A simulated quantum computer for a program that decides what to do from the outcomes so far.
+
+    **Unstable:** this class and the other ``Live`` classes may change in any release.
+
+    It runs the gadgets of ``jit_path`` on patches with the numbers from 0 to ``qubits - 1``, in threads of
+    its own. A cycle takes ``cycle_seconds`` from now on, or no time if that is None: then every outcome is
+    there as soon as it is sampled.
+
+    ``cycles`` has the number of outcomes that arrive at the end of each cycle of a gadget, for example
+    ``{"Merge": [13, 13, 20]}``. Other gadgets take one cycle. ``kept`` has for each output port the position
+    of its qubit among those of the gadget; without it, they are the first ones. A patch that waits goes
+    through the gadgets of ``idle``, or else waits without errors.
+
+    ``tester`` is called with the name and the qubits of every gadget, in the order of the program on each
+    qubit, and returns the true value of each logical readout, or None for a random one. It may return None
+    for a gadget without readouts. It knows what the program must not know, so the program should not see it.
+    It must not call its machine, which raises ``ValueError``, or wait for another thread that does.
+
+    ``partitions`` divides the qubits among threads; by default, one thread has all of them. Each thread can
+    have ``capacity`` gadgets on their way, without those that are inserted. Outcomes depend on ``seed``, but not on ``partitions``.
+
+    A Python program takes some 100 microseconds to react. Use the Rust module ``live`` for faster machines.
+    """
+
+    def __init__(
+        self,
+        jit_path: str | os.PathLike[str],
+        qubits: int,
+        *,
+        cycle_seconds: Optional[float] = None,
+        seed: Optional[int] = None,
+        cycles: Mapping[str, Sequence[int]] = ...,
+        kept: Mapping[str, Sequence[int]] = ...,
+        idle: Sequence[str] = ...,
+        tester: Optional[Callable[[str, list[int]], Optional[Sequence[Optional[bool]]]]] = None,
+        partitions: Optional[Sequence[Sequence[int]]] = None,
+        capacity: int = 4096,
+    ) -> None: ...
+
+    def apply(
+        self,
+        gadget: str,
+        qubits: Sequence[int],
+        *,
+        start: Optional[int] = None,
+        readouts: Sequence[Optional[bool]] = ...,
+    ) -> "asyncio.Future[LiveOutcomes]":
+        """Ask for a gadget, and await its outcomes, which are there after its last cycle.
+
+        The gadget takes its place in this call, not when somebody awaits it: after all earlier ones on its
+        qubits, and not before the next cycle. ``start`` asks for a certain cycle instead. ``readouts``
+        states logical readouts like the tester, and counts more.
+
+        Raises ``ValueError`` if the gadget does not fit, and ``RuntimeError`` if the machine has stopped or
+        too many gadgets are on their way.
+        """
+        ...
+
+    def free(self, qubit: int) -> int:
+        """The first cycle that no gadget on ``qubit`` takes."""
+        ...
+
+    def now(self) -> int:
+        """How many cycles are over."""
+        ...
+
+    async def wait(self, over: int) -> None:
+        """Wait until so many cycles are over. Raises ``RuntimeError`` if the machine ends before."""
+        ...
+
+    async def room(self, qubits: Sequence[int], ahead: int) -> None:
+        """Wait until the qubits are busy for at most ``ahead`` more cycles."""
+        ...
+
+    async def stop(self) -> dict[str, float]:
+        """End the machine after all gadgets that somebody has asked for.
+
+        Returns the number of ``operations`` and of ``inserted`` idle gadgets, how many of both were
+        ``late``, by how much at most (``latest_seconds``), and for how many cycles patches have waited
+        without errors (``gap``).
+        """
+        ...
+
+
+class LiveOutcomes:
+    """The outcomes of a gadget on a :class:`LiveMachine`."""
+
+    id: int
+    gadget: str
+    qubits: list[int]
+    inputs: list[tuple[int, int]]
+    """Where the patches come from, as ``(id, output port)``."""
+    cycles: tuple[int, int]
+    """The first cycle, and the one after the last."""
+    measurements: bytes
+    """Packed like those of :func:`sample_jit`."""
+    loss_mask: bytes
+    """Which measurements were lost, packed in the same way. They read 0."""
+    late_seconds: float
+    """For how long the latest outcomes had been due when they were sampled."""
+    inserted: list["LiveOutcomes"]
+    """Those of the idle gadgets in which the patches have waited. To get them makes an object for each."""
+
+    def fired_checks(self) -> list[int]:
+        """The checks that have fired, for a gadget that takes no patches, such as a factory.
+
+        Raises ``ValueError`` for other gadgets, whose checks depend on earlier outcomes.
+        """
+        ...
+
+
+class LiveDecoder:
+    """Passes the outcomes of a live program to the JIT controller of a :class:`Runtime`.
+
+    The controller needs the gadgets of the same ``.deq.jit`` file, and must not get any from elsewhere.
+    """
+
+    def __init__(self, controller: JitController, machine: LiveMachine) -> None: ...
+
+    def submit(self, outcomes: LiveOutcomes) -> "asyncio.Future[bytes]":
+        """Decode a gadget and the idle gadgets before it, and await its serialized ``Readouts``.
+
+        Decoding begins in this call. Submit every gadget once, in any order, but leave out those that the
+        program has discarded. Readouts can need the outcomes of later gadgets.
         """
         ...
 

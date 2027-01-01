@@ -278,12 +278,12 @@ impl PyJitSamplerSession {
 }
 
 #[cfg(feature = "python_binding")]
-fn packed_bytes(words: &[u64], width: usize) -> impl Iterator<Item = u8> {
+pub(crate) fn packed_bytes(words: &[u64], width: usize) -> impl Iterator<Item = u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).take(width)
 }
 
 #[cfg(feature = "python_binding")]
-fn seed_or_random(seed: Option<u64>) -> u64 {
+pub(crate) fn seed_or_random(seed: Option<u64>) -> u64 {
     use rand::Rng;
     seed.unwrap_or_else(|| rand::rng().next_u64())
 }
