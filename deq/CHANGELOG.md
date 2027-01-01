@@ -29,8 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts the solvers.
 - `@CLIFFORD_PROXY` on a gadget with `T` or other ±π/4 rotations keeps the checks
   that hold only for the exact angle, such as those of magic-state cultivation.
-  The JIT sampler draws the exact outcomes of these rotations; see the
-  non-Clifford tutorial chapter.
+  The JIT sampler draws the exact outcomes of these rotations, and DEQ verifies
+  the gadget's ACTION, if it has one; see the non-Clifford tutorial chapter.
 - `deq sample --simulator jit`, `deq simulate ler --fast-dem` and
   `deq_runtime.sample_jit` sample qubit loss. `--loss-b8` (`loss_output`) writes
   which measurements were lost, and `deq simulate timing --loss-b8` decodes them

@@ -28,6 +28,7 @@ from deqagram import (
     ComposeDefinition,
     ComposeStatement,
     ConditionalCorrection,
+    Decorator,
     ErrorStatement,
     GadgetApplication,
     GadgetDefinition,
@@ -55,6 +56,7 @@ from deq.transpiler.jit_transpiler import (
     is_simulation_only,
     num_frame_columns,
 )
+from deq.transpiler.circuits.lowering import is_clifford_proxy, is_non_clifford_gate
 from deq.transpiler.circuits.metadata import instruction_num_measurements
 
 # ---------------------------------------------------------------------------
@@ -1046,7 +1048,9 @@ def compose_to_synthetic_gadget(
     :func:`expand_compose_circuit`. Both simulation and decode instruction
     views are retained; consumers select their view with ``flatten_body``.
     ``@PRIVATE`` and ``@METADATA`` are preserved, as is the COMPOSE ACTION;
-    callers re-attach ``@GTYPE`` / ``@CHECKS`` as needed.
+    callers re-attach ``@GTYPE`` / ``@CHECKS`` as needed. The result is marked
+    ``@CLIFFORD_PROXY`` if a gadget with non-Clifford gates is; all others that
+    have such gates need the mark, too.
 
     An outer ACTION is authoritative for the composite channel. Child frame
     choices are not pinned during whole-circuit synthesis. Physical operations,
@@ -1064,10 +1068,31 @@ def compose_to_synthetic_gadget(
         codes,
     )
     body: list = [*input_ports, *circuit, *output_ports]
+    decorators = [decorator for decorator in compose.decorators if decorator.name in {"PRIVATE"} | METADATA_DECORATORS]
+
+    def find_non_clifford(*, is_marked: bool) -> str | None:
+        return _first_descendant(
+            compose,
+            gadget_definitions,
+            compose_definitions,
+            lambda definition: isinstance(definition, GadgetDefinition)
+            and is_clifford_proxy(definition) == is_marked
+            and any(map(is_non_clifford_gate, flatten_body(definition.body))),
+        )
+
+    marked = find_non_clifford(is_marked=True)
+    if marked is not None:
+        unmarked = find_non_clifford(is_marked=False)
+        if unmarked is not None:
+            raise ValueError(
+                f"COMPOSE {compose.name!r} contains {marked}, which is marked @CLIFFORD_PROXY, and {unmarked}, which "
+                f"has non-Clifford gates, too, but is not; mark both or neither"
+            )
+        decorators.append(Decorator("CLIFFORD_PROXY"))
     return GadgetDefinition(
         name=compose.name,
         body=body,
-        decorators=[decorator for decorator in compose.decorators if decorator.name in {"PRIVATE"} | METADATA_DECORATORS],
+        decorators=decorators,
         source_file=compose.source_file,
         source_line=compose.source_line,
         action=compose.action,
@@ -1380,10 +1405,10 @@ def _build_merge_compose(
     sub_jits = [
         jit_gadget_artifacts_by_name[app.gadget_name].jit_type for app in apps
     ]
-    if any(PROXY_ROTATIONS_KEY in jt.base.metadata for jt in sub_jits):
+    if compose.action is None and any(PROXY_ROTATIONS_KEY in jt.base.metadata for jt in sub_jits):
         raise ValueError(
-            f"COMPOSE {compose.name!r} merges a gadget with @CLIFFORD_PROXY rotations, "
-            f"which is not supported"
+            f"COMPOSE {compose.name!r} merges a @CLIFFORD_PROXY gadget; "
+            f"append an ACTION to analyze its rotations in the composed circuit"
         )
     mock_base = max((jt.base.gtype for jt in sub_jits), default=0) + 100
     out_mock_gt = mock_base + len(inputs)

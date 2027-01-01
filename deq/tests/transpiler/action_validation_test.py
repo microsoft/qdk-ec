@@ -587,7 +587,9 @@ def test_feedback_frames_satisfy_their_action(body, action):
         (
             "INPUT Q 0 T 0 OUTPUT Q 0",
             "INPUT Q 0 OUTPUT Q 0",
-            "non-Clifford instruction 'T' is not supported with ACTION",
+            "non-Clifford instruction 'T' is not supported with ACTION; mark the gadget "
+            r"\(for a COMPOSE, its gadgets\) with @CLIFFORD_PROXY if it prepares a magic state by rotations of pi/4, "
+            "or else omit ACTION",
         ),
         (
             "INPUT Q 0 OUTPUT Q 0",

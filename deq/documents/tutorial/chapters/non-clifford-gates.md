@@ -13,12 +13,14 @@ noise in `.deq`; DEQ builds their decoding models without hand-written decoder
 graphs or gadget-specific decoding code. The author supplies the logical
 propagation rules and adaptive control flow through the decoding interface.
 
-Logical `ACTION` verification is currently Clifford-only. A gadget containing
-non-Clifford instructions must omit `ACTION`; supply its required propagation
-rules explicitly with `PROPAGATE`. The same restriction applies to an outer
-`COMPOSE ACTION` containing such gadgets. These manual rules are not a proof of
-the intended logical channel, and the decoder's conservative dephasing model
-does not provide that proof either.
+DEQ verifies the logical `ACTION` of Clifford gadgets, and of gadgets that
+prepare a magic state and are marked
+[`@CLIFFORD_PROXY`](#can-deq-keep-checks-that-need-the-exact-angle).
+Any other gadget containing non-Clifford instructions must omit `ACTION`; supply
+its required propagation rules explicitly with `PROPAGATE`. The same restriction
+applies to an outer `COMPOSE ACTION` containing such gadgets. These manual rules
+are not a proof of the intended logical channel, and the decoder's conservative
+dephasing model does not provide that proof either.
 
 The non-Clifford simulator used here limits the size of the encoded experiments
 we can run, so the interactive demonstration uses a trivial `[[1,1,1]]` code.
@@ -287,7 +289,19 @@ This analysis is exact, so DEQ rejects gadgets that it does not cover:
 - The gadget has no `INPUT` port and no qubit loss. It may have one `OUTPUT` port
   with one logical qubit, which must hold $T|+\rangle$ up to a logical Pauli.
   Later Clifford gadgets then receive the state with its random Pauli frame.
-- The gadget has no ACTION, and no `COMPOSE` contains it.
+- A `COMPOSE` that contains the gadget must declare an ACTION. The decorator stays on
+  the gadget, and these limits apply to the whole composed circuit. All other gadgets
+  of the `COMPOSE` that have non-Clifford gates must be marked, too.
+
+The gadget may declare an ACTION, such as `ACTION { RX 0  T 0  OUTPUT Code 0 }`. DEQ
+verifies it for the native gates, not for the proxy: it analyzes the rotations of the
+ACTION in the same way and compares the results. The outputs must agree up to one
+Pauli frame, which becomes the frame of the output. `PROPAGATE` rows may declare this
+frame, without terms and with or without `FLIP`. The readouts must have the same
+distribution as the measurements of the ACTION. For a Clifford gadget, DEQ sets the
+`FLIP` of each `READOUT` accordingly; here, a wrong or missing `FLIP` is an error. The
+other limits above apply to the ACTION, too, and both must reset every qubit before
+use.
 
 The method follows the
 [extended detector error model](https://arxiv.org/abs/2612.09313).

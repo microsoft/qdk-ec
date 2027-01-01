@@ -288,8 +288,15 @@ def test_virtual_logicals_still_change_the_output_frame() -> None:
         "@CLIFFORD_PROXY GADGET G { RX 0 X_ERROR(0.1) 0 T 0 T_DAG 0 MX 0 }",
         "@CLIFFORD_PROXY GADGET G { RX 0 %s X_ERROR(0.1) 0 %s MX 0 }" % (("T 0 " * 2,) * 2),
         TRIVIAL_CODE + " @CLIFFORD_PROXY GADGET G { RX 0 X_ERROR(0.1) 0 T_DAG 0 OUTPUT Trivial 0 }",
+        TRIVIAL_CODE
+        + " @CLIFFORD_PROXY GADGET G { RX 0 X_ERROR(0.1) 0 T_DAG 0 OUTPUT Trivial 0 }"
+        + " ACTION { RX 0 T 0 OUTPUT Trivial 0 }",
+        TRIVIAL_CODE
+        + " @CLIFFORD_PROXY GADGET Prepare { RX 0 X_ERROR(0.1) 0 T_DAG 0 OUTPUT Trivial 0 }"
+        + " GADGET Idle { INPUT Trivial 0 OUTPUT Trivial 0 }"
+        + " COMPOSE G { Prepare 0 Idle 0 OUTPUT Trivial 0 } ACTION { RX 0 T 0 OUTPUT Trivial 0 }",
     ],
-    ids=["error without targets", "natively flipped check", "magic state output"],
+    ids=["error without targets", "natively flipped check", "magic state output", "ACTION", "COMPOSE with ACTION"],
 )
 def test_annotated_source_compiles_to_the_same_library(source: str) -> None:
     qfile = parse(source)
@@ -311,13 +318,44 @@ def test_proxy_metadata_is_reserved_for_the_transpiler() -> None:
 COMPOSED = TRIVIAL_CODE + """
 @CLIFFORD_PROXY GADGET Prepare { RX 0 X_ERROR(0.1) 0 T 0 OUTPUT Trivial 0 }
 GADGET Idle { INPUT Trivial 0 Z_ERROR(0.1) 0 OUTPUT Trivial 0 }
-COMPOSE Both { Prepare 0 Idle 0 OUTPUT Trivial 0 }
+COMPOSE Both { Prepare 0 Idle 0 OUTPUT Trivial 0 } %s
 """
+MAGIC = "ACTION { RX 0 T 0 OUTPUT Trivial 0 }"
 
 
 def test_merged_composition_is_rejected_instead_of_losing_the_rotations() -> None:
-    with pytest.raises(ValueError, match="COMPOSE 'Both' .* is not supported"):
-        build_jit_library(parse(COMPOSED))
+    with pytest.raises(ValueError, match="COMPOSE 'Both' .* append an ACTION"):
+        build_jit_library(parse(COMPOSED % ""))
+
+
+def test_composition_with_an_action_analyzes_the_rotations() -> None:
+    gadgets = {gadget.base.name: gadget for gadget in build_jit_library(parse(COMPOSED % MAGIC)).gadget_types}
+    prepare, both = gadgets["Prepare"], gadgets["Both"]
+    for key in ("proxy_rotations", "proxy_output"):
+        assert both.base.metadata[key] == prepare.base.metadata[key]
+    assert [inverted_rotations(error) for error in both.errors] == [[0], []]
+
+
+def test_composition_needs_all_or_no_gadgets_with_rotations_marked() -> None:
+    """The mark has no effect on a gadget without rotations, which does not count here either."""
+
+    def compose(prepare: str, test: str, idle: str, action: str = MAGIC):
+        return build_jit_library(parse(f"""{TRIVIAL_CODE}
+            {prepare} GADGET Prepare {{ RX 0 T 0 OUTPUT Trivial 0 }}
+            {test} GADGET Test {{ RX 0 T 0 T_DAG 0 MX 0 }}
+            {idle} GADGET Idle {{ INPUT Trivial 0 OUTPUT Trivial 0 }}
+            COMPOSE Both {{ Prepare 0 Test Idle 0 OUTPUT Trivial 0 }} {action}
+        """)).gadget_types[-1]
+
+    mark = "@CLIFFORD_PROXY"
+    assert len(compose(mark, mark, "").base.metadata["proxy_rotations"]) == 3
+    with pytest.raises(ValueError, match="contains GADGET 'Prepare', which is marked .* and GADGET 'Test', which has"):
+        compose(mark, "", "")
+    with pytest.raises(ValueError, match="contains GADGET 'Test', which is marked .* and GADGET 'Prepare', which has"):
+        compose("", mark, "")
+    with pytest.raises(ValueError, match="'T' is not supported with ACTION; mark .*for a COMPOSE, its gadgets"):
+        compose("", "", mark)
+    assert "proxy_rotations" not in compose("", "", mark, action="").base.metadata
 
 
 def enumerated_gauss_sum(phases: list[int], couplings: list[int]) -> complex:

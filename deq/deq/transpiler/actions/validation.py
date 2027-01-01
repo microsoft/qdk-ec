@@ -437,8 +437,9 @@ def _synthesize(
             and statement.name.upper() in NON_CLIFFORD_INSTRUCTIONS
         ):
             raise ValueError(
-                f"non-Clifford instruction {statement.name!r} is not supported "
-                "with ACTION; omit ACTION and specify PROPAGATE rules explicitly"
+                f"non-Clifford instruction {statement.name!r} is not supported with ACTION; mark the gadget "
+                "(for a COMPOSE, its gadgets) with @CLIFFORD_PROXY if it prepares a magic state by rotations of pi/4, "
+                "or else omit ACTION and specify PROPAGATE rules explicitly"
             )
     body = build_decomposed_body(flatten_body(gadget.body))
     ideal_body = build_decomposed_body(flatten_body(action.body))

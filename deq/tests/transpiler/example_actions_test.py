@@ -64,7 +64,14 @@ def test_public_example_actions(path: Path) -> None:
             for for_simulate in (False, True)
             for statement in flatten_body(definition.body, for_simulate=for_simulate)
         )
-        if non_clifford:
+        is_proxy = any(
+            decorator.name == "CLIFFORD_PROXY" for decorator in definition.decorators
+        )
+        if non_clifford and is_proxy:
+            assert (
+                definition.action is not None or not definition.output_ports
+            ), f"{path}: {definition.name} needs ACTION"
+        elif non_clifford:
             assert (
                 definition.action is None
             ), f"{path}: {definition.name} cannot use ACTION"

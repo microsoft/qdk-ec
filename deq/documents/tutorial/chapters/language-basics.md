@@ -644,9 +644,10 @@ independent or correlated classical results without hiding any readouts; see
 [Logical Actions for COMPOSE](compose-repropagate.md).
 Clifford `PRESELECT` factories are checked on their
 accepted branches; an impossible noiseless selection is rejected.
-`ACTION` currently requires Clifford circuits. Non-Clifford instructions in
-either the physical implementation or the action are rejected, including
-input-free preparations and non-Clifford children of a `COMPOSE ACTION`.
+`ACTION` requires Clifford circuits, except for the preparation of a magic state by a
+gadget marked [`@CLIFFORD_PROXY`](non-clifford-gates.md#can-deq-keep-checks-that-need-the-exact-angle).
+Any other non-Clifford instructions in either the physical implementation or the
+action are rejected, including those in children of a `COMPOSE ACTION`.
 Omit `ACTION` for these gadgets and supply the required `PROPAGATE` rules
 explicitly. Those rules are author-specified, not verified logical contracts.
 Parameterized rotation instructions use the non-Clifford analysis path even
@@ -656,7 +657,7 @@ The [non-Clifford chapter](non-clifford-gates.md) demonstrates manual resource
 frames, verified Clifford couplings, and adaptive corrections.
 
 `ACTION` is optional: without it, deq infers a default frame convention or uses
-explicit propagation rules. Declare it for Clifford gadgets when you want the
+explicit propagation rules. Declare it when you want the
 compiler to verify the intended logical operation.
 
 ---

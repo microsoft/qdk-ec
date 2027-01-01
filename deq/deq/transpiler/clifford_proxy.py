@@ -36,7 +36,7 @@ import deq.proto.deq_jit_pb2 as jit_pb
 from deqagram import (
     CodeDefinition,
     GadgetDefinition,
-    Instruction,
+    GadgetStatement,
 )
 from deq.circuit.metadata import PROXY_ROTATIONS_KEY, PROXY_OUTPUT_KEY, MetadataValue
 from deq.transpiler.circuits.faults import (
@@ -258,14 +258,18 @@ class CliffordProxyAnalysis:
         """Logical columns of the output's Pauli frame relative to ``T|+>``, if there is an output."""
         return self.output.noiseless_frame if self.output else None
 
-    def _parities(self, members: Collection[int]) -> tuple[bool | None, bool | None]:
-        """Return the noiseless parity of ``members`` in the proxy circuit and in the native one, ``None`` if random."""
-        proxy = reduce(xor, (self.proxy_outcomes[member] for member in members), _Outcome(0, False))
+    def _proxy_outcome(self, members: Collection[int]) -> tuple[_Outcome, list[_Outcome]]:
+        """Return the noiseless parity of ``members`` in the proxy circuit, and the axes that flip it."""
         sensitive = []
         for axis, flips in zip(self.axes, self.axis_flips):
             flipped = flips.flipped_real.union(self.record_count + index for index in flips.flipped_output_stabilizers)
             if len(flipped.intersection(members)) % 2:
                 sensitive.append(axis)
+        return reduce(xor, (self.proxy_outcomes[member] for member in members), _Outcome(0, False)), sensitive
+
+    def _parities(self, members: Collection[int]) -> tuple[bool | None, bool | None]:
+        """Return the noiseless parity of ``members`` in the proxy circuit and in the native one, ``None`` if random."""
+        proxy, sensitive = self._proxy_outcome(members)
         if proxy.branches:
             return None, None
         flip = _native_flip(sensitive)
@@ -280,6 +284,11 @@ class CliffordProxyAnalysis:
                 f"depend on the rotations"
             )
         return parity
+
+    def native_readout(self, index: int, members: Collection[int]) -> _Outcome:
+        """Return the noiseless value of a readout, which has to be certain if it depends on the rotations."""
+        proxy, sensitive = self._proxy_outcome(members)
+        return _Outcome(0, self._native_parity(members, f"READOUT #{index}")) if sensitive else proxy
 
     def native_checks(self, checks: Iterable[Check]) -> list[Check]:
         """Return ``checks`` with their noiseless parity under the native rotations."""
@@ -329,8 +338,8 @@ class CliffordProxyAnalysis:
             )
             for flips in self.axis_flips
         ]
-        for readout in sorted({index for row in rows if row for index in row.base.readout_flips}):
-            self._native_parity(context.readout_measurement_sets[readout], f"READOUT #{readout}")
+        for index, members in enumerate(context.readout_measurement_sets):
+            self.native_readout(index, members)
         metadata: dict[str, MetadataValue] = {
             PROXY_ROTATIONS_KEY: [_rotation_metadata(axis, row) for axis, row in zip(self.axes, rows)]
         }
@@ -351,14 +360,19 @@ def analyze_clifford_proxy(gadget: GadgetDefinition, codes: dict[str, CodeDefini
     flat_body = flatten_body(list(gadget.body))
     if not is_clifford_proxy(gadget) or not any(map(is_non_clifford_gate, flat_body)):
         return None
+    return analyze_native_body(gadget, codes, flat_body)
+
+
+def analyze_native_body(
+    gadget: GadgetDefinition, codes: dict[str, CodeDefinition], flat_body: list[GadgetStatement]
+) -> CliffordProxyAnalysis:
+    """Analyze the rotations of one view of ``gadget``, whether it is marked ``@CLIFFORD_PROXY`` or not."""
 
     def unsupported(reason: str) -> ValueError:
         return ValueError(f"GADGET {gadget.name!r}: @CLIFFORD_PROXY {reason}")
 
     if gadget.input_ports:
         raise unsupported("does not support INPUT ports")
-    if gadget.action is not None:
-        raise unsupported("does not support an ACTION")
     for statement in flat_body:
         if is_non_clifford_gate(statement) and not is_quarter_pi_rotation(statement):
             raise unsupported(
