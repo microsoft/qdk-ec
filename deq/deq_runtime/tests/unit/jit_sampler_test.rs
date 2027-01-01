@@ -1420,6 +1420,7 @@ fn with_schedule<T>(written: u64, failed: bool, body: impl FnOnce(&Schedule) -> 
         slots: &slots,
         written: std::sync::atomic::AtomicU64::new(written),
         awaited: std::sync::atomic::AtomicU64::new(u64::MAX),
+        needed: std::sync::atomic::AtomicU64::new(0),
         failed: std::sync::atomic::AtomicBool::new(failed),
         error: std::sync::Mutex::new(None),
         writer: std::thread::current(),
@@ -1473,6 +1474,97 @@ fn writing_the_awaited_gadget_unparks_the_dispatcher() {
     });
 }
 
+/// Finish gadget `position`, as a worker does.
+fn finish(schedule: &Schedule, position: u64) {
+    let mut state = schedule.slot(position).state.lock().unwrap();
+    state.position = position;
+    schedule.mark_ready(&mut state, position);
+}
+
+/// Run `body` while the writer waits to write gadget 0. The receiver reports when it stops waiting.
+fn while_the_writer_waits(body: impl FnOnce(&Schedule, &std::sync::mpsc::Receiver<()>) + Send) {
+    with_schedule(0, false, |schedule| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            threads.spawn(move || {
+                let body = std::panic::AssertUnwindSafe(|| body(schedule, &receiver));
+                let outcome = std::panic::catch_unwind(body);
+                schedule.failed.store(true, std::sync::atomic::Ordering::Release);
+                schedule.writer.unpark();
+                outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            });
+            schedule.wait_ready(0, || schedule.failed());
+            sender.send(()).unwrap();
+        });
+    });
+}
+
+const STILL_WAITING: std::time::Duration = std::time::Duration::from_millis(50);
+const WOKEN: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[test]
+fn only_the_gadget_that_a_slot_holds_is_ready() {
+    with_schedule(0, false, |schedule| {
+        finish(schedule, 5);
+        assert!(schedule.is_ready(5) && !schedule.is_ready(5 + WINDOW as u64));
+        schedule.slot(5).state.lock().unwrap().ready = false;
+        assert!(!schedule.is_ready(5));
+    });
+}
+
+#[test]
+fn the_writer_waits_for_a_batch_of_gadgets() {
+    while_the_writer_waits(|schedule, woken| {
+        (0..WAKE_BATCH - 1).for_each(|position| finish(schedule, position));
+        assert!(
+            woken.recv_timeout(STILL_WAITING).is_err(),
+            "the writer woke before the batch was ready"
+        );
+        finish(schedule, WAKE_BATCH - 1);
+        assert!(
+            woken.recv_timeout(WOKEN).is_ok(),
+            "the writer stayed parked after the batch was ready"
+        );
+    });
+}
+
+#[test]
+fn the_writer_wakes_for_an_earlier_gadget_that_finishes_last() {
+    with_schedule(0, false, |schedule| {
+        finish(schedule, WAKE_BATCH - 1);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                std::thread::sleep(STILL_WAITING);
+                finish(schedule, 0);
+            });
+            let start = std::time::Instant::now();
+            schedule.wait_ready(0, || start.elapsed() > WOKEN);
+            assert!(schedule.is_ready(0), "the writer returned before its next gadget was ready");
+        });
+    });
+}
+
+#[test]
+fn a_waiting_dispatcher_shortens_the_batch_of_the_writer() {
+    while_the_writer_waits(|schedule, woken| {
+        (0..3).for_each(|position| finish(schedule, position));
+        assert!(
+            woken.recv_timeout(STILL_WAITING).is_err(),
+            "the writer woke before the batch was ready"
+        );
+        std::thread::scope(|threads| {
+            let dispatcher = threads.spawn(|| schedule.wait_written(3, || {}));
+            assert!(
+                woken.recv_timeout(WOKEN).is_ok(),
+                "the writer and the dispatcher wait for each other"
+            );
+            schedule.record_written(3, dispatcher.thread());
+            assert!(dispatcher.join().unwrap());
+        });
+        assert_eq!(schedule.awaited.load(std::sync::atomic::Ordering::SeqCst), u64::MAX);
+    });
+}
+
 #[test]
 fn dispatch_waits_until_the_slot_it_reuses_is_written() {
     let window = WINDOW as u64;
@@ -1480,6 +1572,14 @@ fn dispatch_waits_until_the_slot_it_reuses_is_written() {
     assert!(dispatch_after(&mut dispatcher(window - 1, &[]), &prepare, 0, true).0);
     assert!(!dispatch_after(&mut dispatcher(window, &[]), &prepare, 0, true).0);
     assert!(dispatch_after(&mut dispatcher(window, &[]), &prepare, 1, true).0);
+    // If it has to wait, it waits for a batch of slots.
+    let batch = batch_of(&prepare);
+    with_schedule(0, true, |schedule| {
+        let mut dispatcher = dispatcher(window + 2, &[]);
+        rayon::in_place_scope_fifo(|scope| dispatcher.dispatch(schedule, scope, &batch, 0)).unwrap();
+        let awaited = schedule.awaited.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(awaited, 3 + WAKE_BATCH);
+    });
 }
 
 #[test]

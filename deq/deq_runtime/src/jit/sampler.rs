@@ -185,6 +185,9 @@ pub fn sample_jit_file(
 
 /// Gadgets of a shot in flight between dispatch and writing.
 const WINDOW: usize = 1 << 16;
+/// Gadgets that the writer and the dispatcher let accumulate before waking up, because a thread
+/// wake-up costs about as much as sampling a gadget.
+const WAKE_BATCH: u64 = 1024;
 /// Gadgets dispatched between handing the ready ones to the workers, as one task.
 const READY_GROUP: usize = 16;
 /// Serialized instructions handed from the reader to the dispatcher at a time.
@@ -225,12 +228,14 @@ struct Schedule<'a> {
     slots: &'a [Slot],
     /// Gadgets before this position are written.
     written: std::sync::atomic::AtomicU64,
-    /// The `written` position the dispatcher is parked for.
+    /// The `written` position the dispatcher waits for, or `u64::MAX`.
     awaited: std::sync::atomic::AtomicU64,
+    /// The gadget whose completion unparks the writer.
+    needed: std::sync::atomic::AtomicU64,
     failed: std::sync::atomic::AtomicBool,
     error: std::sync::Mutex<Option<JitSampleError>>,
-    /// The thread writing measurements in program order, unparked when the
-    /// gadget it waits for is ready, the shot fails or dispatching finishes.
+    /// The thread writing measurements in program order, unparked when `needed` is ready, the
+    /// dispatcher starts to wait, the shot fails or dispatching finishes.
     writer: std::thread::Thread,
 }
 
@@ -271,10 +276,7 @@ impl Schedule<'_> {
                     state.words.extend_from_slice(&scratch.state[..bits.div_ceil(64)]);
                     state.bits = bits;
                     state.done = true;
-                    state.ready = true;
-                    if self.written.load(std::sync::atomic::Ordering::Acquire) == position {
-                        self.writer.unpark();
-                    }
+                    self.mark_ready(&mut state, position);
                     for &dependent in &state.dependents {
                         self.release(scope, dependent);
                     }
@@ -291,6 +293,40 @@ impl Schedule<'_> {
         }
     }
 
+    /// Let the writer take gadget `position`, whose locked slot is `state`.
+    fn mark_ready(&self, state: &mut SlotState, position: u64) {
+        state.ready = true;
+        if self.needed.load(std::sync::atomic::Ordering::SeqCst) == position {
+            self.writer.unpark();
+        }
+    }
+
+    fn is_ready(&self, position: u64) -> bool {
+        let state = self.slot(position).state.lock().unwrap();
+        state.position == position && state.ready
+    }
+
+    /// Park the writer, whose next gadget is `next`, until a batch of gadgets is worth writing or
+    /// `stop` holds. The next gadget need not be ready on return.
+    ///
+    /// The batch never extends to a gadget whose dispatch waits for this writer. Storing `needed`
+    /// before locking the slot in [`Schedule::is_ready`] ensures that either this thread sees the
+    /// gadget ready or the worker in [`Schedule::mark_ready`] sees that it is needed.
+    fn wait_ready(&self, next: u64, stop: impl Fn() -> bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        while !stop() {
+            let awaited = self.awaited.load(SeqCst);
+            let last = (next + WAKE_BATCH).min(awaited).saturating_sub(1).max(next);
+            // The last gadget may finish before an earlier one.
+            let needed = if self.is_ready(last) { next } else { last };
+            self.needed.store(needed, SeqCst);
+            if self.is_ready(needed) {
+                return;
+            }
+            std::thread::park();
+        }
+    }
+
     /// Block the dispatcher until gadgets before `position` are written, or
     /// the shot fails, calling `before_waiting` whenever they are not written yet.
     ///
@@ -300,7 +336,12 @@ impl Schedule<'_> {
     /// the writer sees the wait and unparks it.
     fn wait_written(&self, position: u64, mut before_waiting: impl FnMut()) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
+        if self.written.load(SeqCst) >= position {
+            return true;
+        }
         self.awaited.store(position, SeqCst);
+        // The writer may be waiting for a gadget that follows `position`.
+        self.writer.unpark();
         while self.written.load(SeqCst) < position {
             before_waiting();
             if self.failed() {
@@ -308,6 +349,7 @@ impl Schedule<'_> {
             }
             std::thread::park();
         }
+        self.awaited.store(u64::MAX, SeqCst);
         true
     }
 
@@ -527,10 +569,13 @@ impl Dispatcher {
         }
         schedule.state.readouts.reserve(self.readouts)?;
         // Assertions read earlier readouts: wait for every earlier gadget.
+        let oldest = (position + 1).saturating_sub(WINDOW as u64);
         let wait_for = if header.asserts {
             position
+        } else if schedule.written.load(std::sync::atomic::Ordering::Acquire) < oldest {
+            oldest + WAKE_BATCH
         } else {
-            (position + 1).saturating_sub(WINDOW as u64)
+            oldest
         };
         if !schedule.wait_written(wait_for, || self.flush(schedule, scope)) {
             return Ok(false);
@@ -646,6 +691,7 @@ fn sample_shot<W: Write + Send>(
         slots,
         written: std::sync::atomic::AtomicU64::new(0),
         awaited: std::sync::atomic::AtomicU64::new(u64::MAX),
+        needed: std::sync::atomic::AtomicU64::new(0),
         failed: std::sync::atomic::AtomicBool::new(false),
         error: std::sync::Mutex::new(None),
         writer: std::thread::current(),
@@ -739,7 +785,7 @@ fn sample_shot<W: Write + Send>(
             if finished() && next == queued.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
-            std::thread::park();
+            schedule.wait_ready(next, || finished() || schedule.failed());
         }
         dispatcher.unpark();
         counts.gadgets = next;
