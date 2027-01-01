@@ -784,19 +784,23 @@ def test_circuit_attachment_isolates_inferred_and_explicit_wires() -> None:
     assert original.circuit.source == ""
 
 
-def test_rebinding_a_layer_copy_leaves_the_original_protocol_valid() -> None:
+def test_layer_replacement_rebinds_gadgets_but_copy_preserves_bindings() -> None:
     original = qodec.Qodec.load(Path(__file__).parents[3] / "examples/repetition3/repetition3.qodec.yaml")
     layer = original.layers[0]
     before = original.dumps()
+    original_code = layer.codes["repetition3"]
     code = Code("other", [], ["X_0"], ["Z_0"])
+
     replacement = layer.__replace__(codes={"repetition3": code})
     shallow = copy(layer)
     shallow.codes["repetition3"] = code
-    for changed in (replacement, shallow):
-        gadget = changed.gadgets["measure_z"]
-        assert gadget.inputs[0] == code
-        assert gadget.implements is layer.gadgets["measure_z"].implements
-        assert gadget.circuit is not layer.gadgets["measure_z"].circuit
+
+    measure = layer.gadgets["measure_z"]
+    for changed, expected in ((replacement, code), (shallow, original_code)):
+        copied = changed.gadgets["measure_z"]
+        assert copied.resolve("in[0]").value(Code) is expected
+        assert copied.implements is measure.implements
+        assert copied.circuit is not measure.circuit
     original.validate()
     assert original.dumps() == before
 

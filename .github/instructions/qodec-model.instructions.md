@@ -127,11 +127,11 @@ in [validation.rs](../../qodec/src/validation.rs).
 ## Validation Boundaries
 
 - Only `Layer.codes` binds block types to codes. Do not infer bindings from
-  gadget operands. In Python, attaching a gadget or editing the layer's codes
-  rebinds inputs and outputs independently. A missing binding leaves the whole
-  affected side unbound; validation and saving reject incomplete bindings.
-  Infer omitted circuit wires once per side when its codes determine the
-  layout. Rebinding or unbinding operand codes does not change existing wires.
+  gadget operands. In Python, bind each gadget once on load or attachment.
+  A missing declaration or binding leaves the whole affected side unbound.
+  Preserve existing gadgets' code references across layer and instruction
+  edits. Validation and saving reject incomplete or inconsistent bindings.
+  Infer omitted circuit wires once per side; never rewrite existing wires.
 - Keep field/reference syntax, code Pauli syntax needed for dimensions, map-name
   uniqueness, resolved artifacts, layer bindings, operand-code alignment,
   circuit wire block-type declarations, and derived readout roles as

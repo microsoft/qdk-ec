@@ -34,12 +34,12 @@ _WireBindings = Mapping[str, str] | Sequence[tuple[str, str] | str | Mapping[str
 
 @final
 class OperandEncoding(_Code):
-    """A code as used at one gadget input or output.
+    """A view of a shared code at one gadget input or output.
 
-    Obtained from :attr:`qodec.Gadget.inputs` or :attr:`qodec.Gadget.outputs`,
-    not constructed directly. Code edits affect all uses of the shared code.
-    Equality, saving, copying, and replacement concern only the code. Copying
-    or replacing an individual encoding returns a standalone :class:`qodec.Code`.
+    Obtain this view from :attr:`qodec.Gadget.inputs` or
+    :attr:`qodec.Gadget.outputs`. Edits affect the shared code, but
+    :attr:`support` belongs to this operand. Equality and saving use only
+    the code. Copying or replacing the view returns a standalone :class:`qodec.Code`.
     """
 
     def __deepcopy__(self, memo: dict[int, Any]) -> _Code:
@@ -48,11 +48,12 @@ class OperandEncoding(_Code):
 
     @property
     def support(self) -> tuple[Wire, ...]:
-        """The current circuit wires carrying this operand, in code-qubit order.
+        """The circuit wires carrying this operand, in code-qubit order.
 
-        Each wire supplies its block's full logical width. Raises ``ValueError``
-        if the code has been unbound or replaced, or the wires on this side
-        cannot be grouped exactly by operand code width.
+        For example, a six-qubit code occupies three wires if each wire
+        carries two qubits. Raises ``ValueError`` if this operand is no
+        longer bound or the wires on this side cannot cover each code
+        exactly without splitting a wire.
         """
         ...
 

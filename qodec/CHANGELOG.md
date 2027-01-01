@@ -22,14 +22,12 @@
   read-only `support`. The views share code edits, not object identity.
   Supply ordinary codes through `Layer.codes` or a standalone gadget's
   `inputs=` and `outputs=`. No additional fields are serialized.
-- Layers no longer infer code bindings from gadgets. Bind every block type
-  used by gadget operands in `Layer.codes`. In Python a missing binding leaves
-  the entire input or output side unbound until the layer supplies it.
-- In Python, a layer copies the gadgets it receives and a gadget copies its
-  circuit. Shallow copies and replacements follow the same ownership rule.
-  Instruction sets, instructions, and codes remain shared.
-- Python infers omitted circuit wires once per side. Changing or removing
-  a layer code binding does not rewrite wires already inferred.
+- Layers no longer infer codes from gadgets. Python binds operands from
+  `Layer.codes` when a gadget is added and infers omitted wires once per
+  side. Replacing a binding does not change existing gadgets.
+- Python layers own their gadgets and gadgets own their circuits. Shallow
+  copies and replacements copy these children but share instruction sets,
+  instructions, and codes.
 - Instructions can set `map` to apply the whole action once per stripe, pairing
   blocks at matching positions in variadic operand groups.
 - Mapped calls produce flags once per stripe. Each gadget describes one action

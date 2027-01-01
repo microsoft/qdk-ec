@@ -53,6 +53,10 @@ pub struct PyInstructionSet {
 }
 
 impl PyInstructionSet {
+    pub(crate) fn declares_block(&self, name: &str) -> bool {
+        self.blocks.iter().any(|block| block.name == name)
+    }
+
     pub fn to_inner(&self, py: Python<'_>) -> qodec::InstructionSet {
         qodec::InstructionSet {
             name: self.name.clone(),

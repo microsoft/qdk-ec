@@ -135,16 +135,13 @@ It copies current values without rereading or linking the original external file
 ``dumps`` also includes all values and fails if a source cannot be inlined.
 Leave the option out to write separate artifact files.
 
-Saving keeps the manifest filename and reuses compatible loaded artifact paths.
-Referenced codes unused by gadgets remain while their layer and block declaration
-remain. Edits use current objects, and YAML formatting may change.
-``layer.codes`` is a mapping of shared code definitions keyed by the layer's
-block type, not the code name. Editing one of these code objects updates every
-gadget in the layer that shares it, and replacing an entry in ``layer.codes``
-updates the operand codes of gadgets in that layer automatically. A slice keeps
-the retained layers' code bindings even when it removes their gadgets.
-A bundle has its own internal manifest filename: this example was
-loaded from ``repetition3.qodec.yaml``, but its manifest is named ``qodec.yaml``.
+Saving uses the current model and reuses compatible artifact paths. It keeps
+codes bound to declared block types even when no gadget uses them. YAML
+formatting may change.
+
+Saving preserves the manifest filename, which can differ from the bundle's
+filename. For example, ``repetition3.qodec.yaml`` contains a manifest
+named ``qodec.yaml``.
 The returned path is ``Path(destination) / repetition3.manifest_filename``.
 Relative destinations remain relative, including any ``..`` components;
 ``save`` does not resolve the path to an absolute location.
@@ -442,21 +439,14 @@ The protocol is ready to inspect or save. As in the loaded example, the
 measurement circuit produces three bits, while the gadget exposes one logical
 result.
 
-For a standalone gadget, supply ``inputs`` and ``outputs`` in instruction
-operand order. Repeat the code for each occurrence of a block type.
-The attached copy gets both sequences from ``layer.codes``.
-If one input binding is missing, ``gadget.inputs`` is ``()`` until all input
-bindings are present. Outputs work independently. You can build the layer
-in stages, but validation and saving require all operand bindings.
+The layer looks up each operand's block type in ``layer.codes``. If any input
+block type is undeclared or has no code, ``gadget.inputs`` is ``()`` rather
+than a partial list. Outputs work independently. Validation and saving
+require a code for every operand.
 
-Wire inference happens once per side. For example, after ``measure`` gets
-three input wires, replacing the layer's code with a one-qubit code changes
-``measure.inputs`` but leaves its three circuit wires intact. Removing the
-binding also leaves the wires intact. Edit ``measure.circuit.inputs`` if
-the new code needs a different layout.
-
-For example, this measurement has one input and no outputs. It reuses
-the readouts directly, without extracting equations or losing names:
+For a standalone gadget, supply codes in operand order, repeating a code
+for each use. This measurement has one input and no outputs. It reuses
+the readouts without extracting equations or losing names:
 
 .. testcode:: build-qodec
 
@@ -621,23 +611,18 @@ Use ``dict(circuit.inputs)`` for a snapshot indexed by label.
    assert dict(measure.circuit.inputs)["aux"] == "qubit"
    measure.circuit.inputs = original_wires
 
-To edit a gadget in a layer, use ``layer.gadgets[mnemonic]``. Inserting a
-gadget copies it and its circuit. Assigning ``gadget.circuit`` also copies
-the supplied circuit. Editing the original does not change the attached copy.
+To edit a gadget in a layer, use ``layer.gadgets[mnemonic]``. The layer
+owns a copy of each gadget and its circuit. Assigning ``gadget.circuit``
+also copies the supplied circuit.
 
-Instruction sets, instructions, and codes remain shared.
-Operand encodings are views: editing a code through one view updates all its
-uses. After replacing the bound code, read the gadget's inputs or outputs
-again to get its new encoding. Copying or replacing an individual encoding
-returns a standalone code, without circuit support.
+Instruction sets, instructions, and codes are shared. For example, editing
+``logical.codes["repetition3"]`` affects every gadget that uses that code.
+Replacing the mapping entry leaves those gadgets bound to the original
+object. The same distinction applies to an instruction and the gadgets
+that implement it. Instruction mnemonics are immutable.
 
-Instructions are mutable except for their mnemonic. A loaded gadget's
-``implements`` is the same instruction object as its layer's declaration.
-Editing that instruction changes both views; replacing a mapping entry changes
-only that entry, not other references to the old object. Keys must match
-instruction and gadget mnemonics. ``Layer.codes`` keys instead name block types.
-
-Removing an entry from a live mapping immediately changes the model:
+The layer looks up codes when you insert a gadget. To use the current
+bindings, replace the gadget or remove it and insert it again:
 
 .. doctest::
 
@@ -646,17 +631,22 @@ Removing an entry from a live mapping immediately changes the model:
    >>> "idle" in logical.gadgets
    False
    >>> gadgets["idle"] = idle
+   >>> gadgets["idle"] is idle
+   False
+
+Changing an instruction's operands does not reorder the codes or wires of
+its gadgets. Validation and saving reject inconsistent code bindings.
+Check the wire order and parity equations when adapting a gadget to a
+different code or operand order.
 
 ``items()`` and ``values()`` return live mapping views. Each iterator reads one
 snapshot of the entries, so traversal projects the mapping once, not once per
 item. A new iteration sees later edits. Nested metadata containers returned
 during iteration remain live.
 
-A change to a shared ``Circuit.instruction_set``, ``Layer.instruction_set``, or ``Code`` is
-visible wherever that object is used.
-
-:meth:`qodec.Qodec.slice` also shares its retained layers, except for the new
-bottom layer, which has no gadgets and shares only its ISA.
+:meth:`qodec.Qodec.slice` shares the retained layers except for the new bottom
+layer. That layer has no gadgets but shares its instruction set and the codes
+bound to its declared block types.
 
 Derived indexes, ``Qodec.codes`` and ``Qodec.instruction_sets``, are read-only
 live mappings. Parsed ``Circuit.calls()`` results are standalone call objects;
@@ -682,7 +672,8 @@ drafts and loaded layout history without parsing source or accessing files.
 They do not copy external files or change save destinations.
 
 Subclasses of ``Code`` inherit copy and replacement methods that return a
-standalone ``Code``, without subclass-specific fields. Deep-copying an operand
+standalone ``Code``, without subclass-specific fields. For an operand
+encoding, this means the copy has no circuit support. Deep-copying an
 encoding and its code together gives two references to the same new code.
 
 .. doctest::
@@ -703,8 +694,9 @@ encoding and its code together gives two references to the same new code.
 
 On Python 3.13+, use ``copy.replace(original, flags=["reject"])``. The
 ``__replace__`` protocol also works directly on older supported Python versions.
-It follows the same ownership rules as construction. For example, replacing
-the codes on a layer rebinds only the new layer's gadgets. It accepts
+It follows the same ownership rules as construction. For example,
+``layer.__replace__(codes=...)`` builds a new layer whose gadgets use the
+supplied codes. The original layer is unchanged. Replacement accepts
 constructor keyword names. Unknown fields raise ``TypeError``;
 explicit ``None`` clears nullable fields. Replacement applies constructor
 guards, not protocol auditing, and does not install the result into any owner.

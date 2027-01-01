@@ -149,21 +149,21 @@ def test_support_tracks_wire_edits_without_preventing_access_to_draft_codes() ->
     assert [w.label for w in gadget.outputs[1].support] == ["3", "4", "5"]
 
 
-def test_rebinding_an_operand_uses_only_its_code_and_not_the_previous_support() -> None:
+def test_reusing_an_operand_shares_its_code_but_not_its_wires() -> None:
     layer = load_c4c6().layers[0]
     gadget = layer.gadgets["controlled_x_all"]
-    original = gadget.outputs[0]
-    layer.codes["c4c6_block"] = original
+    control, target = gadget.outputs
+    layer.codes["c4c6_block"] = control
     assert type(layer.codes["c4c6_block"]) is qodec.Code
-    assert gadget.outputs[1].support != original.support
     other = qodec.Gadget(
         gadget.implements,
         qodec.gadgets.Circuit(gadget.circuit.instruction_set, "", outputs=["a", "b", "c", "d", "e", "f"]),
-        outputs=gadget.outputs,
+        outputs=[control, target],
     )
     layer.codes["c4c6_block"] = qodec.Code("other", [], ["X_0"], ["Z_0"])
-    with pytest.raises(ValueError, match="no longer bound"):
-        _ = original.support
+    control.description = "shared"
+    assert other.outputs[0].description == "shared"
+    assert control.support == tuple(gadget.circuit.outputs[:3])
     assert [w.label for w in other.outputs[0].support] == ["a", "b", "c"]
 
 

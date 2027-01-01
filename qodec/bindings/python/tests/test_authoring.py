@@ -711,54 +711,96 @@ def test_gadget_codes_follow_operand_order_and_bind_each_side_independently() ->
         instructions=[instruction],
     )
     physical = InstructionSet("physical", blocks=[qodec.instructions.Block("qubit", 1)])
-    first = Code("one", [], ["X_0"], ["Z_0"])
-    second = _repetition3_code()
-    standalone = qodec.Gadget(instruction, qodec.gadgets.Circuit(physical, ""), outputs=[second])
-    layer = qodec.Layer(logical, gadgets=[standalone], codes={"left": first})
+    left_code = Code("one", [], ["X_0"], ["Z_0"])
+    right_code = _repetition3_code()
+    standalone = qodec.Gadget(instruction, qodec.gadgets.Circuit(physical, ""), outputs=[right_code])
+    layer = qodec.Layer(logical, gadgets=[standalone], codes={"left": left_code})
     protocol = qodec.Qodec([layer, qodec.Layer(physical)])
-    assert standalone.outputs == (second,)
+    unbound = layer.gadgets["convert"]
+    assert standalone.outputs == (right_code,)
     assert len(standalone.circuit.outputs) == 3
-    assert layer.gadgets["convert"].inputs == layer.gadgets["convert"].outputs == ()
-    assert not layer.gadgets["convert"].circuit.inputs
-    assert layer.gadgets["convert"].circuit.outputs == standalone.circuit.outputs
-    assert second.name not in protocol.codes
+    assert unbound.inputs == unbound.outputs == ()
+    assert unbound.circuit.outputs == standalone.circuit.outputs
+    assert right_code.name not in protocol.codes
     with pytest.raises(ValueError, match="0 input codes for 3 operands"):
         protocol.validate()
     with pytest.raises(qodec.QodecSaveError, match="0 input codes for 3 operands"):
         protocol.dumps()
 
-    gadget = layer.gadgets["convert"]
-    layer.codes["right"] = second
-    assert gadget.inputs == (first, second, first)
-    assert gadget.inputs[1].support == tuple(gadget.circuit.inputs[1:4])
-    assert gadget.outputs[0].support == tuple(gadget.circuit.outputs)
-    assert len(gadget.circuit.inputs) == 5
-    assert len(gadget.circuit.outputs) == 3
+    layer.codes["right"] = right_code
+    assert unbound.inputs == unbound.outputs == ()
+    assert not unbound.circuit.inputs
+
+    layer.gadgets["convert"] = standalone
+    bound = layer.gadgets["convert"]
+    assert bound.inputs == (left_code, right_code, left_code)
+    assert len(bound.circuit.inputs) == 5
+    assert bound.inputs[1].support == tuple(bound.circuit.inputs[1:4])
+    assert bound.outputs[0].support == tuple(standalone.circuit.outputs)
     protocol.validate()
 
     del layer.codes["left"]
-    assert gadget.inputs == ()
-    assert len(gadget.circuit.inputs) == 5
-    assert gadget.outputs == (second,)
-    assert len(gadget.circuit.outputs) == 3
+    assert bound.inputs == (left_code, right_code, left_code)
+    with pytest.raises(ValueError, match="does not bind block 'left'"):
+        protocol.validate()
+    layer.gadgets["convert"] = standalone
+    assert layer.gadgets["convert"].inputs == ()
+    assert layer.gadgets["convert"].outputs == (right_code,)
+
+
+def test_layer_edits_do_not_rebind_retained_gadgets() -> None:
+    protocol = _build_repetition3()
+    layer = protocol.layers[0]
+    layer.instruction_set.blocks.append(qodec.instructions.Block("q", 1))
+    layer.codes["q"] = Code("one", [], ["X_0"], ["Z_0"])
+    gadget = layer.gadgets["measure_z"]
+    node = protocol.resolve('layers[0].gadgets["measure_z"].in[0]')
+
+    gadget.implements.inputs[0] = BlockOperand("q")
+    with pytest.raises(ValueError, match="bound to different codes"):
+        protocol.validate()
+
+    layer.codes = layer.codes
+    layer.gadgets = layer.gadgets
+    layer.gadgets["prepare_z"] = layer.gadgets["prepare_z"].__replace__()
+    assert layer.gadgets["measure_z"] is gadget
+    assert node.value(Code) is layer.codes["repetition3"]
+    with pytest.raises(qodec.QodecSaveError, match="bound to different codes"):
+        protocol.dumps()
+
+    layer.gadgets["measure_z"] = gadget.__replace__()
+    assert node.value(Code) is layer.codes["q"]
+    protocol.validate()
 
 
 @pytest.mark.parametrize("reload", [False, True], ids=["authored", "loaded"])
-def test_rebinding_operand_codes_preserves_inferred_wires(reload: bool) -> None:
+def test_reattachment_uses_current_codes_and_preserves_wires(reload: bool) -> None:
     protocol = _build_repetition3()
     if reload:
         protocol = qodec.Qodec.loads(protocol.dumps())
     layer = protocol.layers[0]
+    original = layer.codes["repetition3"]
     one = Code("one", [], ["X_0"], ["Z_0"])
+
     layer.codes["repetition3"] = one
-    assert layer.gadgets["measure_z"].inputs[0] == one
-    assert layer.gadgets["prepare_z"].outputs[0] == one
+    assert layer.gadgets["measure_z"].inputs == (original,)
+    assert layer.gadgets["prepare_z"].outputs == (original,)
+    with pytest.raises(ValueError, match="bound to different codes"):
+        protocol.validate()
+
+    for name in ("measure_z", "prepare_z"):
+        gadget = layer.gadgets.pop(name)
+        layer.gadgets[name] = gadget
+    protocol.validate()
+
     expected = [("0", "qubit"), ("1", "qubit"), ("2", "qubit")]
     for current in (layer, qodec.Qodec.loads(protocol.dumps()).layers[0]):
-        assert current.gadgets["measure_z"].circuit.inputs == expected
-        assert current.gadgets["prepare_z"].circuit.outputs == expected
+        measure = current.gadgets["measure_z"]
+        prepare = current.gadgets["prepare_z"]
+        assert measure.inputs == prepare.outputs == (one,)
+        assert measure.circuit.inputs == prepare.circuit.outputs == expected
         with pytest.raises(ValueError, match="unused circuit input wire"):
-            _ = current.gadgets["measure_z"].inputs[0].support
+            _ = measure.inputs[0].support
 
 
 def test_standalone_gadget_requires_one_code_per_supplied_operand() -> None:
@@ -823,10 +865,11 @@ def test_code_save_load_roundtrip(tmp_path: Path) -> None:
 def _replace_protocol_components(protocol: qodec.Qodec) -> None:
     protocol.description = "Edited protocol"
     protocol.manifest_filename = "nested/protocol.yaml"
-    protocol.layers[0].instruction_set.description = "Edited logical instructions"
+    layer = protocol.layers[0]
+    layer.instruction_set.description = "Edited logical instructions"
     code = _repetition3_code()
     code.description = "Replacement code"
-    protocol.layers[0].codes = {block: code for block in protocol.layers[0].codes}
+    protocol.layers[0] = layer.__replace__(codes={"repetition3": code})
     measure = protocol.layers[0].gadgets["measure_z"]
     measure.circuit = qodec.gadgets.Circuit(
         protocol.layers[1].instruction_set, "# replacement circuit\nM 0 1 2\n", format="stim"
