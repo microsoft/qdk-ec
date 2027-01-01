@@ -100,22 +100,20 @@ impl RayonExecutor {
         job: SolveJob,
         operation: impl FnOnce(&mut dyn Solver, &mut WorkerTrace) -> Result<R, DecodeError> + Send + 'static,
     ) -> Result<R, Status> {
+        let key = job.key();
         let SolveJob {
-            decoder,
             graph,
             backend,
             name,
             reset,
             in_flight,
+            built,
+            ..
         } = job;
         let slot = Arc::clone(&self.work_slots)
             .acquire_owned()
             .await
             .map_err(|_| Status::unavailable("decoder execution closed"))?;
-        let key = CacheKey {
-            decoder,
-            graph: graph.source.identity(),
-        };
         let pooled = graph.loaded;
         let cached = if pooled {
             self.solvers.lock().unwrap().get_mut(&key).and_then(Vec::pop)
@@ -133,7 +131,11 @@ impl RayonExecutor {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut solver = match cached {
                     Some(solver) => solver,
-                    None => source.prepared(backend.as_ref())?.instantiate(),
+                    None => {
+                        let solver = source.prepared(backend.as_ref())?.instantiate();
+                        built.fetch_add(1, Ordering::Relaxed);
+                        solver
+                    }
                 };
                 trace.event("initialized");
                 let result = operation(solver.as_mut(), &mut trace)?;

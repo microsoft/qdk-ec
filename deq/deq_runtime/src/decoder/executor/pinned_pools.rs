@@ -35,6 +35,11 @@ pub struct DecoderPoolConfig {
     /// once). Polling avoids OS wakeup and CPU idle-state exit latency.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub idle_spin_us: u64,
+    /// Whether every worker builds its solver for a graph when the graph is
+    /// loaded, instead of all but one when a request first needs them. Loading
+    /// takes longer; no later request waits for construction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prebuild: bool,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref, reason = "serde skip predicates take references")]
@@ -82,6 +87,7 @@ struct Domain {
     initializing: AtomicUsize,
     max_initializations: usize,
     idle_spin: std::time::Duration,
+    prebuild: bool,
     prepared: Mutex<HashMap<CacheKey, Weak<dyn PreparedSolver>>>,
 }
 
@@ -213,6 +219,7 @@ impl PinnedPools {
                 initializing: AtomicUsize::new(0),
                 max_initializations: configuration.max_initializations,
                 idle_spin: std::time::Duration::from_micros(configuration.idle_spin_us),
+                prebuild: configuration.prebuild,
                 prepared: Mutex::new(HashMap::new()),
             });
             for (index, cpu) in cpus.into_iter().enumerate() {
@@ -273,6 +280,56 @@ impl PinnedPools {
         }
     }
 
+    /// An idle worker of the pool that has no solver for the key, or `None` once all have one or are building it.
+    async fn reserve_cold(&self, domain: &Domain, key: CacheKey) -> Option<WorkerLease> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let mut is_missing = false;
+            for &index in &domain.workers {
+                let worker = &self.workers[index];
+                let mut control = worker.control.lock().unwrap();
+                if control.active == Some(key) || worker.state.cached.read().unwrap().contains(&key) {
+                    continue;
+                }
+                is_missing = true;
+                if let Some(lease) = Self::lease(worker, &mut control, key, true) {
+                    return Some(lease);
+                }
+            }
+            if !is_missing {
+                return None;
+            }
+            notified.await;
+        }
+    }
+
+    /// Take a worker if it is idle and, for a new solver, if its pool may initialize another one. Workers become busy or idle
+    /// only while their control is locked.
+    fn lease(worker: &Arc<Worker>, control: &mut WorkerControl, key: CacheKey, initializing: bool) -> Option<WorkerLease> {
+        let domain = &worker.state.domain;
+        if worker.state.busy.load(Ordering::Acquire) {
+            return None;
+        }
+        if initializing {
+            domain
+                .initializing
+                .try_update(Ordering::Acquire, Ordering::Relaxed, |count| {
+                    (count < domain.max_initializations).then_some(count + 1)
+                })
+                .ok()?;
+        }
+        worker.state.busy.store(true, Ordering::Release);
+        domain.busy.fetch_add(1, Ordering::Relaxed);
+        control.active = Some(key);
+        Some(WorkerLease {
+            worker: Arc::clone(worker),
+            key,
+            initializing,
+        })
+    }
+
     fn try_reserve(&self, key: CacheKey) -> Option<WorkerLease> {
         let mut domains: Vec<_> = self.domains.iter().collect();
         domains.sort_by_key(|domain| {
@@ -286,41 +343,12 @@ impl PinnedPools {
                         continue;
                     }
                     let mut control = worker.control.lock().unwrap();
-                    if worker.state.busy.load(Ordering::Acquire)
-                        || worker.state.cached.read().unwrap().contains(&key) != cached
-                    {
+                    if worker.state.cached.read().unwrap().contains(&key) != cached {
                         continue;
                     }
-                    let initializing = !cached;
-                    if initializing
-                        && domain
-                            .initializing
-                            .try_update(Ordering::Acquire, Ordering::Relaxed, |count| {
-                                (count < domain.max_initializations).then_some(count + 1)
-                            })
-                            .is_err()
-                    {
-                        continue;
+                    if let Some(lease) = Self::lease(worker, &mut control, key, !cached) {
+                        return Some(lease);
                     }
-                    if worker
-                        .state
-                        .busy
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
-                        .is_err()
-                    {
-                        if initializing {
-                            domain.initializing.fetch_sub(1, Ordering::Release);
-                            self.notify.notify_waiters();
-                        }
-                        continue;
-                    }
-                    domain.busy.fetch_add(1, Ordering::Relaxed);
-                    control.active = Some(key);
-                    return Some(WorkerLease {
-                        worker: Arc::clone(worker),
-                        key,
-                        initializing,
-                    });
                 }
             }
         }
@@ -369,6 +397,30 @@ impl PinnedPools {
         Ok(())
     }
 
+    /// Build a solver for the job's graph on every worker of the pools with
+    /// `prebuild` that has none. Like a request, it takes one idle worker at a
+    /// time for each of the pool's `max_initializations`, so that other requests
+    /// are served meanwhile, also those for this graph.
+    pub(super) async fn prebuild(&self, job: impl Fn() -> SolveJob) -> Result<(), Status> {
+        let job = &job;
+        let builders = self.domains.iter().filter(|domain| domain.prebuild).flat_map(|domain| {
+            (0..domain.max_initializations).map(move |_| async move {
+                loop {
+                    let job = job();
+                    if job.graph.retired.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let Some(lease) = self.reserve_cold(domain, job.key()).await else {
+                        return Ok(());
+                    };
+                    let trace = WorkerTrace::new(job.name);
+                    Self::run_on(lease, job, trace, (), |_, _| Ok(())).await?;
+                }
+            })
+        });
+        futures_util::future::try_join_all(builders).await.map(|_| ())
+    }
+
     /// Run `operation` on a worker's solver for the job's graph, building and
     /// caching one there if the worker has none. A solver stays cached while
     /// its graph is registered or otherwise shared and its last request succeeded.
@@ -377,25 +429,33 @@ impl PinnedPools {
         job: SolveJob,
         operation: impl FnOnce(&mut dyn Solver, &mut WorkerTrace) -> Result<R, DecodeError> + Send + 'static,
     ) -> Result<R, Status> {
-        let SolveJob {
-            decoder,
-            graph,
-            backend,
-            name,
-            reset,
-            in_flight,
-        } = job;
-        let mut trace = WorkerTrace::new(name);
+        let mut trace = WorkerTrace::new(job.name);
         let permit = Arc::clone(&self.admission)
             .acquire_owned()
             .await
             .map_err(|_| Status::unavailable("decoder executor closed"))?;
         trace.event("admitted");
-        let key = CacheKey {
-            decoder,
-            graph: graph.source.identity(),
-        };
-        let lease = self.reserve(key).await;
+        let lease = self.reserve(job.key()).await;
+        Self::run_on(lease, job, trace, permit, operation).await
+    }
+
+    /// Run a job on a reserved worker, which is free again before the answer. `held` is dropped then, too.
+    async fn run_on<R: Send + 'static>(
+        lease: WorkerLease,
+        job: SolveJob,
+        mut trace: WorkerTrace,
+        held: impl Send + 'static,
+        operation: impl FnOnce(&mut dyn Solver, &mut WorkerTrace) -> Result<R, DecodeError> + Send + 'static,
+    ) -> Result<R, Status> {
+        let key = job.key();
+        let SolveJob {
+            graph,
+            backend,
+            reset,
+            in_flight,
+            built,
+            ..
+        } = job;
         let (pool, worker, cpu) = lease.identity();
         trace.property("pool", || pool.to_string());
         trace.property("worker", || worker.to_string());
@@ -420,6 +480,7 @@ impl PinnedPools {
                     trace.event("graph_prepared");
                     trace.resources("graph_prepared");
                     let solver = prepared.instantiate();
+                    built.fetch_add(1, Ordering::Relaxed);
                     trace.resources("construction_end");
                     Box::new(CachedSolver {
                         solver,
@@ -463,7 +524,7 @@ impl PinnedPools {
             // Free the worker before answering, so that the caller's next
             // request finds it idle with its solver cached.
             drop(lease);
-            drop(permit);
+            drop(held);
             drop(in_flight);
             let _ = response.send(result);
         })?;
