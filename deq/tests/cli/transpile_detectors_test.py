@@ -277,3 +277,38 @@ def test_assert_eq_exports_one_parity_observable(tmp_path: Path):
     model = circuit.detector_error_model()
     assert model.num_observables == 3
     assert "error(0.125) L0" in str(model)
+
+
+def test_transpile_detectors_preserves_full_rate_precision(tmp_path: Path):
+    stim = pytest.importorskip("stim")
+    rate = 0.012897034314130335
+    source = tmp_path / "precision.deq"
+    source.write_text(f"""
+        CODE C [[1,1]] {{ LOGICAL X0 Z0 }}
+        GADGET Prep {{
+            R 0
+            Y_ERROR({rate!r}) 0
+            OUTPUT C 0
+        }}
+        GADGET Measure {{
+            INPUT C 0
+            M 0
+            READOUT M0
+        }}
+        PROGRAM P {{
+            Prep 0
+            Measure 0
+            ASSERT_EQ rec[-1] 0
+        }}
+    """, encoding="utf8")
+
+    text = _transpile_detectors_stim_text(source, "P")
+    assert f"Y_ERROR({rate!r}) 0" in text
+
+    circuit = stim.Circuit(text)
+    dem_errors = [
+        err.args_copy()[0]
+        for err in circuit.detector_error_model()
+        if err.type == "error"
+    ]
+    assert dem_errors == pytest.approx([rate], rel=0.0, abs=1e-15)

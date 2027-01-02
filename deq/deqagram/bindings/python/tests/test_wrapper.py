@@ -286,6 +286,33 @@ def test_radian_suffix_requires_rotation(instruction: str) -> None:
         deqagram.parse(f"GADGET G {{ {instruction} }}")
 
 
+def test_instruction_formats_full_float_precision() -> None:
+    rate = 0.012897034314130335
+    instruction = deqagram.Instruction(
+        name="Y_ERROR",
+        arguments=[rate],
+        targets=[deqagram.QubitTarget(0)],
+    )
+    rendered = str(instruction)
+    assert rendered == "Y_ERROR(0.012897034314130335) 0"
+    reparsed = deqagram.parse(f"GADGET G {{ {rendered} }}").definitions[0].body[0]
+    assert reparsed.arguments == [rate]
+
+    clean_decimal = deqagram.Instruction(
+        name="X_ERROR",
+        arguments=[0.3],
+        targets=[deqagram.QubitTarget(0)],
+    )
+    assert str(clean_decimal) == "X_ERROR(0.3) 0"
+
+    integer_rate = deqagram.Instruction(
+        name="X_ERROR",
+        arguments=[1.0],
+        targets=[deqagram.QubitTarget(0)],
+    )
+    assert str(integer_rate) == "X_ERROR(1) 0"
+
+
 def test_all_exports_every_public_class() -> None:
     from deqagram import _nodes
 
