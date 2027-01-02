@@ -16,7 +16,10 @@ use crate::Code;
 use crate::GadgetSpec;
 use crate::InstructionSet;
 use crate::Sourced;
-use crate::resolved::{self, Encoding, Layer};
+use crate::Wire;
+use crate::WireSpec;
+use crate::resolved::{self, Layer};
+use crate::wires::{self, WidthError};
 use crate::{LayerSpec, Manifest};
 use crate::{ParityEquation, ReadoutsList};
 
@@ -162,28 +165,54 @@ fn build_one_gadget(
             instruction_set: edge.source.name.clone(),
         })?;
 
-    let (circuit, inputs, outputs) = resolve_realization_for_gadget(
-        gadget,
-        &instruction,
-        edge.layer_codes,
-        edge.target,
-        artifacts.codes_by_path,
+    let circuit = &gadget.circuit;
+    let source = circuit
+        .source
+        .resolve(gadget_path, artifacts.source_files, "circuit source")?;
+    let boundary = |side| CodeBindings {
+        side,
         gadget_path,
-        artifacts.source_files,
-    )
-    .map_err(invalid)?;
-    let readouts = resolve_gadget_readouts(gadget_path, gadget, artifacts.readout_lists).map_err(invalid)?;
+        layer_codes: edge.layer_codes,
+        codes: artifacts.codes_by_path,
+        target_instruction_set: edge.target,
+    };
+    let (inputs, input_wires) = boundary("in")
+        .resolve(&instruction.inputs, gadget.inputs.as_deref(), circuit.inputs.as_deref())
+        .map_err(invalid)?;
+    let (outputs, output_wires) = boundary("out")
+        .resolve(
+            &instruction.outputs,
+            gadget.outputs.as_deref(),
+            circuit.outputs.as_deref(),
+        )
+        .map_err(invalid)?;
+    let readouts = gadget
+        .readouts
+        .resolve(gadget_path, artifacts.readout_lists, "readouts")?;
     let readouts = crate::Readout::resolve_list(readouts, instruction.observe_count());
-    let checks = resolve_gadget_checks(gadget_path, gadget, artifacts.check_lists)
-        .map_err(invalid)?
-        .to_vec();
+    let checks = gadget.checks.resolve(gadget_path, artifacts.check_lists, "checks")?;
     Ok(resolved::Gadget {
         implements: instruction,
-        circuit,
+        circuit: resolved::Circuit {
+            instruction_set: Arc::clone(edge.target),
+            source: source.clone(),
+            format: circuit
+                .format
+                .as_deref()
+                .or_else(|| {
+                    circuit
+                        .source
+                        .path()
+                        .and_then(super::parsers::ParserRegistry::format_for_path)
+                })
+                .map(str::to_owned),
+            inputs: input_wires,
+            outputs: output_wires,
+        },
         inputs,
         outputs,
         parameter_bindings: gadget.parameter_bindings.clone(),
-        checks,
+        checks: checks.clone(),
         readouts,
         frames: gadget.frames.clone(),
         metadata: gadget.metadata.clone(),
@@ -238,123 +267,80 @@ impl LoweringEdge<'_> {
     }
 }
 
-fn resolve_gadget_readouts<'a>(
-    gadget_path: &Path,
-    gadget: &'a GadgetSpec,
-    readout_lists: &'a BTreeMap<PathBuf, ReadoutsList>,
-) -> Result<&'a ReadoutsList, String> {
-    match &gadget.readouts {
-        Sourced::Inline(list) => Ok(list),
-        Sourced::File { path } => {
-            let resolved = resolve_relative(gadget_path, path);
-            readout_lists
-                .get(&resolved)
-                .ok_or_else(|| format!("readouts reference {} not found", resolved.display()))
+impl<T> Sourced<T> {
+    fn resolve<'a>(&'a self, owner: &Path, files: &'a BTreeMap<PathBuf, T>, kind: &str) -> Result<&'a T, LoadError> {
+        match self {
+            Self::Inline(value) => Ok(value),
+            Self::File { path } => {
+                let resolved = resolve_relative(owner, path);
+                files.get(&resolved).ok_or_else(|| LoadError::InvalidGadget {
+                    gadget: owner.to_path_buf(),
+                    error: format!("{kind} reference {} not found", resolved.display()),
+                })
+            }
         }
     }
 }
 
-/// Resolve a gadget's realization (its resolved [`resolved::Circuit`] plus
-/// the boundary `inputs`/`outputs` encodings) into the fields
-/// `(circuit, inputs, outputs)`.
-///
-/// The resolved circuit carries the loaded source text. The code each encoding
-/// entry uses is bound on the gadget's
-/// source layer (`layer_codes`), keyed by the block type the gadget's
-/// `implements` instruction declares at that position; the path is then
-/// looked up in `codes` (keyed by qodec-root-relative path).
-type ResolvedRealizationFields = (resolved::Circuit, Vec<Encoding>, Vec<Encoding>);
-
-fn resolve_realization_for_gadget(
-    gadget: &GadgetSpec,
-    instruction: &crate::Instruction,
-    layer_codes: &BTreeMap<String, String>,
-    target_instruction_set: &Arc<InstructionSet>,
-    codes: &BTreeMap<PathBuf, Arc<Code>>,
-    gadget_path: &Path,
-    source_files: &BTreeMap<PathBuf, String>,
-) -> Result<ResolvedRealizationFields, String> {
-    let source = match &gadget.circuit.source {
-        Sourced::Inline(text) => text.clone(),
-        Sourced::File { path } => {
-            let resolved_path = resolve_relative(gadget_path, path);
-            source_files
-                .get(&resolved_path)
-                .cloned()
-                .ok_or_else(|| format!("circuit source {} was not loaded", resolved_path.display()))?
-        }
-    };
-
-    let bindings = CodeBindings {
-        side: "in",
-        layer_codes,
-        codes,
-        target_instruction_set,
-    };
-    let inputs = bindings.encodings(&gadget.inputs, &instruction.inputs, &gadget.circuit.inputs)?;
-    let outputs = CodeBindings {
-        side: "out",
-        ..bindings
-    }
-    .encodings(&gadget.outputs, &instruction.outputs, &gadget.circuit.outputs)?;
-
-    let resolved_circuit = resolved::Circuit {
-        instruction_set: Arc::clone(target_instruction_set),
-        source,
-        format: gadget.circuit.format.clone().or_else(|| {
-            gadget
-                .circuit
-                .source
-                .path()
-                .and_then(super::parsers::ParserRegistry::format_for_path)
-                .map(str::to_owned)
-        }),
-    };
-    Ok((resolved_circuit, inputs, outputs))
-}
-
-/// One side of one gadget boundary, with everything needed to bind its codes.
-#[derive(Clone, Copy)]
+/// One side of one gadget boundary, with everything needed to bind its codes and wires.
 struct CodeBindings<'a> {
     side: &'a str,
+    gadget_path: &'a Path,
     layer_codes: &'a BTreeMap<String, String>,
     codes: &'a BTreeMap<PathBuf, Arc<Code>>,
     target_instruction_set: &'a InstructionSet,
 }
 
 impl CodeBindings<'_> {
-    /// Resolve one boundary's encodings, filling in the canonical support when
-    /// the gadget declared none.
-    fn encodings(
+    fn resolve(
         &self,
-        entries: &[crate::EncodingSpec],
         operands: &[crate::BlockOperand],
-        circuit_side: &BTreeMap<String, String>,
-    ) -> Result<Vec<Encoding>, String> {
-        let plan = if entries.is_empty() && !operands.is_empty() {
-            self.default_support(operands)?
-        } else {
-            entries
-                .iter()
-                .enumerate()
-                .map(|(index, entry)| self.declared_support(index, entry, operands))
-                .collect::<Result<_, _>>()?
-        };
-        plan.into_iter()
+        declared: Option<&[String]>,
+        wires: Option<&[WireSpec]>,
+    ) -> Result<(Vec<Arc<Code>>, Vec<Wire>), String> {
+        if let Some(paths) = declared
+            && paths.len() != operands.len()
+        {
+            return Err(format!(
+                "gadget `{}` declares {} code paths for {} operands",
+                self.side,
+                paths.len(),
+                operands.len()
+            ));
+        }
+        let codes = operands
+            .iter()
             .enumerate()
-            .map(|(index, support)| support.with_block_types(index, circuit_side, self.target_instruction_set))
-            .collect()
+            .map(|(entry, operand)| {
+                self.operand_code(entry, &operand.block, declared.map(|paths| paths[entry].as_str()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let wires = match wires {
+            Some(entries) => self.declared_wires(entries)?,
+            None => self.default_wires(&codes)?,
+        };
+        Ok((codes, wires))
     }
 
-    fn resolve(&self, entry: usize, block_type: &str) -> Result<Arc<Code>, String> {
+    fn operand_code(&self, entry: usize, block_type: &str, declared: Option<&str>) -> Result<Arc<Code>, String> {
         let side = self.side;
         let code_path = self.layer_codes.get(block_type).ok_or_else(|| {
             format!(
-                "`{side}` encoding entry {entry} encodes block type '{block_type}', which the layer \
+                "`{side}` operand {entry} uses block type '{block_type}', which the layer \
                  does not bind to a code; add it to the layer's `codes` map"
             )
         })?;
         let code_key = PathBuf::from(normalize_relative(code_path));
+        if let Some(path) = declared {
+            let resolved = resolve_relative(self.gadget_path, path);
+            if resolved != code_key {
+                return Err(format!(
+                    "gadget `{side}[{entry}]` references '{path}' (resolving to {}), but the layer binds block '{block_type}' to '{}'",
+                    resolved.display(),
+                    code_key.display()
+                ));
+            }
+        }
         let code = self.codes.get(&code_key).ok_or_else(|| {
             format!(
                 "code '{code_path}' (for block type '{block_type}') not found (tried key '{}')",
@@ -364,101 +350,65 @@ impl CodeBindings<'_> {
         Ok(Arc::clone(code))
     }
 
-    fn default_support(&self, operands: &[crate::BlockOperand]) -> Result<Vec<EncodingSupport>, String> {
-        let mut plan = Vec::with_capacity(operands.len());
-        let mut next_qubit = 0usize;
-        for (entry, operand) in operands.iter().enumerate() {
-            let code = self.resolve(entry, &operand.block)?;
-            let width = code.physical_qubit_count();
-            let end = next_qubit.checked_add(width).ok_or_else(|| {
-                format!(
-                    "`{}` encoding entry {entry}: default support index range overflows",
-                    self.side
-                )
-            })?;
-            let mut support = Vec::new();
-            support.try_reserve_exact(width).map_err(|error| {
-                format!(
-                    "`{}` encoding entry {entry}: cannot allocate default support for {width} qubits: {error}",
-                    self.side
-                )
-            })?;
-            support.extend((next_qubit..end).map(|qubit| qubit.to_string()));
-            next_qubit = end;
-            plan.push(EncodingSupport { code, support });
-        }
-        Ok(plan)
-    }
-
-    fn declared_support(
-        &self,
-        entry: usize,
-        spec: &crate::EncodingSpec,
-        operands: &[crate::BlockOperand],
-    ) -> Result<EncodingSupport, String> {
+    fn declared_wires(&self, entries: &[WireSpec]) -> Result<Vec<Wire>, String> {
         let side = self.side;
-        let operand = operands.get(entry).ok_or_else(|| format!(
-            "`{side}` encoding entry {entry} has no positionally-aligned instruction operand to supply its block type"
-        ))?;
-        if !operand.block.is_empty() && spec.block_type != operand.block {
-            return Err(format!(
-                "`{side}` encoding entry {entry} is keyed by block type '{}', but the instruction \
-                 declares block type '{}' at this position; the entry key must name the operand's block type",
-                spec.block_type, operand.block
-            ));
-        }
-        Ok(EncodingSupport {
-            code: self.resolve(entry, &operand.block)?,
-            support: spec.support.iter().map(|block| block.0.clone()).collect(),
-        })
-    }
-}
-
-struct EncodingSupport {
-    code: Arc<Code>,
-    support: Vec<String>,
-}
-
-impl EncodingSupport {
-    fn with_block_types(
-        self,
-        entry: usize,
-        circuit_side: &BTreeMap<String, String>,
-        target: &InstructionSet,
-    ) -> Result<Encoding, String> {
-        let sole_block_type = match target.blocks.as_slice() {
+        let sole_block_type = match self.target_instruction_set.blocks.as_slice() {
             [only] => Some(only.name.as_str()),
             _ => None,
         };
-        let block_types = self.support.iter().map(|label| {
-            circuit_side.get(label).cloned().or_else(|| sole_block_type.map(str::to_owned)).ok_or_else(|| format!(
-                "encoding entry {entry} references circuit operand '{label}', but the circuit's \
-                 `in`/`out` typing is elided and target instruction set '{}' declares {} block types (elision requires exactly one)",
-                target.name, target.blocks.len()
-            ))
-        }).collect::<Result<_, _>>()?;
-        Ok(Encoding {
-            code: self.code,
-            support: self.support,
-            block_types,
-        })
-    }
-}
-
-fn resolve_gadget_checks<'a>(
-    gadget_path: &Path,
-    gadget: &'a GadgetSpec,
-    check_lists: &'a BTreeMap<PathBuf, Vec<ParityEquation>>,
-) -> Result<&'a [ParityEquation], String> {
-    match &gadget.checks {
-        Sourced::Inline(list) => Ok(list.as_slice()),
-        Sourced::File { path } => {
-            let resolved = resolve_relative(gadget_path, path);
-            check_lists
-                .get(&resolved)
-                .map(Vec::as_slice)
-                .ok_or_else(|| format!("checks reference {} not found", resolved.display()))
+        let mut wires = Vec::with_capacity(entries.len());
+        for wire in entries {
+            let block_type = wire.block.as_deref().or(sole_block_type).ok_or_else(|| {
+                format!(
+                    "circuit `{side}` wire '{}' omits its block type, and target instruction set '{}' \
+                     declares {} block types (elision requires exactly one)",
+                    wire.label,
+                    self.target_instruction_set.name,
+                    self.target_instruction_set.blocks.len()
+                )
+            })?;
+            if !self.target_instruction_set.declares_block(block_type) {
+                return Err(format!(
+                    "circuit `{side}` wire '{}' uses undeclared circuit block type '{block_type}'",
+                    wire.label
+                ));
+            }
+            wires.push(Wire {
+                label: wire.label.0.clone(),
+                block: block_type.to_owned(),
+            });
         }
+        Ok(wires)
+    }
+
+    fn default_wires(&self, operand_codes: &[Arc<Code>]) -> Result<Vec<Wire>, String> {
+        let side = self.side;
+        if operand_codes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let [sole] = self.target_instruction_set.blocks.as_slice() else {
+            return Err(format!(
+                "circuit `{side}` wires are elided, and target instruction set '{}' declares {} block types \
+                 (elision requires exactly one)",
+                self.target_instruction_set.name,
+                self.target_instruction_set.blocks.len()
+            ));
+        };
+        let widths = operand_codes.iter().map(|code| code.physical_qubit_count());
+        let count = wires::count(sole, widths).map_err(|error| match error {
+            WidthError::ZeroBlockWidth => format!(
+                "circuit `{side}` wires are elided, and block type '{}' encodes 0 qubits",
+                sole.name
+            ),
+            WidthError::PartialBlock { operand, width } => format!(
+                "circuit `{side}` wires are elided, and `{side}` operand {operand} code '{}' uses {width} qubits, \
+                 which is not a multiple of block '{}' width ({})",
+                operand_codes[operand].name, sole.name, sole.encodes
+            ),
+            WidthError::Overflow => format!("circuit `{side}` wires: default wire index range overflows"),
+        })?;
+        wires::sequential(sole, count)
+            .map_err(|error| format!("circuit `{side}` wires: cannot allocate {count} default wires: {error}"))
     }
 }
 

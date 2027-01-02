@@ -33,7 +33,7 @@
 //!
 //! Public types are available at the crate root. [`Qodec`] contains [`Layer`]
 //! values; each layer pairs an [`InstructionSet`] with its [`Gadget`]s. A gadget
-//! holds a [`Circuit`], input and output [`Encoding`]s, and its checks and readouts.
+//! holds a [`Circuit`], input and output [`Code`]s, and its checks and readouts.
 //! Each parity equation stores parsed [`Reference`] values, one per authored
 //! expression. Loading retains both the original path and its parsed
 //! [`ReferenceSegment`] values. Use [`Reference::segments`] to inspect structure
@@ -93,12 +93,13 @@ pub(crate) mod qodec;
 pub(crate) mod resolved;
 pub(crate) mod sourced;
 pub(crate) mod validation;
+mod wires;
 mod yaml_output;
 
 pub(crate) use block::BlockName;
 pub use code::Code;
 pub use error::{ResolveError, SliceError};
-pub(crate) use gadget::{CircuitSpec, EncodingSpec, GadgetSpec, Implements};
+pub(crate) use gadget::{CircuitSpec, GadgetSpec, Implements, WireSpec};
 pub use instruction::{
     Action, ActionStep, BlockOperand, Condition, Instruction, Observable, Parameter, ParameterKind, Scalar,
 };
@@ -116,5 +117,5 @@ pub use parity::{
 pub use pauli::PauliString;
 pub(crate) use qodec::ParserRegistry;
 pub use qodec::{LoadError, ParseError, Qodec, register};
-pub use resolved::{Circuit, Encoding, Gadget, Layer};
+pub use resolved::{Circuit, Gadget, Layer, Wire};
 pub(crate) use sourced::Sourced;

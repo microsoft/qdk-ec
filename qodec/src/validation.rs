@@ -4,7 +4,7 @@
 //! by operations that need calls, not by loading or saving source text.
 
 use crate::pauli::PauliToken;
-use crate::{Code, Gadget, Instruction, InstructionSet, Layer, Parameter, Qodec};
+use crate::{Circuit, Code, Gadget, Instruction, InstructionSet, Layer, Parameter, Qodec, Wire};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug)]
@@ -52,7 +52,7 @@ impl Qodec {
     /// Check that current resolved values can be preserved without ambiguity.
     ///
     /// Checks named definitions, gadget membership, layer code bindings,
-    /// aligned encodings, and derived readout roles. Incomplete protocols and
+    /// aligned operand codes, and derived readout roles. Incomplete protocols and
     /// invalid uses inside circuit text, actions, and parity equations are
     /// preserved for audit. This does not guarantee readiness for analysis.
     ///
@@ -109,13 +109,12 @@ impl Qodec {
 
     fn validate_codes(&self) -> Result<(), ModelIssue> {
         let codes = self.layers().iter().flat_map(|layer| {
-            layer.codes.values().chain(layer.gadgets.values().flat_map(|gadget| {
-                gadget
-                    .inputs
-                    .iter()
-                    .chain(&gadget.outputs)
-                    .map(|encoding| &encoding.code)
-            }))
+            layer.codes.values().chain(
+                layer
+                    .gadgets
+                    .values()
+                    .flat_map(|gadget| gadget.inputs.iter().chain(&gadget.outputs)),
+            )
         });
         let mut definitions = BTreeMap::new();
         for code in codes {
@@ -140,11 +139,7 @@ impl Qodec {
 
 impl Layer {
     fn validate(&self, target: &InstructionSet, layer_index: usize) -> Result<(), ModelIssue> {
-        let mut code_bindings: BTreeMap<_, _> = self
-            .codes
-            .iter()
-            .map(|(block, code)| (block.as_str(), code.as_ref()))
-            .collect();
+        let code_bindings: BTreeMap<_, _> = self.code_bindings().collect();
         for (mnemonic, gadget) in &self.gadgets {
             let located = |error| ModelIssue::Gadget {
                 layer: layer_index,
@@ -155,14 +150,18 @@ impl Layer {
             self.validate_membership(mnemonic, gadget, target).map_err(located)?;
             gadget.validate().map_err(located)?;
 
-            for (encodings, operands) in [
+            for (codes, operands) in [
                 (&gadget.inputs, &gadget.implements.inputs),
                 (&gadget.outputs, &gadget.implements.outputs),
             ] {
-                for (encoding, operand) in encodings.iter().zip(operands) {
-                    let code = encoding.code.as_ref();
-                    let previous = code_bindings.entry(operand.block.as_str()).or_insert(code);
-                    if *previous != code {
+                for (code, operand) in codes.iter().zip(operands) {
+                    let Some(&bound) = code_bindings.get(&operand.block) else {
+                        return Err(located(format!(
+                            "layer does not bind block '{}' to a code",
+                            operand.block
+                        )));
+                    };
+                    if bound != code {
                         return Err(located(format!(
                             "block '{}' is bound to different codes in the layer",
                             operand.block
@@ -225,7 +224,7 @@ impl InstructionSet {
             if !operand.is_variadic {
                 return Err(invalid("all operands must be variadic groups"));
             }
-            if !self.blocks.iter().any(|block| block.name == operand.block) {
+            if !self.declares_block(&operand.block) {
                 return Err(invalid(&format!("unknown block type '{}'", operand.block)));
             }
             Ok(())
@@ -281,9 +280,27 @@ impl Code {
     }
 }
 
+impl Circuit {
+    pub(crate) fn validate_wires(&self) -> Result<(), String> {
+        for (side, wires) in [("input", &self.inputs), ("output", &self.outputs)] {
+            check_unique(wires.iter().map(|wire| wire.label.as_str()), "circuit wire label")
+                .map_err(|error| format!("{side}: {error}"))?;
+            for Wire { label, block } in wires {
+                if !self.instruction_set.declares_block(block) {
+                    return Err(format!(
+                        "{side} circuit wire '{label}' uses undeclared circuit block type '{block}'"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Gadget {
     pub(crate) fn validate(&self) -> Result<(), String> {
-        self.validate_encodings()?;
+        self.validate_operand_codes()?;
+        self.circuit.validate_wires()?;
         for target in self.frames.keys() {
             target.require_parity().map_err(|error| error.to_string())?;
         }
@@ -301,30 +318,13 @@ impl Gadget {
         self.validate_readout_roles()
     }
 
-    fn validate_encodings(&self) -> Result<(), String> {
-        let target = &self.circuit.instruction_set;
-        let can_infer_block_type = target.blocks.len() == 1;
-        for (side, encodings, operands) in [
+    fn validate_operand_codes(&self) -> Result<(), String> {
+        for (side, codes, operands) in [
             ("input", &self.inputs, &self.implements.inputs),
             ("output", &self.outputs, &self.implements.outputs),
         ] {
-            if encodings.len() != operands.len() {
-                return Err(format!(
-                    "{} {side} encodings for {} operands",
-                    encodings.len(),
-                    operands.len()
-                ));
-            }
-            let mut boundary_types = BTreeMap::new();
-            for (entry, encoding) in encodings.iter().enumerate() {
-                // An entry with no declared types contributes no type to compare
-                // against, unless the circuit's single block type supplies one.
-                if encoding.block_types.is_empty() && !can_infer_block_type {
-                    continue;
-                }
-                encoding
-                    .record_block_types(target, &mut boundary_types)
-                    .map_err(|error| format!("{side} encoding {entry} {error}"))?;
+            if codes.len() != operands.len() {
+                return Err(format!("{} {side} codes for {} operands", codes.len(), operands.len()));
             }
         }
         Ok(())
@@ -343,7 +343,7 @@ impl Gadget {
     }
 }
 
-fn check_unique<'a>(items: impl Iterator<Item = &'a str>, kind: &str) -> Result<(), String> {
+pub(crate) fn check_unique<'a>(items: impl Iterator<Item = &'a str>, kind: &str) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for item in items {
         if !seen.insert(item) {
@@ -399,9 +399,9 @@ mod tests {
         let instruction_set = Arc::make_mut(&mut layers[0].instruction_set);
         instruction_set.blocks.push(instruction_set.blocks[0].clone());
         let gadget = layers[0].gadgets.get_mut("idle").unwrap();
-        Arc::make_mut(&mut gadget.inputs[0].code).stabilizers[0] = "Q_0".into();
+        Arc::make_mut(&mut gadget.inputs[0]).stabilizers[0] = "Q_0".into();
         gadget.implements.description.push_str(" changed");
-        let invalid_code = gadget.inputs[0].code.clone();
+        let invalid_code = gadget.inputs[0].clone();
         layers[0].codes.insert("repetition3".to_owned(), invalid_code);
 
         assert_eq!(
@@ -421,8 +421,8 @@ mod tests {
             "code 'repetition3': stabilizer 0: invalid Pauli token 'Q_0': unknown basis 'Q'"
         );
         let gadget = protocol.layers_mut()[0].gadgets.get_mut("idle").unwrap();
-        gadget.inputs[0].code = gadget.outputs[0].code.clone();
-        let restored_code = gadget.inputs[0].code.clone();
+        gadget.inputs[0] = gadget.outputs[0].clone();
+        let restored_code = gadget.inputs[0].clone();
         protocol.layers_mut()[0]
             .codes
             .insert("repetition3".to_owned(), restored_code);
@@ -433,15 +433,15 @@ mod tests {
     }
 
     #[test]
-    fn layer_checks_validate_encodings_before_pairing_code_bindings() {
+    fn layer_checks_validate_operand_codes_before_pairing_code_bindings() {
         let mut protocol = Qodec::load("examples/repetition3/repetition3.qodec.yaml").unwrap();
         let gadget = protocol.layers_mut()[0].gadgets.get_mut("idle").unwrap();
         let input = gadget.inputs.pop().unwrap();
-        Arc::make_mut(&mut gadget.outputs[0].code).name = "other".to_owned();
+        Arc::make_mut(&mut gadget.outputs[0]).name = "other".to_owned();
 
         assert_eq!(
             protocol.validate().unwrap_err(),
-            "layer 0: gadget 'idle': 0 input encodings for 1 operands"
+            "layer 0: gadget 'idle': 0 input codes for 1 operands"
         );
         protocol.layers_mut()[0]
             .gadgets

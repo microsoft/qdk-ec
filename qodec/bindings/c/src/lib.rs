@@ -57,14 +57,14 @@ use std::ffi::{CStr, CString, NulError, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
-use qodec::{Action, ActionStep, BlockOperand, Instruction, Parameter, ParameterKind, Scalar};
+use qodec::{Action, ActionStep, BlockOperand, Code, Instruction, Parameter, ParameterKind, Scalar};
 use qodec::{Argument, BlockLabel, InstructionCall, Operand, SelectChoice, SelectPattern};
-use qodec::{Circuit, Encoding, Gadget};
+use qodec::{Circuit, Gadget};
 use qodec::{ParityTerm, ReferenceSegment};
 
 /// ABI revision. Bump for any breaking change to a signature, symbol, struct
 /// layout or calling convention below.
-pub const QODEC_ABI_VERSION: u32 = 2;
+pub const QODEC_ABI_VERSION: u32 = 3;
 
 /// The call succeeded.
 pub const QODEC_STATUS_OK: i32 = 0;
@@ -373,28 +373,14 @@ pub struct QodecCode {
     pub metadata_json: *const c_char,
 }
 
-/// One boundary encoding: the code a gadget operand is encoded in, and where
-/// that code's blocks land in the circuit.
+/// A borrowed run of codes, aligned positionally with an instruction's operands.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-pub struct QodecEncoding {
-    /// The code this encoding uses.
-    pub code: QodecCode,
-    /// Circuit-operand labels in code-block order, such as `"0"` or `"ancilla"`.
-    /// These are labels, not positions in a projected array.
-    pub support: QodecStrings,
-    /// Block-type names parallel to `support`, or an empty list if unavailable.
-    pub block_types: QodecStrings,
-}
-
-/// A borrowed run of encodings.
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct QodecEncodings {
-    /// How many encodings there are.
+pub struct QodecCodes {
+    /// How many codes there are.
     pub count: usize,
-    /// The encodings; null when `count` is zero.
-    pub items: *const QodecEncoding,
+    /// The codes; null when `count` is zero.
+    pub items: *const QodecCode,
 }
 
 /// One label in a mapped operand group. A null name selects the numeric index.
@@ -540,7 +526,7 @@ pub struct QodecInstructionCalls {
     pub items: *const QodecInstructionCall,
 }
 
-/// A gadget's circuit: the program that runs, and the instruction set it calls into.
+/// A gadget's circuit: the program that runs, its ordered boundary wires, and the instruction set it calls into.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct QodecCircuit {
@@ -553,6 +539,14 @@ pub struct QodecCircuit {
     /// The format selected for parsing: `format` when non-null, otherwise
     /// inferred from the text. This does not guarantee a parser is available.
     pub effective_format: *const c_char,
+    /// Ordered input wire labels in the circuit, parallel to `input_block_types`.
+    pub input_labels: QodecStrings,
+    /// Target instruction-set block-type names parallel to `input_labels`.
+    pub input_block_types: QodecStrings,
+    /// Ordered output wire labels in the circuit, parallel to `output_block_types`.
+    pub output_labels: QodecStrings,
+    /// Target instruction-set block-type names parallel to `output_labels`.
+    pub output_block_types: QodecStrings,
     /// Calls parsed and checked against the target instruction set during `qodec_load`.
     /// Empty on a parse error, an undeclared instruction, or a program with no
     /// calls. Check `error` to distinguish failure from an empty program.
@@ -592,11 +586,12 @@ pub struct QodecGadget {
     /// Circuit-source parameter names, parallel to `parameter_names`, without
     /// the on-disk `circuit.source.` prefix.
     pub parameter_targets: QodecStrings,
-    /// Input boundary encodings. An encoding-property reference selects an
-    /// entry here when its `boundary` is `QODEC_BOUNDARY_IN`.
-    pub inputs: QodecEncodings,
-    /// Output boundary encodings, indexed likewise for `QODEC_BOUNDARY_OUT`.
-    pub outputs: QodecEncodings,
+    /// Input operand codes, aligned positionally with `implements.inputs`.
+    /// An encoding-property reference selects an entry here when its `boundary`
+    /// is `QODEC_BOUNDARY_IN`.
+    pub inputs: QodecCodes,
+    /// Output operand codes, indexed likewise for `QODEC_BOUNDARY_OUT`.
+    pub outputs: QodecCodes,
     /// Free-form annotations as JSON object text, including `{}` when empty.
     pub metadata_json: *const c_char,
     /// Output logical-sign reference paths in sorted order, parallel to `frames`.
@@ -977,7 +972,7 @@ struct Arena {
     arguments: Vec<Vec<QodecArgument>>,
     labels: Vec<Vec<QodecBlockLabel>>,
     calls: Vec<Vec<QodecInstructionCall>>,
-    encodings: Vec<Vec<QodecEncoding>>,
+    codes: Vec<Vec<QodecCode>>,
     gadgets: Vec<Vec<QodecGadget>>,
     layers: Vec<QodecLayer>,
 }
@@ -1220,6 +1215,10 @@ fn build_circuit(arena: &mut Arena, circuit: &Circuit) -> Result<QodecCircuit, N
             None => std::ptr::null(),
         },
         effective_format: arena.text(circuit.effective_format())?,
+        input_labels: arena.text_list(circuit.inputs.iter().map(|wire| wire.label.as_str()))?,
+        input_block_types: arena.text_list(circuit.inputs.iter().map(|wire| wire.block.as_str()))?,
+        output_labels: arena.text_list(circuit.outputs.iter().map(|wire| wire.label.as_str()))?,
+        output_block_types: arena.text_list(circuit.outputs.iter().map(|wire| wire.block.as_str()))?,
         calls: run!(arena, calls, built, QodecInstructionCalls),
         error,
     })
@@ -1327,22 +1326,25 @@ fn build_instruction(arena: &mut Arena, instruction: &Instruction) -> Result<Qod
     })
 }
 
-fn build_encoding(arena: &mut Arena, encoding: &Encoding) -> Result<QodecEncoding, NulError> {
-    let code = QodecCode {
-        name: arena.text(&encoding.code.name)?,
-        description: arena.text(&encoding.code.description)?,
-        stabilizers: arena.text_list(encoding.code.stabilizers.iter().map(|pauli| pauli.0.as_str()))?,
-        x: arena.text_list(encoding.code.x.iter().map(|pauli| pauli.0.as_str()))?,
-        z: arena.text_list(encoding.code.z.iter().map(|pauli| pauli.0.as_str()))?,
-        logical_count: encoding.code.logical_count(),
-        physical_qubit_count: encoding.code.physical_qubit_count() as u64,
-        metadata_json: arena.metadata(&encoding.code.metadata)?,
-    };
-    Ok(QodecEncoding {
-        code,
-        support: arena.text_list(encoding.support.iter().map(String::as_str))?,
-        block_types: arena.text_list(encoding.block_types.iter().map(String::as_str))?,
+fn build_code(arena: &mut Arena, code: &Code) -> Result<QodecCode, NulError> {
+    Ok(QodecCode {
+        name: arena.text(&code.name)?,
+        description: arena.text(&code.description)?,
+        stabilizers: arena.text_list(code.stabilizers.iter().map(|pauli| pauli.0.as_str()))?,
+        x: arena.text_list(code.x.iter().map(|pauli| pauli.0.as_str()))?,
+        z: arena.text_list(code.z.iter().map(|pauli| pauli.0.as_str()))?,
+        logical_count: code.logical_count(),
+        physical_qubit_count: code.physical_qubit_count() as u64,
+        metadata_json: arena.metadata(&code.metadata)?,
     })
+}
+
+fn build_codes(arena: &mut Arena, codes: &[std::sync::Arc<Code>]) -> Result<QodecCodes, NulError> {
+    let built = codes
+        .iter()
+        .map(|code| build_code(arena, code))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(run!(arena, codes, built, QodecCodes))
 }
 
 fn build_gadget(
@@ -1362,19 +1364,6 @@ fn build_gadget(
     let parameter_names = arena.text_list(gadget.parameter_bindings.keys().map(String::as_str))?;
     let parameter_targets = arena.text_list(gadget.parameter_bindings.values().map(String::as_str))?;
 
-    let inputs_built: Vec<QodecEncoding> = gadget
-        .inputs
-        .iter()
-        .map(|encoding| build_encoding(arena, encoding))
-        .collect::<Result<_, _>>()?;
-    let inputs = run!(arena, encodings, inputs_built, QodecEncodings);
-    let outputs_built: Vec<QodecEncoding> = gadget
-        .outputs
-        .iter()
-        .map(|encoding| build_encoding(arena, encoding))
-        .collect::<Result<_, _>>()?;
-    let outputs = run!(arena, encodings, outputs_built, QodecEncodings);
-
     Ok(QodecGadget {
         implements,
         circuit,
@@ -1384,8 +1373,8 @@ fn build_gadget(
         observe_count: gadget.implements.observe_count(),
         parameter_names,
         parameter_targets,
-        inputs,
-        outputs,
+        inputs: build_codes(arena, &gadget.inputs)?,
+        outputs: build_codes(arena, &gadget.outputs)?,
         metadata_json: arena.metadata(&gadget.metadata)?,
         frame_targets: arena.text_list(gadget.frames.keys().map(qodec::Reference::path))?,
         frames: arena.parity(gadget.frames.values().map(|terms| terms.iter()))?,

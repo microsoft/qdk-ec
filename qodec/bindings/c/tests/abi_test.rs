@@ -174,7 +174,7 @@ fn select_patterns(view: QodecSelect) -> Vec<Pattern> {
         .collect()
 }
 
-fn encodings(run: &QodecEncodings) -> &[QodecEncoding] {
+fn codes(run: &QodecCodes) -> &[QodecCode] {
     if run.count == 0 {
         return &[];
     }
@@ -228,9 +228,9 @@ fn find<'view>(layer: &'view QodecLayer, mnemonic: &str) -> &'view QodecGadget {
 #[test]
 fn abi_version_is_reported() {
     // Comparing the accessor with the constant it returns proves nothing; the
-    // literal is what a consumer compiled against ABI 2 actually depends on.
-    assert_eq!(QODEC_ABI_VERSION, 2);
-    assert_eq!(qodec_abi_version(), 2);
+    // literal is what a consumer compiled against ABI 3 actually depends on.
+    assert_eq!(QODEC_ABI_VERSION, 3);
+    assert_eq!(qodec_abi_version(), 3);
 }
 
 fn projection_documents() -> [serde_json::Value; 4] {
@@ -539,19 +539,20 @@ fn a_gadget_carries_its_circuit_and_decoding_surface() {
 }
 
 #[test]
-fn a_gadgets_encodings_carry_their_code() {
+fn a_gadgets_codes_and_circuit_wires_are_projected() {
     with_view(REPETITION3, |view| {
         let gadget = find(&layers(view)[0], "measure_z");
         assert_eq!(gadget.inputs.count, 1, "measure_z consumes one encoded block");
         assert_eq!(gadget.outputs.count, 0, "and is destructive, so produces none");
 
-        let encoding = &encodings(&gadget.inputs)[0];
-        assert_eq!(string_at(encoding.code.name).as_deref(), Some("repetition3"));
-        assert_eq!(strings(encoding.support), vec!["0", "1", "2"]);
-        assert_eq!(strings(encoding.block_types).len(), 3, "one type per support entry");
-        assert_eq!(strings(encoding.code.stabilizers), vec!["Z_0 Z_1", "Z_1 Z_2"]);
-        assert_eq!(strings(encoding.code.x).len(), 1, "one logical qubit");
-        assert_eq!(strings(encoding.code.z).len(), 1);
+        let code = &codes(&gadget.inputs)[0];
+        assert_eq!(string_at(code.name).as_deref(), Some("repetition3"));
+        assert_eq!(strings(gadget.circuit.input_labels), vec!["0", "1", "2"]);
+        assert_eq!(strings(gadget.circuit.input_block_types), vec!["qubit"; 3]);
+        assert_eq!(strings(gadget.circuit.output_labels), [] as [String; 0]);
+        assert_eq!(strings(code.stabilizers), vec!["Z_0 Z_1", "Z_1 Z_2"]);
+        assert_eq!(strings(code.x).len(), 1, "one logical qubit");
+        assert_eq!(strings(code.z).len(), 1);
     });
 }
 
@@ -648,10 +649,14 @@ fn assert_gadget_storage_readable(gadget: &QodecGadget) {
         }
         let _ = select_choices(call.select);
     }
-    for encoding in encodings(&gadget.inputs).iter().chain(encodings(&gadget.outputs)) {
-        assert!(string_at(encoding.code.name).is_some_and(|name| !name.is_empty()));
-        assert_ne!(strings(encoding.code.stabilizers), [] as [String; 0]);
+    for code in codes(&gadget.inputs).iter().chain(codes(&gadget.outputs)) {
+        assert!(string_at(code.name).is_some_and(|name| !name.is_empty()));
+        assert_ne!(strings(code.stabilizers), [] as [String; 0]);
     }
+    let _ = strings(gadget.circuit.input_labels);
+    let _ = strings(gadget.circuit.input_block_types);
+    let _ = strings(gadget.circuit.output_labels);
+    let _ = strings(gadget.circuit.output_block_types);
     let _ = equations(gadget.checks);
 }
 
@@ -964,7 +969,7 @@ fn assert_instruction_storage_shared(actual: &QodecInstruction, expected: &Qodec
 fn a_code_exposes_its_description() {
     with_view(REPETITION3, |view| {
         let gadget = find(&layers(view)[0], "measure_z");
-        let code = &encodings(&gadget.inputs)[0].code;
+        let code = &codes(&gadget.inputs)[0];
         assert_eq!(string_at(code.name).as_deref(), Some("repetition3"));
         assert!(string_at(code.description).is_some(), "present, even if empty");
         // repetition3 declares none; the field is still a valid empty list.
@@ -1109,7 +1114,7 @@ fn an_unparsable_body_is_reported_without_failing_the_open() {
 fn every_argument_shape_survives_the_boundary() {
     with_view("tests/fixtures/argument-shapes/argument-shapes.qodec.yaml", |view| {
         assert!(view.has_schema_version);
-        assert_eq!(view.schema_version, 1);
+        assert_eq!(view.schema_version, 2);
         let gadget = find(&layers(view)[0], "noop");
         assert!(gadget.circuit.error.is_null(), "{:?}", string_at(gadget.circuit.error));
 
@@ -1289,7 +1294,7 @@ fn absent_metadata_is_an_empty_json_object() {
             for gadget in gadgets(layer) {
                 fields.extend([gadget.metadata_json, gadget.implements.metadata_json]);
                 if gadget.inputs.count > 0 {
-                    fields.push(unsafe { &*gadget.inputs.items }.code.metadata_json);
+                    fields.push(unsafe { &*gadget.inputs.items }.metadata_json);
                 }
             }
         }

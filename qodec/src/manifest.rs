@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 /// Bumped on every breaking change. Loaders reject manifests whose
 /// declared `schema_version` differs from this value. See `CHANGELOG.md`
 /// for the compatibility contract.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 /// One layer of the lowering chain: its instruction set, the codes its blocks encode
 /// into, plus the gadgets that lower it to the layer below.
@@ -28,9 +28,8 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 /// The layer also binds each of its block types to a code, once: `codes`
 /// maps a block-type name (declared in this layer's `instruction_set`) to the
 /// code document (relative to the containing document) that encodes it. A
-/// gadget's `in`/`out` entry does not state its code — the code for an
-/// entry is determined by `(this layer, the block type the gadget's
-/// instruction declares at that position)`.
+/// gadget may repeat these paths in `in` and `out` in operand order. Each
+/// path must resolve to the code bound here for that operand's block type.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LayerSpec {

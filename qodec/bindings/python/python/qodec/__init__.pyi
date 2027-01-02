@@ -21,9 +21,9 @@ from ._nodes import Node as Node, SourceLocation as SourceLocation
 
 if TYPE_CHECKING:
     from .codes import PauliExpression
-    from .gadgets import Check, Circuit, Encoding, Readout, ReadoutLike
+    from .gadgets import Check, Circuit, OperandEncoding, Readout, ReadoutLike
     from .instructions import Block, BlockOperand, InstructionCall, Parameter
-from typing_extensions import Self, TypeAlias
+from typing_extensions import Self, TypeAlias, disjoint_base
 
 __all__ = [
     "Code", "Gadget", "Instruction", "InstructionSet", "Layer", "Qodec",
@@ -55,9 +55,7 @@ class Reference:
 
     Equality and hashing compare normalized model addresses, not spelling or
     resolved values. Numeric spelling, selector spacing, and JSON key escapes
-    do not affect identity. Gadget-local ``in[k].code.x[i]`` and corresponding
-    out/z/stabilizer paths alias the direct encoding paths; the same aliases
-    work under ``layers[n].gadgets["name"]``. Other roots require resolution.
+    do not affect identity. ``in[k]`` and ``out[k]`` select codes directly.
     Selection shape, order, and duplicates remain significant. References do
     not compare equal to strings; construct a Reference to compare addresses.
     ``path`` and ``segments`` retain the authored form.
@@ -126,7 +124,7 @@ class Reference:
         """Expand the final index selector, preserving order and duplicates.
 
         Every result has canonical spelling, even for a singleton or a path
-        without a selector. Encoding aliases are shortened. For example,
+        without a selector. For example,
         ``Reference("layers[0,2]").expand()`` returns references to ``layers[0]``
         and ``layers[2]``. Earlier selectors are retained, not broadcast over.
         """
@@ -274,7 +272,7 @@ class Qodec:
         """Check preservation preconditions without file access.
 
         Raises ``ValueError`` for ambiguous definitions, inconsistent layer
-        bindings, unaligned encodings, or derived roles that would change on
+        bindings, misaligned operand codes, or derived roles that would change on
         reload. The bottom layer must have no gadgets because it has no target.
         This does not audit the protocol. Short layer lists, unequal logical
         lists, incomplete readouts, and invalid uses inside actions, circuit
@@ -379,8 +377,8 @@ class Qodec:
     def codes(self) -> Mapping[str, "Code"]:
         """A read-only live index of shared codes, keyed by name.
 
-        Includes layer code bindings and gadget input/output encodings.
-        Explicit layer bindings remain after the last gadget is removed.
+        Includes codes bound to declared layer block types, even when no
+        gadget uses them.
         """
         ...
 
@@ -417,12 +415,10 @@ class Qodec:
 
 @final
 class Layer:
-    """Pair an instruction set with its implementations in the next layer.
+    """An instruction set and the gadgets that implement it in the next layer.
 
-    The instruction set architecture (ISA) says which instructions this
-    layer offers. Its gadgets implement those instructions using the next
-    layer's instruction set. The bottom layer has no gadgets. instruction set and gadget objects
-    are shared.
+    The layer owns its gadgets and their circuits. It shares instruction
+    sets, instructions, and codes. The bottom layer has no gadgets.
     """
 
     def __copy__(self) -> Self: ...
@@ -436,17 +432,17 @@ class Layer:
         gadgets: Sequence["Gadget"] | Mapping[str, "Gadget"] | None = None,
         codes: Mapping[str, "Code"] | None = None,
     ) -> Self:
-        """Build a layer from an instruction set and its gadgets.
+        """Build a layer with optional code definitions and gadgets.
 
-        Omitted or ``None`` gadgets give an empty dictionary. A list is
-        keyed by each gadget's ``implements.mnemonic``, the instruction name;
-        duplicate mnemonics raise ``ValueError``. A dictionary's keys are
-        used as supplied. Construction does not check instruction set membership.
+        ``codes`` maps block type names to :class:`Code` objects. Supply
+        ``gadgets`` as a sequence or a mapping keyed by ``implements.mnemonic``.
+        Duplicate mnemonics and mismatched keys raise ``ValueError``.
+        Both collections default to empty.
 
-        ``codes`` binds block type names to shared code definitions. It is sparse:
-        gadget encodings supply omitted bindings. Explicit bindings survive gadget
-        removal while the block remains declared by the instruction set. Bound
-        codes and gadget encodings must agree when the protocol is validated.
+        The layer binds each gadget's operands in instruction order. If any
+        input block type is undeclared or has no code, the entire input
+        tuple is empty. Outputs work independently. Validation and saving
+        check instruction membership and code bindings.
         """
         ...
 
@@ -459,11 +455,11 @@ class Layer:
 
     @property
     def codes(self) -> MutableMapping[str, "Code"]:
-        """A live mapping of explicit shared codes, keyed by layer block type.
+        """Shared codes keyed by block type name, not code name.
 
-        Gadget encodings can supply bindings omitted here. Assign a mapping
-        to replace the explicit bindings, or edit the live mapping. Editing a code changes every shared
-        reference to it. Replacing a code requires updating its encodings too.
+        This live mapping may omit unused block types. Editing a code
+        affects every gadget that shares it. Replacing a mapping entry
+        leaves existing gadgets bound to the original code.
         """
         ...
     @codes.setter
@@ -471,9 +467,13 @@ class Layer:
 
     @property
     def gadgets(self) -> MutableMapping[str, "Gadget"]:
-        """A live mapping of shared gadgets, keyed by source instruction set mnemonic.
+        """A live mapping of gadgets keyed by instruction mnemonic.
 
-        Assign a list or dictionary to replace the collection.
+        The layer copies each new gadget and its circuit, then binds the
+        copy using :attr:`codes`. Edit the copy through this mapping.
+        Assign a sequence or mapping to replace the collection. Entries
+        retained under the same key keep their identity and bindings.
+        Removing a gadget leaves :attr:`codes` intact.
         """
         ...
     @gadgets.setter
@@ -752,7 +752,7 @@ Action: TypeAlias = Stabilize | Clifford | Pauli | Observe | Rotate
 
 # ── Codes ────────────────────────────────────────────────────────────────────
 
-@final
+@disjoint_base
 class Code:
     """Describe an error-correcting code by its stabilizers and logical operators.
 
@@ -765,11 +765,14 @@ class Code:
     Operator getters expose ``MutableSequence[str]``: their entries define Paulis,
     not model addresses. Typed item edits use strings; whole-property assignment
     also accepts :class:`qodec.codes.PauliExpression` values.
+
+    The inherited copy and replacement methods return a standalone ``Code``
+    with only the code fields, even when called on a subclass.
     """
 
-    def __copy__(self) -> Self: ...
-    def __deepcopy__(self, memo: dict[int, Any]) -> Self: ...
-    def __replace__(self, **changes: Any) -> Self: ...
+    def __copy__(self) -> "Code": ...
+    def __deepcopy__(self, memo: dict[int, Any]) -> "Code": ...
+    def __replace__(self, **changes: Any) -> "Code": ...
 
     def __str__(self) -> str:
         """The current code declaration as YAML, without validation or analysis."""
@@ -871,15 +874,17 @@ class Code:
 
 @final
 class Gadget:
-    """Describe how a circuit implements one instruction.
+    """A circuit and parity equations that implement one instruction.
 
-    Encodings say which code and circuit labels represent each input or
-    output block. Parity equations relate circuit output bits and encoding
-    signs using XOR, which is 1 when an odd number of terms are 1.
+    Each input or output operand has a code. Its
+    :class:`~qodec.gadgets.OperandEncoding` pairs that shared code with
+    the circuit wires that carry it. Two operands can use the same code
+    on different wires.
 
-    Equations use :class:`Reference` paths. For example,
-    ``in[0].stabilizers[0]`` addresses the first input encoding's first
-    stabilizer sign; ``out[0].z[1]`` addresses the first output encoding's
+    Parity equations combine circuit output bits and code signs by XOR.
+    A :class:`Reference` identifies a bit or sign. For example,
+    ``in[0].stabilizers[0]`` addresses the first input code's first
+    stabilizer sign; ``out[0].z[1]`` addresses the first output code's
     second logical-Z sign. Load and save gadgets through :class:`Qodec`,
     which resolves their instruction-set and code references.
     """
@@ -906,7 +911,6 @@ class Gadget:
         The layer supplies the implemented instruction, target instruction set,
         and code bindings. Circuit source is verbatim inline text with its
         effective format. No circuit parsing or validation is performed.
-        For an unmatched encoding in a draft, its code name labels the block.
         """
         ...
     def _repr_pretty_(self, printer: Any, cycle: bool) -> None: ...
@@ -916,28 +920,33 @@ class Gadget:
         implements: "Instruction",
         circuit: "Circuit",
         *,
-        inputs: Sequence["Encoding"] = ...,
-        outputs: Sequence["Encoding"] = ...,
+        inputs: Sequence["Code"] | None = None,
+        outputs: Sequence["Code"] | None = None,
         checks: Sequence[Sequence[ReferenceLike | Literal[0, 1]]] = ...,
         readouts: Sequence["ReadoutLike"] | None = ...,
         frames: Mapping[_ReferenceKey, Sequence[ReferenceLike | Literal[0, 1]]] | None = None,
         parameter_bindings: dict[str, str] | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> Self:
-        """Connect an instruction to a shared circuit and its declared relations.
+        """Implement an instruction using a copy of ``circuit``.
 
-        Omitted ``inputs``, ``outputs``, ``checks``, and ``readouts`` are
-        empty. Input and output encoding counts must match the implemented
-        instruction's operands, or construction raises ``ValueError``.
-        Checks are optional. Empty ``checks`` and ``readouts`` lists declare
-        no check or readout relations.
+        The gadget shares ``implements`` and any supplied codes. For a
+        standalone gadget, give one :class:`Code` per operand in instruction
+        order, repeating codes as needed. A length mismatch raises
+        ``ValueError``. Omit ``inputs`` or ``outputs`` to leave that side
+        unbound. When you add the gadget to a layer, the copy uses
+        :attr:`Layer.codes` instead.
+
+        The gadget infers omitted circuit wires from the operand codes and
+        target block width when possible. It preserves explicit layouts,
+        including empty ones. ``checks`` and ``readouts`` default to empty.
 
         Each readout is a returned :class:`qodec.gadgets.Readout`, a parity
         sequence, or a single-key ``{name: equation}`` mapping. Names and
         equations are copied; positions and flag roles are computed against
         this instruction. ``Observe`` outcomes come first, then flags.
-        ``readouts=None`` gives an empty tuple. Lists and tuples are accepted
-        for both the outer collections and their equations.
+        Lists and tuples are accepted for both the outer collections and
+        their equations.
 
         ``parameter_bindings`` maps instruction parameter names to circuit
         source parameter names, for example ``{"theta": "angle"}``.
@@ -947,40 +956,37 @@ class Gadget:
 
     @property
     def implements(self) -> "Instruction":
-        """The instruction this gadget implements."""
+        """The shared instruction this gadget implements.
+
+        A replacement must have the same mnemonic. Editing the operands
+        does not reorder the gadget's codes or circuit wires.
+        """
         ...
     @implements.setter
     def implements(self, value: "Instruction") -> None: ...
 
     @property
     def circuit(self) -> "Circuit":
-        """The shared circuit; changing it is visible on this gadget."""
+        """This gadget's circuit. Assignment copies the circuit but shares its instruction set."""
         ...
     @circuit.setter
     def circuit(self, value: "Circuit") -> None: ...
 
     @property
-    def inputs(self) -> MutableSequence["Encoding"]:
-        """Input encodings aligned with :attr:`Instruction.inputs`.
+    def inputs(self) -> tuple["OperandEncoding", ...]:
+        """Input encodings in operand order, or ``()`` when unbound.
 
-        Entry ``i`` is addressed as ``in[i]`` in parity references.
-        Returns a live sequence of shared encoding objects. Both encoding
-        changes and sequence edits change this gadget immediately.
+        ``in[i]`` refers to the code of input operand ``i``.
         """
         ...
-    @inputs.setter
-    def inputs(self, value: Sequence["Encoding"]) -> None: ...
 
     @property
-    def outputs(self) -> MutableSequence["Encoding"]:
-        """Output encodings aligned with :attr:`Instruction.outputs`.
+    def outputs(self) -> tuple["OperandEncoding", ...]:
+        """Output encodings in operand order, or ``()`` when unbound.
 
-        Entry ``i`` is addressed as ``out[i]`` in parity references.
-        Returns a live sequence of shared encoding objects, as :attr:`inputs` does.
+        ``out[i]`` refers to the code of output operand ``i``.
         """
         ...
-    @outputs.setter
-    def outputs(self, value: Sequence["Encoding"]) -> None: ...
 
     @property
     def parameter_bindings(self) -> MutableMapping[str, str]:

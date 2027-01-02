@@ -122,7 +122,7 @@ an arbitrary key. Remaining entries are looked up by normalized reference
 paths, preserving leading `..` components. Referenced circuit sources may
 be bundle entries or separate files on disk; circuit, check, and readout
 paths are relative to their gadget document. An explicit `schema_version`
-must be 1; other versions are rejected. The C ABI is 2.
+must be 2; other versions are rejected. The C ABI is 3.
 
 Directory paths return `QODEC_STATUS_ERROR`, even when they contain a manifest;
 `qodec_last_error` reports "expected a manifest file path". The path must be a
@@ -213,7 +213,10 @@ parameter name for an argument.
 
 Circuit operands are block labels: `Qubit` carries a numeric label and `Text`
 a named label. A numeric label is not a position in a projected array.
-Encoding `support` stores those labels as strings, such as `"7"` or `"ancilla"`.
+`QodecCircuit` exposes input and output wire labels and block types as parallel
+`QodecStrings` lists (`input_labels` / `input_block_types` and `output_labels` /
+`output_block_types`), while `QodecGadget` exposes the corresponding operand
+codes in `inputs` and `outputs` (`QodecCodes`).
 By contrast, `Readout` argument indices are absolute, zero-based positions in
 the circuit's measurement record across preceding calls.
 

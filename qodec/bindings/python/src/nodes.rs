@@ -19,7 +19,7 @@ mod value;
 
 use crate::codes::PyCode;
 use crate::container::{PyLayer, PyQodec};
-use crate::gadgets::{PyCircuit, PyEncoding, PyGadget, PyReadout, PyReference};
+use crate::gadgets::{PyCircuit, PyGadget, PyReadout, PyReference};
 use crate::types::{
     PyBlock, PyBlockOperand, PyCondition, PyInstruction, PyInstructionSet, PyParameter, action_step_to_py,
 };
@@ -280,8 +280,8 @@ impl Query<'_> {
             }
             if let Ok(gadget) = object.extract::<PyRef<'_, PyGadget>>() {
                 match field.as_str() {
-                    "in" => return self.shared_sequence(object, &gadget.inputs, start + 1),
-                    "out" => return self.shared_sequence(object, &gadget.outputs, start + 1),
+                    "in" => return self.shared_sequence(object, gadget.operand_codes(py, true), start + 1),
+                    "out" => return self.shared_sequence(object, gadget.operand_codes(py, false), start + 1),
                     "readouts" => {
                         return self.native_field(
                             object,
@@ -311,18 +311,15 @@ impl Query<'_> {
                     _ => {}
                 }
             }
-            if let Ok(encoding) = object.extract::<PyRef<'_, PyEncoding>>() {
+            if let Ok(circuit) = object.extract::<PyRef<'_, PyCircuit>>() {
                 match field.as_str() {
-                    "stabilizers" | "x" | "z" => {
-                        return self.live(encoding.code.bind(py).as_any(), start);
+                    "in" => {
+                        return self.native_field(object, Value::Mapping(Mapping::Wires(circuit.input_wires())), start);
                     }
-                    "support" => {
-                        return self.native_field(object, Value::Sequence(Sequence::Strings(&encoding.support)), start);
-                    }
-                    "block_types" => {
+                    "out" => {
                         return self.native_field(
                             object,
-                            Value::Sequence(Sequence::Strings(&encoding.block_types)),
+                            Value::Mapping(Mapping::Wires(circuit.output_wires())),
                             start,
                         );
                     }
@@ -337,7 +334,7 @@ impl Query<'_> {
             return self.native_object(object, Value::Instruction(&value.inner), start);
         }
         if let Ok(value) = object.extract::<PyRef<'_, PyCode>>() {
-            return self.native_object(object, Value::Code(&value.inner), start);
+            return self.native_object(object, Value::Code(&value.to_arc()), start);
         }
         if let Ok(value) = object.extract::<PyRef<'_, PyReadout>>() {
             return self.native_object(object, Value::Readout(&value.inner), start);
@@ -460,10 +457,8 @@ fn live_field(object: &Bound<'_, PyAny>, field: &str) -> bool {
             field,
             "implements" | "circuit" | "parameter_bindings" | "checks" | "readouts" | "frames" | "metadata"
         )
-    } else if object.is_instance_of::<PyCircuit>() {
-        matches!(field, "instruction_set" | "source" | "format")
     } else {
-        object.is_instance_of::<PyEncoding>() && matches!(field, "code" | "support" | "block_types")
+        object.is_instance_of::<PyCircuit>() && matches!(field, "instruction_set" | "source" | "format")
     }
 }
 

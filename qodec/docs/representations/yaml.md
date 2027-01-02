@@ -1,6 +1,6 @@
 # The YAML representation
 
-Current manifests use `schema_version: 1`. An explicit version must match the
+Current manifests use `schema_version: 2`. An explicit version must match the
 loader; omission means the loader's current version. See the
 [compatibility contract](../../CHANGELOG.md#compatibility-contract).
 
@@ -181,6 +181,12 @@ This is convenient for sharing a whole protocol as a single file. The
 ## Shorthands and alternative forms
 
 Several qodec fields accept shorter forms.
+
+- **Gadget operand codes.** A gadget may omit `in` and `out` independently.
+  If written, each lists code document paths relative to the gadget, in
+  operand order. The loader checks them against the layer's `codes` map.
+  Saving preserves the choice for each side. These are distinct from
+  [circuit wires](../concepts/gadget.md#operand-codes-and-circuit-wires).
 
 - **Bare circuit path.** When the circuit needs only a source:
 

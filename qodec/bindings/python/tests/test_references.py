@@ -93,8 +93,7 @@ def test_reference_hashes_by_normalized_address() -> None:
     ("checks[01, 03,01]", "checks[1,3,1]"),
     ("checks[01:04:01]", "checks[1:4]"),
     (r'metadata["\u0061"]', 'metadata["a"]'),
-    ("out[00].code.z[01]", "out[0].z[1]"),
-    ('layers[00].gadgets["M"].in[01].code.x[0]', 'layers[0].gadgets["M"].in[1].x[0]'),
+    ('layers[00].gadgets["M"].in[01].x[0]', 'layers[0].gadgets["M"].in[1].x[0]'),
 ])
 def test_reference_identity_preserves_authored_path(authored: str, canonical: str) -> None:
     first, second = Reference(authored), Reference(canonical)
@@ -109,6 +108,7 @@ def test_reference_identity_preserves_authored_path(authored: str, canonical: st
     ("checks[1]", "checks[1:2]"),
     ("checks[1,3]", "checks[3,1]"),
     ("checks[1,1]", "checks[1]"),
+    ("out[0].code.z[1]", "out[0].z[1]"),
     ("metadata.out[0].code.x[0]", "metadata.out[0].x[0]"),
 ])
 def test_reference_identity_preserves_selection_and_root(left: str, right: str) -> None:
@@ -434,7 +434,7 @@ def test_expansion_is_canonical_and_reparses() -> None:
 
 @pytest.mark.parametrize("path, canonical", [
     ("readouts[02]", "readouts[2]"),
-    ("out[01].code.z[03:04]", "out[1].z[3]"),
+    ("out[01].z[03:04]", "out[1].z[3]"),
     ("circuit.readouts[00:01:2]", "circuit.readouts[0]"),
 ])
 def test_singleton_expansion_is_canonical(path: str, canonical: str) -> None:

@@ -11,8 +11,7 @@ _FIELDS = {
     "Code": ("name", "stabilizers", "x", "z", "description", "metadata"),
     "InstructionSet": ("name", "description", "blocks", "instructions", "metadata"),
     "Instruction": ("mnemonic", "description", "inputs", "outputs", "map", "flags", "parameters", "action", "metadata"),
-    "Circuit": ("instruction_set", "source", "format"),
-    "Encoding": ("code", "support", "block_types"),
+    "Circuit": ("instruction_set", "source", "format", "inputs", "outputs"),
     "Gadget": ("implements", "circuit", "inputs", "outputs", "checks", "readouts", "frames", "parameter_bindings", "metadata"),
     "Block": ("name", "encodes"),
     "BlockOperand": ("block", "is_variadic"),
@@ -27,15 +26,16 @@ _FIELDS = {
     "Reference": ("value",),
 }
 
+# Use the private storage for children already copied through deepcopy's memo.
+# The public setters would copy them again and break shared references.
 _CHILDREN = {
     "Qodec": ("layers",),
-    "Layer": ("instruction_set", "gadgets", "codes"),
+    "Layer": ("instruction_set", "codes", "_gadgets"),
     "Code": (),
     "InstructionSet": ("instructions",),
     "Instruction": (),
     "Circuit": ("instruction_set",),
-    "Encoding": ("code",),
-    "Gadget": ("implements", "circuit", "inputs", "outputs"),
+    "Gadget": ("implements", "_circuit", "_inputs", "_outputs"),
     "Block": (),
     "BlockOperand": (),
     "Parameter": (),
@@ -53,10 +53,10 @@ _CHILDREN = {
 }
 
 
-def _deepcopy(owner: Any, memo: dict[int, Any]) -> Any:
+def _deepcopy(cls: type, owner: Any, memo: dict[int, Any]) -> Any:
     if id(owner) in memo:
         return memo[id(owner)]
-    children = _CHILDREN[type(owner).__name__]
+    children = _CHILDREN[cls.__name__]
     result = copy(owner)
     memo[id(owner)] = result
     for field in children:
@@ -65,13 +65,13 @@ def _deepcopy(owner: Any, memo: dict[int, Any]) -> Any:
     return result
 
 
-def _replace(owner: Any, changes: dict[str, Any]) -> Any:
-    name = type(owner).__name__
+def _replace(cls: type, owner: Any, changes: dict[str, Any]) -> Any:
+    name = cls.__name__
     fields = _FIELDS[name]
     unknown = changes.keys() - set(fields)
     if unknown:
         raise TypeError(f"{name} has no replaceable field {sorted(unknown)[0]!r}")
-    if name == "Qodec":
+    if name in ("Qodec", "Circuit", "Gadget"):
         values = owner._replace_fields() | changes
     elif name == "Reference":
         values = {"value": owner} | changes
@@ -79,7 +79,7 @@ def _replace(owner: Any, changes: dict[str, Any]) -> Any:
         values = {
             field: _plain(getattr(owner, field)) for field in fields if field not in changes
         } | changes
-    result = type(owner)(**values)
+    result = cls(**values)
     if name == "Qodec":
         owner._copy_history_to(result)
     return result

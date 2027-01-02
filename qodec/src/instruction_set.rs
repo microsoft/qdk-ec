@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 /// Serialized as `{name: encodes}`, e.g. `{c4: 2}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
-    /// Name used by instruction operands to refer to this block type.
+    /// Name used by instruction operands and circuit wires. The empty string is a valid name.
     pub name: String,
     /// Number of logical qubits in one block of this type.
     pub encodes: usize,

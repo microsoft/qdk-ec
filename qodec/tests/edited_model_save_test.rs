@@ -2,11 +2,11 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use qodec::{Qodec, Reference};
+use qodec::{Qodec, Reference, Wire};
 
 fn protocol_with_shared_artifacts() -> Qodec {
     Qodec::from_bundle_str(concat!(
-        "entry:\n  schema_version: 1\n",
+        "entry:\n  schema_version: 2\n",
         r#"  name: state
   layers:
   - instruction_set: definitions/logical
@@ -40,6 +40,7 @@ definitions/unused:
   z: [Z_0]
 ---
 operations/a:
+  in: [../definitions/code]
   circuit: ../source.stim
   checks: ../checks
   readouts: ../readouts
@@ -233,7 +234,7 @@ fn unchanged_external_gadgets_keep_redundant_circuit_type_declarations() {
     let path = root.join("shared/operations/a");
     let mut document = read_document(root, "shared/operations/a");
     document["circuit"] =
-        serde_yaml::from_str("source: ../source.stim\nin: {'0': qubit}\nout: {'0': qubit}\n").unwrap();
+        serde_yaml::from_str("source: ../source.stim\nin: ['0': qubit]\nout: ['0': qubit]\n").unwrap();
     fs::write(&path, serde_yaml::to_string(&document).unwrap()).unwrap();
     let protocol = Qodec::load(root.join("input/entry")).unwrap();
     let manifest = protocol.save(root.join("export")).unwrap();
@@ -432,7 +433,24 @@ fn path_like_names_produce_distinct_local_artifacts() {
 }
 
 #[test]
-fn saving_a_large_nondefault_encoding_does_not_expand_its_support() {
+fn c6_idle_infers_three_two_qubit_inputs_and_saves_only_the_output_wires() {
+    let protocol = Qodec::load("examples/c4c6/qodec.yaml").unwrap();
+    let circuit = &protocol.layers()[0].gadgets["idle"].circuit;
+    let expected = ["0", "1", "2"].map(|label| Wire {
+        label: label.to_owned(),
+        block: "c4c6_block".to_owned(),
+    });
+    assert_eq!(circuit.inputs, expected);
+
+    let directory = save_to_temporary_directory(&protocol);
+    let saved = read_document(directory.path(), "c6/idle.gadget.yaml");
+    let circuit = &saved["circuit"];
+    assert!(circuit.get("in").is_none());
+    assert_eq!(circuit["out"], serde_yaml::to_value([6, 7, 8]).unwrap());
+}
+
+#[test]
+fn saving_a_large_nondefault_code_does_not_expand_circuit_wires() {
     let documents = [
         serde_json::json!({"entry": {"layers": [
             {"instruction_set": "logical", "codes": {"a": "first", "b": "second"}, "gadgets": {"prepare": "gadget"}},
@@ -453,8 +471,8 @@ fn saving_a_large_nondefault_encoding_does_not_expand_its_support() {
         .join("\n---\n");
     let mut protocol = Qodec::from_bundle_str(&source).unwrap();
     let gadget = protocol.layers_mut()[0].gadgets.get_mut("prepare").unwrap();
-    Arc::make_mut(&mut gadget.outputs[1].code).stabilizers = vec![format!("Z_{}", usize::MAX - 1).into()];
-    let code = gadget.outputs[1].code.clone();
+    Arc::make_mut(&mut gadget.outputs[1]).stabilizers = vec![format!("Z_{}", usize::MAX - 1).into()];
+    let code = gadget.outputs[1].clone();
     protocol.layers_mut()[0].codes.insert("b".to_owned(), code);
     assert_all_save_forms_preserve_current_values(&protocol);
 }
@@ -514,14 +532,14 @@ fn assert_sections_are_separate(root: &Path) {
 }
 
 fn edit_shared_code_and_target_instruction_set(protocol: &mut Qodec) {
-    let mut code = protocol.layers()[0].gadgets["a"].inputs[0].code.as_ref().clone();
+    let mut code = protocol.layers()[0].gadgets["a"].inputs[0].as_ref().clone();
     code.description.clear();
     code.description.push_str("edited code");
     let code = Arc::new(code);
     protocol.layers_mut()[0].codes.insert("q".to_owned(), code.clone());
     for gadget in protocol.layers_mut()[0].gadgets.values_mut() {
-        for encoding in gadget.inputs.iter_mut().chain(&mut gadget.outputs) {
-            encoding.code = code.clone();
+        for entry in gadget.inputs.iter_mut().chain(&mut gadget.outputs) {
+            *entry = code.clone();
         }
     }
     let physical = Arc::make_mut(&mut protocol.layers_mut()[1].instruction_set);
@@ -537,7 +555,10 @@ fn edit_shared_code_and_target_instruction_set(protocol: &mut Qodec) {
 fn code_and_instruction_set_edits_are_saved() {
     let mut protocol = protocol_with_shared_artifacts();
     edit_shared_code_and_target_instruction_set(&mut protocol);
-    protocol.layers_mut()[0].gadgets.get_mut("a").unwrap().inputs[0].support[0] = "2".to_owned();
+    protocol.layers_mut()[0].gadgets.get_mut("a").unwrap().circuit.inputs = vec![Wire {
+        label: "2".to_owned(),
+        block: "qubit".to_owned(),
+    }];
     protocol.validate().expect("updated bindings are consistent");
     assert_all_save_forms_preserve_current_values(&protocol);
 
@@ -550,6 +571,31 @@ fn code_and_instruction_set_edits_are_saved() {
         read_document(directory.path(), "definitions/physical")["description"],
         "edited instruction set"
     );
+}
+
+#[test]
+fn explicit_gadget_code_paths_follow_layer_edits_without_adding_omitted_sides() {
+    let mut protocol = protocol_with_shared_artifacts();
+    let layer = &mut protocol.layers_mut()[0];
+    let replacement = layer.codes["spare"].clone();
+    layer.codes.insert("q".to_owned(), replacement.clone());
+    for gadget in layer.gadgets.values_mut() {
+        gadget.inputs[0] = replacement.clone();
+        gadget.outputs[0] = replacement.clone();
+    }
+    let bundled = Qodec::from_bundle_str(&protocol.to_bundle_string().unwrap()).unwrap();
+    for model in [&protocol, &bundled] {
+        let directory = save_to_temporary_directory(model);
+        let first = read_document(directory.path(), "operations/a");
+        let second = read_document(directory.path(), "operations/b");
+        assert_eq!(
+            Path::new(first["in"][0].as_str().unwrap()),
+            Path::new("../definitions/unused")
+        );
+        assert!(first.get("out").is_none());
+        assert!(second.get("in").is_none() && second.get("out").is_none());
+        assert_eq!(Qodec::load(directory.path().join("entry")).unwrap(), protocol);
+    }
 }
 
 #[test]
@@ -588,13 +634,18 @@ fn slices_preserve_retained_layer_code_bindings() {
 }
 
 #[test]
-fn slices_retain_codes_inferred_from_removed_gadgets() {
+fn gadgets_cannot_restore_a_removed_layer_binding() {
     let mut protocol = protocol_with_shared_artifacts();
-    protocol.layers_mut()[0].codes.clear();
-    let expected = protocol.codes()["qubit"].clone();
+    protocol.layers_mut()[0].codes.remove("q");
+    assert!(!protocol.codes().contains_key("qubit"));
+    assert!(protocol.resolve("codes[\"qubit\"]").is_err());
+    let expected = "layer does not bind block 'q' to a code";
+    assert!(protocol.validate().unwrap_err().contains(expected));
+    assert!(protocol.to_bundle_string().unwrap_err().to_string().contains(expected));
+
     let sliced = protocol.slice(0, 1).unwrap();
     assert!(sliced.layers()[0].gadgets.is_empty());
-    assert_eq!(sliced.layers()[0].codes["q"], expected);
+    assert_eq!(sliced.layers()[0].codes, protocol.layers()[0].codes);
     assert_all_save_forms_preserve_current_values(&sliced);
 }
 
@@ -685,7 +736,7 @@ fn invalid_current_models_fail_before_writing() {
 fn unsupported_schema_versions_fail_before_writing() {
     let mut protocol = protocol_with_shared_artifacts();
     let directory = tempfile::tempdir().unwrap();
-    for version in [0, qodec::CURRENT_SCHEMA_VERSION + 1, u32::MAX] {
+    for version in [0, 1, qodec::CURRENT_SCHEMA_VERSION + 1, u32::MAX] {
         protocol.set_schema_version(Some(version));
         let expected = format!(
             "schema_version must be {} or omitted (got {version})",

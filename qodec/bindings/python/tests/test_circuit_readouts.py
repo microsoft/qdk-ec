@@ -73,7 +73,7 @@ def test_repetition3_has_no_flags() -> None:
 
 def test_mapped_readouts_use_bound_stripes_not_declaration_count(tmp_path: pathlib.Path) -> None:
     from qodec.actions import Observe
-    from qodec.gadgets import Circuit, Encoding
+    from qodec.gadgets import Circuit
     from qodec.instructions import Block, BlockOperand, InstructionCall
 
     q = BlockOperand("q", is_variadic=True)
@@ -96,8 +96,8 @@ def test_mapped_readouts_use_bound_stripes_not_declaration_count(tmp_path: pathl
     assert measure.observe_count == 1
     assert [type(r) for r in source.readouts] == [Outcome, Flag, Outcome, Flag]
 
-    encoding = Encoding(qodec.Code("one", [], ["X_0"], ["Z_0"]), support=["a"])
-    gadget = qodec.Gadget(measure, source, inputs=[encoding], outputs=[encoding], readouts=[[], []])
+    code = qodec.Code("one", [], ["X_0"], ["Z_0"])
+    gadget = qodec.Gadget(measure, source, inputs=[code], outputs=[code], readouts=[[], []])
     assert [r.is_flag for r in gadget.readouts] == [False, True]
 
 

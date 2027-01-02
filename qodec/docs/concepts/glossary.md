@@ -72,8 +72,9 @@ usually stay inline.
 - **block**: a named group of qubits an instruction operates on (e.g. a
   `[[4,2,2]]` code block or a single physical qubit). The register of a qodec
   ISA, except that blocks are created and destroyed rather than always there.
-- **encoding / support**: which blocks at the layer below carry one block
-  above. The `support` lists those blocks in code-qubit order.
+- **wire**: a labeled block in a circuit. An input or output `Wire` has a
+  `label` and a `block`. The order in `circuit.in` and `circuit.out`
+  determines which wires belong to each operand.
 - **reference**: a property-path string (e.g.
   `in[0].stabilizers[0]`, `circuit.readouts[2]`) used inside parity
   equations. A selector can address several bits.

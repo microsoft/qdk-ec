@@ -88,10 +88,10 @@
       "type": "array",
       "items": {
         "oneOf": [
-          { "type": "string", "minLength": 1 },
+          { "type": "string" },
           {
             "type": "array",
-            "items": { "type": "string", "minLength": 1 },
+            "items": { "type": "string" },
             "minItems": 1,
             "maxItems": 1
           }

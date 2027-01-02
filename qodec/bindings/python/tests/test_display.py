@@ -8,7 +8,7 @@ import pytest
 import yaml
 from qodec.actions import Clifford, Condition, Observe, Pauli, Rotate, Stabilize
 from qodec import Reference
-from qodec.gadgets import Circuit, Encoding
+from qodec.gadgets import Circuit
 from qodec.instructions import Block, BlockOperand, Parameter
 
 
@@ -43,7 +43,7 @@ def gadget() -> qc.Gadget:
     return qc.Gadget(
         instruction,
         Circuit(physical, "M 0\n", format="stim"),
-        inputs=[Encoding(code, support=["0"], block_types=["qubit"])],
+        inputs=[code],
         checks=[["in[0].stabilizers[0,1]", "circuit.readouts[9]"]],
         readouts=[{"result": ["circuit.readouts[0]", "in[0].z[0]"]}],
         parameter_bindings={"theta": "angle"},
@@ -53,9 +53,8 @@ def gadget() -> qc.Gadget:
 
 def test_gadget_snippet_preserves_declarations(gadget: qc.Gadget) -> None:
     rendered = yaml.safe_load(str(gadget))
-    assert set(rendered) == {"circuit", "in", "checks", "readouts", "parameter_bindings", "metadata"}
-    assert rendered["circuit"] == {"source": "M 0\n", "format": "stim", "in": {"0": "qubit"}}
-    assert rendered["in"] == [{"logical": [0]}]
+    assert set(rendered) == {"circuit", "checks", "readouts", "parameter_bindings", "metadata"}
+    assert rendered["circuit"] == {"source": "M 0\n", "format": "stim", "in": [0]}
     assert rendered["checks"] == [["in[0].stabilizers[0,1]", "circuit.readouts[9]"]]
     assert rendered["readouts"] == [{"result": ["circuit.readouts[0]", "in[0].z[0]"]}]
     assert rendered["parameter_bindings"] == {"theta": "circuit.source.angle"}
@@ -66,7 +65,7 @@ def test_gadget_snippet_preserves_declarations(gadget: qc.Gadget) -> None:
 
 def test_flat_sequences_use_flow_style(gadget: qc.Gadget) -> None:
     rendered = str(gadget)
-    assert "- logical: [0]" in rendered
+    assert "  in: [0]" in rendered
     assert "\nchecks:\n- [" in rendered
     assert "\nreadouts:\n- result: [" in rendered
     assert yaml.safe_load(rendered)["circuit"]["source"] == gadget.circuit.source
@@ -96,12 +95,10 @@ def _protocol_with_uninterpretable_source(source: str) -> qc.Qodec:
     physical = qc.InstructionSet("physical", blocks=[Block("qubit", 1)])
     gadget = qc.Gadget(
         instruction,
-        Circuit(physical, source, format="stim"),
-        inputs=[Encoding(code, support=["0", "1"], block_types=["qubit", "qubit"])],
-        outputs=[Encoding(code, support=["0", "1"], block_types=["qubit", "qubit"])],
+        Circuit(physical, source, format="stim", outputs=["1", "0"]),
         checks=[["in[0].stabilizers[0]", "out[0].stabilizers[0]"]],
     )
-    return qc.Qodec([qc.Layer(logical, gadgets=[gadget]), qc.Layer(physical)])
+    return qc.Qodec([qc.Layer(logical, gadgets=[gadget], codes={"pair": code}), qc.Layer(physical)])
 
 
 def _saved_gadget_text(protocol: qc.Qodec, root: Path, single_file: bool) -> str:
@@ -121,9 +118,9 @@ def test_saved_qodec_compacts_lists_without_changing_source(tmp_path: Path, sing
     assert restored == protocol
     assert restored.layers[0].gadgets["idle"].circuit.source == source
     saved = _saved_gadget_text(protocol, tmp_path, single_file)
-    assert "pair: [0, 1]" in saved
+    assert "out: [1, 0]" in saved
     assert qc.Qodec.loads(protocol.dumps()) == protocol
-    assert "pair: [0, 1]" in protocol.dumps()
+    assert "out: [1, 0]" in protocol.dumps()
 
 
 @pytest.mark.parametrize("source,format", [("not a circuit\n", "stim"), ("[broken", "yaml"), ("arbitrary\n", "unknown"), ("", None)])
@@ -133,13 +130,10 @@ def test_circuit_display_does_not_parse(source: str, format: str | None) -> None
 
 
 def test_display_uses_current_values_without_validation(gadget: qc.Gadget) -> None:
+    code = gadget.inputs[0]
     gadget.circuit.source = "invalid stim\n"
     gadget.implements = qc.Instruction(gadget.implements.mnemonic)
     assert yaml.safe_load(str(gadget))["circuit"]["source"] == "invalid stim\n"
-    # The draft instruction declares no operand for this encoding, so the block
-    # type is unknown rather than borrowed from the code's name.
-    assert yaml.safe_load(str(gadget))["in"] == [{"?": [0]}]
-    code = gadget.inputs[0].code
     code.z = []
     assert yaml.safe_load(str(code))["z"] == []
 
@@ -173,9 +167,10 @@ def test_instruction_set_reuses_instruction_yaml(gadget: qc.Gadget) -> None:
 
 
 def test_pretty_matches_str_for_display_types(gadget: qc.Gadget) -> None:
-    layer = qc.Layer(qc.InstructionSet("logical"), gadgets=[gadget])
+    logical = qc.InstructionSet("logical", blocks=[Block("logical", 1)], instructions=[gadget.implements])
+    layer = qc.Layer(logical, gadgets=[gadget], codes={"logical": gadget.inputs[0]})
     values = [
-        gadget, gadget.circuit, gadget.implements, gadget.inputs[0].code,
+        gadget, gadget.circuit, gadget.implements, gadget.inputs[0],
         layer.instruction_set, layer, qc.Qodec([layer]),
         Block("data", 1), BlockOperand("data"), Parameter("angle", "number"),
         Condition(["bit"]), Stabilize(["Z_0"]), Clifford({}), Pauli("X_0"),
@@ -220,7 +215,7 @@ def test_display_hooks_are_the_exact_set() -> None:
 
 
 def test_mixed_physical_types_are_retained(gadget: qc.Gadget) -> None:
-    gadget.inputs = [Encoding(gadget.inputs[0].code, support=["data", "aux"], block_types=["pair", "qubit"])]
+    gadget.circuit.instruction_set = qc.InstructionSet("physical", blocks=[Block("pair", 2), Block("qubit", 1)])
+    gadget.circuit.inputs = {"data": "pair", "aux": "qubit"}
     rendered = yaml.safe_load(str(gadget))
-    assert rendered["circuit"]["in"] == {"data": "pair", "aux": "qubit"}
-    assert rendered["in"] == [{"logical": ["data", "aux"]}]
+    assert rendered["circuit"]["in"] == [{"data": "pair"}, {"aux": "qubit"}]

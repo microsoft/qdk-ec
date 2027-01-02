@@ -44,7 +44,7 @@
  * ABI revision. Bump for any breaking change to a signature, symbol, struct
  * layout or calling convention below.
  */
-#define QODEC_ABI_VERSION 2
+#define QODEC_ABI_VERSION 3
 
 /**
  * The call succeeded.
@@ -733,7 +733,7 @@ typedef struct {
 } QodecInstructionCalls;
 
 /**
- * A gadget's circuit: the program that runs, and the instruction set it calls into.
+ * A gadget's circuit: the program that runs, its ordered boundary wires, and the instruction set it calls into.
  */
 typedef struct {
   /**
@@ -753,6 +753,22 @@ typedef struct {
    * inferred from the text. This does not guarantee a parser is available.
    */
   const char *effective_format;
+  /**
+   * Ordered input wire labels in the circuit, parallel to `input_block_types`.
+   */
+  QodecStrings input_labels;
+  /**
+   * Target instruction-set block-type names parallel to `input_labels`.
+   */
+  QodecStrings input_block_types;
+  /**
+   * Ordered output wire labels in the circuit, parallel to `output_block_types`.
+   */
+  QodecStrings output_labels;
+  /**
+   * Target instruction-set block-type names parallel to `output_labels`.
+   */
+  QodecStrings output_block_types;
   /**
    * Calls parsed and checked against the target instruction set during `qodec_load`.
    * Empty on a parse error, an undeclared instruction, or a program with no
@@ -871,38 +887,18 @@ typedef struct {
 } QodecCode;
 
 /**
- * One boundary encoding: the code a gadget operand is encoded in, and where
- * that code's blocks land in the circuit.
+ * A borrowed run of codes, aligned positionally with an instruction's operands.
  */
 typedef struct {
   /**
-   * The code this encoding uses.
-   */
-  QodecCode code;
-  /**
-   * Circuit-operand labels in code-block order, such as `"0"` or `"ancilla"`.
-   * These are labels, not positions in a projected array.
-   */
-  QodecStrings support;
-  /**
-   * Block-type names parallel to `support`, or an empty list if unavailable.
-   */
-  QodecStrings block_types;
-} QodecEncoding;
-
-/**
- * A borrowed run of encodings.
- */
-typedef struct {
-  /**
-   * How many encodings there are.
+   * How many codes there are.
    */
   size_t count;
   /**
-   * The encodings; null when `count` is zero.
+   * The codes; null when `count` is zero.
    */
-  const QodecEncoding *items;
-} QodecEncodings;
+  const QodecCode *items;
+} QodecCodes;
 
 /**
  * One gadget: the per-instruction rule lowering it to the layer below.
@@ -950,14 +946,15 @@ typedef struct {
    */
   QodecStrings parameter_targets;
   /**
-   * Input boundary encodings. An encoding-property reference selects an
-   * entry here when its `boundary` is `QODEC_BOUNDARY_IN`.
+   * Input operand codes, aligned positionally with `implements.inputs`.
+   * An encoding-property reference selects an entry here when its `boundary`
+   * is `QODEC_BOUNDARY_IN`.
    */
-  QodecEncodings inputs;
+  QodecCodes inputs;
   /**
-   * Output boundary encodings, indexed likewise for `QODEC_BOUNDARY_OUT`.
+   * Output operand codes, indexed likewise for `QODEC_BOUNDARY_OUT`.
    */
-  QodecEncodings outputs;
+  QodecCodes outputs;
   /**
    * Free-form annotations as JSON object text, including `{}` when empty.
    */

@@ -79,6 +79,8 @@ def _assert_gadget_preserved(expected: qodec.Gadget, actual: qodec.Gadget) -> No
     assert actual.circuit.instruction_set == expected.circuit.instruction_set
     assert actual.circuit.source == expected.circuit.source
     assert actual.circuit.effective_format == expected.circuit.effective_format
+    assert actual.circuit.inputs == expected.circuit.inputs
+    assert actual.circuit.outputs == expected.circuit.outputs
     assert actual.parameter_bindings == expected.parameter_bindings
     assert actual.checks == expected.checks
     assert actual.readouts == expected.readouts
@@ -114,11 +116,10 @@ def _assert_example_has_content(protocol: qodec.Qodec) -> None:
     assert protocol.layers
     assert any(layer.gadgets for layer in protocol.layers)
     assert any(
-        encoding.block_types
+        gadget.circuit.inputs or gadget.circuit.outputs
         for layer in protocol.layers
         for gadget in layer.gadgets.values()
-        for encoding in gadget.inputs
-    ), "round-trip fixtures must exercise nonempty encoding block types"
+    ), "round-trip fixtures must exercise nonempty circuit boundary wires"
 
 
 def _save_and_reload(protocol: qodec.Qodec, destination: Path, *, single_file: bool = False) -> qodec.Qodec:
@@ -165,17 +166,18 @@ def test_save_propagates_write_errors(tmp_path: Path, single_file: bool) -> None
 
 
 def test_gadget_inputs_outputs_accessors(example_path: Path) -> None:
-    """Every loaded gadget exposes the ``inputs``/``outputs`` accessors."""
+    """Every loaded gadget exposes the ``inputs``/``outputs`` code tuples and circuit wires."""
     codec = qodec.Qodec.load(str(example_path))
-    saw_encoding = False
+    saw_code = False
     for layer in codec.layers:
         for name in layer.gadgets:
             gadget = layer.gadgets[name]
-            for encoding in (*gadget.inputs, *gadget.outputs):
-                saw_encoding = True
-                assert encoding.code.name
-                assert all(isinstance(block, str) for block in encoding.support)
-    assert saw_encoding
+            for code in (*gadget.inputs, *gadget.outputs):
+                saw_code = True
+                assert code.name
+            for wires in (gadget.circuit.inputs, gadget.circuit.outputs):
+                assert all(isinstance(label, str) and isinstance(kind, str) for label, kind in wires)
+    assert saw_code
 
 
 def test_load_and_save_accept_path_like(example_path: Path, tmp_path: Path) -> None:
@@ -232,7 +234,7 @@ def _assert_boolean_argument_types(calls: list[InstructionCall]) -> None:
 
 
 def _assert_argument_shapes(protocol: qodec.Qodec, expected_source: str) -> None:
-    assert protocol.schema_version == 1
+    assert protocol.schema_version == 2
     declared = protocol.layers[1].instruction_set.instructions["select"]
     assert declared.flags == ["select"]
     assert [parameter.name for parameter in declared.parameters] == ["select"]
@@ -259,7 +261,7 @@ def test_inline_yaml_select_names_survive_loading_and_roundtrip(tmp_path: Path, 
 def reference_documents() -> dict[str, object]:
     return {
         "entry": {
-            "schema_version": 1,
+            "schema_version": 2,
             "name": "reference-loading",
             "layers": [
                 {
@@ -323,7 +325,7 @@ def test_load_follows_references_and_preserves_manifest_filename(
 
 
 def _assert_referenced_model(codec: qodec.Qodec) -> None:
-    assert codec.schema_version == 1
+    assert codec.schema_version == 2
     assert set(codec.instruction_sets) == {"top", "bottom"}
     assert set(codec.codes) == {"trivial"}
     assert set(codec.layers[0].gadgets) == {"noop"}
@@ -375,7 +377,7 @@ def test_bundle_uses_first_key_and_referenced_source(
     codec = qodec.Qodec.load(path)
     assert codec.manifest_filename == "entry"
     assert codec.name == "reference-loading"
-    assert codec.schema_version == 1
+    assert codec.schema_version == 2
     circuit = codec.layers[0].gadgets["noop"].circuit
     assert circuit.source == "I 0\n"
     assert [call.mnemonic for call in circuit.calls()] == ["I"]
@@ -387,13 +389,13 @@ def test_bundle_uses_first_key_and_referenced_source(
     _assert_protocol_preserved(codec, qodec.Qodec.load(output / codec.manifest_filename))
 
 
-@pytest.mark.parametrize("schema_version", [0, 1, 2])
+@pytest.mark.parametrize("schema_version", [0, 1, 2, 3])
 def test_bundle_schema_version_must_be_current(reference_documents: dict[str, object], schema_version: int) -> None:
     manifest = reference_documents["entry"]
     assert isinstance(manifest, dict)
     manifest["schema_version"] = schema_version
     bundle = "\n---\n".join(json.dumps({path: content}) for path, content in reference_documents.items())
-    if schema_version == 1:
+    if schema_version == 2:
         assert qodec.Qodec.loads(bundle).schema_version == schema_version
     else:
         with pytest.raises(qodec.QodecLoadError, match=f"declares schema_version {schema_version}"):
@@ -405,7 +407,7 @@ def test_bundle_schema_version_must_be_current(reference_documents: dict[str, ob
 def test_unused_layer_codes_survive_python_saves(tmp_path: Path, single_file: bool, remove_block: bool) -> None:
     unused_code = {"name": "unused", "stabilizers": [], "x": ["X_0"], "z": ["Z_0"]}
     documents = [
-        {"qodec.yaml": {"schema_version": 1, "layers": [
+        {"qodec.yaml": {"schema_version": 2, "layers": [
             {"instruction_set": "logical.yaml", "codes": {"spare": "unused.yaml"}},
             {"instruction_set": "physical.yaml"},
         ]}},

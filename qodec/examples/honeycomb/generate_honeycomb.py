@@ -195,8 +195,6 @@ def round_gadget(color: str) -> dict[str, Any]:
     return {
         f"round_{color}.gadget.yaml": {
             "circuit": round_circuit(color),
-            "in": [{f"isg_{PREVIOUS[color]}": list(range(QUBITS))}],
-            "out": [{f"isg_{color}": list(range(QUBITS))}],
             "frames": round_frames(color),
             "checks": checks,
         }
@@ -220,7 +218,6 @@ def prepare_gadget() -> dict[str, Any]:
     return {
         "prepare_red_all.gadget.yaml": {
             "circuit": {"format": "stim", "source": "\n".join(source)},
-            "out": [{"isg_red": list(range(QUBITS))}],
             "checks": checks,
         }
     }
@@ -238,7 +235,6 @@ def measure_gadget() -> dict[str, Any]:
     return {
         "measure_red_all.gadget.yaml": {
             "circuit": {"format": "stim", "source": "\n".join(source)},
-            "in": [{"isg_red": list(range(QUBITS))}],
             "checks": [[f"circuit.readouts[0:{QUBITS}]", "in[0].stabilizers[3]"]],
             "readouts": readouts,
         }

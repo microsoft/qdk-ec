@@ -58,8 +58,7 @@ implementation language's container types. Both languages use this shape:
 | Instruction | `mnemonic`, `description`, `metadata`, `in`, `out`, `map`, `parameters`, `flags`, `action` |
 | Code | `name`, `description`, `metadata`, `stabilizers`, `x`, `z` |
 | Gadget | `implements`, `circuit`, `in`, `out`, `parameter_bindings`, `checks`, `readouts`, `frames`, `metadata` |
-| Circuit | `instruction_set`, `source`, `format` |
-| Encoding | `code`, `support`, `block_types`, `stabilizers`, `x`, `z` |
+| Circuit | `instruction_set`, `source`, `format`, `in`, `out` |
 | Block | `name`, `encodes` |
 | BlockOperand | `block`, `is_variadic` |
 | Parameter | `name`, `kind` |
@@ -83,9 +82,15 @@ Boundary path fields are `in` and `out`. Python object properties are
 `inputs` and `outputs`.
 
 For example, `gadget_node.resolve("in[0].stabilizers[1]")` returns the second
-stabilizer declaration of the first input encoding. `in[0].code` selects its
-code object. The returned Pauli text uses code-local indices, not circuit labels.
-Resolution does not evaluate the stabilizer's sign or place the operator.
+stabilizer declaration of the first input operand's `Code`, and `in[0]` selects
+that `Code` object directly. The returned Pauli text uses code-local indices,
+not circuit labels. Resolution does not evaluate the stabilizer's sign or
+place the operator.
+
+Circuit wire paths use labels, not positions. `circuit.in["0"]` selects the
+block type of the wire labeled `"0"` wherever it appears. In Python,
+`circuit.inputs[0]` instead returns the first `Wire`, with both its `label`
+and its `block`.
 
 Computed circuit calls, block lists, circuit readout records, effective formats,
 and code dimensions are outside this navigation surface. Read the typed
@@ -115,10 +120,7 @@ forms as `ReferenceSegment` through `Reference::segments()`.
 
 `Reference("checks[01]")` equals `Reference("checks[1]")` and has the same hash.
 Equality compares normalized addresses, not authored spelling or resolved values.
-Numeric spelling, selector spacing, and JSON key escapes do not affect identity.
-Within gadget-local paths, `out[0].code.z[1]` aliases `out[0].z[1]`; the same
-rule applies to input encodings, X and stabilizer fields, and paths prefixed by
-`layers[n].gadgets["name"]`. Other roots need model context to identify aliases;
+Numeric spelling, selector spacing, and JSON key escapes do not affect identity;
 arbitrary metadata fields are not rewritten. References contain no owner.
 
 Selection shape, order, and duplicates remain significant: `checks[1]` is a

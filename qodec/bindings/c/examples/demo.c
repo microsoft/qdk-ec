@@ -236,8 +236,7 @@ int main(int argc, char **argv) {
     }
 
     for (size_t e = 0; e < gadget->inputs.count; ++e) {
-        const QodecEncoding *encoding = &gadget->inputs.items[e];
-        const QodecCode *code = &encoding->code;
+        const QodecCode *code = &gadget->inputs.items[e];
         printf("in[%zu]: code %s, %zu stabilizers\n", e, code->name, code->stabilizers.count);
         for (size_t s = 0; s < code->stabilizers.count; ++s) {
             printf("  %s\n", code->stabilizers.bytes + code->stabilizers.offsets[s]);

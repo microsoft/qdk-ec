@@ -12,8 +12,8 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use crate::{
-    ActionStep, Block, BlockOperand, Circuit, Code, Condition, Encoding, Gadget, Instruction, InstructionSet, Layer,
-    Parameter, ParameterKind, Qodec, Readout, Reference,
+    ActionStep, Block, BlockOperand, Circuit, Code, Condition, Gadget, Instruction, InstructionSet, Layer, Parameter,
+    ParameterKind, Qodec, Readout, Reference,
 };
 pub use path::PathError;
 use path::{ModelPath, Segment};
@@ -188,7 +188,6 @@ impl<'model> Node<'model> {
     accessor!(as_code, Code, &'model Code);
     accessor!(as_gadget, Gadget, &'model Gadget);
     accessor!(as_circuit, Circuit, &'model Circuit);
-    accessor!(as_encoding, Encoding, &'model Encoding);
     accessor!(as_block, Block, &'model Block);
     accessor!(as_block_operand, BlockOperand, &'model BlockOperand);
     accessor!(as_parameter, Parameter, &'model Parameter);
@@ -338,17 +337,31 @@ mod tests {
     }
 
     #[test]
-    fn encoding_paths_use_parity_spelling() {
+    fn boundary_paths_select_codes_and_circuit_wires() {
         let model = Qodec::load("examples/repetition3/repetition3.qodec.yaml").unwrap();
         let gadget = model.resolve("layers[0].gadgets[\"measure_z\"]").unwrap();
         assert_eq!(
             gadget.resolve("in[0].stabilizers[1]").unwrap().as_str(),
-            gadget.resolve("in[0].code.stabilizers[1]").unwrap().as_str()
+            Some("Z_1 Z_2")
         );
-        assert!(gadget.resolve("in[0].code").unwrap().as_code().is_some());
+        let input = gadget.resolve("in[0]").unwrap();
+        assert!(input.as_code().is_some());
+        assert!(format!("{input:?}").contains(r#"type: "Code""#));
+        assert_eq!(gadget.resolve("circuit.format").unwrap().as_str(), Some("stim"));
+        assert_eq!(gadget.resolve("circuit.in[\"0\"]").unwrap().as_str(), Some("qubit"));
+        assert!(matches!(
+            gadget.resolve("circuit.in[\"3\"]"),
+            Err(PathError::Missing(_))
+        ));
         assert!(gadget.resolve("implements.in[0]").unwrap().as_block_operand().is_some());
         assert!(gadget.resolve("out").unwrap().as_sequence().is_some());
-        for old_path in ["inputs", "outputs", "implements.inputs", "implements.outputs"] {
+        for old_path in [
+            "inputs",
+            "outputs",
+            "implements.inputs",
+            "implements.outputs",
+            "in[0].code",
+        ] {
             assert!(matches!(gadget.resolve(old_path), Err(PathError::Missing(_))));
         }
     }

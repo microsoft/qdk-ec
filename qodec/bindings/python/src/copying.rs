@@ -10,7 +10,10 @@ macro_rules! copy_protocol {
             }
 
             fn __deepcopy__(slf: &Bound<'_, Self>, memo: &Bound<'_, PyDict>) -> PyResult<Py<PyAny>> {
-                Ok(slf.py().import("qodec._copying")?.getattr("_deepcopy")?.call1((slf, memo))?.unbind())
+                let py = slf.py();
+                Ok(py.import("qodec._copying")?
+                    .call_method1("_deepcopy", (py.get_type::<Self>(), slf, memo))?
+                    .unbind())
             }
         }
     )+};
@@ -25,9 +28,11 @@ macro_rules! replace_protocol {
         impl $ty {
             #[pyo3(signature = (**changes))]
             fn __replace__(slf: &Bound<'_, Self>, changes: Option<&Bound<'_, PyDict>>) -> PyResult<Py<PyAny>> {
-                let empty = PyDict::new(slf.py());
-                Ok(slf.py().import("qodec._copying")?.getattr("_replace")?
-                    .call1((slf, changes.unwrap_or(&empty)))?.unbind())
+                let py = slf.py();
+                let empty = PyDict::new(py);
+                Ok(py.import("qodec._copying")?
+                    .call_method1("_replace", (py.get_type::<Self>(), slf, changes.unwrap_or(&empty)))?
+                    .unbind())
             }
         }
         )+
@@ -36,7 +41,7 @@ macro_rules! replace_protocol {
 
 copy_protocol!(mutable;
     crate::PyQodec, crate::PyLayer, crate::PyCode, crate::PyInstructionSet,
-    crate::PyInstruction, crate::PyGadget, crate::PyCircuit, crate::PyEncoding,
+    crate::PyInstruction, crate::PyGadget, crate::PyCircuit,
     crate::PyInstructionCall,
 );
 
@@ -55,7 +60,6 @@ replace_protocol!(
     crate::PyInstruction,
     crate::PyGadget,
     crate::PyCircuit,
-    crate::PyEncoding,
     crate::PyBlock,
     crate::PyBlockOperand,
     crate::PyParameter,

@@ -15,9 +15,6 @@ circuit:
   - measure_x_all: [3]
   - measure_x_all: [4]
   - measure_x_all: [5]
-  out: {"0": c4c6_block, "1": c4c6_block, "2": c4c6_block}
-out:
-- c4c6_block: [0, 1, 2]
 checks:
 - ["circuit.readouts[6]", "circuit.readouts[9]", "out[0].stabilizers[0]"]
 - ["circuit.readouts[6]", "circuit.readouts[7]", "circuit.readouts[8]", "out[0].stabilizers[1]"]

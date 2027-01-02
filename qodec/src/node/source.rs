@@ -8,6 +8,7 @@
 //! The parser stays at a stable address while borrowing the input text. Owned
 //! events outlive the parser and release their allocations when dropped.
 
+use super::value::{Mapping, Value};
 use crate::{Manifest, Qodec, SourceLocation};
 use std::collections::BTreeMap;
 use std::mem::MaybeUninit;
@@ -191,14 +192,17 @@ fn instruction_marks<'a>(
 impl Collector<'_> {
     fn put(&mut self, path: &str, file: &Path, mark: &Mark) {
         if self.model.resolve(path).is_ok() {
-            self.locations.insert(
-                path.to_owned(),
-                SourceLocation {
-                    path: file.to_owned(),
-                    line: mark.line,
-                },
-            );
+            self.put_resolved(path.to_owned(), file, mark);
         }
+    }
+    fn put_resolved(&mut self, path: String, file: &Path, mark: &Mark) {
+        self.locations.insert(
+            path,
+            SourceLocation {
+                path: file.to_owned(),
+                line: mark.line,
+            },
+        );
     }
     fn json(&mut self, path: &str, file: &Path, mark: &Mark) {
         self.put(path, file, mark);
@@ -223,9 +227,15 @@ impl Collector<'_> {
             let Ok(node) = self.model.resolve(&child_path) else {
                 continue;
             };
-            if matches!(node.value, super::Value::Mapping(_)) {
+            if let Value::Mapping(Mapping::Wires(wires)) = node.value {
+                for (wire, entry) in wires.iter().zip(&child.sequence) {
+                    let mark = entry.mapping.first().map_or(entry, |(_, value)| value);
+                    self.put_resolved(key_path(&child_path, &wire.label), file, mark);
+                }
+                self.put_resolved(child_path, file, child);
+            } else if matches!(node.value, Value::Mapping(_)) {
                 self.json(&child_path, file, child);
-            } else if matches!(node.value, super::Value::Sequence(_)) {
+            } else if matches!(node.value, Value::Sequence(_)) {
                 self.put(&child_path, file, child);
                 for (index, entry) in child.sequence.iter().enumerate() {
                     self.record(&format!("{child_path}[{index}]"), file, entry);
@@ -407,6 +417,14 @@ pub(crate) fn locations(
                 origins,
             );
         }
+        for (block, code_file) in &layer.codes {
+            if let Some(code) = origins.get(Path::new(code_file)) {
+                collector.record(&key_path(&format!("{layer_path}.codes"), block), &code.file, &code.root);
+                if let Some(name) = code.root.field("name").and_then(|name| name.scalar.as_deref()) {
+                    collector.record(&key_path("codes", name), &code.file, &code.root);
+                }
+            }
+        }
         let mut instructions = std::collections::HashMap::new();
         if !layer.gadgets.is_empty()
             && let Some(document) = instruction_set
@@ -441,7 +459,7 @@ pub(crate) fn locations(
 
 impl Collector<'_> {
     /// Record every located part of one gadget: its own document, the instruction
-    /// it implements, its equations, its boundary encodings, and its circuit source.
+    /// it implements, its equations, its operand codes, and its circuit source.
     fn gadget(
         &mut self,
         path: &str,
@@ -475,31 +493,17 @@ impl Collector<'_> {
             }
         }
         let resolved = &self.model.layers()[index].gadgets[mnemonic];
-        for (authored, side, operands) in [
-            ("in", "in", &resolved.implements.inputs),
-            ("out", "out", &resolved.implements.outputs),
+        for (side, operands) in [
+            ("in", &resolved.implements.inputs),
+            ("out", &resolved.implements.outputs),
         ] {
             for (entry, operand) in operands.iter().enumerate() {
-                if let Some(support) = document
-                    .root
-                    .field(authored)
-                    .and_then(|boundary| boundary.sequence.get(entry))
-                    .and_then(|encoding| encoding.mapping.first())
-                    .map(|(_, support)| support)
-                {
-                    self.json(&format!("{path}.{side}[{entry}].support"), &document.file, support);
-                }
                 if let Some(code) = layer
                     .codes
                     .get(&operand.block)
                     .and_then(|file| origins.get(Path::new(file)))
                 {
-                    self.record(&format!("{path}.{side}[{entry}].code"), &code.file, &code.root);
-                    for property in ["stabilizers", "x", "z"] {
-                        if let Some(mark) = code.root.field(property) {
-                            self.json(&format!("{path}.{side}[{entry}].{property}"), &code.file, mark);
-                        }
-                    }
+                    self.record(&format!("{path}.{side}[{entry}]"), &code.file, &code.root);
                     if let Some(name) = code.root.field("name").and_then(|name| name.scalar.as_deref()) {
                         self.record(&key_path("codes", name), &code.file, &code.root);
                     }
@@ -682,5 +686,20 @@ mod tests {
         }
         model.layers_mut();
         assert!(model.resolve("").unwrap().source_location().is_none());
+    }
+
+    #[test]
+    fn gadget_codes_and_circuit_wires_record_authored_locations() {
+        let model = crate::Qodec::load("examples/c4c6/qodec.yaml").unwrap();
+        let hadamard = model.resolve("layers[1].gadgets[\"hadamard_all\"]").unwrap();
+        let wire_node = hadamard.resolve("circuit.out[\"2\"]").unwrap();
+        let wire = wire_node.source_location().unwrap();
+        assert!(wire.path.ends_with("c4/hadamard_all.gadget.yaml"), "{wire:?}");
+        assert_eq!(wire.line, 5);
+        let outputs = hadamard.resolve("out").unwrap();
+        assert_eq!(outputs.source_location().unwrap().line, 2);
+        let code_node = hadamard.resolve("out[0].stabilizers[0]").unwrap();
+        let code = code_node.source_location().unwrap();
+        assert!(code.path.ends_with("c4.code.yaml"), "{code:?}");
     }
 }

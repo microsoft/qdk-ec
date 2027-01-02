@@ -3,14 +3,6 @@ circuit:
   instruction_set: ../c4c6.isa.yaml
   source:
   - controlled_x_all: [[0, 1, 2], [3, 4, 5]]
-  in: {"0": c4c6_block, "1": c4c6_block, "2": c4c6_block, "3": c4c6_block, "4": c4c6_block, "5": c4c6_block}
-  out: {"0": c4c6_block, "1": c4c6_block, "2": c4c6_block, "3": c4c6_block, "4": c4c6_block, "5": c4c6_block}
-in:
-- c4c6_block: [0, 1, 2]
-- c4c6_block: [3, 4, 5]
-out:
-- c4c6_block: [0, 1, 2]
-- c4c6_block: [3, 4, 5]
 checks:
 - ["out[0].stabilizers[0]", "in[0].stabilizers[0]", "in[1].stabilizers[0]"]
 - ["out[0].stabilizers[1]", "in[0].stabilizers[1]", "in[1].stabilizers[1]"]

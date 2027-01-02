@@ -3,26 +3,34 @@
 //! Hosts `PyCode`.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use pyo3::prelude::*;
 
 // ── Codes ───────────────────────────────────────────────────────────────────
 
-#[pyclass(name = "Code", module = "qodec")]
+#[pyclass(name = "Code", module = "qodec", subclass, skip_from_py_object)]
+#[derive(Clone)]
 pub struct PyCode {
-    pub(crate) inner: qodec::Code,
+    // Operand views share edits. A Rust snapshot keeps the value it read.
+    inner: Arc<RwLock<Arc<qodec::Code>>>,
 }
 
 impl PyCode {
-    /// Materialize a fresh `Arc<Code>` snapshot of the current state.
     pub fn to_arc(&self) -> Arc<qodec::Code> {
-        Arc::new(self.inner.clone())
+        Arc::clone(&self.inner.read().expect("code lock poisoned"))
     }
 
-    /// Build a `PyCode` cell from a Rust `Code` snapshot.
-    pub fn from_inner(inner: qodec::Code) -> Self {
-        Self { inner }
+    fn edit(&self, update: impl FnOnce(&mut qodec::Code)) {
+        let mut code = self.inner.write().expect("code lock poisoned");
+        update(Arc::make_mut(&mut code));
+    }
+
+    /// Start an independent edit history without copying an existing snapshot.
+    pub fn from_inner(inner: impl Into<Arc<qodec::Code>>) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(inner.into())),
+        }
     }
 }
 
@@ -55,7 +63,7 @@ impl PyCode {
             metadata: crate::metadata_from_py(metadata.as_ref())?,
         };
         inner.validate().map_err(pyo3::exceptions::PyValueError::new_err)?;
-        Ok(Self { inner })
+        Ok(Self::from_inner(inner))
     }
 
     /// Load and validate a standalone code-definition YAML file.
@@ -72,29 +80,29 @@ impl PyCode {
     ///
     /// Raises ``QodecSaveError`` if validation, serialization, or writing fails.
     fn save(&self, path: PathBuf) -> PyResult<()> {
-        self.inner
+        self.to_arc()
             .save(&path)
             .map_err(|error| crate::QodecSaveError::new_err(format!("{}: {error}", path.display())))
     }
 
     #[getter]
-    fn name(&self) -> &str {
-        &self.inner.name
+    fn name(&self) -> String {
+        self.to_arc().name.clone()
     }
 
     #[setter]
     fn set_name(&mut self, value: String) {
-        self.inner.name = value;
+        self.edit(|code| code.name = value);
     }
 
     #[getter]
-    fn description(&self) -> &str {
-        &self.inner.description
+    fn description(&self) -> String {
+        self.to_arc().description.clone()
     }
 
     #[setter]
     fn set_description(&mut self, value: String) {
-        self.inner.description = value;
+        self.edit(|code| code.description = value);
     }
 
     #[getter]
@@ -104,24 +112,25 @@ impl PyCode {
 
     #[pyo3(name = "_get_stabilizers")]
     fn get_stabilizers(&self) -> Vec<String> {
-        self.inner.stabilizers.iter().map(|pauli| pauli.0.clone()).collect()
+        self.to_arc().stabilizers.iter().map(|pauli| pauli.0.clone()).collect()
     }
 
     /// Number of declared logical X operators, without checking the Z list.
     #[getter]
     fn logical_count(&self) -> usize {
-        self.inner.logical_count()
+        self.to_arc().logical_count()
     }
 
     /// Number of physical qubits, inferred from the highest qubit index used.
     #[getter]
     fn physical_qubit_count(&self) -> usize {
-        self.inner.physical_qubit_count()
+        self.to_arc().physical_qubit_count()
     }
 
     #[setter]
-    fn set_stabilizers(&mut self, value: Vec<Bound<'_, PyAny>>) -> PyResult<()> {
-        self.inner.stabilizers = crate::pauli_strings(value)?;
+    fn set_stabilizers(slf: &Bound<'_, Self>, value: Vec<Bound<'_, PyAny>>) -> PyResult<()> {
+        let operators = crate::pauli_strings(value)?;
+        slf.borrow().edit(|code| code.stabilizers = operators);
         Ok(())
     }
 
@@ -132,12 +141,13 @@ impl PyCode {
 
     #[pyo3(name = "_get_x")]
     fn get_x(&self) -> Vec<String> {
-        self.inner.x.iter().map(|pauli| pauli.0.clone()).collect()
+        self.to_arc().x.iter().map(|pauli| pauli.0.clone()).collect()
     }
 
     #[setter]
-    fn set_x(&mut self, value: Vec<Bound<'_, PyAny>>) -> PyResult<()> {
-        self.inner.x = crate::pauli_strings(value)?;
+    fn set_x(slf: &Bound<'_, Self>, value: Vec<Bound<'_, PyAny>>) -> PyResult<()> {
+        let operators = crate::pauli_strings(value)?;
+        slf.borrow().edit(|code| code.x = operators);
         Ok(())
     }
 
@@ -148,12 +158,13 @@ impl PyCode {
 
     #[pyo3(name = "_get_z")]
     fn get_z(&self) -> Vec<String> {
-        self.inner.z.iter().map(|pauli| pauli.0.clone()).collect()
+        self.to_arc().z.iter().map(|pauli| pauli.0.clone()).collect()
     }
 
     #[setter]
-    fn set_z(&mut self, value: Vec<Bound<'_, PyAny>>) -> PyResult<()> {
-        self.inner.z = crate::pauli_strings(value)?;
+    fn set_z(slf: &Bound<'_, Self>, value: Vec<Bound<'_, PyAny>>) -> PyResult<()> {
+        let operators = crate::pauli_strings(value)?;
+        slf.borrow().edit(|code| code.z = operators);
         Ok(())
     }
 
@@ -164,35 +175,33 @@ impl PyCode {
 
     #[pyo3(name = "_get_metadata")]
     fn get_metadata<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        crate::metadata_to_py(py, &self.inner.metadata)
+        crate::metadata_to_py(py, &self.to_arc().metadata)
     }
 
     #[setter]
     fn set_metadata(slf: &Bound<'_, Self>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let metadata = crate::metadata_from_py(Some(value))?;
-        slf.borrow_mut().inner.metadata = metadata;
+        slf.borrow().edit(|code| code.metadata = metadata);
         Ok(())
     }
 
     #[pyo3(name = "_copy_shell")]
     fn copy_shell(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
+        Self::from_inner(self.to_arc())
     }
 
     fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
         other
             .extract::<PyRef<'_, PyCode>>()
-            .is_ok_and(|other| self.inner == other.inner)
+            .is_ok_and(|other| self.to_arc() == other.to_arc())
     }
 
     fn __repr__(&self) -> String {
-        format!("Code({:?})", self.inner.name)
+        format!("Code({:?})", self.to_arc().name)
     }
 
     fn __str__(&self) -> String {
-        crate::display::yaml(&self.inner)
+        crate::display::yaml(self.to_arc().as_ref())
     }
 
     #[pyo3(name = "_repr_pretty_")]
