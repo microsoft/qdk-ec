@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- The JIT sampler computes a gadget on packed words, 64 measurements at a time.
+  The samples of a seed and a `.deq.jit` library are those of 0.9.2. A program that
+  connects a port to an input of another port type is rejected.
+
 ### Fixed
 - `are_programs_equivalent` compares the `naturally_flipped` parity of mapped
   checks, as ProgEq 3 requires, instead of accepting programs whose checks
