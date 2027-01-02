@@ -18,21 +18,20 @@ pub struct InstructionCall {
     /// Map from parameter names to argument values; contains only supplied bindings.
     pub arguments: BTreeMap<String, Argument>,
     /// Requested postselection on this call's flags, matching any listed choice.
-    /// References use declared flag names or `flags[i]`, where `i` is the
-    /// zero-based index in the called instruction's flag list. An empty list
+    /// Keys are the called instruction's declared flag names. An empty list
     /// imposes no selection constraint.
     pub select: Vec<SelectChoice>,
 }
 
-/// A sparse map from flag references to expected bits (`0` or `1`).
+/// A sparse map from declared flag names to expected bits (`0` or `1`).
 ///
 /// It matches when all its constraints hold; omitted flags are unconstrained.
 pub type SelectPattern = BTreeMap<String, u8>;
 
 /// One alternative in [`InstructionCall::select`].
 ///
-/// The shape must agree with the called instruction's `map`; see
-/// [`InstructionCall::stripes`].
+/// [`crate::Circuit::readouts`] checks the shape and flag names against the
+/// called instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectChoice {
     /// One pattern over an unmapped call's flags.
@@ -144,27 +143,19 @@ impl InstructionCall {
     fn validate_call_constraints(&self, instruction: &crate::Instruction, stripes: usize) -> Result<(), String> {
         if instruction.map {
             self.check_mapped_labels(instruction, stripes)?;
-            self.check_mapped_select(stripes)
-        } else if self
-            .select
-            .iter()
-            .any(|choice| matches!(choice, SelectChoice::PerStripe(_)))
-        {
-            Err(format!(
-                "call '{}': per-stripe select lists require map: true",
-                self.mnemonic
-            ))
-        } else {
-            Ok(())
         }
-    }
-
-    fn check_mapped_select(&self, stripes: usize) -> Result<(), String> {
         for (i, choice) in self.select.iter().enumerate() {
-            match choice {
+            let patterns = match choice {
+                SelectChoice::Pattern(pattern) if !instruction.map => std::slice::from_ref(pattern),
                 SelectChoice::Pattern(_) => {
                     return Err(format!(
                         "call '{}': select entry {i} must list one pattern per stripe",
+                        self.mnemonic
+                    ));
+                }
+                SelectChoice::PerStripe(_) if !instruction.map => {
+                    return Err(format!(
+                        "call '{}': per-stripe select lists require map: true",
                         self.mnemonic
                     ));
                 }
@@ -175,7 +166,15 @@ impl InstructionCall {
                         patterns.len()
                     ));
                 }
-                SelectChoice::PerStripe(_) => {}
+                SelectChoice::PerStripe(patterns) => patterns,
+            };
+            for name in patterns.iter().flat_map(SelectPattern::keys) {
+                if !instruction.flags.contains(name) {
+                    return Err(format!(
+                        "call '{}': select entry {i}: unknown flag '{name}'",
+                        self.mnemonic
+                    ));
+                }
             }
         }
         Ok(())
@@ -368,7 +367,7 @@ pub enum CircuitReadout {
 /// # Errors
 ///
 /// Returns an error for an unknown instruction, invalid group binding,
-/// incompatible block reuse or selection shape, or a conditional observation
+/// incompatible block reuse or selection shape, an undeclared flag, or a conditional observation
 /// whose record size cannot be determined.
 pub fn circuit_readouts(
     calls: &[InstructionCall],
@@ -420,7 +419,7 @@ fn declaration_of<'a>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Argument, InstructionCall, Operand, SelectChoice, UndeclaredMnemonic, circuit_readouts,
+        Argument, CircuitReadout, InstructionCall, Operand, SelectChoice, UndeclaredMnemonic, circuit_readouts,
         require_declared_mnemonics,
     };
     use crate::InstructionSet;
@@ -505,6 +504,23 @@ mod tests {
             let calls = vec![call("measure", &[Operand::from(4)]), supplied];
             assert_eq!(require_declared_mnemonics(&calls, &declaring_instruction_set()), Ok(()));
         }
+    }
+
+    #[test]
+    fn unmapped_call_accepts_select_by_declared_flag_name() {
+        let mut isa = declaring_instruction_set();
+        isa.instructions[0].flags.push("reject".to_owned());
+        let supplied = InstructionCall {
+            select: vec![SelectChoice::Pattern(BTreeMap::from([("reject".to_owned(), 0)]))],
+            ..call("h", &[])
+        };
+        assert_eq!(
+            circuit_readouts(&[supplied], &isa).unwrap(),
+            [CircuitReadout::Flag {
+                instruction: 0,
+                name: "reject".to_owned(),
+            }]
+        );
     }
 
     #[test]

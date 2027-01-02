@@ -157,7 +157,8 @@ impl Circuit {
     ///
     /// # Errors
     ///
-    /// As [`Circuit::calls`], plus conditional observations without a fixed record size.
+    /// As [`Circuit::calls`], plus invalid operand groups, block reuse, selection
+    /// shapes or flag names, and conditional observations without a fixed record size.
     pub fn readouts(&self) -> Result<Vec<crate::CircuitReadout>, String> {
         crate::circuit_readouts(&self.calls()?, &self.instruction_set)
     }

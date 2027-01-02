@@ -180,8 +180,8 @@ instruction and its value must have a compatible type. Forwarded parameters
 retain their declared types; integers can supply number parameters, but not
 the reverse. Homogeneous integer and string lists retain their supported
 argument forms and are checked by element type. A `circuit.readouts[i]` argument binds only a `bit` parameter and
-must address a preceding call's record. Each `select` key must name a declared
-flag or a valid position in the instruction's flag list.
+must address a preceding call's record. Each `select` key must name a flag
+declared by the called instruction. `Circuit.readouts` also checks these names.
 
 YAML interpretation is built in; other formats use registered parsers or an
 optional adapter. Python's default Stim adapter needs Stim, included in `qodec[parsers]`; see

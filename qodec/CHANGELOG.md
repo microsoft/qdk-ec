@@ -3,14 +3,20 @@
 ## Unreleased
 
 - Instructions can set `map` to apply the whole action once per stripe, pairing
-  blocks at matching positions in variadic operand groups. Flat calls and schema
-  version `1` are unchanged.
+  blocks at matching positions in variadic operand groups.
 - Mapped calls produce flags once per stripe. Each gadget describes one action
   application; each `select` choice contains one flag pattern per stripe. Rust
   represents both selection shapes with `SelectChoice`.
 - C ABI `2` exposes mapped instructions, grouped labels, and per-stripe selection
   through `QodecSelectChoice`. Rust `Operand` distinguishes one `BlockLabel` from
   a group.
+
+### Migration
+
+- `Circuit.readouts` now requires declared flag names in `select` patterns.
+  For an instruction with `flags: [reject]`, replace `{'flags[0]': 0}` with
+  `{reject: 0}`. Loading and saving preserve the source. Positions in
+  `circuit.readouts[i]` are unchanged.
 
 ## 0.2.2 - 2026-11-18
 

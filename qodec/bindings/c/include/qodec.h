@@ -636,7 +636,7 @@ typedef struct {
  */
 typedef struct {
   /**
-   * The call's flag, named or addressed by its zero-based `flags[<index>]` position.
+   * The flag name as declared by the called instruction.
    */
   const char *flag;
   /**

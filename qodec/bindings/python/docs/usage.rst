@@ -265,10 +265,27 @@ The call object also has an optional ``select`` field for expected flag values:
        operands: [3]
        select: [reject: 0]
 
-This says the call's ``reject`` flag is zero without noise. ``select`` is always
-a list of patterns: any pattern may match, but all values within one pattern
-must match. YAML reads ``[reject: 0]`` as ``[{reject: 0}]``. Omitting ``select``
-or using ``[]`` adds no constraint.
+This says the call's ``reject`` flag is zero without noise. For an unmapped
+call, ``select`` is a list of patterns: any pattern may match, but all values
+within one pattern must match. YAML reads ``[reject: 0]`` as ``[{reject: 0}]``.
+Use the flag's declared name, not its position in the flag list.
+Omitting ``select`` or using ``[]`` adds no constraint.
+
+In C4/C6, one controlled X call pairs the blocks at matching positions in
+two groups. Each pair is one application of the action, called a stripe:
+
+.. doctest::
+
+   >>> c4c6 = qodec.Qodec.load("examples/c4c6/qodec.yaml")
+   >>> circuit = c4c6.layers[0].gadgets["controlled_x_all"].circuit
+   >>> (mapped,) = circuit.calls()
+   >>> mapped.stripes(circuit.instruction_set)
+   [[0, 3], [1, 4], [2, 5]]
+
+For a mapped call, each ``select`` choice lists one pattern per stripe.
+All stripes must match the same choice. ``stripes()`` groups the operands
+without checking block reuse or selection patterns. ``Circuit.readouts``
+checks block reuse, selection shape, and flag names.
 
 For a parameter declared as ``boolean``, use YAML ``true`` or ``false``.
 Python receives ``True`` or ``False``, not the integers ``1`` or ``0``:

@@ -473,7 +473,7 @@ pub struct QodecArguments {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct QodecSelectConstraint {
-    /// The call's flag, named or addressed by its zero-based `flags[<index>]` position.
+    /// The flag name as declared by the called instruction.
     pub flag: *const c_char,
     /// The value it is expected to take, `0` or `1`.
     pub bit: u8,
