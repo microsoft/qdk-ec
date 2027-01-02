@@ -162,6 +162,57 @@ def test_program_equivalence_add_new_check_fails() -> None:
     )
 
 
+def _library_with_checks(*checks: tuple[tuple[int, ...], bool]) -> pb.Library:
+    return pb.Library(
+        gadget_types=default_physical_library.gadget_types,
+        check_model_types=[
+            pb.CheckModelType(
+                ctype=1,
+                gtype=1,
+                checks=[
+                    pb.CheckModelType.Check(
+                        measurements=[
+                            pb.CheckModelType.RemoteMeasurement(measurement_index=i)
+                            for i in measurements
+                        ],
+                        naturally_flipped=naturally_flipped,
+                    )
+                    for measurements, naturally_flipped in checks
+                ],
+            ),
+        ],
+        program=[
+            pb.Instruction(gadget=pb.Gadget(gtype=1)),
+            pb.Instruction(check_model=pb.CheckModel(ctype=1, gid=1)),
+        ],
+    )
+
+
+def test_program_equivalence_different_naturally_flipped_fails() -> None:
+    # the same measurements with a different expected parity is a different check
+    assert (
+        "(ProgEq 3) check is not a linear combination of other checks"
+        in are_programs_equivalent(
+            _library_with_checks(((0,), False)),
+            _library_with_checks(((0,), True)),
+        )
+    )
+
+
+def test_program_equivalence_combines_naturally_flipped() -> None:
+    # {0,2} is the sum of {0} and {2}, so its natural flip must be the sum of theirs
+    separate = _library_with_checks(((0,), True), ((2,), False))
+    assert are_programs_equivalent(
+        separate, _library_with_checks(((0, 2), True), ((2,), False))
+    )
+    assert (
+        "(ProgEq 3) check is not a linear combination of other checks"
+        in are_programs_equivalent(
+            separate, _library_with_checks(((0, 2), False), ((2,), False))
+        )
+    )
+
+
 def test_program_equivalence_add_new_error_fails() -> None:
     assert (
         "(ProgEq 4.2) the gathered probabilities differ for unique error"

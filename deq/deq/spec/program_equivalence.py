@@ -139,18 +139,20 @@ def _canonical_check_linear_map(
     """
     Find the linear mapping between the checks in two canonical forms.
 
-    in the check matrix, each row corresponds to a measurement and each column to a check
+    in the check matrix, each row corresponds to a measurement and each column to a check,
+    with a last row holding the naturally_flipped value of each check.
     we will solve the problem Ax=b where A is the check matrix of canonical1,
     x is the linear map from a check2 in canonical2, and b is the measurements involved
-    in check2. rustpaulimer's EchelonForm can help to solve such linear equations efficiently.
+    in check2 and its naturally_flipped value. rustpaulimer's EchelonForm can help to solve
+    such linear equations efficiently.
     """
 
     check_matrix_1 = BitMatrix.zeros(
-        rows=len(canonical1.gadget_type.measurements),
+        rows=len(canonical1.gadget_type.measurements) + 1,
         columns=len(canonical1.check_model_type.checks),
     )
     check_matrix_2 = BitMatrix.zeros(
-        rows=len(canonical2.gadget_type.measurements),
+        rows=len(canonical2.gadget_type.measurements) + 1,
         columns=len(canonical2.check_model_type.checks),
     )
 
@@ -162,6 +164,9 @@ def _canonical_check_linear_map(
         for check_index, check in enumerate(canonical.check_model_type.checks):
             for measurement in check.measurements:
                 check_matrix[(measurement.measurement_index, check_index)] = True
+            check_matrix[(check_matrix.row_count - 1, check_index)] = (
+                check.naturally_flipped
+            )
 
     # check if all the checks can be formed by linear combination
     check_map: LinearMap[CheckIndex] = LinearMap()
@@ -178,7 +183,8 @@ def _canonical_check_linear_map(
                 return Violations(
                     "(ProgEq 3) check is not a linear combination of other checks: "
                     + f"check {check_index} in canonical{this_id} "
-                    + f"cannot be formed by linear combination of checks in canonical{peer_id}"
+                    + f"cannot be formed by linear combination of checks in canonical{peer_id} "
+                    + "with matching measurements and naturally_flipped"
                 )
             mapper[CheckIndex(cid=1, check_index=check_index)] = {
                 CheckIndex(cid=1, check_index=ci)
