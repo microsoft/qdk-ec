@@ -44,6 +44,8 @@ pub struct MockCoordinatorState {
     pub error_model_error: Option<Status>,
     pub unload_error: Option<Status>,
     pub reset_error: Option<Status>,
+    /// Optional forced decode errors keyed by gadget id (`gid`).
+    pub decode_errors: HashMap<u64, Status>,
     /// All libraries loaded via load_library calls
     pub libraries: Vec<bin::Library>,
     /// All instructions executed via execute calls
@@ -594,6 +596,9 @@ impl coordinator_server::Coordinator for MockCoordinator {
 
     async fn decode(&self, request: Request<coordinator::Outcomes>) -> Result<Response<coordinator::Readouts>, Status> {
         let outcomes = request.into_inner();
+        if let Some(error) = self.state.read().await.decode_errors.get(&outcomes.gid) {
+            return Err(error.clone());
+        }
         // Return empty readouts - this is a mock
         Ok(Response::new(coordinator::Readouts {
             gid: outcomes.gid,

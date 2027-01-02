@@ -725,7 +725,9 @@ impl JitController {
     ///
     /// # Errors
     ///
-    /// Returns `tonic::Status` if any decode operation fails.
+    /// Returns [`BatchDecodeError`] if the controller is inactive/cancelled or if
+    /// any decode operation fails. Any readouts from decodes that succeeded are
+    /// preserved in [`BatchDecodeError::succeeded`].
     ///
     /// # Panics
     ///
@@ -733,10 +735,15 @@ impl JitController {
     pub async fn batch_decode(
         self: &Arc<Self>,
         outcomes: Vec<crate::coordinator::Outcomes>,
-    ) -> Result<Vec<crate::coordinator::Readouts>, tonic::Status> {
+    ) -> Result<Vec<crate::coordinator::Readouts>, BatchDecodeError> {
         let this = Arc::clone(self);
         let token = self.cancellation.read().await;
-        self.check_active(&token)?;
+        if let Err(error) = self.check_active(&token) {
+            return Err(BatchDecodeError {
+                error,
+                succeeded: Vec::new(),
+            });
+        }
         let handles: Vec<_> = outcomes
             .into_iter()
             .map(|outcome| {
@@ -751,11 +758,25 @@ impl JitController {
             .collect();
 
         let completed = futures_util::future::join_all(handles).await;
-        self.check_active(&token)?;
-        completed
-            .into_iter()
-            .map(|result| result.expect("batch decode task panicked"))
-            .collect()
+        let mut succeeded = Vec::with_capacity(completed.len());
+        let mut first_error = None;
+        for result in completed {
+            match result.expect("batch decode task panicked") {
+                Ok(readout) => succeeded.push(readout),
+                Err(status) => {
+                    first_error.get_or_insert(status);
+                }
+            }
+        }
+
+        if let Err(error) = self.check_active(&token) {
+            return Err(BatchDecodeError { error, succeeded });
+        }
+        if let Some(error) = first_error {
+            return Err(BatchDecodeError { error, succeeded });
+        }
+
+        Ok(succeeded)
     }
 
     pub async fn decode_single(
@@ -915,6 +936,66 @@ impl From<BatchExecuteError> for tonic::Status {
             BatchExecuteError::Execution(status) => status,
             validation => tonic::Status::invalid_argument(validation.to_string()),
         }
+    }
+}
+
+/// Error returned by [`JitController::batch_decode`].
+///
+/// The batch fails as an error whenever the controller is inactive or any
+/// individual decode fails so callers know the coordinator must be reset,
+/// while [`Self::succeeded`] preserves any readouts that completed cleanly.
+#[derive(Debug, Clone)]
+pub struct BatchDecodeError {
+    /// Primary gRPC status error causing the batch to fail.
+    pub error: tonic::Status,
+    /// Readouts from decodes that succeeded, in input order.
+    pub succeeded: Vec<crate::coordinator::Readouts>,
+}
+
+impl BatchDecodeError {
+    /// The underlying gRPC status code.
+    pub fn code(&self) -> tonic::Code {
+        self.error.code()
+    }
+
+    /// The underlying error message.
+    pub fn message(&self) -> &str {
+        self.error.message()
+    }
+
+    /// The raw error details attached to [`Self::error`].
+    pub fn details(&self) -> &[u8] {
+        self.error.details()
+    }
+
+    /// The gRPC metadata attached to [`Self::error`].
+    pub fn metadata(&self) -> &tonic::metadata::MetadataMap {
+        self.error.metadata()
+    }
+}
+
+impl std::fmt::Display for BatchDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
+impl std::error::Error for BatchDecodeError {}
+
+impl From<BatchDecodeError> for tonic::Status {
+    fn from(err: BatchDecodeError) -> Self {
+        if err.succeeded.is_empty() || !err.error.details().is_empty() {
+            return err.error;
+        }
+        let mut details = Vec::new();
+        let partial = BatchReadouts { readouts: err.succeeded };
+        prost::Message::encode(&partial, &mut details).expect("encode partial BatchReadouts");
+        tonic::Status::with_details_and_metadata(
+            err.error.code(),
+            err.error.message(),
+            details.into(),
+            err.error.metadata().clone(),
+        )
     }
 }
 
