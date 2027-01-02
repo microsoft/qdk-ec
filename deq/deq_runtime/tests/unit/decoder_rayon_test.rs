@@ -141,7 +141,7 @@ async fn execution_capacity_defers_construction_and_pooled_instance_checkout() {
             Self
         }
         fn decode(&mut self, _request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
-            Ok(ParityFactor { subgraph: vec![0] })
+            Ok(ParityFactor::from(vec![0]))
         }
         fn reset(&mut self) {}
     }
@@ -208,7 +208,7 @@ async fn shared_executor_isolates_decoder_caches_and_releases_only_their_owner()
             Self
         }
         fn decode(&mut self, _request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
-            Ok(ParityFactor { subgraph: vec![EDGE] })
+            Ok(ParityFactor::from(vec![EDGE]))
         }
         fn reset(&mut self) {}
     }
@@ -330,7 +330,7 @@ async fn same_pool_work_executes_inline_but_foreign_pool_work_does_not() {
             Self
         }
         fn decode(&mut self, _request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
-            Ok(ParityFactor { subgraph: vec![0] })
+            Ok(ParityFactor::from(vec![0]))
         }
         fn reset(&mut self) {}
     }
@@ -392,7 +392,7 @@ async fn live_graph_preparations_have_no_global_eviction_limit() {
             Self
         }
         fn decode(&mut self, _request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
-            Ok(ParityFactor { subgraph: vec![0] })
+            Ok(ParityFactor::from(vec![0]))
         }
         fn reset(&mut self) {}
     }
@@ -434,9 +434,7 @@ async fn shared_graph_serves_only_the_decoder_that_validated_it() {
             Self(KIND + config["offset"].as_u64().unwrap())
         }
         fn decode(&mut self, _request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
-            Ok(ParityFactor {
-                subgraph: vec![self.0 % 2],
-            })
+            Ok(ParityFactor::from(vec![self.0 % 2]))
         }
         fn reset(&mut self) {}
     }
@@ -538,7 +536,7 @@ async fn shared_graph_validation_reuses_no_backend_instances_and_invalidates_mut
         }
 
         fn decode(&mut self, _request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
-            Ok(ParityFactor { subgraph: vec![0] })
+            Ok(ParityFactor::from(vec![0]))
         }
 
         fn reset(&mut self) {}
@@ -644,7 +642,7 @@ async fn shared_preparation_constructs_independent_instances_and_serves_loaded_o
         fn decode(&mut self, _request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
             assert!(!self.used);
             self.used = true;
-            Ok(ParityFactor { subgraph: vec![0] })
+            Ok(ParityFactor::from(vec![0]))
         }
         fn reset(&mut self) {
             self.used = false;
@@ -914,7 +912,7 @@ mod cancellation_trace_tests {
                     .unwrap()
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap();
-                Ok(ParityFactor { subgraph: vec![0] })
+                Ok(ParityFactor::from(vec![0]))
             }
 
             fn reset(&mut self) {}

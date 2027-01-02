@@ -38,7 +38,7 @@ impl DecoderInstance for NaiveDecoderInstance {
     }
 
     fn decode(&mut self, _request: DecodeRequest<'_>) -> Result<ParityFactor, DecodeError> {
-        Ok(ParityFactor { subgraph: vec![] })
+        Ok(ParityFactor::default())
     }
 
     fn reset(&mut self) {}

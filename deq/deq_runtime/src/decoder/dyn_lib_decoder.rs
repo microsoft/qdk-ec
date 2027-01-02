@@ -196,7 +196,7 @@ impl DecoderInstance for DynLibInstance {
         match self.loaded.decode_request(&host_request, &mut subgraph) {
             Ok(()) => {
                 let Some(active_edges) = &self.active_edges else {
-                    return Ok(ParityFactor { subgraph });
+                    return Ok(ParityFactor::from(subgraph));
                 };
                 let subgraph = subgraph
                     .into_iter()
@@ -212,8 +212,8 @@ impl DecoderInstance for DynLibInstance {
                                 ))
                             })
                     })
-                    .collect::<Result<_, _>>()?;
-                Ok(ParityFactor { subgraph })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(ParityFactor::from(subgraph))
             }
             Err(error) => Err(DecodeError::Backend(error.to_string())),
         }

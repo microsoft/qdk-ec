@@ -1039,7 +1039,7 @@ async fn impossible_alternative_skips_backend_with_deterministic_priors() {
                         vec![]
                     };
                     let baseline = if probability == 1.0 {
-                        ParityFactor { subgraph: vec![0] }
+                        ParityFactor::from(vec![0])
                     } else {
                         ParityFactor::default()
                     };
@@ -1082,7 +1082,7 @@ async fn deterministic_priors_preserve_reachable_backend_errors() {
                 probability: 0.1,
             });
             let baseline = if probability == 1.0 {
-                ParityFactor { subgraph: vec![0] }
+                ParityFactor::from(vec![0])
             } else {
                 ParityFactor::default()
             };
@@ -1115,7 +1115,7 @@ async fn zero_probability_baseline_is_not_reported_as_zero_risk() {
                     vec![]
                 };
                 let baseline = if probability == 0.0 {
-                    ParityFactor { subgraph: vec![0] }
+                    ParityFactor::from(vec![0])
                 } else {
                     ParityFactor::default()
                 };
@@ -1183,7 +1183,7 @@ async fn tesseract_deterministic_alternatives_follow_shot_reweights() {
                 }));
                 for probability in [base_probability, 0.0, 0.001, 0.0, 1.0, 0.001] {
                     let baseline = if probability == 1.0 {
-                        ParityFactor { subgraph: vec![0] }
+                        ParityFactor::from(vec![0])
                     } else {
                         ParityFactor::default()
                     };
@@ -1249,7 +1249,7 @@ fn causal_scoring_unmerges_reweighted_representatives_without_changing_hard_corr
     ]);
     let (projection, _) = prepare_decoder(graph, Arc::clone(&original), vec![vec![], vec![]], true, |_| 0);
     let (_, projected) = projection.project_reweights(&[(0, 0.3)]);
-    let hard = ParityFactor { subgraph: vec![0] };
+    let hard = ParityFactor::from(vec![0]);
     assert_eq!(original_scoring_baseline(&original, &projected, &hard).subgraph, vec![0]);
     let (_, projected) = projection.project_reweights(&[]);
     assert_eq!(original_scoring_baseline(&original, &projected, &hard).subgraph, vec![1]);
@@ -1294,7 +1294,7 @@ async fn commit_region_freezes_buffer_and_remaps_reweights() {
             size: 1,
             data: vec![0x80],
         };
-        let baseline = ParityFactor { subgraph: vec![0] };
+        let baseline = ParityFactor::from(vec![0]);
         let reweights = vec![
             EdgeReweight {
                 edge: 0,
@@ -1368,9 +1368,7 @@ fn commit_region_alternatives_preserve_the_original_window_syndrome() {
         hyperedges: [1, 3, 5].map(|edge| hypergraph.hyperedges[edge].clone()).to_vec(),
     };
     for selection in 0..64 {
-        let baseline = ParityFactor {
-            subgraph: (0..6).filter(|edge| selection & (1 << edge) != 0).collect(),
-        };
+        let baseline = ParityFactor::from((0..6).filter(|edge| selection & (1 << edge) != 0).collect::<Vec<_>>());
         let mut syndrome = BitVector { size: 3, data: vec![0] };
         for &edge in &baseline.subgraph {
             for &vertex in &hypergraph.hyperedges[usize::try_from(edge).unwrap()].vertices {
@@ -1381,19 +1379,17 @@ fn commit_region_alternatives_preserve_the_original_window_syndrome() {
             scorer.project(&hypergraph, syndrome.clone(), &baseline, vec![]).unwrap();
         assert!(is_parity_factor(&restricted, &projected_baseline, &projected_syndrome));
         for alternative in 0..8 {
-            let candidate = ParityFactor {
-                subgraph: (0..3).filter(|edge| alternative & (1 << edge) != 0).collect(),
-            };
+            let candidate = ParityFactor::from((0..3).filter(|edge| alternative & (1 << edge) != 0).collect::<Vec<_>>());
             if is_parity_factor(&restricted, &candidate, &projected_syndrome) {
-                let combined = ParityFactor {
-                    subgraph: baseline
+                let combined = ParityFactor::from(
+                    baseline
                         .subgraph
                         .iter()
                         .copied()
                         .filter(|edge| edge % 2 == 0)
                         .chain(candidate.subgraph.iter().map(|edge| 2 * edge + 1))
-                        .collect(),
-                };
+                        .collect::<Vec<_>>(),
+                );
                 assert!(is_parity_factor(&hypergraph, &combined, &syndrome));
             }
         }
@@ -1432,7 +1428,7 @@ fn commit_region_rejects_invalid_baselines_and_reweights() {
     };
     for subgraph in [vec![], vec![3], vec![u64::MAX], vec![0, 0]] {
         let error = scorer
-            .project(&hypergraph, syndrome.clone(), &ParityFactor { subgraph }, vec![])
+            .project(&hypergraph, syndrome.clone(), &ParityFactor::from(subgraph), vec![])
             .unwrap_err();
         assert_eq!(error.code(), tonic::Code::Internal);
     }
@@ -1441,7 +1437,7 @@ fn commit_region_rejects_invalid_baselines_and_reweights() {
             .project(
                 &hypergraph,
                 syndrome.clone(),
-                &ParityFactor { subgraph: vec![0] },
+                &ParityFactor::from(vec![0]),
                 vec![EdgeReweight { edge, probability: 0.1 }],
             )
             .unwrap_err();
@@ -1754,7 +1750,7 @@ async fn identical_commit_constraints_share_one_forced_solve() {
                     &hypergraph,
                     BitVector::default(),
                     None,
-                    &ParityFactor { subgraph: vec![0] },
+                    &ParityFactor::from(vec![0]),
                     vec![],
                     true,
                 )
@@ -1897,7 +1893,7 @@ async fn tesseract_finds_the_commit_only_alternative_instead_of_the_cheaper_buff
             size: 1,
             data: vec![0x80],
         };
-        let baseline = ParityFactor { subgraph: vec![0] };
+        let baseline = ParityFactor::from(vec![0]);
         let whole_window = unrestricted
             .problem(decoder.clone(), syndrome.clone(), None, baseline.clone(), vec![], false)
             .probability(0)

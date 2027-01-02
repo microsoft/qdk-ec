@@ -134,7 +134,7 @@ async fn correction_weights_use_merged_priors_and_shot_overrides() {
     };
     let errors = Arc::new((0..3).map(|error_index| ErrorIndex { eid: 0, error_index }).collect());
     let (projection, prepared) = prepare_decoder(hypergraph, errors, vec![vec![]; 3], true, |_| 0);
-    let correction = blackbox_decoder::ParityFactor { subgraph: vec![1, 0] };
+    let correction = blackbox_decoder::ParityFactor::from(vec![1, 0]);
     let expected = vec![weight_of(0.3), weight_of(0.26)];
     for (actual, expected) in correction_weights(&prepared.hypergraph, &correction).iter().zip(&expected) {
         assert!((actual - expected).abs() < 1e-12);

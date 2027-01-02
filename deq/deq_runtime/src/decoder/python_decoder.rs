@@ -297,7 +297,7 @@ impl DecoderInstance for PythonDecoderInstance {
             py_result.extract::<Vec<u64>>()
         })
         .map_err(|error| DecodeError::Backend(error.to_string()))?;
-        Ok(ParityFactor { subgraph })
+        Ok(ParityFactor::from(subgraph))
     }
 
     fn reset(&mut self) {

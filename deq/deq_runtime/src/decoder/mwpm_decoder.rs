@@ -166,7 +166,7 @@ impl DecoderInstance for MwpmDecoderInstance {
         self.components.validate_defects(&defect_vertices)?;
 
         if defect_vertices.is_empty() {
-            return Ok(ParityFactor { subgraph: vec![] });
+            return Ok(ParityFactor::default());
         }
         let solver = self.solver.as_mut().ok_or_else(|| {
             DecodeError::Backend("MWPM found no usable degree-one or degree-two edges for the nonzero syndrome".to_string())
@@ -184,7 +184,7 @@ impl DecoderInstance for MwpmDecoderInstance {
             subgraph.push(*hyperedge);
         }
         subgraph.sort_unstable();
-        Ok(blackbox_decoder::ParityFactor { subgraph })
+        Ok(blackbox_decoder::ParityFactor::from(subgraph))
     }
 
     fn reset(&mut self) {
@@ -424,12 +424,14 @@ mod tests {
         for pattern in 0_u32..16 {
             let defects: Vec<_> = (0_u64..4).filter(|vertex| pattern & (1 << vertex) != 0).collect();
             let expected = decode(&graph, &defects);
-            let actual = decode(&projected, &defects).map(|result| ParityFactor {
-                subgraph: result
-                    .subgraph
-                    .into_iter()
-                    .map(|index| u64::try_from(retained[usize::try_from(index).unwrap()]).unwrap())
-                    .collect(),
+            let actual = decode(&projected, &defects).map(|result| {
+                ParityFactor::from(
+                    result
+                        .subgraph
+                        .into_iter()
+                        .map(|index| u64::try_from(retained[usize::try_from(index).unwrap()]).unwrap())
+                        .collect::<Vec<_>>(),
+                )
             });
             assert_eq!(actual, expected, "syndrome {defects:?}");
         }
