@@ -253,11 +253,15 @@ async fn batch_decode_returns_error_with_succeeded_readouts_on_backend_failure()
         .await
         .unwrap();
 
-    mock.state
-        .write()
-        .await
-        .decode_errors
-        .insert(2, tonic::Status::unavailable("injected backend decode failure"));
+    let mut injected_metadata = tonic::metadata::MetadataMap::new();
+    injected_metadata.insert("x-backend", "mock".parse().unwrap());
+    let injected_status = tonic::Status::with_details_and_metadata(
+        tonic::Code::Unavailable,
+        "injected backend decode failure",
+        Vec::new().into(),
+        injected_metadata,
+    );
+    mock.state.write().await.decode_errors.insert(2, injected_status);
 
     let mut outcomes = chain_outcomes();
     outcomes.extend([
@@ -277,7 +281,7 @@ async fn batch_decode_returns_error_with_succeeded_readouts_on_backend_failure()
     assert_eq!(err.code(), tonic::Code::Unavailable);
     assert_eq!(err.message(), "injected backend decode failure");
     assert!(err.details().is_empty());
-    assert!(err.metadata().is_empty());
+    assert_eq!(err.metadata().get("x-backend").and_then(|v| v.to_str().ok()), Some("mock"));
     assert_eq!(
         err.succeeded.iter().map(|readout| readout.gid).collect::<Vec<_>>(),
         vec![1, 3, 4]
@@ -287,6 +291,7 @@ async fn batch_decode_returns_error_with_succeeded_readouts_on_backend_failure()
     let status = tonic::Status::from(err.clone());
     assert_eq!(status.code(), tonic::Code::Unavailable);
     assert_eq!(status.message(), "injected backend decode failure");
+    assert_eq!(status.metadata().get("x-backend").and_then(|v| v.to_str().ok()), Some("mock"));
     let decoded = BatchReadouts::decode(status.details()).expect("decode partial BatchReadouts");
     assert_eq!(
         decoded.readouts.iter().map(|readout| readout.gid).collect::<Vec<_>>(),
@@ -297,6 +302,7 @@ async fn batch_decode_returns_error_with_succeeded_readouts_on_backend_failure()
     let mut with_custom_details = err;
     with_custom_details.error =
         tonic::Status::with_details(tonic::Code::Unavailable, "injected backend decode failure", vec![9, 8].into());
+    assert_eq!(with_custom_details.details(), [9, 8]);
     let preserved = tonic::Status::from(with_custom_details);
     assert_eq!(preserved.details(), [9, 8]);
 
