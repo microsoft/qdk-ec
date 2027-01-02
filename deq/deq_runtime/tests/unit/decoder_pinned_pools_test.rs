@@ -382,6 +382,32 @@ mod linux {
     }
 
     #[tokio::test]
+    async fn prebuilding_pools_build_a_solver_for_each_worker_when_a_graph_is_loaded() {
+        use crate::decoder::{DecoderType, DynDecoder};
+        let cpus = allowed_cpus();
+        let first = numa_node(cpus[0]).unwrap();
+        let cpus: Vec<_> = cpus
+            .into_iter()
+            .filter(|&cpu| numa_node(cpu).unwrap() == first)
+            .take(2)
+            .map(|cpu| cpu.to_string())
+            .collect();
+        if cpus.len() < 2 {
+            eprintln!("prebuilt solvers need two available CPUs on one node");
+            return;
+        }
+        for (prebuild, built) in [(false, 1), (true, 2)] {
+            let config = serde_json::json!({"pools": [{"cpus": cpus.join(","), "prebuild": prebuild}]});
+            let DynDecoder::Native(decoder) = DecoderType::Mock.create(config) else {
+                panic!("expected a native decoder");
+            };
+            assert_eq!(decoder.solvers_built(), 0);
+            decoder.load_hypergraph(Request::new(graph())).await.unwrap();
+            assert_eq!(decoder.solvers_built(), built, "prebuild: {prebuild}");
+        }
+    }
+
+    #[tokio::test]
     async fn cold_construction_is_bounded_even_for_many_distinct_graphs() {
         static ACTIVE: AtomicUsize = AtomicUsize::new(0);
         static PEAK: AtomicUsize = AtomicUsize::new(0);
