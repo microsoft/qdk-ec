@@ -96,6 +96,7 @@ pub struct Decoder {
     pub(crate) loaded: RwLock<HashMap<u64, GraphRef>>,
     next_handle: AtomicU64,
     in_flight: watch::Sender<usize>,
+    built: Arc<AtomicU64>,
     /// Requests hold it shared; reset holds it exclusively.
     lifecycle: RwLock<()>,
 }
@@ -132,6 +133,7 @@ impl Decoder {
         Self {
             identity: next_identity(),
             features: backend.features(),
+            built: Arc::default(),
             backend,
             executor,
             loaded: RwLock::new(HashMap::new()),
@@ -157,6 +159,12 @@ impl Decoder {
     #[must_use]
     pub fn features(&self) -> DecoderFeatures {
         self.features
+    }
+
+    /// How many solvers were built so far. A request for which this grows had to wait for it.
+    #[must_use]
+    pub fn solvers_built(&self) -> u64 {
+        self.built.load(Ordering::Relaxed)
     }
 
     #[must_use]
@@ -192,6 +200,7 @@ impl Decoder {
             name,
             reset,
             in_flight: InFlight::new(&self.in_flight),
+            built: Arc::clone(&self.built),
         }
     }
 
@@ -334,6 +343,9 @@ impl BlackBoxDecoder for Decoder {
         // Build the first solver now, so construction errors surface at load.
         let job = self.job(graph.clone(), "decoder_load_job", false);
         self.executor.run(job, |_, _| Ok(())).await?;
+        self.executor
+            .prebuild(|| self.job(graph.clone(), "decoder_load_job", false))
+            .await?;
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         self.loaded.write().await.insert(handle, graph);
         pending.graph = None;

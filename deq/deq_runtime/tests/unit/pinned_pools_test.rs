@@ -16,6 +16,7 @@ fn initialization_capacity_must_fit_the_pool() {
             cpus: cpus.into(),
             max_initializations,
             idle_spin_us: 0,
+            prebuild: false,
         };
         let error = validate_pools(&[configuration]).err().unwrap();
         assert!(error.to_string().contains("initialization capacity"), "{error}");
@@ -30,6 +31,7 @@ fn pool_configurations_omit_a_zero_idle_spin_and_default_to_one_initialization()
     assert!(serialized.get("idle_spin_us").is_none());
     let spinning = DecoderPoolConfig {
         idle_spin_us: 5,
+        prebuild: false,
         ..parsed
     };
     assert_eq!(serde_json::to_value(&spinning).unwrap()["idle_spin_us"], 5);
@@ -62,6 +64,7 @@ async fn worker_leases_preserve_capacity_affinity_and_cached_routing() {
             cpus: cpu.to_string(),
             max_initializations: 1,
             idle_spin_us: 0,
+            prebuild: false,
         })
         .collect();
     let pools = PinnedPools::new(&configurations).unwrap();
@@ -99,12 +102,14 @@ fn repeated_pool_cpus_and_names_are_rejected() {
         cpus: cpu.clone(),
         max_initializations: 1,
         idle_spin_us: 0,
+        prebuild: false,
     };
     let second = DecoderPoolConfig {
         name: "second".into(),
         cpus: cpu,
         max_initializations: 1,
         idle_spin_us: 0,
+        prebuild: false,
     };
     assert!(
         PinnedPools::new(&[first.clone(), second])
@@ -143,6 +148,7 @@ async fn a_cold_waiter_cannot_consume_a_cached_requests_wakeup() {
         cpus: format!("{},{}", cpus[0], cpus[1]),
         max_initializations: 1,
         idle_spin_us: 0,
+        prebuild: false,
     }])
     .unwrap();
     let hot_key = CacheKey { decoder: 1, graph: 1 };
@@ -174,6 +180,7 @@ async fn eviction_waits_for_a_reserved_cache_hit_before_removing_state() {
         cpus: cpu.to_string(),
         max_initializations: 1,
         idle_spin_us: 500,
+        prebuild: false,
     }])
     .unwrap();
     let graph = Arc::new(SharedDecodingHypergraph::new(
@@ -243,6 +250,7 @@ fn one_worker() -> (PinnedPools, usize) {
         cpus: cpu.to_string(),
         max_initializations: 1,
         idle_spin_us: 0,
+        prebuild: false,
     }])
     .unwrap();
     (pools, cpu)
@@ -268,6 +276,7 @@ fn naive_job(
         name: "test",
         reset: false,
         in_flight: InFlight::new(in_flight),
+        built: Arc::default(),
     }
 }
 
@@ -321,6 +330,203 @@ async fn solvers_outlive_requests_only_for_registered_and_shared_graphs() {
     run(4, Arc::clone(&retired), true).await.unwrap();
     assert!(!worker_caches(&pools, key(4, &retired)));
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn prebuilding_pools_have_a_solver_on_every_worker() {
+    let cpus = allowed_cpus();
+    if cpus.len() < 3 {
+        eprintln!("prebuilt solvers need three available CPUs");
+        return;
+    }
+    let pool = |name: &str, cpus: String, prebuild| DecoderPoolConfig {
+        name: name.into(),
+        cpus,
+        max_initializations: 1,
+        idle_spin_us: 0,
+        prebuild,
+    };
+    let same_node = cpus
+        .iter()
+        .filter(|&&cpu| numa_node(cpu).ok() == numa_node(cpus[0]).ok())
+        .take(2);
+    let same_node: Vec<_> = same_node.map(ToString::to_string).collect();
+    let other = cpus.iter().find(|cpu| !same_node.contains(&cpu.to_string())).unwrap();
+    let pools = PinnedPools::new(&[pool("all", same_node.join(","), true), pool("one", other.to_string(), false)]).unwrap();
+    let (in_flight, _) = tokio::sync::watch::channel(0);
+    let built: Arc<std::sync::atomic::AtomicU64> = Arc::default();
+    let graph = shared_graph();
+    let job = |retired| SolveJob {
+        built: Arc::clone(&built),
+        ..naive_job(1, Arc::clone(&graph), retired, &in_flight)
+    };
+    let key = CacheKey {
+        decoder: 1,
+        graph: graph.identity(),
+    };
+    let cached = || -> Vec<bool> {
+        let holds = |worker: &Arc<Worker>| worker.state.cached.read().unwrap().contains(&key);
+        pools.workers.iter().map(holds).collect()
+    };
+    pools.prebuild(|| job(true)).await.unwrap();
+    assert!(!cached().contains(&true), "a graph that is gone needs none");
+    // One worker is busy with something else. The load waits for it, and the other one already has its solver.
+    let mut busy = pools.reserve(CacheKey { decoder: 9, graph: 9 }).await;
+    busy.initialized();
+    let mut loading = Box::pin(pools.prebuild(|| job(false)));
+    if same_node.len() == 2 {
+        let waits = tokio::time::timeout(std::time::Duration::from_millis(100), loading.as_mut()).await;
+        assert!(waits.is_err() && cached() == [false, true, false]);
+    }
+    drop(busy);
+    loading.await.unwrap();
+    let count = same_node.len();
+    for _ in 0..2 {
+        pools.prebuild(|| job(false)).await.unwrap();
+        assert_eq!(cached(), (0..=count).map(|worker| worker < count).collect::<Vec<_>>());
+        assert_eq!(built.load(Ordering::Relaxed), count as u64);
+    }
+    // All of them are ready at the same time.
+    let leases = futures_util::future::join_all((0..count).map(|_| pools.reserve(key))).await;
+    assert!(leases.iter().all(|lease| !lease.initializing));
+    assert_eq!(in_flight.borrow().to_owned(), 0);
+}
+
+/// How many solvers are being built, how many were at the same time, and how many may be finished.
+#[cfg(target_os = "linux")]
+static BUILDING: (Mutex<[usize; 3]>, std::sync::Condvar) = (Mutex::new([0; 3]), std::sync::Condvar::new());
+
+/// A solver that is built only once the test allows it.
+#[cfg(target_os = "linux")]
+struct Gated;
+
+#[cfg(target_os = "linux")]
+impl crate::decoder::DecoderInstance for Gated {
+    fn new(_: &crate::decoder::blackbox_decoder::DecodingHypergraph, _: &serde_json::Value) -> Self {
+        let mut state = BUILDING.0.lock().unwrap();
+        state[0] += 1;
+        state[1] = state[1].max(state[0]);
+        BUILDING.1.notify_all();
+        state = BUILDING.1.wait_while(state, |state| state[2] == 0).unwrap();
+        state[0] -= 1;
+        state[2] -= 1;
+        Self
+    }
+
+    fn decode(
+        &mut self,
+        _: crate::decoder::backend::DecodeRequest<'_>,
+    ) -> Result<crate::decoder::blackbox_decoder::ParityFactor, DecodeError> {
+        Ok(crate::decoder::blackbox_decoder::ParityFactor::default())
+    }
+
+    fn reset(&mut self) {}
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_are_served_while_their_pool_builds_solvers() {
+    let cpus = allowed_cpus();
+    let same_node: Vec<_> = cpus
+        .iter()
+        .filter(|&&cpu| numa_node(cpu).ok() == numa_node(cpus[0]).ok())
+        .take(3)
+        .map(ToString::to_string)
+        .collect();
+    if same_node.len() < 3 {
+        eprintln!("a pool that builds and serves needs three available CPUs");
+        return;
+    }
+    let pools = PinnedPools::new(&[DecoderPoolConfig {
+        name: "test".into(),
+        cpus: same_node.join(","),
+        max_initializations: 1,
+        idle_spin_us: 0,
+        prebuild: true,
+    }])
+    .unwrap();
+    let (in_flight, _) = tokio::sync::watch::channel(0);
+    let graph = shared_graph();
+    let job = || SolveJob {
+        backend: Arc::new(crate::decoder::backend::InstanceBackend::<Gated>::new(serde_json::json!({}))),
+        ..naive_job(1, Arc::clone(&graph), false, &in_flight)
+    };
+    let allow = |count: usize| {
+        BUILDING.0.lock().unwrap()[2] += count;
+        BUILDING.1.notify_all();
+    };
+    let second_begins = || {
+        tokio::task::block_in_place(|| {
+            let state = BUILDING.0.lock().unwrap();
+            drop(BUILDING.1.wait_while(state, |state| state[2] > 0 || state[0] == 0).unwrap());
+        });
+    };
+    let load = pools.prebuild(job);
+    let requests = async {
+        allow(1);
+        // Let the load go on.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        second_begins();
+        // The second solver is not finished. Requests for the same graph use the first one, several times.
+        for _ in 0..3 {
+            let answer = pools.run(job(), |_, _| Ok(7));
+            let answer = tokio::time::timeout(std::time::Duration::from_secs(10), answer).await;
+            assert_eq!(answer.expect("a request waits for the load").unwrap(), 7);
+        }
+        // The last worker neither builds at the same time nor is it kept from others.
+        let other = CacheKey { decoder: 9, graph: 9 };
+        let leases = [pools.try_reserve(job().key()), pools.try_reserve(other)];
+        assert!(leases[0].is_some() && leases[1].is_none());
+        drop(leases);
+        allow(2);
+    };
+    let (loaded, ()) = tokio::join!(load, requests);
+    loaded.unwrap();
+    assert_eq!(*BUILDING.0.lock().unwrap(), [0, 1, 0]);
+    assert!(
+        pools
+            .workers
+            .iter()
+            .all(|worker| worker.state.cached.read().unwrap().contains(&job().key()))
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_solver_that_cannot_be_built_ends_the_load() {
+    struct Broken;
+    impl crate::decoder::DecoderInstance for Broken {
+        fn new(_: &crate::decoder::blackbox_decoder::DecodingHypergraph, _: &serde_json::Value) -> Self {
+            panic!("no solver")
+        }
+
+        fn decode(
+            &mut self,
+            _: crate::decoder::backend::DecodeRequest<'_>,
+        ) -> Result<crate::decoder::blackbox_decoder::ParityFactor, DecodeError> {
+            unreachable!("it was never built")
+        }
+
+        fn reset(&mut self) {}
+    }
+    let pools = PinnedPools::new(&[DecoderPoolConfig {
+        name: "test".into(),
+        cpus: allowed_cpus()[0].to_string(),
+        max_initializations: 1,
+        idle_spin_us: 0,
+        prebuild: true,
+    }])
+    .unwrap();
+    let (in_flight, _) = tokio::sync::watch::channel(0);
+    let graph = shared_graph();
+    let job = || SolveJob {
+        backend: Arc::new(crate::decoder::backend::InstanceBackend::<Broken>::new(serde_json::json!({}))),
+        ..naive_job(1, Arc::clone(&graph), false, &in_flight)
+    };
+    assert_eq!(pools.prebuild(job).await.unwrap_err().code(), tonic::Code::Internal);
+    assert!(pools.try_reserve(job().key()).is_some(), "the worker is free again");
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_pool_reuses_live_prepared_setups_while_preparing_other_graphs() {

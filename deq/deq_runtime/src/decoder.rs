@@ -161,12 +161,21 @@ pub fn executor_from(configuration: &serde_json::Value) -> Result<DecoderExecuto
     DecoderExecutor::from_config(&config)
 }
 
+/// Replace `"pools": "auto"` in `config` with `pools`, which all prebuild if `"prebuild": true` is next to it.
+fn use_automatic_pools(config: &mut serde_json::Value, pools: Vec<executor::DecoderPoolConfig>) {
+    let prebuild = config.as_object_mut().and_then(|config| config.remove("prebuild"));
+    let prebuild = prebuild.is_some_and(|value| value.as_bool().expect("prebuild must be true or false"));
+    let pools = pools.into_iter().map(|pool| executor::DecoderPoolConfig { prebuild, ..pool });
+    config["pools"] = serde_json::to_value(pools.collect::<Vec<_>>()).unwrap();
+}
+
 impl DecoderType {
     pub fn create(&self, config: serde_json::Value) -> DynDecoder {
         self.create_with_executor(config, None)
     }
 
-    /// Create a decoder on `executor`, or on the executor its configuration selects.
+    /// Create a decoder on `executor`, or on the executor its configuration selects. `"pools": "auto"` fits the pools to the
+    /// processor, and `"prebuild": true` next to it applies to each of them.
     ///
     /// # Panics
     /// Panics on an invalid configuration, including executor settings alongside
@@ -175,7 +184,7 @@ impl DecoderType {
         if config.get("pools").and_then(serde_json::Value::as_str) == Some("auto") {
             let plan = crate::misc::topology::default_plan()
                 .unwrap_or_else(|error| panic!("cannot derive automatic decoder pools: {error}"));
-            config["pools"] = serde_json::to_value(plan.decoder_pools).unwrap();
+            use_automatic_pools(&mut config, plan.decoder_pools);
         }
         let executor = if let Some(executor) = executor {
             assert!(
@@ -441,6 +450,50 @@ impl DynDecoder {
 mod tests {
     use super::*;
     use crate::controller::ParseByName;
+
+    #[test]
+    fn automatic_pools_take_the_prebuild_setting_next_to_them() {
+        let pool = |name: &str| executor::DecoderPoolConfig {
+            name: name.into(),
+            cpus: "0".into(),
+            max_initializations: 1,
+            idle_spin_us: 0,
+            prebuild: false,
+        };
+        for (setting, prebuild) in [(None, false), (Some(false), false), (Some(true), true)] {
+            let mut config = serde_json::json!({"pools": "auto"});
+            if let Some(setting) = setting {
+                config["prebuild"] = setting.into();
+            }
+            use_automatic_pools(&mut config, vec![pool("first"), pool("second")]);
+            assert!(config.get("prebuild").is_none(), "{config}");
+            let pools: Vec<executor::DecoderPoolConfig> = serde_json::from_value(config["pools"].clone()).unwrap();
+            let pools: Vec<_> = pools.iter().map(|pool| (pool.name.as_str(), pool.prebuild)).collect();
+            assert_eq!(pools, [("first", prebuild), ("second", prebuild)]);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn automatic_pools_may_prebuild_their_solvers() {
+        let graph = || blackbox_decoder::DecodingHypergraph {
+            vertex_num: 1,
+            hyperedges: vec![],
+        };
+        for (config, all) in [
+            (serde_json::json!({"pools": "auto"}), false),
+            (serde_json::json!({"pools": "auto", "prebuild": false}), false),
+            (serde_json::json!({"pools": "auto", "prebuild": true}), true),
+        ] {
+            let decoder = DecoderType::Mock.create(config);
+            decoder.load_hypergraph(graph()).await.unwrap();
+            let DynDecoder::Native(decoder) = decoder else {
+                panic!("expected a native decoder")
+            };
+            let workers = decoder.executor().capacity() as u64;
+            assert_eq!(decoder.solvers_built(), if all { workers } else { 1 });
+        }
+    }
 
     #[cfg(feature = "cli")]
     #[test]
