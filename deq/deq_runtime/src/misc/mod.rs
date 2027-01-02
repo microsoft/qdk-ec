@@ -1,6 +1,6 @@
 pub mod bit_matrix;
 pub mod bit_vector;
-#[cfg(feature = "cli")]
+pub mod clock;
 pub mod deadline;
 pub mod fastrace;
 pub(crate) mod frame_matrix;
@@ -19,6 +19,7 @@ pub mod python;
 pub mod relative_program;
 pub mod sample_stream;
 pub mod sync;
+mod ticker;
 pub mod topology;
 pub mod union_find;
 pub mod util;

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Rust: `misc::clock::Clock` counts the cycles of a simulated machine for all
+  threads that share it, in real time or as a test moves it. It can stand still
+  until everything is ready (`Clock::stopped`, `Clock::start`). Replaying samples
+  with `samples_filepath` waits for its deliveries on it.
+
 ### Fixed
 - `are_programs_equivalent` compares the `naturally_flipped` parity of mapped
   checks, as ProgEq 3 requires, instead of accepting programs whose checks

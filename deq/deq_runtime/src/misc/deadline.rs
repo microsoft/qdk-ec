@@ -162,19 +162,29 @@ fn run(shared: &Shared) {
         }
         drop(state);
         for ((deadline, sequence), sender) in ready {
-            let mut trace = crate::decoder::worker_trace::WorkerTrace::root(
-                "deadline_wakeup",
-                crate::misc::fastrace::system_diagnostics_enabled(),
-            );
-            trace.property("sequence", || sequence.to_string());
-            trace.property("late_ns", || {
-                Instant::now().saturating_duration_since(deadline).as_nanos().to_string()
-            });
+            #[cfg(feature = "cli")]
+            let mut trace = trace_wakeup(deadline, sequence);
+            #[cfg(not(feature = "cli"))]
+            let _ = (deadline, sequence);
             let _ = sender.send(());
+            #[cfg(feature = "cli")]
             trace.event("sent");
         }
         state = shared.state.lock().unwrap();
     }
+}
+
+#[cfg(feature = "cli")]
+fn trace_wakeup(deadline: Instant, sequence: u64) -> crate::decoder::worker_trace::WorkerTrace {
+    let mut trace = crate::decoder::worker_trace::WorkerTrace::root(
+        "deadline_wakeup",
+        crate::misc::fastrace::system_diagnostics_enabled(),
+    );
+    trace.property("sequence", || sequence.to_string());
+    trace.property("late_ns", || {
+        Instant::now().saturating_duration_since(deadline).as_nanos().to_string()
+    });
+    trace
 }
 
 impl Drop for DeadlineTimer {
